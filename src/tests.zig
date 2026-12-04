@@ -140,3 +140,94 @@ test "flexbox-lite UI layout and click hit testing" {
     try std.testing.expectEqual(@as(?u32, 30002), tree.hitTest(50, 60));
     try std.testing.expectEqual(@as(?u32, null), tree.hitTest(500, 60));
 }
+
+// ---------------------------- IPC queues ----------------------------
+
+const ring_mod = @import("ring.zig");
+const ipc_mod = @import("bridge/ipc.zig");
+
+test "event ring grows past its first size and keeps FIFO order" {
+    var r = ring_mod.Ring(u32, 4, 64){};
+    defer r.deinit();
+    var i: u32 = 0;
+    while (i < 3) : (i += 1) try std.testing.expect(r.push(i));
+    try std.testing.expectEqual(@as(?u32, 0), r.pop());
+    // Wrapped, then grown: 2 is at the head, 3..39 follow.
+    i = 3;
+    while (i < 40) : (i += 1) try std.testing.expect(r.push(i));
+    i = 1;
+    while (i < 40) : (i += 1) try std.testing.expectEqual(@as(?u32, i), r.pop());
+    try std.testing.expectEqual(@as(?u32, null), r.pop());
+    try std.testing.expectEqual(@as(u64, 0), r.dropped);
+}
+
+test "event ring at its max refuses and counts, never overwrites" {
+    var r = ring_mod.Ring(u32, 2, 8){};
+    defer r.deinit();
+    var i: u32 = 0;
+    while (i < 8) : (i += 1) try std.testing.expect(r.push(i));
+    try std.testing.expect(!r.push(99));
+    try std.testing.expectEqual(@as(u64, 1), r.dropped);
+    i = 0;
+    while (i < 8) : (i += 1) try std.testing.expectEqual(@as(?u32, i), r.pop());
+}
+
+test "ipc output queue takes a message whole or not at all" {
+    var o = ipc_mod.OutBuf{};
+    defer o.deinit();
+    try o.append2("abc", "\n", 8);
+    try std.testing.expectError(error.Full, o.append("12345", 8));
+    try std.testing.expectEqual(@as(usize, 4), o.pending());
+    try o.append("1234", 8);
+    try std.testing.expectEqualStrings("abc\n1234", o.data[o.head..o.tail]);
+    // A reply far larger than a socket buffer is held, not cut.
+    var big = ipc_mod.OutBuf{};
+    defer big.deinit();
+    const chunk = [_]u8{'y'} ** 4096;
+    var k: usize = 0;
+    while (k < 100) : (k += 1) try big.append(&chunk, 1 << 20);
+    try std.testing.expectEqual(@as(usize, 409600), big.pending());
+}
+
+test "ipc reply tickets carry the slot generation" {
+    const t = ipc_mod.ticket(31, 7);
+    try std.testing.expectEqual(@as(u64, 31), t & 0xff);
+    try std.testing.expectEqual(@as(u64, 7), t >> 8);
+    try std.testing.expect(ipc_mod.ticket(31, 8) != t);
+}
+
+test "ipc server writes a large reply whole to a late reader" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+    defer std.posix.close(fds[1]);
+    var srv = ipc_mod.IpcServer{};
+    srv.clients[3] = .{ .fd = fds[0], .gen = 5, .pending_replies = 1, .eof = true };
+    const n: usize = 600_000;
+    const payload = try std.testing.allocator.alloc(u8, n);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'y');
+    srv.reply(ipc_mod.ticket(3, 4), payload); // a stale ticket: ignored
+    try std.testing.expectEqual(@as(usize, 0), srv.clients[3].out.pending());
+    srv.reply(ipc_mod.ticket(3, 5), payload);
+    var got: usize = 0;
+    var buf: [65536]u8 = undefined;
+    var spins: usize = 0;
+    while (spins < 10_000) : (spins += 1) {
+        const r = std.posix.read(fds[1], &buf) catch |e| switch (e) {
+            error.WouldBlock => {
+                srv.drainClients(@as(u8, 0), struct {
+                    fn h(_: u8, _: u64, _: []const u8) bool {
+                        return true;
+                    }
+                }.h, 0);
+                continue;
+            },
+            else => return e,
+        };
+        if (r == 0) break;
+        got += r;
+    }
+    // Whole, newline-terminated, then closed (eof and nothing pending).
+    try std.testing.expectEqual(n + 1, got);
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), srv.clients[3].fd);
+}

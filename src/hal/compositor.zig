@@ -19,6 +19,7 @@ const gpu_mod = @import("../render/gpu.zig");
 const keyway_mod = @import("keyway.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
+const ring_mod = @import("../ring.zig");
 
 pub const BackendMode = enum {
     auto,
@@ -82,7 +83,6 @@ pub const Event = struct {
     }
 };
 
-pub const event_queue_cap: usize = 256;
 pub const ipc_payload_slots: usize = 8;
 pub const ipc_payload_cap: usize = 65536;
 
@@ -92,29 +92,26 @@ pub const IpcPayloadSlot = struct {
     buf: [ipc_payload_cap]u8 = undefined,
 };
 
+/// Grows to `limits.event_queue_max` events, so a burst of window or input
+/// events (128 windows closing at once is 384 of them) is never cut short.
+/// IPC requests are held back at `limits.ipc_events_max` (see onIpcLine).
 pub const EventQueue = struct {
-    items: [event_queue_cap]Event = undefined,
-    head: usize = 0,
-    tail: usize = 0,
-    count: usize = 0,
+    ring: ring_mod.Ring(Event, limits.event_queue_initial, limits.event_queue_max) = .{},
     dropped: u64 = 0,
 
     pub fn push(self: *EventQueue, ev: Event) void {
-        if (self.count >= event_queue_cap) {
+        if (!self.ring.push(ev)) {
             self.dropped += 1;
-            return;
+            if (self.dropped == 1) std.debug.print("vela: event queue full at {d}; dropping events\n", .{limits.event_queue_max});
         }
-        self.items[self.tail] = ev;
-        self.tail = (self.tail + 1) % event_queue_cap;
-        self.count += 1;
     }
 
     pub fn pop(self: *EventQueue) ?Event {
-        if (self.count == 0) return null;
-        const ev = self.items[self.head];
-        self.head = (self.head + 1) % event_queue_cap;
-        self.count -= 1;
-        return ev;
+        return self.ring.pop();
+    }
+
+    pub fn len(self: *const EventQueue) usize {
+        return self.ring.count;
     }
 };
 
@@ -266,6 +263,8 @@ pub const Compositor = struct {
     ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = [_]IpcPayloadSlot{.{}} ** ipc_payload_slots,
     dbus: dbus_mod.DbusNotifications = .{},
     events: EventQueue = .{},
+    /// ipc_eval events queued and not yet handed to Clojure.
+    ipc_queued: usize = 0,
 
     // Global wlroots signal listeners
     l_new_output: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -534,16 +533,19 @@ pub const Compositor = struct {
         const display = self.display orelse return;
         const loop = self.event_loop orelse return;
 
+        // Work left from the last step (events not yet handed to Clojure,
+        // IPC requests held back, a reply part-written): poll, do not wait.
+        const wait: i32 = if (self.events.len() > 0 or self.ipc.busy) 0 else timeout_ms;
         c.wl_display_flush_clients(display);
-        _ = c.wl_event_loop_dispatch(loop, timeout_ms);
+        _ = c.wl_event_loop_dispatch(loop, wait);
         c.wl_display_flush_clients(display);
 
         // Drain IPC control socket
-        self.ipc.acceptPending();
-        self.ipc.drainClients(self, onIpcLine);
+        const now = nowMs();
+        self.ipc.acceptPending(now);
+        self.ipc.drainClients(self, onIpcLine, now);
 
         // D-Bus notifications: (re)connects while the bus is down, serves it while owned.
-        const now = nowMs();
         if (self.dbus_wanted) {
             self.dbus.tick(now, @ptrCast(self), onDbusNotification, onDbusNotificationClose);
         }
@@ -828,28 +830,31 @@ pub const Compositor = struct {
 
     // ----------------------------- wlroots C callbacks -----------------------------
 
-    fn onIpcLine(self: *Compositor, client_idx: usize, line: []const u8) void {
-        var ev = Event{ .kind = .ipc_eval, .id = client_idx };
+    /// Queue one IPC request. False when there is no room (too many IPC
+    /// requests queued, or every payload slot taken): the IPC server keeps
+    /// the line and offers it again next step.
+    fn onIpcLine(self: *Compositor, ticket: u64, line: []const u8) bool {
+        if (self.ipc_queued >= limits.ipc_events_max) return false;
+        var ev = Event{ .kind = .ipc_eval, .id = ticket };
         if (line.len <= ev.text_buf.len) {
             ev.a = 0; // inline in ev.text_buf
             ev.setText(line);
         } else {
-            for (&self.ipc_payloads, 0..) |*slot, sidx| {
-                if (!slot.used) {
-                    const n = @min(line.len, ipc_payload_cap);
-                    @memcpy(slot.buf[0..n], line[0..n]);
-                    slot.len = n;
-                    slot.used = true;
-                    ev.a = @intCast(sidx + 1); // 1-based slot index into ipc_payloads
-                    self.events.push(ev);
-                    return;
-                }
-            }
-            // Fallback if all large payload slots are busy: reply with error cleanly.
-            self.ipc.reply(client_idx, "{:error \"ipc payload queue full\"}");
-            return;
+            const sidx = for (&self.ipc_payloads, 0..) |*slot, i| {
+                if (!slot.used) break i;
+            } else return false;
+            const slot = &self.ipc_payloads[sidx];
+            const n = @min(line.len, ipc_payload_cap);
+            @memcpy(slot.buf[0..n], line[0..n]);
+            slot.len = n;
+            slot.used = true;
+            ev.a = @intCast(sidx + 1); // 1-based slot index into ipc_payloads
         }
+        // IPC events stay under ipc_events_max, far below the queue's max,
+        // so this push does not fail.
         self.events.push(ev);
+        self.ipc_queued += 1;
+        return true;
     }
 
     fn onDbusNotification(ctx: *anyopaque, notif: *const dbus_mod.Notification) void {
@@ -1334,9 +1339,13 @@ pub const Compositor = struct {
                 addListener(&tl.events.set_app_id, &slot.l_set_app_id, onWinSetAppId);
                 addListener(&tl.events.request_fullscreen, &slot.l_req_fullscreen, onWinReqFullscreen);
                 addListener(&tl.events.request_maximize, &slot.l_req_maximize, onWinReqMaximize);
-                break;
+                return;
             }
         }
+        // Every slot taken: an untracked toplevel would never be configured
+        // and its app would hang, so fail its client loudly instead.
+        std.debug.print("vela: {d} windows open; refusing a new toplevel (no_memory)\n", .{limits.windows_max});
+        c.wl_resource_post_no_memory(tl.resource);
     }
 
     fn onWinMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {

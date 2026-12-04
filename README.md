@@ -36,6 +36,16 @@ notification name) to `~/.local/state/vela/vela.log`; `VELA_LOG=1` does the same
 for `--nested` and `--headless`. `(vela.core/perf)` reports the notification
 bus as `:dbus` (`owner`, `queued`, `down` or `off`).
 
+The control socket (`$VELA_SOCKET`) takes newline-terminated forms and answers
+each with one line, written whole however slowly the reader reads. A client
+that sends `:subscribe` gets `{:event ...}` lines; if it falls more than
+256 KB behind, vela drops its events and, once it catches up, sends
+`{:event :overflow :dropped N}`, the cue to re-read state such as
+`(vela.main/windows)`. With all 32 client slots taken, a new connection
+evicts the longest-idle client (no request in flight, not subscribed), or
+waits in the listen backlog. Requests beyond what the event queue takes
+wait in their client's buffer, unread, rather than being dropped.
+
 Your config lives at `~/.config/vela/init.clj` and hot-reloads on save inside
 an error boundary (a broken config keeps the previous working keymap and flashes
 an error banner). See [docs/init.example.clj](docs/init.example.clj) and

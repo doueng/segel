@@ -185,7 +185,7 @@ vela ctl '[:hyprctl "clients"]'</code></pre>
 <p>Two strict rules keep the boundary safe:</p>
 <ol>
 <li><b>Zero Lisp per frame.</b> The 60&nbsp;Hz frame callback, cursor motion, damage tracking and GPU drawing run in pure Zig with zero heap allocation. Clojure only runs on discrete events (a window maps, a shortcut matches, a launcher key is pressed).</li>
-<li><b>No C-stack re-entrancy.</b> C callbacks from wlroots never invoke fastbb directly. They push a fixed-size struct into a 256-slot ring buffer (<code>EventQueue</code>); Clojure drains that queue cleanly after <code>wl_event_loop_dispatch</code> returns. Every window crosses as a 64-bit integer handle, never a raw C pointer.</li>
+<li><b>No C-stack re-entrancy.</b> C callbacks from wlroots never invoke fastbb directly. They push a fixed-size struct into a ring buffer (<code>EventQueue</code>) that starts at 256 slots and doubles up to 16,384, so a burst such as 128 windows closing at once is never cut short; Clojure drains that queue cleanly after <code>wl_event_loop_dispatch</code> returns. Every window crosses as a 64-bit integer handle, never a raw C pointer.</li>
 </ol>
 <p class=so><b>So:</b> Zig owns the real-time frame path while Clojure owns policy, sharing one thread with no locks and no dangling pointers.</p>
 </section>

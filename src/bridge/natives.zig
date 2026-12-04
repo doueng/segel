@@ -105,6 +105,7 @@ fn eventToMap(ev: *const comp_mod.Event) E!Value {
         .ipc_eval => "ipc-eval",
         .emergency_reload => "emergency-reload",
     };
+    if (ev.kind == .ipc_eval and comp.ipc_queued > 0) comp.ipc_queued -= 1;
     const text_slice: []const u8 = if (ev.kind == .ipc_eval and ev.a > 0 and ev.a <= comp_mod.ipc_payload_slots) blk: {
         const slot = &comp.ipc_payloads[ev.a - 1];
         const s = slot.buf[0..slot.len];
@@ -128,7 +129,8 @@ fn stepF(args: []Value) E!Value {
     const ms: i32 = @intCast(std.math.clamp(try asInt(args[0], "step!"), 0, 1000));
     comp.step(ms);
 
-    var out: [comp_mod.event_queue_cap]Value = undefined;
+    // At most step_events_max per step; the rest stay queued for the next.
+    var out: [limits.step_events_max]Value = undefined;
     var n: usize = 0;
     while (comp.events.pop()) |ev| {
         out[n] = try eventToMap(&ev);
@@ -694,9 +696,9 @@ fn lastPixelHashF(args: []Value) E!Value {
 
 fn ipcReplyF(args: []Value) E!Value {
     try arity(args, 2, "ipc-reply!");
-    const idx: usize = @intCast(@max(0, try asInt(args[0], "ipc-reply!")));
+    const ticket: u64 = @intCast(@max(0, try asInt(args[0], "ipc-reply!")));
     const txt = try asBytes(args[1], "ipc-reply!");
-    comp.ipc.reply(idx, txt);
+    comp.ipc.reply(ticket, txt);
     return .nil;
 }
 

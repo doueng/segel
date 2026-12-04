@@ -3,8 +3,9 @@
 //! named capacity chosen once, asserted at write and read sites, never
 //! resized silently on the hot frame path.
 
-/// Maximum simultaneously tracked Wayland toplevel windows.
-pub const windows_max: usize = 256;
+/// Maximum simultaneously tracked Wayland toplevel windows. A toplevel past
+/// this gets a no_memory error rather than a configure that never comes.
+pub const windows_max: usize = 1024;
 
 /// Maximum layer-shell surfaces (e.g., slurp or third-party overlays).
 pub const layers_max: usize = 32;
@@ -62,8 +63,38 @@ pub const glyph_cache_max: usize = 4096;
 /// Maximum simultaneous IPC control socket clients (vela ctl / event streams).
 pub const ipc_clients_max: usize = 32;
 
-/// Maximum IPC message payload bytes (256 KB).
-pub const ipc_msg_bytes_max: usize = 256 * 1024;
+/// Listen backlog: connections wait here while every client slot is busy.
+pub const ipc_listen_backlog: u31 = 64;
+
+/// A full client table evicts its longest-idle client (no request in flight,
+/// nothing to write, not subscribed) once that client has been idle this long.
+pub const ipc_evict_idle_ms: i64 = 100;
+
+/// Unwritten reply bytes per client. Past this the reader is not reading,
+/// and its connection is closed rather than sent part of a reply.
+pub const ipc_reply_out_bytes_max: usize = 64 * 1024 * 1024;
+
+/// Stop reading a client's requests while this much of its replies is unwritten.
+pub const ipc_read_pause_bytes: usize = 1024 * 1024;
+
+/// Unwritten event bytes per subscriber; past this its events are dropped
+/// and counted, then reported as `{:event :overflow :dropped N}`.
+pub const ipc_subscriber_out_bytes_max: usize = 256 * 1024;
+
+/// An output buffer larger than this is freed once written.
+pub const ipc_out_keep_bytes: usize = 64 * 1024;
+
+/// IPC requests allowed in the event queue at once; more wait in their
+/// client's buffer (backpressure) so input and window events keep room.
+pub const ipc_events_max: usize = 128;
+
+/// Event queue: starts at `event_queue_initial` and doubles up to
+/// `event_queue_max`; an event past that is dropped and counted in perf.
+pub const event_queue_initial: usize = 256;
+pub const event_queue_max: usize = 16384;
+
+/// Events handed to Clojure per step; the rest wait for the next step.
+pub const step_events_max: usize = 256;
 
 /// Maximum clipboard text snapshot stored in memory per selection event (1 MB).
 pub const clipboard_bytes_max: usize = 1024 * 1024;
