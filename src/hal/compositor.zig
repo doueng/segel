@@ -142,6 +142,11 @@ pub const Window = struct {
     l_req_fullscreen: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_req_maximize: c.wl_listener = std.mem.zeroes(c.wl_listener),
 
+    /// Server-side decoration object; its mode is sent once the surface is initialized.
+    deco: ?*c.wlr_xdg_toplevel_decoration_v1 = null,
+    l_deco_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_deco_mode: c.wl_listener = std.mem.zeroes(c.wl_listener),
+
     pub fn appIdSlice(self: *const Window) []const u8 {
         return self.app_id[0..self.app_id_len];
     }
@@ -1318,6 +1323,9 @@ pub const Compositor = struct {
         const w: *Window = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
         const tl = w.toplevel orelse return;
         if (tl.base.*.initial_commit) {
+            // The first configure goes out here, once the surface is initialized;
+            // wlroots aborts if anything schedules one earlier.
+            if (w.deco) |deco| _ = c.wlr_xdg_toplevel_decoration_v1_set_mode(deco, c.WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
             _ = c.wlr_xdg_toplevel_set_size(tl, 0, 0);
             return;
         }
@@ -1338,6 +1346,9 @@ pub const Compositor = struct {
         removeListener(&w.l_set_app_id);
         removeListener(&w.l_req_fullscreen);
         removeListener(&w.l_req_maximize);
+        removeListener(&w.l_deco_destroy);
+        removeListener(&w.l_deco_mode);
+        w.deco = null;
         if (comp.focused_win_id == wid) comp.focused_win_id = 0;
         w.used = false;
         w.mapped = false;
@@ -1373,8 +1384,9 @@ pub const Compositor = struct {
         const w: *Window = @fieldParentPtr("l_req_maximize", @as(*c.wl_listener, @ptrCast(listener)));
         // Like hyprland.lua chrome-stay-tiled: suppress maximize requests by scheduling
         // a neutral configure so tiled windows (especially Chrome) never break tiling.
+        // Before the first commit the initial configure answers the request.
         if (w.toplevel) |tl| {
-            _ = c.wlr_xdg_surface_schedule_configure(tl.base);
+            if (tl.base.*.initialized) _ = c.wlr_xdg_surface_schedule_configure(tl.base);
         }
     }
 
@@ -1389,9 +1401,37 @@ pub const Compositor = struct {
         self.events.push(qev);
     }
 
+    /// Clients such as Chrome create the decoration before their first commit, when
+    /// setting a mode would configure an uninitialized surface. Keep the object on
+    /// the window and send server-side mode now if initialized, else on the initial commit.
     fn onNewDecoration(_: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const deco: *c.wlr_xdg_toplevel_decoration_v1 = @ptrCast(@alignCast(data orelse return));
+        const raw = deco.toplevel.*.base.*.data orelse return;
+        const w: *Window = @ptrCast(@alignCast(raw));
+        removeListener(&w.l_deco_destroy);
+        removeListener(&w.l_deco_mode);
+        w.deco = deco;
+        addListener(&deco.events.destroy, &w.l_deco_destroy, onDecoDestroy);
+        addListener(&deco.events.request_mode, &w.l_deco_mode, onDecoRequestMode);
+        applyServerSideDeco(w);
+    }
+
+    fn applyServerSideDeco(w: *Window) void {
+        const deco = w.deco orelse return;
+        if (!deco.toplevel.*.base.*.initialized) return;
         _ = c.wlr_xdg_toplevel_decoration_v1_set_mode(deco, c.WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+
+    fn onDecoRequestMode(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_deco_mode", @as(*c.wl_listener, @ptrCast(listener)));
+        applyServerSideDeco(w);
+    }
+
+    fn onDecoDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_deco_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&w.l_deco_destroy);
+        removeListener(&w.l_deco_mode);
+        w.deco = null;
     }
 
     fn onRequestActivate(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {

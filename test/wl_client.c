@@ -1,5 +1,11 @@
 /* Minimal real Wayland xdg-shell + wl_shm test client for vela headless E2E.
  * Usage: wl_client <app_id> <title> <hex_rrggbb>
+ *
+ * Prints one line per wl_pointer event on stdout ("pointer enter X Y",
+ * "pointer motion X Y", "pointer button CODE STATE", "pointer leave").
+ * VELA_TEST_MAXIMIZE_EARLY=1 asks for maximize, and VELA_TEST_DECORATION_EARLY=1
+ * creates an xdg-decoration object, before the first commit, as Chrome does.
+ * Neither may make vela configure an uninitialized xdg_surface.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -13,6 +19,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
 
 struct app {
     struct wl_display *display;
@@ -22,6 +29,9 @@ struct app {
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
+    struct wl_seat *seat;
+    struct zxdg_decoration_manager_v1 *deco_mgr;
+    struct wl_pointer *pointer;
     int width, height;
     uint32_t color;
     bool running;
@@ -112,6 +122,50 @@ static const struct xdg_toplevel_listener toplevel_listener = {
     .wm_capabilities = toplevel_wm_caps,
 };
 
+static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)p; (void)serial; (void)s;
+    printf("pointer enter %.1f %.1f\n", wl_fixed_to_double(x), wl_fixed_to_double(y));
+    fflush(stdout);
+}
+static void ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+    (void)data; (void)p; (void)serial; (void)s;
+    printf("pointer leave\n");
+    fflush(stdout);
+}
+static void ptr_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)p; (void)t;
+    printf("pointer motion %.1f %.1f\n", wl_fixed_to_double(x), wl_fixed_to_double(y));
+    fflush(stdout);
+}
+static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
+    (void)data; (void)p; (void)serial; (void)t;
+    printf("pointer button %u %u\n", button, state);
+    fflush(stdout);
+}
+static void ptr_axis(void *data, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+    (void)data; (void)p; (void)t; (void)axis; (void)v;
+}
+static const struct wl_pointer_listener ptr_listener = {
+    .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
+};
+
+static void deco_configure(void *data, struct zxdg_toplevel_decoration_v1 *d, uint32_t mode) {
+    (void)data; (void)d;
+    printf("decoration mode %u\n", mode);
+    fflush(stdout);
+}
+static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { .configure = deco_configure };
+
+static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
+    struct app *a = data;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !a->pointer) {
+        a->pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(a->pointer, &ptr_listener, a);
+    }
+}
+static void seat_name(void *data, struct wl_seat *seat, const char *name) { (void)data; (void)seat; (void)name; }
+static const struct wl_seat_listener seat_listener = { .capabilities = seat_caps, .name = seat_name };
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     struct app *a = data;
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
@@ -121,6 +175,11 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         a->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 5 ? ver : 5);
         xdg_wm_base_add_listener(a->wm_base, &wm_base_listener, a);
+    } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0) {
+        a->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0 && !a->seat) {
+        a->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 4 ? ver : 4);
+        wl_seat_add_listener(a->seat, &seat_listener, a);
     }
 }
 static void reg_remove(void *data, struct wl_registry *reg, uint32_t name) { (void)data; (void)reg; (void)name; }
@@ -147,6 +206,11 @@ int main(int argc, char **argv) {
     xdg_toplevel_add_listener(a.toplevel, &toplevel_listener, &a);
     xdg_toplevel_set_app_id(a.toplevel, app_id);
     xdg_toplevel_set_title(a.toplevel, title);
+    if (getenv("VELA_TEST_MAXIMIZE_EARLY")) xdg_toplevel_set_maximized(a.toplevel);
+    if (getenv("VELA_TEST_DECORATION_EARLY") && a.deco_mgr) {
+        struct zxdg_toplevel_decoration_v1 *d = zxdg_decoration_manager_v1_get_toplevel_decoration(a.deco_mgr, a.toplevel);
+        zxdg_toplevel_decoration_v1_add_listener(d, &deco_listener, &a);
+    }
     wl_surface_commit(a.surface);
 
     while (a.running && wl_display_dispatch(a.display) != -1) {}

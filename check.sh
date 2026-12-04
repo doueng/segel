@@ -6,6 +6,8 @@
 #   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
 #   5. Headless real-Wayland E2E (3 real xdg-shell SHM clients, 2560x1600@1.6, screenshots,
 #      Command Palette < 2 ms, hold-to-talk, leader trie, vela ctl IPC, perf & RSS)
+#   6. Session regressions on a private D-Bus (test/session_repro.sh): Chrome-style early
+#      decoration/maximize, late pointer, spawn child exit, late and lost session bus
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -18,7 +20,7 @@ if [ ! -e deps/fastbb ] && [ -d ../fastbb ]; then
   ln -sfn "$PWD/../fastbb" deps/fastbb
 fi
 
-GUIX_PKGS=(zig@0.15 wlroots wayland wayland-protocols libinput libxkbcommon pixman mesa freetype libjpeg-turbo libdrm dbus pkg-config)
+GUIX_PKGS=(zig@0.15 wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype libjpeg-turbo libdrm dbus libnotify pkg-config)
 run_in_env() {
   if command -v guix >/dev/null; then
     guix shell "${GUIX_PKGS[@]}" -- "$@"
@@ -46,10 +48,18 @@ fi
 echo "== 5. Headless real-Wayland E2E & performance gates (2560x1600 @ 1.6x)"
 run_in_env sh -c '
   WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  wayland-scanner client-header "$WP/stable/xdg-shell/xdg-shell.xml" build/xdg-shell-client-protocol.h
-  wayland-scanner private-code "$WP/stable/xdg-shell/xdg-shell.xml" build/xdg-shell-client-protocol.c
-  zig cc -O2 -Ibuild test/wl_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/wl_client
+  WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" xdg-decoration-unstable-v1
+  gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
+  WL=$(pkg-config --cflags --libs wayland-client)
+  zig cc -O2 -Ibuild test/wl_client.c build/xdg-shell-client-protocol.c build/xdg-decoration-unstable-v1-client-protocol.c $WL -o build/wl_client
+  zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
   VELA_TEST_CLIENT=build/wl_client VELA_BIN=build/vela ./build/vela --headless-eval "(load-file \"test/headless_e2e.clj\")"
 '
+
+echo "== 6. Session regressions (private D-Bus, headless)"
+run_in_env test/session_repro.sh
 
 echo "== all vela checks pass"
