@@ -8,6 +8,9 @@
 #      Command Palette < 2 ms, hold-to-talk, leader trie, vela ctl IPC, perf & RSS)
 #   6. Session regressions on a private D-Bus (test/session_repro.sh): Chrome-style early
 #      decoration/maximize, late pointer, spawn child exit, late and lost session bus
+#   7. Day-in-the-life smoothness (test/smooth_e2e.clj, T324): opening windows, workspace and
+#      Rex tab switches, leader/palette/hints, title churn, hidden animation, fullscreen
+#      requests, hotplug; gates on stretched frames, stray keys, focus and layout churn
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -61,5 +64,18 @@ run_in_env sh -c '
 
 echo "== 6. Session regressions (private D-Bus, headless)"
 run_in_env test/session_repro.sh
+
+echo "== 7. Day-in-the-life smoothness scenarios (T324)"
+SMOOTH_DIR=$(mktemp -d /tmp/vela-smooth-XXXXXX)
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
+  WL=$(pkg-config --cflags --libs wayland-client)
+  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c $WL -o build/scene_client
+  zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
+  SMOOTH_OUT="$1" SMOOTH_GATE=1 VELA_SCENE_CLIENT=build/scene_client ./build/vela --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20
+' sh "$SMOOTH_DIR"
 
 echo "== all vela checks pass"

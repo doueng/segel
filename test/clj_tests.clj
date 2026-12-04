@@ -180,6 +180,44 @@
       (is (= ids (distinct ids)))
       (is (= 1 (count (filter #{2} ids)))))))
 
+(deftest smoothness-regressions-test
+  ;; T324: found by test/smooth_e2e.clj (day-in-the-life scenarios).
+  (let [st (-> (state/initial-state [1600 1000])
+               (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "tab-1"})
+               (state/map-window {:id 2 :class "google-chrome" :title "Inbox"}))]
+    (testing "A client's fullscreen request sets the state it names; asking twice does not toggle"
+      (let [on (-> st (state/set-fullscreen 1 true) (state/set-fullscreen 1 true))]
+        (is (= 1 (get-in on [:ws-fullscreen 1])))
+        (is (nil? (get-in (state/set-fullscreen on 1 false) [:ws-fullscreen 1])))
+        (is (= 1 (get-in (state/set-fullscreen on 2 false) [:ws-fullscreen 1]))
+            "another window leaving fullscreen does not end this one's")))
+    (testing "A new window's initial size is the rect it maps at, so it opens without a resize"
+      (let [r (state/predict-window st {:id 3 :class "dev.engstrand.RexPane" :title "tab-2"})
+            mapped (state/map-window st {:id 3 :class "dev.engstrand.RexPane" :title "tab-2"})
+            actual (some #(when (= 3 (:id %)) %) (:windows (state/solve-active mapped)))]
+        (is (= (select-keys actual [:w :h]) (select-keys r [:w :h])))
+        (is (pos? (:w r)))))
+    (testing "A rule's workspace and float size carry into the prediction"
+      (let [r (state/predict-window st {:id 4 :class "dev.engstrand.BbhPopup" :title "bbh"})]
+        (is (= [760 300] [(:w r) (:h r)]))
+        (is (:floating r)))
+      (let [r (state/predict-window st {:id 5 :class "jetbrains-idea" :title "IDE"})]
+        (is (= [1582 982] [(:w r) (:h r)]) "alone on workspace 4")))
+    (testing "Windows that do not show are sized for where they will show"
+      (let [st2 (-> st
+                    (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "tab-2"})
+                    (state/move-to-workspace 2 2)
+                    (state/reconcile-rex-tabs {:workspace 1 :tabs [1 3] :active 1 :focus 1}))
+            hidden (into {} (map (juxt :id identity)) (state/hidden-placements st2))
+            shown (into {} (map (juxt :id identity)) (:windows (state/solve-active st2)))]
+        (is (= #{2 3} (set (keys hidden))) "Chrome on workspace 2 and the inactive tab")
+        (is (= [1582 982] [(:w (hidden 2)) (:h (hidden 2))]))
+        (is (= [(:w (shown 1)) (:h (shown 1))] [(:w (hidden 3)) (:h (hidden 3))])
+            "an inactive tab gets its group's size")))
+    (testing "layout-key ignores titles (a busy terminal retitles itself constantly)"
+      (is (= (state/layout-key st) (state/layout-key (state/update-title st 1 "build 42%"))))
+      (is (not= (state/layout-key st) (state/layout-key (state/move-to-workspace st 2 3)))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))
     (System/exit 1)))

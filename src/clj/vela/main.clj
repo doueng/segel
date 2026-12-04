@@ -39,8 +39,13 @@
 
 ;; ---------------------------- scene & UI commit ----------------------------
 
+(defonce ^:private last-sync (atom {}))
+
 (defn sync-scene!
-  "Commit active workspace layout + unified Dusk UI tree to Zig atomically."
+  "Commit active workspace layout + unified Dusk UI tree to Zig atomically.
+  Only what changed goes to Zig: a title or an overlay does not re-commit the
+  layout (each commit redraws the screen and its blur), and windows that do
+  not show are sized ahead for their workspace or tab (T324)."
   []
   (let [st @wm
         solved (state/solve-active st)
@@ -49,11 +54,24 @@
               (assoc ui-s
                      :tab-bars (:tab-bars solved)
                      :windows (:windows st))
-              (:output st))]
-    (core/commit-layout! (:windows solved))
-    (core/commit-ui! tree)
+              (:output st))
+        prev @last-sync
+        lkey (state/layout-key st)]
+    (when (not= (:windows solved) (:layout prev))
+      (core/commit-layout! (:windows solved)))
+    (when (not= tree (:tree prev))
+      (core/commit-ui! tree))
     (core/focus! (or (:focused st) 0))
+    (when (not= lkey (:layout-key prev))
+      (core/preconfigure! (state/hidden-placements st)))
+    (reset! last-sync {:layout (:windows solved) :tree tree :layout-key lkey})
     solved))
+
+(defn resync!
+  "Send the whole scene to Zig again, as after an output change."
+  []
+  (reset! last-sync {})
+  (sync-scene!))
 
 ;; ---------------------------- public scripting API ----------------------------
 
@@ -445,6 +463,12 @@
 (defn handle-event! [{:keys [kind id a b text extra]}]
   (try
     (case kind
+      :window-new
+      (let [r (state/predict-window @wm {:id id :class text :title extra})]
+        (core/initial-configure! id (long (:w r 0)) (long (:h r 0))
+                                 (boolean (and r (not (:floating r))))
+                                 (boolean (:fullscreen r))))
+
       :window-map
       (let [prev (:focused @wm)]
         (swap! wm state/map-window {:id id :class text :title extra})
@@ -476,7 +500,7 @@
           (sync-scene!))
 
       :window-fullscreen-req
-      (do (swap! wm state/toggle-fullscreen id)
+      (do (swap! wm state/set-fullscreen id (= 1 a))
           (sync-scene!))
 
       :window-focus

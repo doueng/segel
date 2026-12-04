@@ -22,9 +22,15 @@ pub const layout_rects_max: usize = 256;
 /// Maximum pending configure-serial barriers waiting for atomic frame flip.
 pub const barrier_slots_max: usize = 32;
 
-/// Maximum atomic barrier hold duration before flipping anyway (ms).
-/// Less than one 60 Hz frame (16.67 ms) so a stalled client never freezes input.
-pub const barrier_timeout_ms: i64 = 12;
+/// Longest a layout change waits for its clients to draw their new sizes
+/// before it shows anyway (ms). Input, focus and overlays never wait on it.
+/// 12 ms (under one frame) was shorter than Ghostty or Chrome take to redraw,
+/// so their old buffers showed stretched for a frame or three (T324).
+pub const barrier_timeout_ms: i64 = 80;
+
+/// Longest a new window waits for Clojure to size its initial configure (ms)
+/// before it gets a 0x0 one (the client picks its size) instead.
+pub const initial_configure_ms: i64 = 100;
 
 /// Maximum keybindings compiled into the flat Zig dispatch table.
 pub const bindings_max: usize = 512;

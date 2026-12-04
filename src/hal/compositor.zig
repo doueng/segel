@@ -50,6 +50,8 @@ pub const EventKind = enum(u8) {
     notification_close,
     ipc_eval,
     emergency_reload,
+    /// A toplevel's first commit: Clojure answers with its initial size (T324).
+    window_new,
 };
 
 pub const Event = struct {
@@ -129,6 +131,12 @@ pub const Window = struct {
     tag_len: usize = 0,
     last_w: i32 = 0,
     last_h: i32 = 0,
+    /// Serial of the last size configure vela sent, to know whether one is in flight.
+    last_serial: u32 = 0,
+    /// Initial commit seen, initial configure not sent yet (Clojure sizes it).
+    awaiting_initial: bool = false,
+    created_ms: i64 = 0,
+
 
     l_map: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_unmap: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -143,6 +151,22 @@ pub const Window = struct {
     deco: ?*c.wlr_xdg_toplevel_decoration_v1 = null,
     l_deco_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_deco_mode: c.wl_listener = std.mem.zeroes(c.wl_listener),
+
+    /// A size configure the client has not acked (and drawn) yet.
+    pub fn configureInFlight(self: *const Window) bool {
+        const tl = self.toplevel orelse return false;
+        return self.last_serial != 0 and tl.*.base.*.current.configure_serial < self.last_serial;
+    }
+
+    /// The client's surface size (logical) differs from W x H by more than a pixel.
+    pub fn sizeDiffers(self: *const Window, w: i32, h: i32) bool {
+        const tl = self.toplevel orelse return false;
+        const surf = tl.*.base.*.surface;
+        const sw = surf.*.current.width;
+        const sh = surf.*.current.height;
+        if (sw <= 0 or sh <= 0) return false;
+        return @abs(sw - w) > 1 or @abs(sh - h) > 1;
+    }
 
     pub fn appIdSlice(self: *const Window) []const u8 {
         return self.app_id[0..self.app_id_len];
@@ -208,6 +232,10 @@ fn removeListener(listener: *c.wl_listener) void {
 
 fn nowMs() i64 {
     return @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000_000));
+}
+
+fn nowUs() i64 {
+    return @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000));
 }
 
 pub const Compositor = struct {
@@ -295,6 +323,7 @@ pub const Compositor = struct {
         self.scene.blur_passes = 2;
         self.scene.blur_offset = 2.0;
         self.scene.corner_radius = 11.0;
+        self.scene.barrier_timeout_ms = limits.barrier_timeout_ms;
         self.ipc.listen_fd = -1;
         for (&self.ipc.clients) |*cl| cl.fd = -1;
         self.dbus.next_id = 1;
@@ -535,7 +564,9 @@ pub const Compositor = struct {
 
         // Work left from the last step (events not yet handed to Clojure,
         // IPC requests held back, a reply part-written): poll, do not wait.
-        const wait: i32 = if (self.events.len() > 0 or self.ipc.busy) 0 else timeout_ms;
+        var wait: i32 = if (self.events.len() > 0 or self.ipc.busy) 0 else timeout_ms;
+        // Wake for a waiting layout's deadline, not up to a step later.
+        if (self.scene.msUntilDeadline(nowMs())) |left| wait = @min(wait, @as(i32, @intCast(@min(left + 1, 1000))));
         c.wl_display_flush_clients(display);
         _ = c.wl_event_loop_dispatch(loop, wait);
         c.wl_display_flush_clients(display);
@@ -550,8 +581,11 @@ pub const Compositor = struct {
             self.dbus.tick(now, @ptrCast(self), onDbusNotification, onDbusNotificationClose);
         }
 
-        // Check atomic configure-serial barrier timeout (12 ms cap)
+        self.initialConfigureFallback(now);
+
+        // Check atomic configure-serial barrier timeout (scene.barrier_timeout_ms)
         if (self.scene.checkBarrierTimeout(now)) {
+            self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
             self.scheduleAllOutputs();
         }
 
@@ -582,6 +616,8 @@ pub const Compositor = struct {
         for (&self.outputs) |*slot| {
             if (!slot.used) continue;
             const out = slot.wlr_output orelse continue;
+            self.scene.perf.recordFrameStart(nowUs());
+            self.auditFrame();
             if (self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
                 .ctx = @ptrCast(self),
                 .get_surface = lookupWindowSurface,
@@ -625,6 +661,9 @@ pub const Compositor = struct {
         }
         const win = self.getWindowById(win_id) orelse return;
         const tl = win.toplevel orelse return;
+        // Every scene sync asks for the focus again; when nothing changed, do
+        // not re-activate or re-push it to keyway (T324).
+        if (seat.keyboard_state.focused_surface == tl.*.base.*.surface and tl.*.current.activated) return;
         _ = c.wlr_xdg_toplevel_set_activated(tl, true);
 
         const kbd = c.wlr_seat_get_keyboard(seat);
@@ -662,15 +701,92 @@ pub const Compositor = struct {
                 const serial = c.wlr_xdg_toplevel_set_size(tl, pw.w, pw.h);
                 win.last_w = pw.w;
                 win.last_h = pw.h;
+                if (serial != 0) win.last_serial = serial;
                 if (serial != 0 and b_len < limits.barrier_slots_max) {
                     barriers[b_len] = .{ .win_id = pw.win_id, .serial = serial, .acked = false };
                     b_len += 1;
                 }
+            } else if (win.mapped and win.configureInFlight() and win.sizeDiffers(pw.w, pw.h) and b_len < limits.barrier_slots_max) {
+                // Sized while hidden (preconfigure) and not drawn yet: wait for it
+                // like a fresh resize instead of showing its old buffer (T324).
+                barriers[b_len] = .{ .win_id = pw.win_id, .serial = win.last_serial, .acked = false };
+                b_len += 1;
             }
         }
         if (self.display) |d| c.wl_display_flush_clients(d);
+        self.scene.perf.staged_at_us = nowUs();
         self.scene.stageLayout(placed, barriers[0..b_len], nowMs());
+        if (!self.scene.has_pending) self.scene.perf.last_flip_wait_us = 0;
         self.scheduleAllOutputs();
+    }
+
+    /// Size windows that do not show now (other workspaces, inactive Rex tabs)
+    /// to where they will show, so switching to them needs no resize and no
+    /// wait (T324). Windows that show are commitLayout's.
+    pub fn preconfigure(self: *Compositor, id: u64, w: i32, h: i32, fullscreen: bool) void {
+        if (w <= 0 or h <= 0) return;
+        if (self.scene.isPlaced(id)) return;
+        const win = self.getWindowById(id) orelse return;
+        if (!win.mapped) return;
+        const tl = win.toplevel orelse return;
+        if (w == win.last_w and h == win.last_h) return;
+        _ = c.wlr_xdg_toplevel_set_tiled(tl, if (fullscreen) 0 else 15);
+        _ = c.wlr_xdg_toplevel_set_fullscreen(tl, fullscreen);
+        const serial = c.wlr_xdg_toplevel_set_size(tl, w, h);
+        win.last_w = w;
+        win.last_h = h;
+        if (serial != 0) win.last_serial = serial;
+    }
+
+    /// Answer a toplevel's initial commit with the size it will have once it
+    /// maps, so its first frame is right and it opens without a resize (T324).
+    /// W x H of 0 lets the client pick (floating windows without a rule size).
+    pub fn initialConfigure(self: *Compositor, id: u64, w: i32, h: i32, tiled: bool, fullscreen: bool) void {
+        const win = self.getWindowById(id) orelse return;
+        if (!win.awaiting_initial) return;
+        const tl = win.toplevel orelse return;
+        win.awaiting_initial = false;
+        if (!tl.*.base.*.initialized) return;
+        if (tiled or fullscreen) _ = c.wlr_xdg_toplevel_set_tiled(tl, if (fullscreen) 0 else 15);
+        if (fullscreen) _ = c.wlr_xdg_toplevel_set_fullscreen(tl, true);
+        const ww: i32 = @max(0, w);
+        const hh: i32 = @max(0, h);
+        const serial = c.wlr_xdg_toplevel_set_size(tl, ww, hh);
+        if (ww > 0 and hh > 0) {
+            win.last_w = ww;
+            win.last_h = hh;
+            if (serial != 0) win.last_serial = serial;
+        }
+    }
+
+    /// A window Clojure has not sized within initial_configure_ms still gets
+    /// its configure, so a slow or broken config never hangs an app.
+    fn initialConfigureFallback(self: *Compositor, now_ms: i64) void {
+        for (&self.windows) |*w| {
+            if (w.used and w.awaiting_initial and now_ms - w.created_ms >= limits.initial_configure_ms) {
+                self.initialConfigure(w.id, 0, 0, false, false);
+            }
+        }
+    }
+
+    /// Count a frame that shows a window whose committed size differs from its
+    /// layout rect by more than a pixel: the renderer stretches or crops it, which
+    /// reads as a flicker or a wobble (T324 smoothness metric).
+    fn auditFrame(self: *Compositor) void {
+        for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
+            const w = self.getWindowById(pw.win_id) orelse continue;
+            if (!w.mapped) continue;
+            const tl = w.toplevel orelse continue;
+            const g = tl.*.base.*.geometry;
+            const surf = tl.*.base.*.surface;
+            const gw: i32 = if (g.width > 0) g.width else surf.*.current.width;
+            const gh: i32 = if (g.height > 0) g.height else surf.*.current.height;
+            if (gw <= 0 or gh <= 0) continue;
+            if (@abs(gw - pw.w) > 1 or @abs(gh - pw.h) > 1) {
+                self.scene.perf.mismatch_frames += 1;
+                return;
+            }
+        }
     }
 
     /// Send a synthetic key chord directly to the currently focused Wayland client
@@ -725,6 +841,11 @@ pub const Compositor = struct {
         _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
         for (&self.windows) |*w| {
             if (w.used and w.mapped) {
+                // Hidden windows get no frame callbacks, as on sway: a video or
+                // animation on another workspace must not run at 60 fps and
+                // redraw the screen (T324). One sized while hidden still gets
+                // them until it has drawn that size.
+                if (!self.scene.isPlaced(w.id) and !w.configureInFlight()) continue;
                 if (w.toplevel) |tl| {
                     c.wlr_surface_send_frame_done(tl.*.base.*.surface, &ts);
                 }
@@ -933,6 +1054,8 @@ pub const Compositor = struct {
         const out = slot.wlr_output orelse return;
         const r = self.renderer orelse return;
 
+        self.scene.perf.recordFrameStart(nowUs());
+        self.auditFrame();
         _ = self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
             .ctx = @ptrCast(self),
             .get_surface = lookupWindowSurface,
@@ -1378,10 +1501,24 @@ pub const Compositor = struct {
             // The first configure goes out here, once the surface is initialized;
             // wlroots aborts if anything schedules one earlier.
             if (w.deco) |deco| _ = c.wlr_xdg_toplevel_decoration_v1_set_mode(deco, c.WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-            _ = c.wlr_xdg_toplevel_set_size(tl, 0, 0);
+            // Clojure answers with the size it will map at (initialConfigure);
+            // the step loop sends 0x0 if it has not within initial_configure_ms.
+            Window.copyStr(&w.app_id, &w.app_id_len, tl.app_id);
+            Window.copyStr(&w.title, &w.title_len, tl.title);
+            w.awaiting_initial = true;
+            w.created_ms = nowMs();
+            var ev = Event{ .kind = .window_new, .id = w.id };
+            ev.setText(w.appIdSlice());
+            ev.setExtra(w.titleSlice());
+            w.comp.events.push(ev);
             return;
         }
-        _ = w.comp.scene.onClientCommit(w.id, tl.base.*.current.configure_serial);
+        if (w.comp.scene.onClientCommit(w.id, tl.base.*.current.configure_serial)) {
+            w.comp.scene.perf.last_flip_wait_us = nowUs() - w.comp.scene.perf.staged_at_us;
+            w.comp.scheduleAllOutputs();
+        }
+        // A hidden window's frames change nothing on screen: no redraw (T324).
+        if (!w.comp.scene.isPlaced(w.id)) return;
         w.comp.scene.markFullDamage();
         w.comp.scheduleAllOutputs();
     }

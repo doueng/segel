@@ -76,6 +76,20 @@ pub const PerfStats = struct {
     barriers_committed: u64 = 0,
     barriers_timed_out: u64 = 0,
     last_render_us: u32 = 0,
+    /// Frames that showed a window whose buffer did not match its layout rect
+    /// (stretched, squashed or cropped while the client caught up): visible jank.
+    mismatch_frames: u64 = 0,
+    /// Monotonic start time (us) of each recent frame, for pacing (T324).
+    frame_start_us: [limits.perf_ring_max]i64 = [_]i64{0} ** limits.perf_ring_max,
+    frame_ts_idx: usize = 0,
+    /// How long the last staged layout waited for its clients before it showed (us).
+    last_flip_wait_us: i64 = 0,
+    staged_at_us: i64 = 0,
+
+    pub fn recordFrameStart(self: *PerfStats, now_us: i64) void {
+        self.frame_start_us[self.frame_ts_idx] = now_us;
+        self.frame_ts_idx = (self.frame_ts_idx + 1) % limits.perf_ring_max;
+    }
 
     pub fn recordFrame(self: *PerfStats, us: u32, direct_scanout: bool) void {
         self.frame_us[self.ring_idx] = us;
@@ -109,6 +123,11 @@ pub const Scene = struct {
     barrier: [limits.barrier_slots_max]BarrierEntry = [_]BarrierEntry{.{}} ** limits.barrier_slots_max,
     barrier_len: usize = 0,
     barrier_deadline_ms: i64 = 0,
+    /// How long a layout may wait for its clients to draw their new sizes.
+    /// Only layout changes wait (input, focus and overlays never do), so this
+    /// can be long enough for Ghostty and Chrome to redraw (T324: 12 ms was not,
+    /// and their old buffers showed stretched).
+    barrier_timeout_ms: i64 = limits.barrier_timeout_ms,
 
     /// Cumulative damage rect in physical pixels since last frame commit.
     damage: Rect = .{},
@@ -159,7 +178,33 @@ pub const Scene = struct {
         now_ms: i64,
     ) void {
         const n = @min(wins.len, limits.layout_rects_max);
-        if (barriers.len == 0) {
+        // A layout still waiting keeps waiting for its windows that are still
+        // placed: a restage for a title, a focus change or an overlay must not
+        // flip it early and show windows that have not drawn their size (T324).
+        var merged: [limits.barrier_slots_max]BarrierEntry = undefined;
+        var m: usize = 0;
+        if (self.has_pending) {
+            for (self.barrier[0..self.barrier_len]) |e| {
+                if (e.acked or !placedIn(wins[0..n], e.win_id)) continue;
+                merged[m] = e;
+                m += 1;
+            }
+        }
+        const carried = m;
+        for (barriers) |e| {
+            var replaced = false;
+            for (merged[0..m]) |*old| {
+                if (old.win_id == e.win_id) {
+                    old.* = e;
+                    replaced = true;
+                }
+            }
+            if (!replaced and m < limits.barrier_slots_max) {
+                merged[m] = e;
+                m += 1;
+            }
+        }
+        if (m == 0) {
             @memcpy(self.active_wins[0..n], wins[0..n]);
             self.active_len = n;
             self.has_pending = false;
@@ -169,11 +214,30 @@ pub const Scene = struct {
         }
         @memcpy(self.pending_wins[0..n], wins[0..n]);
         self.pending_len = n;
+        @memcpy(self.barrier[0..m], merged[0..m]);
+        self.barrier_len = m;
+        // New waits get the full timeout; carried ones keep their deadline.
+        if (!self.has_pending or m > carried) self.barrier_deadline_ms = now_ms + self.barrier_timeout_ms;
         self.has_pending = true;
-        const bn = @min(barriers.len, limits.barrier_slots_max);
-        @memcpy(self.barrier[0..bn], barriers[0..bn]);
-        self.barrier_len = bn;
-        self.barrier_deadline_ms = now_ms + limits.barrier_timeout_ms;
+    }
+
+    fn placedIn(wins: []const PlacedWindow, win_id: u64) bool {
+        for (wins) |w| {
+            if (w.win_id == win_id) return true;
+        }
+        return false;
+    }
+
+    /// True when WIN_ID shows now or will once the waiting layout flips.
+    pub fn isPlaced(self: *const Scene, win_id: u64) bool {
+        if (placedIn(self.active_wins[0..self.active_len], win_id)) return true;
+        return self.has_pending and placedIn(self.pending_wins[0..self.pending_len], win_id);
+    }
+
+    /// Milliseconds until the waiting layout must flip, or null.
+    pub fn msUntilDeadline(self: *const Scene, now_ms: i64) ?i64 {
+        if (!self.has_pending) return null;
+        return @max(0, self.barrier_deadline_ms - now_ms);
     }
 
     /// Record a client commit acknowledging a configure serial; flips atomically

@@ -104,6 +104,7 @@ fn eventToMap(ev: *const comp_mod.Event) E!Value {
         .notification_close => "notification-close",
         .ipc_eval => "ipc-eval",
         .emergency_reload => "emergency-reload",
+        .window_new => "window-new",
     };
     if (ev.kind == .ipc_eval and comp.ipc_queued > 0) comp.ipc_queued -= 1;
     const text_slice: []const u8 = if (ev.kind == .ipc_eval and ev.a > 0 and ev.a <= comp_mod.ipc_payload_slots) blk: {
@@ -295,6 +296,41 @@ fn commitLayoutF(args: []Value) E!Value {
 
     comp.commitLayout(placed[0..n]);
     return Value.makeFix(@intCast(n));
+}
+
+/// (initial-configure! id w h tiled? fullscreen?): a new window's first size (T324).
+fn initialConfigureF(args: []Value) E!Value {
+    try arity(args, 5, "initial-configure!");
+    const id: u64 = @intCast(@max(0, try asInt(args[0], "initial-configure!")));
+    const w: i32 = @intCast(std.math.clamp(try asInt(args[1], "initial-configure!"), 0, 16384));
+    const h: i32 = @intCast(std.math.clamp(try asInt(args[2], "initial-configure!"), 0, 16384));
+    comp.initialConfigure(id, w, h, asBool(args[3]), asBool(args[4]));
+    return .nil;
+}
+
+/// (preconfigure! [{:id :w :h :fullscreen} ...]): size windows that do not show
+/// yet to where they will (T324).
+fn preconfigureF(args: []Value) E!Value {
+    try arity(args, 1, "preconfigure!");
+    var n: i64 = 0;
+    var seq = try api.seq.seq(args[0]);
+    while (!seq.isNil()) {
+        const item = try api.seq.first(seq);
+        const id: u64 = @intCast(@max(0, try asInt(try mapGet(item, "id"), "preconfigure!")));
+        const w: i32 = @intCast(std.math.clamp(try asInt(try mapGet(item, "w"), "preconfigure!"), 0, 16384));
+        const h: i32 = @intCast(std.math.clamp(try asInt(try mapGet(item, "h"), "preconfigure!"), 0, 16384));
+        comp.preconfigure(id, w, h, asBool(try mapGet(item, "fullscreen")));
+        n += 1;
+        seq = try api.seq.next(seq);
+    }
+    return Value.makeFix(n);
+}
+
+/// (set-layout-wait! ms): how long a layout change waits for its clients (T324).
+fn setLayoutWaitF(args: []Value) E!Value {
+    try arity(args, 1, "set-layout-wait!");
+    comp.scene.barrier_timeout_ms = std.math.clamp(try asInt(args[0], "set-layout-wait!"), 0, 1000);
+    return .nil;
 }
 
 fn clearBindingsF(args: []Value) E!Value {
@@ -757,7 +793,34 @@ fn perfF(args: []Value) E!Value {
         try kwV("keyway-err"),      Value.makeFix(@intCast(comp.keyway.pushes_err)),
         try kwV("dropped-events"),  Value.makeFix(@intCast(comp.events.dropped)),
         try kwV("dbus"),            try strV(if (!comp.dbus_wanted) "off" else @tagName(comp.dbus.state)),
+        try kwV("mismatch-frames"), Value.makeFix(@intCast(p.mismatch_frames)),
+        try kwV("staged-at-us"),    Value.makeFix(@intCast(p.staged_at_us)),
+        try kwV("flip-wait-us"),    Value.makeFix(@intCast(@max(0, p.last_flip_wait_us))),
+        try kwV("seat-focus"),      Value.makeFix(@intCast(comp.focused_win_id)),
+        try kwV("layout-pending"),  if (comp.scene.has_pending) Value.true else Value.false,
     }, false);
+}
+
+/// The clock frame-times and perf use, in us, so tests can line them up (T324).
+fn clockUsF(args: []Value) E!Value {
+    try arity(args, 0, "clock-us");
+    return Value.makeFix(@intCast(@divTrunc(std.time.nanoTimestamp(), 1_000)));
+}
+
+/// Start times (us, oldest first) of the last frames, for pacing checks (T324).
+fn frameTimesF(args: []Value) E!Value {
+    try arity(args, 0, "frame-times");
+    const p = &comp.scene.perf;
+    var out: [limits.perf_ring_max]Value = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < limits.perf_ring_max) : (i += 1) {
+        const t = p.frame_start_us[(p.frame_ts_idx + i) % limits.perf_ring_max];
+        if (t == 0) continue;
+        out[n] = Value.makeFix(@intCast(t));
+        n += 1;
+    }
+    return api.coll.vectorFrom(out[0..n]);
 }
 
 fn defN(n: *api.value.Namespace, name: []const u8, f: *const fn ([]Value) E!Value) !void {
@@ -782,6 +845,9 @@ pub fn define() !void {
     try defN(n, "windows-raw", windowsRawF);
     try defN(n, "commit-layout!", commitLayoutF);
     try defN(n, "clear-bindings!", clearBindingsF);
+    try defN(n, "initial-configure!", initialConfigureF);
+    try defN(n, "preconfigure!", preconfigureF);
+    try defN(n, "set-layout-wait!", setLayoutWaitF);
     try defN(n, "add-binding!", addBindingF);
     try defN(n, "add-leader-node!", addLeaderNodeF);
     try defN(n, "add-app-route!", addAppRouteF);
@@ -803,6 +869,8 @@ pub fn define() !void {
     try defN(n, "ipc-reply!", ipcReplyF);
     try defN(n, "ipc-broadcast!", ipcBroadcastF);
     try defN(n, "perf", perfF);
+    try defN(n, "frame-times", frameTimesF);
+    try defN(n, "clock-us", clockUsF);
     try defN(n, "db-open!", db_mod.dbOpenF);
     try defN(n, "db-exec!", db_mod.dbExecF);
     try defN(n, "db-query", db_mod.dbQueryF);

@@ -111,6 +111,53 @@
      (effective-tree st ws)
      floats fs (:output st) (:opts st))))
 
+(declare map-window)
+
+(defn solve-ws
+  "Compute {:windows [...] :tab-bars [...]} for workspace WS as if it showed."
+  [st ws]
+  (solve-active (assoc st :active-ws ws)))
+
+(defn predict-window
+  "The rect window W ({:id :class :title :tag}) will get once it maps, for its
+  initial configure: an app that draws its first frame at its final size opens
+  without a resize (T324). Nil when it will not show (explicitly hidden)."
+  [st {:keys [id] :as w}]
+  (let [st' (map-window st w)
+        ws (get-in st' [:windows id :ws])]
+    (some #(when (= id (:id %)) %) (:windows (solve-ws st' ws)))))
+
+(defn- placements-with-tabs
+  "SOLVED's window rects plus one for every tab member that does not show,
+  at its tab group's rect: switching tabs then needs no resize."
+  [solved]
+  (let [by-id (into {} (map (juxt :id identity)) (:windows solved))]
+    (into (vec (:windows solved))
+          (for [bar (:tab-bars solved)
+                :let [r (get by-id (:active bar))]
+                :when r
+                m (:members bar)
+                :when (not (contains? by-id m))]
+            (assoc r :id m)))))
+
+(defn hidden-placements
+  "Rects for every window that does not show now but will once its workspace
+  or tab does, so vela can size it ahead and a switch shows it at once (T324)."
+  [st]
+  (let [active (:active-ws st)
+        shown (set (map :id (:windows (solve-active st))))
+        wss (set (keep :ws (vals (:windows st))))]
+    (vec (for [ws wss
+               r (placements-with-tabs (solve-ws st ws))
+               :when (not (and (= ws active) (contains? shown (:id r))))]
+           (select-keys r [:id :w :h :fullscreen])))))
+
+(defn layout-key
+  "What hidden-placements depends on (titles excluded: they change often)."
+  [st]
+  [(:output st) (:opts st) (:ws-order st) (:ws-trees st) (:ws-hidden st) (:ws-fullscreen st)
+   (into {} (map (fn [[id w]] [id (select-keys w [:ws :floating :w :h :center])])) (:windows st))])
+
 (defn- pick-focus
   "Select a valid focus target on workspace WS after a window closes or moves."
   [st ws]
@@ -281,6 +328,18 @@
   (if-let [w (get-in st [:windows id])]
     (let [ws (:ws w)]
       (update-in st [:ws-fullscreen ws] #(if (= % id) nil id)))
+    st))
+
+(defn set-fullscreen
+  "Make ID fullscreen on its workspace, or windowed, as its client asked: a
+  request names the state it wants, so asking twice must not toggle (T324)."
+  [st id on?]
+  (if-let [w (get-in st [:windows id])]
+    (let [ws (:ws w)]
+      (cond
+        on? (assoc-in st [:ws-fullscreen ws] id)
+        (= id (get-in st [:ws-fullscreen ws])) (update st :ws-fullscreen dissoc ws)
+        :else st))
     st))
 
 (defn focus-direction [st dir]

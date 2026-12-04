@@ -12,6 +12,9 @@
 const std = @import("std");
 const limits = @import("../limits.zig");
 
+/// Evdev key codes the router pairs presses and releases for (KEY_MAX is 0x2ff).
+const keys_tracked: usize = 768;
+
 pub const Mod = struct {
     pub const shift: u8 = 1 << 0;
     pub const ctrl: u8 = 1 << 1;
@@ -141,6 +144,13 @@ pub const Router = struct {
     active_leader: ?u16 = null,
     overlay_grab: bool = false,
     session_locked: bool = false,
+
+    /// Keys whose press vela kept (a bind, leader, overlay or remap): their
+    /// release is vela's too, never a stray release in the newly focused
+    /// window (T324). Keys whose press went to a client: their release goes
+    /// to it, even when an overlay grabbed the keyboard in between.
+    consumed: std.StaticBitSet(keys_tracked) = std.StaticBitSet(keys_tracked).initEmpty(),
+    forwarded: std.StaticBitSet(keys_tracked) = std.StaticBitSet(keys_tracked).initEmpty(),
 
     pub fn clearBindings(self: *Router) void {
         self.bindings_len = 0;
@@ -311,8 +321,42 @@ pub const Router = struct {
         return null;
     }
 
-    /// Route one key event. Zero heap allocation, O(N) over tiny fixed tables (< 5 us).
+    /// Route one key event, pairing each release with its press (see `consumed`).
     pub fn process(
+        self: *Router,
+        focused_class: []const u8,
+        mods: u8,
+        keycode: u32,
+        pressed: bool,
+        is_repeat: bool,
+    ) Decision {
+        const tracked = keycode < keys_tracked;
+        if (!pressed and tracked) {
+            const k: usize = keycode;
+            if (self.consumed.isSet(k) or self.forwarded.isSet(k)) {
+                const was_forwarded = self.forwarded.isSet(k);
+                self.consumed.unset(k);
+                self.forwarded.unset(k);
+                if (self.checkHoldRelease(keycode)) |id| return .{ .hold_end = id };
+                return if (was_forwarded) .forward else .swallow;
+            }
+        }
+        const d = self.decide(focused_class, mods, keycode, pressed, is_repeat);
+        if (pressed and tracked) {
+            const k: usize = keycode;
+            if (std.meta.activeTag(d) == .forward) {
+                self.forwarded.set(k);
+                self.consumed.unset(k);
+            } else {
+                self.consumed.set(k);
+                self.forwarded.unset(k);
+            }
+        }
+        return d;
+    }
+
+    /// Route one key event. Zero heap allocation, O(N) over tiny fixed tables (< 5 us).
+    fn decide(
         self: *Router,
         focused_class: []const u8,
         mods: u8,

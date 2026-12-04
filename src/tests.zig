@@ -18,7 +18,41 @@ test "hold-to-talk releases exactly once on key or modifier up" {
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("chrome", Mod.super, 50, true, false));
     try std.testing.expectEqual(router_mod.Decision{ .hold_end = 1 }, r.process("chrome", Mod.shift, Key.lmeta, false, false));
     try std.testing.expectEqual(@as(usize, 0), r.activeHoldCount());
-    try std.testing.expectEqual(router_mod.Decision.forward, r.process("chrome", 0, 50, false, false));
+    // The held key's own release is vela's: the window never saw its press (T324).
+    try std.testing.expectEqual(router_mod.Decision.swallow, r.process("chrome", 0, 50, false, false));
+}
+
+test "a bound key's release never reaches the window that gains focus (T324)" {
+    var r = Router{};
+    try r.addBinding(.{ .id = 7, .mods = Mod.alt, .keycode = 3 });
+    // Alt+2 switches workspace; its release, with or without Alt still held,
+    // must not arrive as a stray key 2 release in the newly focused window.
+    try std.testing.expectEqual(router_mod.Decision{ .bind_fire = 7 }, r.process("a", Mod.alt, 3, true, false));
+    try std.testing.expectEqual(router_mod.Decision.swallow, r.process("b", 0, 3, false, false));
+    // A second release (or one vela never saw pressed) still goes through.
+    try std.testing.expectEqual(router_mod.Decision.forward, r.process("b", 0, 3, false, false));
+    // Plain typing is untouched.
+    try std.testing.expectEqual(router_mod.Decision.forward, r.process("b", 0, 30, true, false));
+    try std.testing.expectEqual(router_mod.Decision.forward, r.process("b", 0, 30, false, false));
+}
+
+test "a typed key's release reaches its window even if an overlay opened meanwhile (T324)" {
+    var r = Router{};
+    try std.testing.expectEqual(router_mod.Decision.forward, r.process("a", 0, 30, true, false));
+    r.overlay_grab = true;
+    // Without this the window would keep the key down and repeat it forever.
+    try std.testing.expectEqual(router_mod.Decision.forward, r.process("a", 0, 30, false, false));
+    // Keys pressed inside the overlay stay the overlay's.
+    try std.testing.expectEqual(router_mod.Decision{ .overlay_key = .{ .mods = 0, .keycode = 31, .pressed = true } }, r.process("a", 0, 31, true, false));
+    r.overlay_grab = false;
+    try std.testing.expectEqual(router_mod.Decision.swallow, r.process("a", 0, 31, false, false));
+}
+
+test "a remapped key sends its own release; the physical one is swallowed (T324)" {
+    var r = Router{};
+    try r.addAppRoute("google-chrome", Mod.ctrl, 38, .remap, Mod.ctrl | Mod.shift, 35, 0, 0);
+    _ = r.process("google-chrome", Mod.ctrl, 38, true, false);
+    try std.testing.expectEqual(router_mod.Decision.swallow, r.process("google-chrome", Mod.ctrl, 38, false, false));
 }
 
 test "leader trie never cancels on modifier presses and tolerates Alt held" {
@@ -78,6 +112,45 @@ test "scene atomic configure-serial barrier holds visual swap until all clients 
     try std.testing.expectEqual(@as(usize, 2), sc.active_len);
     try std.testing.expectEqual(@as(u64, 1), sc.perf.barriers_committed);
     try std.testing.expectEqual(@as(u64, 0), sc.perf.barriers_timed_out);
+}
+
+test "a restaged layout keeps waiting for windows that have not drawn their size (T324)" {
+    var sc = scene_mod.Scene{};
+    const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 1582, .h = 982 }};
+    sc.stageLayout(&w_old, &.{}, 100);
+    const w_new = [_]scene_mod.PlacedWindow{
+        .{ .win_id = 1, .w = 788, .h = 982 },
+        .{ .win_id = 2, .x = 802, .w = 789, .h = 982 },
+    };
+    sc.stageLayout(&w_new, &.{.{ .win_id = 1, .serial = 10 }}, 200);
+    try std.testing.expect(sc.has_pending);
+    // A title or focus change restages the same layout with no new waits: it
+    // used to flip at once and show window 1 stretched.
+    sc.stageLayout(&w_new, &.{}, 210);
+    try std.testing.expect(sc.has_pending);
+    try std.testing.expectEqual(@as(usize, 1), sc.active_len);
+    // The carried wait keeps its deadline (200 + timeout), not a fresh one.
+    try std.testing.expect(!sc.checkBarrierTimeout(200 + sc.barrier_timeout_ms - 1));
+    try std.testing.expect(sc.onClientCommit(1, 10));
+    try std.testing.expectEqual(@as(usize, 2), sc.active_len);
+
+    // A window that leaves the layout (another workspace) is not waited for.
+    sc.stageLayout(&w_new, &.{.{ .win_id = 2, .serial = 11 }}, 300);
+    try std.testing.expect(sc.has_pending);
+    sc.stageLayout(&w_old, &.{}, 310);
+    try std.testing.expect(!sc.has_pending);
+    try std.testing.expectEqual(@as(usize, 1), sc.active_len);
+}
+
+test "a layout waits as long as the timeout, then shows anyway (T324)" {
+    var sc = scene_mod.Scene{};
+    const w = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 788, .h = 982 }};
+    sc.stageLayout(&w, &.{.{ .win_id = 1, .serial = 3 }}, 1000);
+    try std.testing.expect(!sc.checkBarrierTimeout(1000 + limits.barrier_timeout_ms - 1));
+    try std.testing.expect(sc.checkBarrierTimeout(1000 + limits.barrier_timeout_ms));
+    try std.testing.expectEqual(@as(u64, 1), sc.perf.barriers_timed_out);
+    // Long enough for Ghostty and Chrome, short enough to never feel stuck.
+    try std.testing.expect(limits.barrier_timeout_ms >= 50 and limits.barrier_timeout_ms <= 200);
 }
 
 test "scene direct scanout gate activates only on single opaque fullscreen window without UI" {

@@ -18,6 +18,9 @@ const font = @import("font.zig");
 const ui = @import("ui.zig");
 const scene_mod = @import("scene.zig");
 
+/// Behind a window that has not drawn its new size yet (Catppuccin Mocha base).
+const lag_backdrop = ui.Color{ .r = 0.118, .g = 0.118, .b = 0.18, .a = 1.0 };
+
 const QuadProg = struct {
     prog: c.GLuint = 0,
     a_pos: c.GLint = -1,
@@ -448,6 +451,25 @@ pub const GpuRenderer = struct {
             else
                 &self.p_win2d;
 
+            // A window that has not drawn its new size yet (the layout stopped
+            // waiting for it) shows its buffer at its own size, clipped to its
+            // slot over a plain backdrop, as on sway: never stretched (T324).
+            var dw = pwidth;
+            var dh = pheight;
+            const sw = surf.*.current.width;
+            const sh = surf.*.current.height;
+            const lagging = sw > 0 and sh > 0 and (@abs(sw - pw.w) > 1 or @abs(sh - pw.h) > 1);
+            if (lagging) {
+                dw = @floatFromInt(scene_mod.toPhysical(@floatFromInt(sw), scale));
+                dh = @floatFromInt(scene_mod.toPhysical(@floatFromInt(sh), scale));
+                if (dw < pwidth or dh < pheight) {
+                    self.drawUiQuad(proj, px, py, pwidth, pheight, 0, pradius, 0, lag_backdrop, .{}, 0);
+                    self.bindQuadVbo();
+                }
+                c.glEnable(c.GL_SCISSOR_TEST);
+                c.glScissor(@intFromFloat(px), @intFromFloat(py), @intFromFloat(pwidth), @intFromFloat(pheight));
+            }
+
             self.drawTexturedQuad(
                 prog,
                 attribs.target,
@@ -455,14 +477,15 @@ pub const GpuRenderer = struct {
                 proj,
                 px,
                 py,
-                pwidth,
-                pheight,
+                dw,
+                dh,
                 pradius,
                 pborder,
                 pw.border_col,
                 pw.opacity,
                 attribs.has_alpha,
             );
+            if (lagging) c.glDisable(c.GL_SCISSOR_TEST);
         }
 
         // Check if any UI quad requests translucent backdrop blur.
@@ -808,15 +831,43 @@ pub const GpuRenderer = struct {
             const surf = lookup.get_surface(lookup.ctx, pw.win_id) orelse continue;
             const tex = c.wlr_surface_get_texture(surf) orelse continue;
             var alpha = pw.opacity;
+            // As in renderGles: a lagging buffer shows at its own size, clipped
+            // to its slot over a backdrop, never stretched (T324).
+            const rx = scene_mod.toPhysical(@floatFromInt(pw.x), scale);
+            const ry = scene_mod.toPhysical(@floatFromInt(pw.y), scale);
+            const rw = scene_mod.toPhysical(@floatFromInt(pw.w), scale);
+            const rh = scene_mod.toPhysical(@floatFromInt(pw.h), scale);
+            var dw = rw;
+            var dh = rh;
+            var src = c.wlr_fbox{ .x = 0, .y = 0, .width = 0, .height = 0 };
+            const sw = surf.*.current.width;
+            const sh = surf.*.current.height;
+            if (sw > 0 and sh > 0 and (@abs(sw - pw.w) > 1 or @abs(sh - pw.h) > 1)) {
+                const nw = scene_mod.toPhysical(@floatFromInt(sw), scale);
+                const nh = scene_mod.toPhysical(@floatFromInt(sh), scale);
+                dw = @min(rw, nw);
+                dh = @min(rh, nh);
+                const tw: f64 = @floatFromInt(tex.*.width);
+                const th: f64 = @floatFromInt(tex.*.height);
+                src = .{
+                    .x = 0,
+                    .y = 0,
+                    .width = tw * @as(f64, @floatFromInt(dw)) / @as(f64, @floatFromInt(nw)),
+                    .height = th * @as(f64, @floatFromInt(dh)) / @as(f64, @floatFromInt(nh)),
+                };
+                if (dw < rw or dh < rh) {
+                    c.wlr_render_pass_add_rect(pass, &c.wlr_render_rect_options{
+                        .box = .{ .x = rx, .y = ry, .width = rw, .height = rh },
+                        .color = .{ .r = lag_backdrop.r, .g = lag_backdrop.g, .b = lag_backdrop.b, .a = 1.0 },
+                        .clip = null,
+                        .blend_mode = c.WLR_RENDER_BLEND_MODE_NONE,
+                    });
+                }
+            }
             c.wlr_render_pass_add_texture(pass, &c.wlr_render_texture_options{
                 .texture = tex,
-                .src_box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
-                .dst_box = .{
-                    .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale),
-                    .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale),
-                    .width = scene_mod.toPhysical(@floatFromInt(pw.w), scale),
-                    .height = scene_mod.toPhysical(@floatFromInt(pw.h), scale),
-                },
+                .src_box = src,
+                .dst_box = .{ .x = rx, .y = ry, .width = dw, .height = dh },
                 .alpha = &alpha,
                 .clip = null,
                 .transform = c.WL_OUTPUT_TRANSFORM_NORMAL,
