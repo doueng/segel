@@ -1,0 +1,1411 @@
+//! wlroots 0.20 Hardware & Wayland Protocol HAL for vela.
+//!
+//! Supports three modes:
+//!   - .auto     : bare-metal Apple Silicon DRM/KMS (card1 AGX + card2 DCP) or Wayland if WAYLAND_DISPLAY set
+//!   - .nested   : explicit nested Wayland backend (develop/dogfood inside Hyprland)
+//!   - .headless : deterministic 2560x1600@1.6 headless backend for fast CI & screenshot tests
+//!
+//! Crucial invariant: C wlroots callbacks NEVER invoke fastbb directly!
+//! Policy-relevant events are pushed into a bounded EventQueue and drained
+//! cleanly on the Clojure main fiber after wl_event_loop_dispatch returns.
+//! The 60 Hz output frame callback stays 100% inside pure Zig.
+const std = @import("std");
+const posix = std.posix;
+const c = @import("../c.zig").c;
+const limits = @import("../limits.zig");
+const router_mod = @import("../input/router.zig");
+const scene_mod = @import("../render/scene.zig");
+const gpu_mod = @import("../render/gpu.zig");
+const keyway_mod = @import("keyway.zig");
+const ipc_mod = @import("../bridge/ipc.zig");
+const dbus_mod = @import("../bridge/dbus.zig");
+
+pub const BackendMode = enum {
+    auto,
+    nested,
+    headless,
+};
+
+pub const EventKind = enum(u8) {
+    window_map,
+    window_unmap,
+    window_destroy,
+    window_title,
+    window_class,
+    window_tag,
+    window_urgent,
+    window_fullscreen_req,
+    window_focus,
+    bind_fire,
+    hold_start,
+    hold_end,
+    leader_enter,
+    leader_fire,
+    leader_cancel,
+    overlay_key,
+    ui_click,
+    lid_toggle,
+    notification,
+    notification_close,
+    ipc_eval,
+    emergency_reload,
+};
+
+pub const Event = struct {
+    kind: EventKind = .window_map,
+    id: u64 = 0, // win_id, binding_id, leader_node_id, click_id, client_idx
+    a: u32 = 0, // keycode, urgency, lid_closed, etc.
+    b: u32 = 0, // mods, pressed, etc.
+    text_buf: [512]u8 = [_]u8{0} ** 512,
+    text_len: usize = 0,
+    extra_buf: [256]u8 = [_]u8{0} ** 256,
+    extra_len: usize = 0,
+
+    pub fn setText(self: *Event, s: []const u8) void {
+        const n = @min(s.len, self.text_buf.len);
+        @memcpy(self.text_buf[0..n], s[0..n]);
+        self.text_len = n;
+    }
+
+    pub fn setExtra(self: *Event, s: []const u8) void {
+        const n = @min(s.len, self.extra_buf.len);
+        @memcpy(self.extra_buf[0..n], s[0..n]);
+        self.extra_len = n;
+    }
+
+    pub fn textSlice(self: *const Event) []const u8 {
+        return self.text_buf[0..self.text_len];
+    }
+
+    pub fn extraSlice(self: *const Event) []const u8 {
+        return self.extra_buf[0..self.extra_len];
+    }
+};
+
+pub const event_queue_cap: usize = 256;
+pub const ipc_payload_slots: usize = 8;
+pub const ipc_payload_cap: usize = 65536;
+
+pub const IpcPayloadSlot = struct {
+    used: bool = false,
+    len: usize = 0,
+    buf: [ipc_payload_cap]u8 = undefined,
+};
+
+pub const EventQueue = struct {
+    items: [event_queue_cap]Event = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    dropped: u64 = 0,
+
+    pub fn push(self: *EventQueue, ev: Event) void {
+        if (self.count >= event_queue_cap) {
+            self.dropped += 1;
+            return;
+        }
+        self.items[self.tail] = ev;
+        self.tail = (self.tail + 1) % event_queue_cap;
+        self.count += 1;
+    }
+
+    pub fn pop(self: *EventQueue) ?Event {
+        if (self.count == 0) return null;
+        const ev = self.items[self.head];
+        self.head = (self.head + 1) % event_queue_cap;
+        self.count -= 1;
+        return ev;
+    }
+};
+
+pub const Window = struct {
+    used: bool = false,
+    mapped: bool = false,
+    id: u64 = 0,
+    comp: *Compositor = undefined,
+    toplevel: ?*c.wlr_xdg_toplevel = null,
+    app_id: [64]u8 = [_]u8{0} ** 64,
+    app_id_len: usize = 0,
+    title: [256]u8 = [_]u8{0} ** 256,
+    title_len: usize = 0,
+    tag: [128]u8 = [_]u8{0} ** 128,
+    tag_len: usize = 0,
+    last_w: i32 = 0,
+    last_h: i32 = 0,
+
+    l_map: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_unmap: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_commit: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_set_title: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_set_app_id: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_req_fullscreen: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_req_maximize: c.wl_listener = std.mem.zeroes(c.wl_listener),
+
+    pub fn appIdSlice(self: *const Window) []const u8 {
+        return self.app_id[0..self.app_id_len];
+    }
+    pub fn titleSlice(self: *const Window) []const u8 {
+        return self.title[0..self.title_len];
+    }
+    pub fn tagSlice(self: *const Window) []const u8 {
+        return self.tag[0..self.tag_len];
+    }
+
+    pub fn copyStr(dst: []u8, dst_len: *usize, src_c: [*c]const u8) void {
+        if (src_c == null) {
+            dst_len.* = 0;
+            return;
+        }
+        const s = std.mem.span(src_c);
+        const n = @min(s.len, dst.len);
+        @memcpy(dst[0..n], s[0..n]);
+        dst_len.* = n;
+    }
+};
+
+pub const OutputSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    wlr_output: ?*c.wlr_output = null,
+    scale: f32 = limits.m1_scale,
+    l_frame: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_request_state: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
+pub const KeyboardSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    wlr_kbd: ?*c.wlr_keyboard = null,
+    l_modifiers: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_key: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
+pub const SwitchSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    wlr_switch: ?*c.wlr_switch = null,
+    l_toggle: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
+fn addListener(sig: *c.wl_signal, listener: *c.wl_listener, notify: c.wl_notify_func_t) void {
+    listener.notify = notify;
+    c.wl_signal_add(sig, listener);
+}
+
+fn removeListener(listener: *c.wl_listener) void {
+    if (listener.link.prev != null and listener.link.next != null) {
+        c.wl_list_remove(&listener.link);
+        listener.link.prev = null;
+        listener.link.next = null;
+    }
+}
+
+fn nowMs() i64 {
+    return @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000_000));
+}
+
+pub const Compositor = struct {
+    running: bool = false,
+    mode: BackendMode = .auto,
+
+    display: ?*c.wl_display = null,
+    event_loop: ?*c.wl_event_loop = null,
+    backend: ?*c.wlr_backend = null,
+    session: ?*c.wlr_session = null,
+    renderer: ?*c.wlr_renderer = null,
+    allocator: ?*c.wlr_allocator = null,
+
+    compositor: ?*c.wlr_compositor = null,
+    output_layout: ?*c.wlr_output_layout = null,
+    xdg_shell: ?*c.wlr_xdg_shell = null,
+    xdg_tag_mgr: ?*c.wlr_xdg_toplevel_tag_manager_v1 = null,
+    xdg_deco_mgr: ?*c.wlr_xdg_decoration_manager_v1 = null,
+    xdg_activation: ?*c.wlr_xdg_activation_v1 = null,
+    layer_shell: ?*c.wlr_layer_shell_v1 = null,
+    seat: ?*c.wlr_seat = null,
+    cursor: ?*c.wlr_cursor = null,
+    xcursor_mgr: ?*c.wlr_xcursor_manager = null,
+    cursor_shape_mgr: ?*c.wlr_cursor_shape_manager_v1 = null,
+    v_kbd_mgr: ?*c.wlr_virtual_keyboard_manager_v1 = null,
+    v_ptr_mgr: ?*c.wlr_virtual_pointer_manager_v1 = null,
+    session_lock_mgr: ?*c.wlr_session_lock_manager_v1 = null,
+
+    socket_name_buf: [64]u8 = [_]u8{0} ** 64,
+    socket_name_len: usize = 0,
+
+    next_win_id: u64 = 1,
+    focused_win_id: u64 = 0,
+    cursor_last_move_ms: i64 = 0,
+    cursor_hidden: bool = false,
+    cursor_initialized: bool = false,
+
+    windows: [limits.windows_max]Window = [_]Window{.{}} ** limits.windows_max,
+    outputs: [limits.outputs_max]OutputSlot = [_]OutputSlot{.{}} ** limits.outputs_max,
+    keyboards: [16]KeyboardSlot = [_]KeyboardSlot{.{}} ** 16,
+    switches: [8]SwitchSlot = [_]SwitchSlot{.{}} ** 8,
+
+    router: router_mod.Router = .{},
+    scene: scene_mod.Scene = .{},
+    gpu: gpu_mod.GpuRenderer = .{},
+    keyway: keyway_mod.KeywayClient = .{},
+    ipc: ipc_mod.IpcServer = .{},
+    ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = [_]IpcPayloadSlot{.{}} ** ipc_payload_slots,
+    dbus: dbus_mod.DbusNotifications = .{},
+    events: EventQueue = .{},
+
+    // Global wlroots signal listeners
+    l_new_output: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_input: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_toplevel: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_set_tag: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_deco: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_req_activate: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_req_set_selection: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_req_set_cursor: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_req_cursor_shape: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_cursor_motion: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_cursor_motion_abs: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_cursor_button: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_cursor_axis: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_cursor_frame: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_vkbd: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_vptr: c.wl_listener = std.mem.zeroes(c.wl_listener),
+
+    pub fn socketName(self: *const Compositor) []const u8 {
+        return self.socket_name_buf[0..self.socket_name_len];
+    }
+
+    pub fn init(self: *Compositor, mode: BackendMode, head_w: i32, head_h: i32, scale: f32) !void {
+        self.next_win_id = 1;
+        self.scene.full_damage = true;
+        self.scene.blur_enabled = true;
+        self.scene.blur_passes = 2;
+        self.scene.blur_offset = 2.0;
+        self.scene.corner_radius = 11.0;
+        self.ipc.listen_fd = -1;
+        for (&self.ipc.clients) |*cl| cl.fd = -1;
+        self.dbus.next_id = 1;
+        self.mode = mode;
+        c.wlr_log_init(c.WLR_ERROR, null);
+        self.gpu.init();
+
+        const kw_path = std.posix.getenv("KEYWAY_SOCKET") orelse "/run/keyway.sock";
+        self.keyway = keyway_mod.KeywayClient.init(kw_path);
+
+        const had_outer_wayland = (std.posix.getenv("WAYLAND_DISPLAY") != null);
+
+        const display = c.wl_display_create() orelse return error.WaylandDisplayFailed;
+        self.display = display;
+        const loop = c.wl_display_get_event_loop(display) orelse return error.EventLoopFailed;
+        self.event_loop = loop;
+
+        const backend = switch (mode) {
+            .headless => c.wlr_headless_backend_create(loop),
+            .nested => c.wlr_wl_backend_create(loop, null),
+            .auto => c.wlr_backend_autocreate(loop, &self.session),
+        } orelse return error.BackendFailed;
+        self.backend = backend;
+
+        const renderer = c.wlr_renderer_autocreate(backend) orelse return error.RendererFailed;
+        self.renderer = renderer;
+        _ = c.wlr_renderer_init_wl_display(renderer, display);
+
+        const alloc = c.wlr_allocator_autocreate(backend, renderer) orelse return error.AllocatorFailed;
+        self.allocator = alloc;
+
+        // Core Wayland & 2026 protocol stack
+        self.compositor = c.wlr_compositor_create(display, 6, renderer);
+        _ = c.wlr_subcompositor_create(display);
+        _ = c.wlr_data_device_manager_create(display);
+        _ = c.wlr_data_control_manager_v1_create(display);
+        _ = c.wlr_ext_data_control_manager_v1_create(display, 1);
+        _ = c.wlr_primary_selection_v1_device_manager_create(display);
+        _ = c.wlr_fractional_scale_manager_v1_create(display, 1);
+        _ = c.wlr_viewporter_create(display);
+        _ = c.wlr_single_pixel_buffer_manager_v1_create(display);
+        _ = c.wlr_presentation_create(display, backend, 2);
+        _ = c.wlr_screencopy_manager_v1_create(display);
+        _ = c.wlr_ext_image_copy_capture_manager_v1_create(display, 1);
+        _ = c.wlr_ext_output_image_capture_source_manager_v1_create(display, 1);
+        _ = c.wlr_text_input_manager_v3_create(display);
+
+        // Explicit sync (linux-drm-syncobj-v1) when renderer supports timelines on Mesa 26 AGX.
+        const drm_fd = c.wlr_renderer_get_drm_fd(renderer);
+        if (drm_fd >= 0 and renderer.*.features.timeline) {
+            _ = c.wlr_linux_drm_syncobj_manager_v1_create(display, 1, drm_fd);
+        }
+
+        // Output layout + XDG output
+        const ol = c.wlr_output_layout_create(display) orelse return error.OutputLayoutFailed;
+        self.output_layout = ol;
+        _ = c.wlr_xdg_output_manager_v1_create(display, ol);
+
+        // XDG Shell v7 + Toplevel Tag v1 + Server-side decoration + Activation
+        const xdg = c.wlr_xdg_shell_create(display, 7) orelse return error.XdgShellFailed;
+        self.xdg_shell = xdg;
+        addListener(&xdg.*.events.new_toplevel, &self.l_new_toplevel, onNewToplevel);
+
+        if (c.wlr_xdg_toplevel_tag_manager_v1_create(display, 1)) |tm| {
+            self.xdg_tag_mgr = tm;
+            addListener(&tm.*.events.set_tag, &self.l_set_tag, onSetToplevelTag);
+        }
+        if (c.wlr_xdg_decoration_manager_v1_create(display)) |dm| {
+            self.xdg_deco_mgr = dm;
+            addListener(&dm.*.events.new_toplevel_decoration, &self.l_new_deco, onNewDecoration);
+        }
+        if (c.wlr_xdg_activation_v1_create(display)) |act| {
+            self.xdg_activation = act;
+            addListener(&act.*.events.request_activate, &self.l_req_activate, onRequestActivate);
+        }
+        self.layer_shell = c.wlr_layer_shell_v1_create(display, 4);
+        self.session_lock_mgr = c.wlr_session_lock_manager_v1_create(display);
+
+        // Seat + Hardware Cursor + Adwaita XCursor + cursor-shape-v1
+        const seat = c.wlr_seat_create(display, "seat0") orelse return error.SeatFailed;
+        self.seat = seat;
+        addListener(&seat.*.events.request_set_selection, &self.l_req_set_selection, onRequestSetSelection);
+        addListener(&seat.*.events.request_set_cursor, &self.l_req_set_cursor, onRequestSetCursor);
+
+        const cur = c.wlr_cursor_create() orelse return error.CursorFailed;
+        self.cursor = cur;
+        c.wlr_cursor_attach_output_layout(cur, ol);
+        const xcursor_theme: [*c]const u8 = if (std.posix.getenv("XCURSOR_THEME")) |t| t.ptr else "Adwaita";
+        const xcursor_size: u32 = if (std.posix.getenv("XCURSOR_SIZE")) |s|
+            std.fmt.parseInt(u32, s, 10) catch 20
+        else
+            20;
+        self.xcursor_mgr = c.wlr_xcursor_manager_create(xcursor_theme, xcursor_size);
+        if (self.xcursor_mgr) |mgr| {
+            _ = c.wlr_xcursor_manager_load(mgr, 1.0);
+            _ = c.wlr_xcursor_manager_load(mgr, limits.m1_scale);
+        }
+        if (c.wlr_cursor_shape_manager_v1_create(display, 2)) |csm| {
+            self.cursor_shape_mgr = csm;
+            addListener(&csm.*.events.request_set_shape, &self.l_req_cursor_shape, onRequestCursorShape);
+        }
+        addListener(&cur.*.events.motion, &self.l_cursor_motion, onCursorMotion);
+        addListener(&cur.*.events.motion_absolute, &self.l_cursor_motion_abs, onCursorMotionAbs);
+        addListener(&cur.*.events.button, &self.l_cursor_button, onCursorButton);
+        addListener(&cur.*.events.axis, &self.l_cursor_axis, onCursorAxis);
+        addListener(&cur.*.events.frame, &self.l_cursor_frame, onCursorFrame);
+
+        // Virtual keyboard & pointer (for wtype & headless E2E tests)
+        if (c.wlr_virtual_keyboard_manager_v1_create(display)) |vk| {
+            self.v_kbd_mgr = vk;
+            addListener(&vk.*.events.new_virtual_keyboard, &self.l_new_vkbd, onNewVirtualKbd);
+        }
+        if (c.wlr_virtual_pointer_manager_v1_create(display)) |vp| {
+            self.v_ptr_mgr = vp;
+            addListener(&vp.*.events.new_virtual_pointer, &self.l_new_vptr, onNewVirtualPtr);
+        }
+
+        // Backend listeners
+        addListener(&backend.*.events.new_output, &self.l_new_output, onNewOutput);
+        addListener(&backend.*.events.new_input, &self.l_new_input, onNewInput);
+
+        // Open Wayland display socket before starting backend
+        const sock_c = c.wl_display_add_socket_auto(display) orelse return error.SocketFailed;
+        const sock_s = std.mem.span(sock_c);
+        const sn = @min(sock_s.len, self.socket_name_buf.len - 1);
+        @memcpy(self.socket_name_buf[0..sn], sock_s[0..sn]);
+        self.socket_name_buf[sn] = 0;
+        self.socket_name_len = sn;
+
+        if (!c.wlr_backend_start(backend)) return error.BackendStartFailed;
+
+        // Create default output in headless or nested mode.
+        if (mode == .headless) {
+            const out = c.wlr_headless_add_output(backend, @intCast(head_w), @intCast(head_h));
+            if (out != null) self.configureOutputScale(out, scale);
+        } else if (mode == .nested) {
+            const out = c.wlr_wl_output_create(backend);
+            if (out != null) {
+                c.wlr_wl_output_set_title(out, "vela (nested)");
+                c.wlr_wl_output_set_app_id(out, "dev.engstrand.Vela");
+                self.configureOutputScale(out, scale);
+            }
+        }
+
+        // Start IPC control socket ($VELA_LISTEN_SOCKET or $XDG_RUNTIME_DIR/vela-<wayland>.sock).
+        // Never reuse an inherited $VELA_SOCKET (which belongs to an outer compositor session
+        // and would be unlinked when a nested or headless test vela starts/stops).
+        var ipc_buf: [256]u8 = undefined;
+        const ipc_path = if (std.posix.getenv("VELA_LISTEN_SOCKET")) |p|
+            p
+        else blk: {
+            const rt_dir = std.posix.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
+            break :blk std.fmt.bufPrint(&ipc_buf, "{s}/vela-{s}.sock", .{ rt_dir, self.socketName() }) catch "/tmp/vela.sock";
+        };
+        self.ipc.start(ipc_path) catch {};
+
+        // Export session environment so spawned apps and scripts connect to vela
+        // rather than inheriting an outer Hyprland/Sway session (or none at all).
+        const mode_str: [*c]const u8 = switch (mode) {
+            .headless => "headless",
+            .nested => "nested",
+            .auto => if (had_outer_wayland) "nested" else "session",
+        };
+        _ = c.setenv("VELA_MODE", mode_str, 1);
+        _ = c.setenv("WAYLAND_DISPLAY", @ptrCast(&self.socket_name_buf[0]), 1);
+        if (self.ipc.path_len > 0) {
+            _ = c.setenv("VELA_SOCKET", @ptrCast(&self.ipc.path_buf[0]), 1);
+        }
+        _ = c.setenv("XDG_CURRENT_DESKTOP", "vela", 1);
+        _ = c.setenv("XDG_SESSION_TYPE", "wayland", 1);
+        _ = c.unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        _ = c.unsetenv("SWAYSOCK");
+
+        // Start D-Bus notification daemon unless headless test disables it (VELA_DBUS=1 enables in headless).
+        if (mode != .headless or std.posix.getenv("VELA_DBUS") != null) {
+            self.dbus.start();
+        }
+
+        self.cursor_last_move_ms = nowMs();
+        self.running = true;
+    }
+
+    pub fn deinit(self: *Compositor) void {
+        self.running = false;
+        self.dbus.stop();
+        self.ipc.stop();
+        removeListener(&self.l_new_output);
+        removeListener(&self.l_new_input);
+        removeListener(&self.l_new_toplevel);
+        removeListener(&self.l_set_tag);
+        removeListener(&self.l_new_deco);
+        removeListener(&self.l_req_activate);
+        removeListener(&self.l_req_set_selection);
+        removeListener(&self.l_req_set_cursor);
+        removeListener(&self.l_req_cursor_shape);
+        removeListener(&self.l_cursor_motion);
+        removeListener(&self.l_cursor_motion_abs);
+        removeListener(&self.l_cursor_button);
+        removeListener(&self.l_cursor_axis);
+        removeListener(&self.l_cursor_frame);
+        removeListener(&self.l_new_vkbd);
+        removeListener(&self.l_new_vptr);
+        for (&self.outputs) |*slot| {
+            if (slot.used) {
+                removeListener(&slot.l_frame);
+                removeListener(&slot.l_request_state);
+                removeListener(&slot.l_destroy);
+                slot.used = false;
+            }
+        }
+        for (&self.keyboards) |*slot| {
+            if (slot.used) {
+                removeListener(&slot.l_modifiers);
+                removeListener(&slot.l_key);
+                removeListener(&slot.l_destroy);
+                slot.used = false;
+            }
+        }
+        for (&self.switches) |*slot| {
+            if (slot.used) {
+                removeListener(&slot.l_toggle);
+                removeListener(&slot.l_destroy);
+                slot.used = false;
+            }
+        }
+        if (self.display) |d| {
+            c.wl_display_destroy_clients(d);
+            c.wl_display_destroy(d);
+            self.display = null;
+        }
+        self.gpu.deinit();
+    }
+
+    /// Single non-blocking step of the Wayland + IPC + D-Bus + barrier loop.
+    pub fn step(self: *Compositor, timeout_ms: i32) void {
+        if (!self.running) return;
+        const display = self.display orelse return;
+        const loop = self.event_loop orelse return;
+
+        c.wl_display_flush_clients(display);
+        _ = c.wl_event_loop_dispatch(loop, timeout_ms);
+        c.wl_display_flush_clients(display);
+
+        // Drain IPC control socket
+        self.ipc.acceptPending();
+        self.ipc.drainClients(self, onIpcLine);
+
+        // Drain D-Bus notifications
+        if (self.dbus.active) {
+            self.dbus.poll(@ptrCast(self), onDbusNotification, onDbusNotificationClose);
+        }
+
+        // Check atomic configure-serial barrier timeout (12 ms cap)
+        const now = nowMs();
+        if (self.scene.checkBarrierTimeout(now)) {
+            self.scheduleAllOutputs();
+        }
+
+        // Auto-hide cursor after cursor_hide_ms of inactivity
+        if (!self.cursor_hidden and now - self.cursor_last_move_ms >= limits.cursor_hide_ms) {
+            if (self.cursor) |cur| {
+                c.wlr_cursor_unset_image(cur);
+                self.cursor_hidden = true;
+                self.scheduleAllOutputs();
+            }
+        }
+    }
+
+    pub fn scheduleAllOutputs(self: *Compositor) void {
+        for (&self.outputs) |*slot| {
+            if (slot.used) {
+                if (slot.wlr_output) |out| {
+                    c.wlr_output_schedule_frame(out);
+                }
+            }
+        }
+    }
+
+    /// Force-render a headless frame immediately (used by headless E2E & screenshots).
+    pub fn renderNow(self: *Compositor) bool {
+        const r = self.renderer orelse return false;
+        var rendered = false;
+        for (&self.outputs) |*slot| {
+            if (!slot.used) continue;
+            const out = slot.wlr_output orelse continue;
+            if (self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
+                .ctx = @ptrCast(self),
+                .get_surface = lookupWindowSurface,
+            })) {
+                self.sendFrameDoneAll();
+                rendered = true;
+            }
+        }
+        return rendered;
+    }
+
+    pub fn getWindowById(self: *Compositor, win_id: u64) ?*Window {
+        for (&self.windows) |*w| {
+            if (w.used and w.id == win_id) return w;
+        }
+        return null;
+    }
+
+    pub fn getFocusedClass(self: *const Compositor) []const u8 {
+        if (self.focused_win_id == 0) return "";
+        for (&self.windows) |*w| {
+            if (w.used and w.id == self.focused_win_id) return w.appIdSlice();
+        }
+        return "";
+    }
+
+    /// Focus a window by integer ID: updates seat keyboard focus, xdg activated state,
+    /// and pushes `focus <class>\n` directly to /run/keyway.sock in < 10 us!
+    pub fn focusWindow(self: *Compositor, win_id: u64) void {
+        if (self.focused_win_id != 0 and self.focused_win_id != win_id) {
+            if (self.getWindowById(self.focused_win_id)) |prev| {
+                if (prev.toplevel) |tl| _ = c.wlr_xdg_toplevel_set_activated(tl, false);
+            }
+        }
+        self.focused_win_id = win_id;
+        const seat = self.seat orelse return;
+        if (win_id == 0) {
+            c.wlr_seat_keyboard_notify_clear_focus(seat);
+            self.keyway.pushFocus("");
+            return;
+        }
+        const win = self.getWindowById(win_id) orelse return;
+        const tl = win.toplevel orelse return;
+        _ = c.wlr_xdg_toplevel_set_activated(tl, true);
+
+        const kbd = c.wlr_seat_get_keyboard(seat);
+        if (kbd != null) {
+            c.wlr_seat_keyboard_notify_enter(
+                seat,
+                tl.*.base.*.surface,
+                &kbd.*.keycodes[0],
+                kbd.*.num_keycodes,
+                &kbd.*.modifiers,
+            );
+        } else {
+            c.wlr_seat_keyboard_notify_enter(seat, tl.*.base.*.surface, null, 0, null);
+        }
+        self.keyway.pushFocus(win.appIdSlice());
+    }
+
+    pub fn closeWindow(self: *Compositor, win_id: u64) void {
+        const win = self.getWindowById(win_id) orelse return;
+        if (win.toplevel) |tl| c.wlr_xdg_toplevel_send_close(tl);
+    }
+
+    /// Apply a declarative layout from Clojure: sends xdg_toplevel_configure in one
+    /// batch and arms the atomic configure-serial barrier.
+    pub fn commitLayout(self: *Compositor, placed: []const scene_mod.PlacedWindow) void {
+        var barriers: [limits.barrier_slots_max]scene_mod.BarrierEntry = undefined;
+        var b_len: usize = 0;
+
+        for (placed) |pw| {
+            const win = self.getWindowById(pw.win_id) orelse continue;
+            const tl = win.toplevel orelse continue;
+            _ = c.wlr_xdg_toplevel_set_tiled(tl, if (pw.floating or pw.fullscreen) 0 else 15);
+            _ = c.wlr_xdg_toplevel_set_fullscreen(tl, pw.fullscreen);
+            if (pw.w > 0 and pw.h > 0 and (pw.w != win.last_w or pw.h != win.last_h)) {
+                const serial = c.wlr_xdg_toplevel_set_size(tl, pw.w, pw.h);
+                win.last_w = pw.w;
+                win.last_h = pw.h;
+                if (serial != 0 and b_len < limits.barrier_slots_max) {
+                    barriers[b_len] = .{ .win_id = pw.win_id, .serial = serial, .acked = false };
+                    b_len += 1;
+                }
+            }
+        }
+        if (self.display) |d| c.wl_display_flush_clients(d);
+        self.scene.stageLayout(placed, barriers[0..b_len], nowMs());
+        self.scheduleAllOutputs();
+    }
+
+    /// Send a synthetic key chord directly to the currently focused Wayland client
+    /// (used for Chrome-scoped remaps like Ctrl+L -> Ctrl+Shift+H with zero feedback loop).
+    pub fn sendSyntheticKey(self: *Compositor, mods: u8, keycode: u32) void {
+        const seat = self.seat orelse return;
+        const kbd = c.wlr_seat_get_keyboard(seat) orelse return;
+        const saved = kbd.*.modifiers;
+
+        var fake = saved;
+        fake.depressed = 0;
+        if ((mods & router_mod.Mod.shift) != 0) fake.depressed |= c.WLR_MODIFIER_SHIFT;
+        if ((mods & router_mod.Mod.ctrl) != 0) fake.depressed |= c.WLR_MODIFIER_CTRL;
+        if ((mods & router_mod.Mod.alt) != 0) fake.depressed |= c.WLR_MODIFIER_ALT;
+        if ((mods & router_mod.Mod.super) != 0) fake.depressed |= c.WLR_MODIFIER_LOGO;
+
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        c.wlr_seat_keyboard_notify_modifiers(seat, &fake);
+        c.wlr_seat_keyboard_notify_key(seat, t, keycode, c.WL_KEYBOARD_KEY_STATE_PRESSED);
+        c.wlr_seat_keyboard_notify_key(seat, t, keycode, c.WL_KEYBOARD_KEY_STATE_RELEASED);
+        c.wlr_seat_keyboard_notify_modifiers(seat, &saved);
+    }
+
+    /// Inject a simulated key event through the exact same router path as hardware
+    /// input (used by headless E2E tests and `vela ctl` automation).
+    pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {
+        self.dispatchKeyDecision(mods, keycode, pressed, false, 0, null);
+    }
+
+    /// Inject a simulated pointer motion to logical (lx, ly) (headless E2E & automation).
+    pub fn injectPointerMotion(self: *Compositor, lx: f64, ly: f64) void {
+        self.showCursor();
+        if (self.cursor) |cur| {
+            _ = c.wlr_cursor_warp(cur, null, lx, ly);
+        }
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        self.updatePointerFocus(t);
+        if (self.seat) |seat| c.wlr_seat_pointer_notify_frame(seat);
+        self.scheduleAllOutputs();
+    }
+
+    /// Inject a simulated pointer button press/release at the current cursor position.
+    pub fn injectPointerButton(self: *Compositor, button: u32, pressed: bool) void {
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        const st: c.wl_pointer_button_state = if (pressed) c.WL_POINTER_BUTTON_STATE_PRESSED else c.WL_POINTER_BUTTON_STATE_RELEASED;
+        self.handlePointerButton(t, button, st);
+        if (self.seat) |seat| c.wlr_seat_pointer_notify_frame(seat);
+    }
+
+    fn sendFrameDoneAll(self: *Compositor) void {
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+        for (&self.windows) |*w| {
+            if (w.used and w.mapped) {
+                if (w.toplevel) |tl| {
+                    c.wlr_surface_send_frame_done(tl.*.base.*.surface, &ts);
+                }
+            }
+        }
+    }
+
+    fn lookupWindowSurface(ctx: *anyopaque, win_id: u64) ?*c.wlr_surface {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        const w = self.getWindowById(win_id) orelse return null;
+        if (!w.mapped) return null;
+        const tl = w.toplevel orelse return null;
+        return tl.*.base.*.surface;
+    }
+
+    fn configureOutputScale(self: *Compositor, out: *c.wlr_output, scale: f32) void {
+        var st: c.wlr_output_state = undefined;
+        c.wlr_output_state_init(&st);
+        defer c.wlr_output_state_finish(&st);
+        c.wlr_output_state_set_enabled(&st, true);
+        c.wlr_output_state_set_scale(&st, scale);
+        if (c.wlr_output_preferred_mode(out)) |mode| {
+            c.wlr_output_state_set_mode(&st, mode);
+        }
+        _ = c.wlr_output_commit_state(out, &st);
+        for (&self.outputs) |*slot| {
+            if (slot.used and slot.wlr_output == out) {
+                slot.scale = scale;
+            }
+        }
+        if (self.xcursor_mgr) |mgr| {
+            _ = c.wlr_xcursor_manager_load(mgr, scale);
+        }
+        if (!self.cursor_hidden) self.setDefaultCursor();
+    }
+
+    fn dispatchKeyDecision(
+        self: *Compositor,
+        mods: u8,
+        keycode: u32,
+        pressed: bool,
+        is_repeat: bool,
+        time_msec: u32,
+        wlr_kbd: ?*c.wlr_keyboard,
+    ) void {
+        const decision = self.router.process(self.getFocusedClass(), mods, keycode, pressed, is_repeat);
+        switch (decision) {
+            .forward => {
+                if (self.seat) |seat| {
+                    if (wlr_kbd) |k| c.wlr_seat_set_keyboard(seat, k);
+                    c.wlr_seat_keyboard_notify_key(
+                        seat,
+                        time_msec,
+                        keycode,
+                        if (pressed) c.WL_KEYBOARD_KEY_STATE_PRESSED else c.WL_KEYBOARD_KEY_STATE_RELEASED,
+                    );
+                }
+            },
+            .swallow => {},
+            .vt_switch => |vt| {
+                // Drain any held keys (e.g. dictation) before leaving VT.
+                while (self.router.drainActiveHold()) |hid| {
+                    self.events.push(.{ .kind = .hold_end, .id = hid });
+                }
+                if (self.session) |sess| _ = c.wlr_session_change_vt(sess, vt);
+            },
+            .emergency_exit => {
+                self.running = false;
+            },
+            .emergency_reload => {
+                self.events.push(.{ .kind = .emergency_reload });
+            },
+            .overlay_key => |ok| {
+                self.events.push(.{
+                    .kind = .overlay_key,
+                    .a = ok.keycode,
+                    .b = (@as(u32, ok.mods) << 1) | (if (ok.pressed) @as(u32, 1) else 0),
+                });
+            },
+            .bind_fire => |id| {
+                self.events.push(.{ .kind = .bind_fire, .id = id });
+            },
+            .hold_start => |id| {
+                self.events.push(.{ .kind = .hold_start, .id = id });
+            },
+            .hold_end => |id| {
+                self.events.push(.{ .kind = .hold_end, .id = id });
+            },
+            .leader_enter => |nid| {
+                self.events.push(.{ .kind = .leader_enter, .id = nid });
+            },
+            .leader_fire => |aid| {
+                self.events.push(.{ .kind = .leader_fire, .id = aid });
+            },
+            .leader_cancel => {
+                self.events.push(.{ .kind = .leader_cancel });
+            },
+            .remap_send => |rs| {
+                self.sendSyntheticKey(rs.mods, rs.keycode);
+            },
+        }
+    }
+
+    // ----------------------------- wlroots C callbacks -----------------------------
+
+    fn onIpcLine(self: *Compositor, client_idx: usize, line: []const u8) void {
+        var ev = Event{ .kind = .ipc_eval, .id = client_idx };
+        if (line.len <= ev.text_buf.len) {
+            ev.a = 0; // inline in ev.text_buf
+            ev.setText(line);
+        } else {
+            for (&self.ipc_payloads, 0..) |*slot, sidx| {
+                if (!slot.used) {
+                    const n = @min(line.len, ipc_payload_cap);
+                    @memcpy(slot.buf[0..n], line[0..n]);
+                    slot.len = n;
+                    slot.used = true;
+                    ev.a = @intCast(sidx + 1); // 1-based slot index into ipc_payloads
+                    self.events.push(ev);
+                    return;
+                }
+            }
+            // Fallback if all large payload slots are busy: reply with error cleanly.
+            self.ipc.reply(client_idx, "{:error \"ipc payload queue full\"}");
+            return;
+        }
+        self.events.push(ev);
+    }
+
+    fn onDbusNotification(ctx: *anyopaque, notif: *const dbus_mod.Notification) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        var ev = Event{
+            .kind = .notification,
+            .id = notif.id,
+            .a = notif.urgency,
+            .b = @bitCast(notif.timeout_ms),
+        };
+        ev.setText(notif.summarySlice());
+        ev.setExtra(notif.bodySlice());
+        self.events.push(ev);
+    }
+
+    fn onDbusNotificationClose(ctx: *anyopaque, id: u32) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        self.events.push(.{ .kind = .notification_close, .id = id });
+    }
+
+    fn onNewOutput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_output", @as(*c.wl_listener, @ptrCast(listener)));
+        const out: *c.wlr_output = @ptrCast(@alignCast(data orelse return));
+        const r = self.renderer orelse return;
+        const a = self.allocator orelse return;
+
+        _ = c.wlr_output_init_render(out, a, r);
+
+        var st: c.wlr_output_state = undefined;
+        c.wlr_output_state_init(&st);
+        defer c.wlr_output_state_finish(&st);
+        c.wlr_output_state_set_enabled(&st, true);
+        c.wlr_output_state_set_scale(&st, limits.m1_scale);
+        if (c.wlr_output_preferred_mode(out)) |mode| {
+            c.wlr_output_state_set_mode(&st, mode);
+        }
+        _ = c.wlr_output_commit_state(out, &st);
+
+        if (self.output_layout) |ol| _ = c.wlr_output_layout_add_auto(ol, out);
+        if (self.xcursor_mgr) |mgr| {
+            _ = c.wlr_xcursor_manager_load(mgr, limits.m1_scale);
+        }
+
+        for (&self.outputs) |*slot| {
+            if (!slot.used) {
+                slot.* = .{ .used = true, .comp = self, .wlr_output = out, .scale = limits.m1_scale };
+                addListener(&out.events.frame, &slot.l_frame, onOutputFrame);
+                addListener(&out.events.request_state, &slot.l_request_state, onOutputRequestState);
+                addListener(&out.events.destroy, &slot.l_destroy, onOutputDestroy);
+                break;
+            }
+        }
+
+        if (!self.cursor_initialized) {
+            self.cursor_initialized = true;
+            if (self.cursor) |cur| {
+                const lw: f64 = @as(f64, @floatFromInt(out.width)) / @as(f64, limits.m1_scale);
+                const lh: f64 = @as(f64, @floatFromInt(out.height)) / @as(f64, limits.m1_scale);
+                _ = c.wlr_cursor_warp(cur, null, lw * 0.5, lh * 0.5);
+            }
+            self.setDefaultCursor();
+        }
+    }
+
+    fn onOutputFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *OutputSlot = @fieldParentPtr("l_frame", @as(*c.wl_listener, @ptrCast(listener)));
+        const self = slot.comp;
+        const out = slot.wlr_output orelse return;
+        const r = self.renderer orelse return;
+
+        _ = self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
+            .ctx = @ptrCast(self),
+            .get_surface = lookupWindowSurface,
+        });
+        self.sendFrameDoneAll();
+    }
+
+    fn onOutputRequestState(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const slot: *OutputSlot = @fieldParentPtr("l_request_state", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_output_event_request_state = @ptrCast(@alignCast(data orelse return));
+        if (slot.wlr_output) |out| {
+            _ = c.wlr_output_commit_state(out, ev.state);
+            slot.comp.scene.markFullDamage();
+        }
+    }
+
+    fn onOutputDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *OutputSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&slot.l_frame);
+        removeListener(&slot.l_request_state);
+        removeListener(&slot.l_destroy);
+        slot.used = false;
+        slot.wlr_output = null;
+    }
+
+    fn onNewInput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_input", @as(*c.wl_listener, @ptrCast(listener)));
+        const dev: *c.wlr_input_device = @ptrCast(@alignCast(data orelse return));
+
+        switch (dev.type) {
+            c.WLR_INPUT_DEVICE_KEYBOARD => self.attachKeyboard(c.wlr_keyboard_from_input_device(dev)),
+            c.WLR_INPUT_DEVICE_POINTER => {
+                self.configureAppleTrackpad(dev);
+                if (self.cursor) |cur| c.wlr_cursor_attach_input_device(cur, dev);
+            },
+            c.WLR_INPUT_DEVICE_SWITCH => {
+                const sw = c.wlr_switch_from_input_device(dev);
+                for (&self.switches) |*slot| {
+                    if (!slot.used) {
+                        slot.* = .{ .used = true, .comp = self, .wlr_switch = sw };
+                        addListener(&sw.*.events.toggle, &slot.l_toggle, onSwitchToggle);
+                        addListener(&dev.events.destroy, &slot.l_destroy, onSwitchDestroy);
+                        break;
+                    }
+                }
+            },
+            else => {},
+        }
+
+        if (self.seat) |seat| {
+            var caps: u32 = c.WL_SEAT_CAPABILITY_POINTER;
+            for (self.keyboards) |k| {
+                if (k.used) {
+                    caps |= c.WL_SEAT_CAPABILITY_KEYBOARD;
+                    break;
+                }
+            }
+            c.wlr_seat_set_capabilities(seat, caps);
+        }
+    }
+
+    /// Exact Apple SPI Trackpad tuning matching desktop/configs/hypr/hyprland.lua.
+    fn configureAppleTrackpad(_: *Compositor, dev: *c.wlr_input_device) void {
+        if (!c.wlr_input_device_is_libinput(dev)) return;
+        const li = c.wlr_libinput_get_device_handle(dev) orelse return;
+        if (c.libinput_device_config_tap_get_finger_count(li) > 0) {
+            _ = c.libinput_device_config_tap_set_enabled(li, c.LIBINPUT_CONFIG_TAP_DISABLED);
+            _ = c.libinput_device_config_scroll_set_natural_scroll_enabled(li, 1);
+            _ = c.libinput_device_config_scroll_set_method(li, c.LIBINPUT_CONFIG_SCROLL_2FG);
+            _ = c.libinput_device_config_click_set_method(li, c.LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER);
+            _ = c.libinput_device_config_dwt_set_enabled(li, c.LIBINPUT_CONFIG_DWT_ENABLED);
+            _ = c.libinput_device_config_middle_emulation_set_enabled(li, c.LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED);
+        }
+        if (c.libinput_device_config_accel_is_available(li) != 0) {
+            _ = c.libinput_device_config_accel_set_profile(li, c.LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE);
+            _ = c.libinput_device_config_accel_set_speed(li, 0.3);
+        }
+    }
+
+    fn attachKeyboard(self: *Compositor, kbd: *c.wlr_keyboard) void {
+        const ctx = c.xkb_context_new(c.XKB_CONTEXT_NO_FLAGS);
+        if (ctx != null) {
+            defer c.xkb_context_unref(ctx);
+            const km = c.xkb_keymap_new_from_names(ctx, null, c.XKB_KEYMAP_COMPILE_NO_FLAGS);
+            if (km != null) {
+                defer c.xkb_keymap_unref(km);
+                _ = c.wlr_keyboard_set_keymap(kbd, km);
+            }
+        }
+        // Match hyprland.lua: repeat_rate = 30 Hz, repeat_delay = 250 ms
+        c.wlr_keyboard_set_repeat_info(kbd, 30, 250);
+        if (self.seat) |seat| c.wlr_seat_set_keyboard(seat, kbd);
+
+        for (&self.keyboards) |*slot| {
+            if (!slot.used) {
+                slot.* = .{ .used = true, .comp = self, .wlr_kbd = kbd };
+                addListener(&kbd.events.modifiers, &slot.l_modifiers, onKbdModifiers);
+                addListener(&kbd.events.key, &slot.l_key, onKbdKey);
+                addListener(&kbd.base.events.destroy, &slot.l_destroy, onKbdDestroy);
+                break;
+            }
+        }
+    }
+
+    fn onNewVirtualKbd(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_vkbd", @as(*c.wl_listener, @ptrCast(listener)));
+        const vk: *c.wlr_virtual_keyboard_v1 = @ptrCast(@alignCast(data orelse return));
+        self.attachKeyboard(&vk.keyboard);
+        if (self.seat) |seat| {
+            c.wlr_seat_set_capabilities(seat, c.WL_SEAT_CAPABILITY_POINTER | c.WL_SEAT_CAPABILITY_KEYBOARD);
+        }
+    }
+
+    fn onNewVirtualPtr(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_vptr", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_virtual_pointer_v1_new_pointer_event = @ptrCast(@alignCast(data orelse return));
+        if (self.cursor) |cur| c.wlr_cursor_attach_input_device(cur, &ev.new_pointer.*.pointer.base);
+    }
+
+    fn onKbdModifiers(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *KeyboardSlot = @fieldParentPtr("l_modifiers", @as(*c.wl_listener, @ptrCast(listener)));
+        const kbd = slot.wlr_kbd orelse return;
+        if (slot.comp.seat) |seat| {
+            c.wlr_seat_set_keyboard(seat, kbd);
+            c.wlr_seat_keyboard_notify_modifiers(seat, &kbd.modifiers);
+        }
+    }
+
+    fn onKbdKey(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const slot: *KeyboardSlot = @fieldParentPtr("l_key", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_keyboard_key_event = @ptrCast(@alignCast(data orelse return));
+        const kbd = slot.wlr_kbd orelse return;
+        const wlr_mods = c.wlr_keyboard_get_modifiers(kbd);
+        var mods: u8 = 0;
+        if ((wlr_mods & c.WLR_MODIFIER_SHIFT) != 0) mods |= router_mod.Mod.shift;
+        if ((wlr_mods & c.WLR_MODIFIER_CTRL) != 0) mods |= router_mod.Mod.ctrl;
+        if ((wlr_mods & c.WLR_MODIFIER_ALT) != 0) mods |= router_mod.Mod.alt;
+        if ((wlr_mods & c.WLR_MODIFIER_LOGO) != 0) mods |= router_mod.Mod.super;
+
+        const pressed = (ev.state == c.WL_KEYBOARD_KEY_STATE_PRESSED);
+        slot.comp.dispatchKeyDecision(mods, ev.keycode, pressed, false, ev.time_msec, kbd);
+    }
+
+    fn onKbdDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *KeyboardSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&slot.l_modifiers);
+        removeListener(&slot.l_key);
+        removeListener(&slot.l_destroy);
+        slot.used = false;
+        slot.wlr_kbd = null;
+    }
+
+    fn onSwitchToggle(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const slot: *SwitchSlot = @fieldParentPtr("l_toggle", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_switch_toggle_event = @ptrCast(@alignCast(data orelse return));
+        if (ev.switch_type == c.WLR_SWITCH_TYPE_LID) {
+            const closed = (ev.switch_state == c.WLR_SWITCH_STATE_ON);
+            // Toggle eDP-1 DPMS immediately in Zig for zero-latency lid sleep/wake.
+            for (&slot.comp.outputs) |*oslot| {
+                if (!oslot.used) continue;
+                if (oslot.wlr_output) |out| {
+                    var st: c.wlr_output_state = undefined;
+                    c.wlr_output_state_init(&st);
+                    defer c.wlr_output_state_finish(&st);
+                    c.wlr_output_state_set_enabled(&st, !closed);
+                    _ = c.wlr_output_commit_state(out, &st);
+                }
+            }
+            slot.comp.events.push(.{ .kind = .lid_toggle, .a = if (closed) 1 else 0 });
+        }
+    }
+
+    fn onSwitchDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *SwitchSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&slot.l_toggle);
+        removeListener(&slot.l_destroy);
+        slot.used = false;
+        slot.wlr_switch = null;
+    }
+
+    fn setDefaultCursor(self: *Compositor) void {
+        if (self.cursor) |cur| {
+            if (self.xcursor_mgr) |mgr| {
+                c.wlr_cursor_set_xcursor(cur, mgr, "default");
+            }
+        }
+        self.scheduleAllOutputs();
+    }
+
+    fn showCursor(self: *Compositor) void {
+        self.cursor_last_move_ms = nowMs();
+        if (self.cursor_hidden) {
+            self.cursor_hidden = false;
+            self.setDefaultCursor();
+        }
+    }
+
+    fn updatePointerFocus(self: *Compositor, time_msec: u32) void {
+        const cur = self.cursor orelse return;
+        const seat = self.seat orelse return;
+        const lx: f32 = @floatCast(cur.x);
+        const ly: f32 = @floatCast(cur.y);
+
+        // Clickable compositor UI overlays (tab bar, palette, notifications, hints) sit above windows.
+        if (self.scene.ui_tree.hitTest(lx, ly) != null) {
+            if (seat.pointer_state.focused_surface != null) {
+                c.wlr_seat_pointer_notify_clear_focus(seat);
+                if (!self.cursor_hidden) self.setDefaultCursor();
+            }
+            return;
+        }
+
+        if (self.scene.windowAt(lx, ly)) |pw| {
+            if (self.getWindowById(pw.win_id)) |w| {
+                if (w.toplevel) |tl| {
+                    const sx = cur.x - @as(f64, @floatFromInt(pw.x));
+                    const sy = cur.y - @as(f64, @floatFromInt(pw.y));
+                    var sub_sx: f64 = sx;
+                    var sub_sy: f64 = sy;
+                    const geo_x: f64 = @floatFromInt(tl.*.base.*.geometry.x);
+                    const geo_y: f64 = @floatFromInt(tl.*.base.*.geometry.y);
+                    const hit_surf = c.wlr_xdg_surface_surface_at(tl.*.base, sx + geo_x, sy + geo_y, &sub_sx, &sub_sy);
+                    const target_surf = hit_surf orelse tl.*.base.*.surface;
+                    const final_sx = if (hit_surf != null) sub_sx else sx;
+                    const final_sy = if (hit_surf != null) sub_sy else sy;
+
+                    if (seat.pointer_state.focused_surface != target_surf and !self.cursor_hidden) {
+                        self.setDefaultCursor();
+                    }
+                    c.wlr_seat_pointer_notify_enter(seat, target_surf, final_sx, final_sy);
+                    c.wlr_seat_pointer_notify_motion(seat, time_msec, final_sx, final_sy);
+                    return;
+                }
+            }
+        }
+        if (seat.pointer_state.focused_surface != null) {
+            c.wlr_seat_pointer_notify_clear_focus(seat);
+            if (!self.cursor_hidden) self.setDefaultCursor();
+        }
+    }
+
+    fn onCursorMotion(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_cursor_motion", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_motion_event = @ptrCast(@alignCast(data orelse return));
+        self.showCursor();
+        if (self.cursor) |cur| c.wlr_cursor_move(cur, &ev.pointer.*.base, ev.delta_x, ev.delta_y);
+        self.updatePointerFocus(ev.time_msec);
+        self.scheduleAllOutputs();
+    }
+
+    fn onCursorMotionAbs(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_cursor_motion_abs", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_motion_absolute_event = @ptrCast(@alignCast(data orelse return));
+        self.showCursor();
+        if (self.cursor) |cur| c.wlr_cursor_warp_absolute(cur, &ev.pointer.*.base, ev.x, ev.y);
+        self.updatePointerFocus(ev.time_msec);
+        self.scheduleAllOutputs();
+    }
+
+    fn handlePointerButton(self: *Compositor, time_msec: u32, button: u32, state: c.wl_pointer_button_state) void {
+        self.showCursor();
+        const cur = self.cursor orelse return;
+        const lx: f32 = @floatCast(cur.x);
+        const ly: f32 = @floatCast(cur.y);
+
+        if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
+            if (self.scene.ui_tree.hitTest(lx, ly)) |click_id| {
+                self.events.push(.{ .kind = .ui_click, .id = click_id, .a = button });
+                return;
+            }
+            if (self.scene.windowAt(lx, ly)) |pw| {
+                if (pw.win_id != self.focused_win_id) {
+                    self.focusWindow(pw.win_id);
+                    self.events.push(.{ .kind = .window_focus, .id = pw.win_id });
+                }
+            }
+        }
+        self.updatePointerFocus(time_msec);
+        if (self.seat) |seat| {
+            _ = c.wlr_seat_pointer_notify_button(seat, time_msec, button, state);
+        }
+        self.scheduleAllOutputs();
+    }
+
+    fn onCursorButton(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_cursor_button", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_button_event = @ptrCast(@alignCast(data orelse return));
+        self.handlePointerButton(ev.time_msec, ev.button, ev.state);
+    }
+
+    fn onCursorAxis(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_cursor_axis", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_axis_event = @ptrCast(@alignCast(data orelse return));
+        self.showCursor();
+        if (self.seat) |seat| {
+            if (seat.pointer_state.focused_surface == null) {
+                self.updatePointerFocus(ev.time_msec);
+            }
+            // Apply Hyprland's touchpad scroll_factor = 0.5
+            c.wlr_seat_pointer_notify_axis(
+                seat,
+                ev.time_msec,
+                ev.orientation,
+                ev.delta * 0.5,
+                ev.delta_discrete,
+                ev.source,
+                ev.relative_direction,
+            );
+        }
+    }
+
+    fn onCursorFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_cursor_frame", @as(*c.wl_listener, @ptrCast(listener)));
+        if (self.seat) |seat| c.wlr_seat_pointer_notify_frame(seat);
+    }
+
+    fn onRequestSetCursor(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_req_set_cursor", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_seat_pointer_request_set_cursor_event = @ptrCast(@alignCast(data orelse return));
+        if (self.seat) |seat| {
+            if (seat.pointer_state.focused_client != ev.seat_client) return;
+        }
+        if (self.cursor_hidden) return;
+        if (self.cursor) |cur| {
+            c.wlr_cursor_set_surface(cur, ev.surface, ev.hotspot_x, ev.hotspot_y);
+            self.scheduleAllOutputs();
+        }
+    }
+
+    fn onRequestCursorShape(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_req_cursor_shape", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_cursor_shape_manager_v1_request_set_shape_event = @ptrCast(@alignCast(data orelse return));
+        if (ev.tablet_tool != null) return;
+        if (self.seat) |seat| {
+            if (seat.pointer_state.focused_client != ev.seat_client) return;
+        }
+        if (self.cursor_hidden) return;
+        if (self.cursor) |cur| {
+            if (self.xcursor_mgr) |mgr| {
+                c.wlr_cursor_set_xcursor(cur, mgr, c.wlr_cursor_shape_v1_name(ev.shape));
+                self.scheduleAllOutputs();
+            }
+        }
+    }
+
+    fn onRequestSetSelection(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_req_set_selection", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_seat_request_set_selection_event = @ptrCast(@alignCast(data orelse return));
+        if (self.seat) |seat| c.wlr_seat_set_selection(seat, ev.source, ev.serial);
+    }
+
+    fn onNewToplevel(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_toplevel", @as(*c.wl_listener, @ptrCast(listener)));
+        const tl: *c.wlr_xdg_toplevel = @ptrCast(@alignCast(data orelse return));
+
+        for (&self.windows) |*slot| {
+            if (!slot.used) {
+                const wid = self.next_win_id;
+                self.next_win_id += 1;
+                slot.* = .{ .used = true, .mapped = false, .id = wid, .comp = self, .toplevel = tl };
+                Window.copyStr(&slot.app_id, &slot.app_id_len, tl.app_id);
+                Window.copyStr(&slot.title, &slot.title_len, tl.title);
+                tl.base.*.data = @ptrCast(slot);
+
+                // Notify client of exact 1.6x fractional scale immediately.
+                c.wlr_fractional_scale_v1_notify_scale(tl.base.*.surface, limits.m1_scale);
+
+                addListener(&tl.base.*.surface.*.events.map, &slot.l_map, onWinMap);
+                addListener(&tl.base.*.surface.*.events.unmap, &slot.l_unmap, onWinUnmap);
+                addListener(&tl.base.*.surface.*.events.commit, &slot.l_commit, onWinCommit);
+                addListener(&tl.events.destroy, &slot.l_destroy, onWinDestroy);
+                addListener(&tl.events.set_title, &slot.l_set_title, onWinSetTitle);
+                addListener(&tl.events.set_app_id, &slot.l_set_app_id, onWinSetAppId);
+                addListener(&tl.events.request_fullscreen, &slot.l_req_fullscreen, onWinReqFullscreen);
+                addListener(&tl.events.request_maximize, &slot.l_req_maximize, onWinReqMaximize);
+                break;
+            }
+        }
+    }
+
+    fn onWinMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_map", @as(*c.wl_listener, @ptrCast(listener)));
+        w.mapped = true;
+        if (w.toplevel) |tl| {
+            Window.copyStr(&w.app_id, &w.app_id_len, tl.app_id);
+            Window.copyStr(&w.title, &w.title_len, tl.title);
+        }
+        var ev = Event{ .kind = .window_map, .id = w.id };
+        ev.setText(w.appIdSlice());
+        ev.setExtra(w.titleSlice());
+        w.comp.events.push(ev);
+        w.comp.scene.markFullDamage();
+        w.comp.scheduleAllOutputs();
+    }
+
+    fn onWinUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_unmap", @as(*c.wl_listener, @ptrCast(listener)));
+        w.mapped = false;
+        w.comp.events.push(.{ .kind = .window_unmap, .id = w.id });
+        w.comp.scene.markFullDamage();
+        w.comp.scheduleAllOutputs();
+    }
+
+    fn onWinCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
+        const tl = w.toplevel orelse return;
+        if (tl.base.*.initial_commit) {
+            _ = c.wlr_xdg_toplevel_set_size(tl, 0, 0);
+            return;
+        }
+        _ = w.comp.scene.onClientCommit(w.id, tl.base.*.current.configure_serial);
+        w.comp.scene.markFullDamage();
+        w.comp.scheduleAllOutputs();
+    }
+
+    fn onWinDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        const wid = w.id;
+        const comp = w.comp;
+        removeListener(&w.l_map);
+        removeListener(&w.l_unmap);
+        removeListener(&w.l_commit);
+        removeListener(&w.l_destroy);
+        removeListener(&w.l_set_title);
+        removeListener(&w.l_set_app_id);
+        removeListener(&w.l_req_fullscreen);
+        removeListener(&w.l_req_maximize);
+        if (comp.focused_win_id == wid) comp.focused_win_id = 0;
+        w.used = false;
+        w.mapped = false;
+        w.toplevel = null;
+        comp.events.push(.{ .kind = .window_destroy, .id = wid });
+        comp.scene.markFullDamage();
+        comp.scheduleAllOutputs();
+    }
+
+    fn onWinSetTitle(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_set_title", @as(*c.wl_listener, @ptrCast(listener)));
+        if (w.toplevel) |tl| Window.copyStr(&w.title, &w.title_len, tl.title);
+        var ev = Event{ .kind = .window_title, .id = w.id };
+        ev.setText(w.titleSlice());
+        w.comp.events.push(ev);
+    }
+
+    fn onWinSetAppId(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_set_app_id", @as(*c.wl_listener, @ptrCast(listener)));
+        if (w.toplevel) |tl| Window.copyStr(&w.app_id, &w.app_id_len, tl.app_id);
+        var ev = Event{ .kind = .window_class, .id = w.id };
+        ev.setText(w.appIdSlice());
+        w.comp.events.push(ev);
+    }
+
+    fn onWinReqFullscreen(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_req_fullscreen", @as(*c.wl_listener, @ptrCast(listener)));
+        const tl = w.toplevel orelse return;
+        w.comp.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = if (tl.requested.fullscreen) 1 else 0 });
+    }
+
+    fn onWinReqMaximize(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_req_maximize", @as(*c.wl_listener, @ptrCast(listener)));
+        // Like hyprland.lua chrome-stay-tiled: suppress maximize requests by scheduling
+        // a neutral configure so tiled windows (especially Chrome) never break tiling.
+        if (w.toplevel) |tl| {
+            _ = c.wlr_xdg_surface_schedule_configure(tl.base);
+        }
+    }
+
+    fn onSetToplevelTag(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_set_tag", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_xdg_toplevel_tag_manager_v1_set_tag_event = @ptrCast(@alignCast(data orelse return));
+        const raw = ev.toplevel.*.base.*.data orelse return;
+        const w: *Window = @ptrCast(@alignCast(raw));
+        Window.copyStr(&w.tag, &w.tag_len, ev.tag);
+        var qev = Event{ .kind = .window_tag, .id = w.id };
+        qev.setText(w.tagSlice());
+        self.events.push(qev);
+    }
+
+    fn onNewDecoration(_: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const deco: *c.wlr_xdg_toplevel_decoration_v1 = @ptrCast(@alignCast(data orelse return));
+        _ = c.wlr_xdg_toplevel_decoration_v1_set_mode(deco, c.WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+
+    fn onRequestActivate(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_req_activate", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_xdg_activation_v1_request_activate_event = @ptrCast(@alignCast(data orelse return));
+        for (&self.windows) |*w| {
+            if (w.used) {
+                if (w.toplevel) |tl| {
+                    if (tl.base.*.surface == ev.surface) {
+                        self.events.push(.{ .kind = .window_urgent, .id = w.id });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};

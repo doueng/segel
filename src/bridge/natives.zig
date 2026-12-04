@@ -1,0 +1,769 @@
+//! vela.core: Zig natives exposed to the embedded fastbb Clojure runtime.
+//!
+//! Follows Tern's bridge discipline (editor/src/natives.zig):
+//!   - Every Wayland window, output, binding, or click target crosses the
+//!     boundary as an integer handle, never a raw C pointer.
+//!   - The compositor instance is one static global so fastbb's GC scans its
+//!     writable segment without extra root registration.
+//!   - Zero Clojure callbacks execute inside C wlroots handlers; step! returns
+//!     queued events as a Clojure vector of maps cleanly on the main fiber.
+const std = @import("std");
+const fastbb = @import("fastbb");
+const api = fastbb.api;
+const Value = api.value.Value;
+const E = api.err.Error;
+
+const limits = @import("../limits.zig");
+const c = @import("../c.zig").c;
+const comp_mod = @import("../hal/compositor.zig");
+const router_mod = @import("../input/router.zig");
+const scene_mod = @import("../render/scene.zig");
+const ui_mod = @import("../render/ui.zig");
+const db_mod = @import("db.zig");
+
+var comp_bytes: [@sizeOf(comp_mod.Compositor)]u8 align(@alignOf(comp_mod.Compositor)) = [_]u8{0} ** @sizeOf(comp_mod.Compositor);
+pub const comp: *comp_mod.Compositor = @ptrCast(&comp_bytes);
+
+fn fail(comptime fmt: []const u8, args: anytype) E {
+    return api.err.throwf(.IllegalArgumentException, fmt, args);
+}
+
+fn arity(args: []Value, n: usize, name: []const u8) E!void {
+    if (args.len != n) {
+        return api.err.throwf(.ArityException, "Wrong number of args ({d}) passed to: vela.core/{s}", .{ args.len, name });
+    }
+}
+
+fn asInt(v: Value, name: []const u8) E!i64 {
+    if (v.isFix()) return v.fix();
+    if (v.is(.double)) return @intFromFloat(v.as(api.value.Double).v);
+    return fail("vela.core/{s}: expected integer", .{name});
+}
+
+fn asFloat(v: Value, name: []const u8) E!f32 {
+    if (v.isFix()) return @floatFromInt(v.fix());
+    if (v.is(.double)) return @floatCast(v.as(api.value.Double).v);
+    return fail("vela.core/{s}: expected number", .{name});
+}
+
+fn asBool(v: Value) bool {
+    return v != .nil and v != .false;
+}
+
+fn kwBytes(v: Value) []const u8 {
+    return api.str.bytesOf(v.as(api.value.Keyword).sym.name);
+}
+
+fn asBytes(v: Value, name: []const u8) E![]const u8 {
+    if (v.is(.string)) return api.str.bytesOf(v);
+    if (v.is(.keyword)) return kwBytes(v);
+    return fail("vela.core/{s}: expected string or keyword", .{name});
+}
+
+fn mapGet(m: Value, key_name: []const u8) E!Value {
+    if (m.isNil() or !api.coll.isMap(m)) return .nil;
+    const k = try api.ns.kw(key_name);
+    return api.coll.mapGet(m, k, .nil);
+}
+
+fn strV(s: []const u8) E!Value {
+    return api.str.fromBytes(s);
+}
+
+fn dblV(x: f64) E!Value {
+    const d = try api.heap.alloc(api.value.Double, 0);
+    d.v = x;
+    return Value.fromObj(d);
+}
+
+fn kwV(s: []const u8) E!Value {
+    return api.ns.kw(s);
+}
+
+fn eventToMap(ev: *const comp_mod.Event) E!Value {
+    const kind_name: []const u8 = switch (ev.kind) {
+        .window_map => "window-map",
+        .window_unmap => "window-unmap",
+        .window_destroy => "window-destroy",
+        .window_title => "window-title",
+        .window_class => "window-class",
+        .window_tag => "window-tag",
+        .window_urgent => "window-urgent",
+        .window_fullscreen_req => "window-fullscreen-req",
+        .window_focus => "window-focus",
+        .bind_fire => "bind-fire",
+        .hold_start => "hold-start",
+        .hold_end => "hold-end",
+        .leader_enter => "leader-enter",
+        .leader_fire => "leader-fire",
+        .leader_cancel => "leader-cancel",
+        .overlay_key => "overlay-key",
+        .ui_click => "ui-click",
+        .lid_toggle => "lid-toggle",
+        .notification => "notification",
+        .notification_close => "notification-close",
+        .ipc_eval => "ipc-eval",
+        .emergency_reload => "emergency-reload",
+    };
+    const text_slice: []const u8 = if (ev.kind == .ipc_eval and ev.a > 0 and ev.a <= comp_mod.ipc_payload_slots) blk: {
+        const slot = &comp.ipc_payloads[ev.a - 1];
+        const s = slot.buf[0..slot.len];
+        slot.used = false;
+        break :blk s;
+    } else ev.textSlice();
+    return api.coll.mapFromKvs(&.{
+        try kwV("kind"),  try kwV(kind_name),
+        try kwV("id"),    Value.makeFix(@intCast(ev.id)),
+        try kwV("a"),     Value.makeFix(@intCast(ev.a)),
+        try kwV("b"),     Value.makeFix(@intCast(ev.b)),
+        try kwV("text"),  try strV(text_slice),
+        try kwV("extra"), try strV(ev.extraSlice()),
+    }, false);
+}
+
+// ------------------------------- native functions -------------------------------
+
+fn stepF(args: []Value) E!Value {
+    try arity(args, 1, "step!");
+    const ms: i32 = @intCast(std.math.clamp(try asInt(args[0], "step!"), 0, 1000));
+    comp.step(ms);
+
+    var out: [comp_mod.event_queue_cap]Value = undefined;
+    var n: usize = 0;
+    while (comp.events.pop()) |ev| {
+        out[n] = try eventToMap(&ev);
+        n += 1;
+        if (n >= out.len) break;
+    }
+    return api.coll.vectorFrom(out[0..n]);
+}
+
+fn runningF(args: []Value) E!Value {
+    try arity(args, 0, "running?");
+    return if (comp.running) .true else .false;
+}
+
+fn quitF(args: []Value) E!Value {
+    try arity(args, 0, "quit!");
+    comp.running = false;
+    return .nil;
+}
+
+fn socketNameF(args: []Value) E!Value {
+    try arity(args, 0, "socket-name");
+    return strV(comp.socketName());
+}
+
+fn ipcPathF(args: []Value) E!Value {
+    try arity(args, 0, "ipc-path");
+    return strV(comp.ipc.pathSlice());
+}
+
+fn outputSizeF(args: []Value) E!Value {
+    try arity(args, 0, "output-size");
+    var lw: i32 = limits.m1_logical_width;
+    var lh: i32 = limits.m1_logical_height;
+    var sc: f32 = limits.m1_scale;
+    for (comp.outputs) |slot| {
+        if (slot.used) {
+            if (slot.wlr_output) |out| {
+                sc = slot.scale;
+                lw = @intFromFloat(@round(@as(f32, @floatFromInt(out.width)) / sc));
+                lh = @intFromFloat(@round(@as(f32, @floatFromInt(out.height)) / sc));
+                break;
+            }
+        }
+    }
+    return api.coll.vectorFrom(&.{
+        Value.makeFix(lw),
+        Value.makeFix(lh),
+        try dblV(sc),
+    });
+}
+
+fn renderNowF(args: []Value) E!Value {
+    try arity(args, 0, "render-now!");
+    return if (comp.renderNow()) .true else .false;
+}
+
+fn focusF(args: []Value) E!Value {
+    try arity(args, 1, "focus!");
+    const wid: u64 = @intCast(@max(0, try asInt(args[0], "focus!")));
+    comp.focusWindow(wid);
+    return .nil;
+}
+
+fn closeF(args: []Value) E!Value {
+    try arity(args, 1, "close!");
+    const wid: u64 = @intCast(@max(0, try asInt(args[0], "close!")));
+    comp.closeWindow(wid);
+    return .nil;
+}
+
+fn windowsRawF(args: []Value) E!Value {
+    try arity(args, 0, "windows-raw");
+    var items: [limits.windows_max]Value = undefined;
+    var n: usize = 0;
+    for (&comp.windows) |*w| {
+        if (!w.used or !w.mapped) continue;
+        items[n] = try api.coll.mapFromKvs(&.{
+            try kwV("id"),    Value.makeFix(@intCast(w.id)),
+            try kwV("class"), try strV(w.appIdSlice()),
+            try kwV("title"), try strV(w.titleSlice()),
+            try kwV("tag"),   try strV(w.tagSlice()),
+        }, false);
+        n += 1;
+    }
+    return api.coll.vectorFrom(items[0..n]);
+}
+
+fn commitLayoutF(args: []Value) E!Value {
+    try arity(args, 1, "commit-layout!");
+    var placed: [limits.layout_rects_max]scene_mod.PlacedWindow = undefined;
+    var n: usize = 0;
+
+    var seq = try api.seq.seq(args[0]);
+    while (!seq.isNil() and n < limits.layout_rects_max) {
+        const item = try api.seq.first(seq);
+        const wid_v = try mapGet(item, "id");
+        const x_v = try mapGet(item, "x");
+        const y_v = try mapGet(item, "y");
+        const w_v = try mapGet(item, "w");
+        const h_v = try mapGet(item, "h");
+        const rad_v = try mapGet(item, "radius");
+        const bw_v = try mapGet(item, "border-w");
+        const bc_v = try mapGet(item, "border-color");
+        const op_v = try mapGet(item, "opacity");
+        const fl_v = try mapGet(item, "floating");
+        const fs_v = try mapGet(item, "fullscreen");
+
+        var bcol = ui_mod.Color{};
+        if (bc_v.is(.string)) {
+            bcol = ui_mod.Color.parseHex(api.str.bytesOf(bc_v), 1.0);
+        }
+
+        placed[n] = .{
+            .win_id = @intCast(@max(0, try asInt(wid_v, "commit-layout!"))),
+            .x = @intCast(try asInt(x_v, "commit-layout!")),
+            .y = @intCast(try asInt(y_v, "commit-layout!")),
+            .w = @intCast(try asInt(w_v, "commit-layout!")),
+            .h = @intCast(try asInt(h_v, "commit-layout!")),
+            .radius = if (rad_v.isNil()) comp.scene.corner_radius else try asFloat(rad_v, "commit-layout!"),
+            .border_w = if (bw_v.isNil()) 0.0 else try asFloat(bw_v, "commit-layout!"),
+            .border_col = bcol,
+            .opacity = if (op_v.isNil()) 1.0 else try asFloat(op_v, "commit-layout!"),
+            .floating = asBool(fl_v),
+            .fullscreen = asBool(fs_v),
+            .opaque_surface = true,
+        };
+        n += 1;
+        seq = try api.seq.next(seq);
+    }
+
+    comp.commitLayout(placed[0..n]);
+    return Value.makeFix(@intCast(n));
+}
+
+fn clearBindingsF(args: []Value) E!Value {
+    try arity(args, 0, "clear-bindings!");
+    comp.router.clearBindings();
+    return .nil;
+}
+
+fn addBindingF(args: []Value) E!Value {
+    try arity(args, 6, "add-binding!");
+    const id: u32 = @intCast(@max(0, try asInt(args[0], "add-binding!")));
+    const mods: u8 = @intCast(try asInt(args[1], "add-binding!") & 0xff);
+    const keycode: u32 = @intCast(@max(0, try asInt(args[2], "add-binding!")));
+    const kind_s = try asBytes(args[3], "add-binding!");
+    const kind: router_mod.BindingKind = if (std.mem.eql(u8, kind_s, "hold")) .hold else .press;
+    const locked = asBool(args[4]);
+    const repeating = asBool(args[5]);
+
+    comp.router.addBinding(.{
+        .id = id,
+        .mods = mods,
+        .keycode = keycode,
+        .kind = kind,
+        .locked = locked,
+        .repeating = repeating,
+    }) catch return fail("vela.core/add-binding!: binding table full", .{});
+    return .nil;
+}
+
+fn addLeaderNodeF(args: []Value) E!Value {
+    try arity(args, 7, "add-leader-node!");
+    const id: u16 = @intCast(@max(0, try asInt(args[0], "add-leader-node!")));
+    const parent_id: u16 = @intCast(@max(0, try asInt(args[1], "add-leader-node!")));
+    const mods: u8 = @intCast(try asInt(args[2], "add-leader-node!") & 0xff);
+    const keycode: u32 = @intCast(@max(0, try asInt(args[3], "add-leader-node!")));
+    const allow_alt = asBool(args[4]);
+    const kind_s = try asBytes(args[5], "add-leader-node!");
+    const kind: router_mod.LeaderNodeKind = if (std.mem.eql(u8, kind_s, "root"))
+        .root
+    else if (std.mem.eql(u8, kind_s, "prefix"))
+        .prefix
+    else
+        .leaf;
+    const action_id: u32 = @intCast(@max(0, try asInt(args[6], "add-leader-node!")));
+
+    comp.router.addLeaderNode(.{
+        .id = id,
+        .parent_id = parent_id,
+        .mods = mods,
+        .keycode = keycode,
+        .allow_alt_held = allow_alt,
+        .kind = kind,
+        .action_id = action_id,
+    }) catch return fail("vela.core/add-leader-node!: leader table full", .{});
+    return .nil;
+}
+
+fn addAppRouteF(args: []Value) E!Value {
+    try arity(args, 8, "add-app-route!");
+    const cls = try asBytes(args[0], "add-app-route!");
+    const mods: u8 = @intCast(try asInt(args[1], "add-app-route!") & 0xff);
+    const keycode: u32 = @intCast(@max(0, try asInt(args[2], "add-app-route!")));
+    const kind_s = try asBytes(args[3], "add-app-route!");
+    const kind: router_mod.AppRouteKind = if (std.mem.eql(u8, kind_s, "pass"))
+        .pass
+    else if (std.mem.eql(u8, kind_s, "remap"))
+        .remap
+    else if (std.mem.eql(u8, kind_s, "leader"))
+        .leader
+    else
+        .action;
+    const out_mods: u8 = @intCast(try asInt(args[4], "add-app-route!") & 0xff);
+    const out_keycode: u32 = @intCast(@max(0, try asInt(args[5], "add-app-route!")));
+    const leader_root: u16 = @intCast(@max(0, try asInt(args[6], "add-app-route!")));
+    const action_id: u32 = @intCast(@max(0, try asInt(args[7], "add-app-route!")));
+
+    comp.router.addAppRoute(cls, mods, keycode, kind, out_mods, out_keycode, leader_root, action_id) catch
+        return fail("vela.core/add-app-route!: app route table full", .{});
+    return .nil;
+}
+
+fn setOverlayGrabF(args: []Value) E!Value {
+    try arity(args, 1, "set-overlay-grab!");
+    comp.router.overlay_grab = asBool(args[0]);
+    return .nil;
+}
+
+fn setLeaderActiveF(args: []Value) E!Value {
+    try arity(args, 1, "set-leader-active!");
+    comp.router.active_leader = if (args[0].isNil()) null else @intCast(@max(0, try asInt(args[0], "set-leader-active!")));
+    return .nil;
+}
+
+fn injectKeyF(args: []Value) E!Value {
+    try arity(args, 3, "inject-key!");
+    const mods: u8 = @intCast(try asInt(args[0], "inject-key!") & 0xff);
+    const keycode: u32 = @intCast(@max(0, try asInt(args[1], "inject-key!")));
+    const pressed = asBool(args[2]);
+    comp.injectKey(mods, keycode, pressed);
+    return .nil;
+}
+
+fn sendKeyF(args: []Value) E!Value {
+    try arity(args, 2, "send-key!");
+    const mods: u8 = @intCast(try asInt(args[0], "send-key!") & 0xff);
+    const keycode: u32 = @intCast(@max(0, try asInt(args[1], "send-key!")));
+    comp.sendSyntheticKey(mods, keycode);
+    return .nil;
+}
+
+fn injectPointerF(args: []Value) E!Value {
+    try arity(args, 2, "inject-pointer!");
+    const lx: f64 = @floatCast(try asFloat(args[0], "inject-pointer!"));
+    const ly: f64 = @floatCast(try asFloat(args[1], "inject-pointer!"));
+    comp.injectPointerMotion(lx, ly);
+    return .nil;
+}
+
+fn injectButtonF(args: []Value) E!Value {
+    try arity(args, 2, "inject-button!");
+    const btn: u32 = @intCast(@max(0, try asInt(args[0], "inject-button!")));
+    const pressed = asBool(args[1]);
+    comp.injectPointerButton(btn, pressed);
+    return .nil;
+}
+
+fn cursorPosF(args: []Value) E!Value {
+    try arity(args, 0, "cursor-pos");
+    if (comp.cursor) |cur| {
+        return api.coll.vectorFrom(&.{ try dblV(cur.x), try dblV(cur.y) });
+    }
+    return api.coll.vectorFrom(&.{ try dblV(0.0), try dblV(0.0) });
+}
+
+fn cursorInfoF(args: []Value) E!Value {
+    try arity(args, 0, "cursor-info");
+    var cx: f64 = 0;
+    var cy: f64 = 0;
+    if (comp.cursor) |cur| {
+        cx = cur.x;
+        cy = cur.y;
+    }
+    var list: [16]Value = undefined;
+    var n: usize = 0;
+    for (comp.outputs) |slot| {
+        if (!slot.used) continue;
+        const out = slot.wlr_output orelse continue;
+        var link: ?*c.wl_list = out.cursors.next;
+        while (link != null and link.? != &out.cursors and n < 16) {
+            const oc: *c.wlr_output_cursor = @fieldParentPtr("link", link.?);
+            link = link.?.next;
+            list[n] = try api.coll.mapFromKvs(&.{
+                try kwV("enabled"), if (oc.enabled) .true else .false,
+                try kwV("visible"), if (oc.visible) .true else .false,
+                try kwV("hw"),      if (oc == out.hardware_cursor) .true else .false,
+                try kwV("has-tex"), if (oc.texture != null) .true else .false,
+                try kwV("w"),       Value.makeFix(@intCast(oc.width)),
+                try kwV("h"),       Value.makeFix(@intCast(oc.height)),
+                try kwV("x"),       try dblV(oc.x),
+                try kwV("y"),       try dblV(oc.y),
+            }, false);
+            n += 1;
+        }
+    }
+    return api.coll.mapFromKvs(&.{
+        try kwV("x"),       try dblV(cx),
+        try kwV("y"),       try dblV(cy),
+        try kwV("hidden"),  if (comp.cursor_hidden) .true else .false,
+        try kwV("cursors"), try api.coll.vectorFrom(list[0..n]),
+    }, false);
+}
+
+fn lockSoftwareCursorsF(args: []Value) E!Value {
+    try arity(args, 1, "lock-software-cursors!");
+    const lock = asBool(args[0]);
+    for (comp.outputs) |slot| {
+        if (!slot.used) continue;
+        if (slot.wlr_output) |out| {
+            c.wlr_output_lock_software_cursors(out, lock);
+        }
+    }
+    return .nil;
+}
+
+fn spawnDetachedF(args: []Value) E!Value {
+    try arity(args, 1, "spawn-detached!");
+    var arg_buf: [4096]u8 = undefined;
+    var off: usize = 0;
+    var argv: [33][*c]u8 = [_][*c]u8{null} ** 33;
+    var argc: usize = 0;
+
+    var seq = try api.seq.seq(args[0]);
+    while (!seq.isNil() and argc < 32) {
+        const s = try asBytes(try api.seq.first(seq), "spawn-detached!");
+        if (off + s.len + 1 > arg_buf.len) return fail("vela.core/spawn-detached!: command too long", .{});
+        @memcpy(arg_buf[off .. off + s.len], s);
+        arg_buf[off + s.len] = 0;
+        argv[argc] = @ptrCast(&arg_buf[off]);
+        off += s.len + 1;
+        argc += 1;
+        seq = try api.seq.next(seq);
+    }
+    if (argc == 0) return .false;
+    argv[argc] = null;
+
+    const pid1 = std.posix.fork() catch return .false;
+    if (pid1 == 0) {
+        const pid2 = std.posix.fork() catch std.posix.exit(127);
+        if (pid2 > 0) std.posix.exit(0);
+        _ = c.setsid();
+        const devnull = std.posix.open("/dev/null", .{ .ACCMODE = .RDWR }, 0) catch -1;
+        if (devnull >= 0) {
+            _ = std.posix.dup2(devnull, 0) catch {};
+            _ = std.posix.dup2(devnull, 1) catch {};
+            _ = std.posix.dup2(devnull, 2) catch {};
+            if (devnull > 2) std.posix.close(devnull);
+        }
+        _ = c.execvp(argv[0], @ptrCast(&argv[0]));
+        std.posix.exit(127);
+    }
+    _ = std.posix.waitpid(pid1, 0);
+    return .true;
+}
+
+fn parseAlign(v: Value) ui_mod.Align {
+    if (!v.is(.keyword) and !v.is(.string)) return .start;
+    const s = if (v.is(.string)) api.str.bytesOf(v) else kwBytes(v);
+    if (std.mem.eql(u8, s, "center")) return .center;
+    if (std.mem.eql(u8, s, "end") or std.mem.eql(u8, s, "right")) return .end;
+    return .start;
+}
+
+fn parseColorField(v: Value, default_col: ui_mod.Color) ui_mod.Color {
+    if (v.isNil()) return default_col;
+    if (v.is(.string)) return ui_mod.Color.parseHex(api.str.bytesOf(v), 1.0);
+    return default_col;
+}
+
+fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void {
+    if (m.isNil() or depth > 24) return;
+    var node = ui_mod.Node{};
+
+    const kind_v = try mapGet(m, "kind");
+    if (!kind_v.isNil()) {
+        const ks = try asBytes(kind_v, "commit-ui!");
+        if (std.mem.eql(u8, ks, "column")) node.kind = .column else if (std.mem.eql(u8, ks, "row")) node.kind = .row else if (std.mem.eql(u8, ks, "text")) node.kind = .text else if (std.mem.eql(u8, ks, "progress")) node.kind = .progress else if (std.mem.eql(u8, ks, "input")) node.kind = .input else node.kind = .box;
+    }
+
+    const pos_v = try mapGet(m, "position");
+    if (!pos_v.isNil()) {
+        const ps = try asBytes(pos_v, "commit-ui!");
+        if (std.mem.eql(u8, ps, "absolute")) node.absolute = true;
+    }
+    const left_v = try mapGet(m, "left");
+    if (!left_v.isNil()) node.left = try asFloat(left_v, "commit-ui!");
+    const top_v = try mapGet(m, "top");
+    if (!top_v.isNil()) node.top = try asFloat(top_v, "commit-ui!");
+
+    const w_v = try mapGet(m, "width");
+    if (w_v.is(.keyword)) {
+        const ws = kwBytes(w_v);
+        node.w_spec = if (std.mem.eql(u8, ws, "full")) .full else .auto;
+    } else if (!w_v.isNil()) {
+        node.w_spec = .fixed;
+        node.w_val = try asFloat(w_v, "commit-ui!");
+    }
+
+    const h_v = try mapGet(m, "height");
+    if (h_v.is(.keyword)) {
+        const hs = kwBytes(h_v);
+        node.h_spec = if (std.mem.eql(u8, hs, "full")) .full else .auto;
+    } else if (!h_v.isNil()) {
+        node.h_spec = .fixed;
+        node.h_val = try asFloat(h_v, "commit-ui!");
+    }
+
+    node.grow = asBool(try mapGet(m, "grow"));
+
+    const pad_v = try mapGet(m, "padding");
+    if (!pad_v.isNil()) {
+        if (pad_v.isFix() or pad_v.is(.double)) {
+            const p = try asFloat(pad_v, "commit-ui!");
+            node.pad_top = p;
+            node.pad_right = p;
+            node.pad_bottom = p;
+            node.pad_left = p;
+        } else {
+            var ps = try api.seq.seq(pad_v);
+            var vals = [_]f32{ 0, 0, 0, 0 };
+            var pn: usize = 0;
+            while (!ps.isNil() and pn < 4) {
+                vals[pn] = try asFloat(try api.seq.first(ps), "commit-ui!");
+                pn += 1;
+                ps = try api.seq.next(ps);
+            }
+            if (pn == 2) {
+                node.pad_top = vals[0];
+                node.pad_bottom = vals[0];
+                node.pad_left = vals[1];
+                node.pad_right = vals[1];
+            } else if (pn == 4) {
+                node.pad_top = vals[0];
+                node.pad_right = vals[1];
+                node.pad_bottom = vals[2];
+                node.pad_left = vals[3];
+            }
+        }
+    }
+
+    const gap_v = try mapGet(m, "gap");
+    if (!gap_v.isNil()) node.gap = try asFloat(gap_v, "commit-ui!");
+
+    node.align_items = parseAlign(try mapGet(m, "align"));
+    node.justify = parseAlign(try mapGet(m, "justify"));
+    node.bg = parseColorField(try mapGet(m, "bg"), .{});
+    const bw_v = try mapGet(m, "border");
+    if (!bw_v.isNil()) node.border_w = try asFloat(bw_v, "commit-ui!");
+    node.border_col = parseColorField(try mapGet(m, "border-color"), .{});
+    const rad_v = try mapGet(m, "radius");
+    if (!rad_v.isNil()) node.radius = try asFloat(rad_v, "commit-ui!");
+    const sh_v = try mapGet(m, "shadow");
+    if (!sh_v.isNil()) {
+        if (sh_v.is(.keyword)) {
+            const ss = kwBytes(sh_v);
+            node.shadow_sigma = if (std.mem.eql(u8, ss, "lg")) 14.0 else if (std.mem.eql(u8, ss, "md")) 8.0 else 4.0;
+        } else {
+            node.shadow_sigma = try asFloat(sh_v, "commit-ui!");
+        }
+    }
+    node.blur = asBool(try mapGet(m, "blur"));
+
+    const txt_v = try mapGet(m, "text");
+    if (txt_v.is(.string)) {
+        const ref = tree.internText(api.str.bytesOf(txt_v));
+        node.text_off = ref.off;
+        node.text_len = ref.len;
+    }
+    const fs_v = try mapGet(m, "font-size");
+    if (!fs_v.isNil()) node.font_size = try asFloat(fs_v, "commit-ui!");
+    node.text_col = parseColorField(try mapGet(m, "color"), node.text_col);
+    node.text_align = parseAlign(try mapGet(m, "text-align"));
+    node.bold = asBool(try mapGet(m, "bold"));
+
+    const pval_v = try mapGet(m, "value");
+    if (!pval_v.isNil() and node.kind == .progress) node.progress_val = try asFloat(pval_v, "commit-ui!");
+    node.progress_fill = parseColorField(try mapGet(m, "fill"), .{ .r = 0.796, .g = 0.651, .b = 0.969, .a = 1.0 });
+    node.progress_track = parseColorField(try mapGet(m, "track"), .{ .r = 0.192, .g = 0.196, .b = 0.267, .a = 1.0 });
+
+    const click_v = try mapGet(m, "click-id");
+    if (!click_v.isNil()) node.click_id = @intCast(@max(0, try asInt(click_v, "commit-ui!")));
+
+    const idx = tree.addNode(parent, node) catch return;
+
+    const children_v = try mapGet(m, "children");
+    if (!children_v.isNil()) {
+        var cs = try api.seq.seq(children_v);
+        while (!cs.isNil()) {
+            const ch = try api.seq.first(cs);
+            try buildUiNode(tree, idx, ch, depth + 1);
+            cs = try api.seq.next(cs);
+        }
+    }
+}
+
+fn commitUiF(args: []Value) E!Value {
+    try arity(args, 1, "commit-ui!");
+    comp.scene.ui_tree.reset();
+    if (!args[0].isNil()) {
+        try buildUiNode(&comp.scene.ui_tree, -1, args[0], 0);
+        var lw: f32 = @floatFromInt(limits.m1_logical_width);
+        var lh: f32 = @floatFromInt(limits.m1_logical_height);
+        for (comp.outputs) |slot| {
+            if (slot.used) {
+                if (slot.wlr_output) |out| {
+                    lw = @as(f32, @floatFromInt(out.width)) / slot.scale;
+                    lh = @as(f32, @floatFromInt(out.height)) / slot.scale;
+                    break;
+                }
+            }
+        }
+        comp.scene.ui_tree.solve(lw, lh);
+    }
+    comp.scene.markFullDamage();
+    comp.scheduleAllOutputs();
+    return Value.makeFix(@intCast(comp.scene.ui_tree.quads_len));
+}
+
+fn setVisualsF(args: []Value) E!Value {
+    try arity(args, 1, "set-visuals!");
+    const m = args[0];
+    const blur_v = try mapGet(m, "blur");
+    if (!blur_v.isNil()) comp.scene.blur_enabled = asBool(blur_v);
+    const passes_v = try mapGet(m, "blur-passes");
+    if (!passes_v.isNil()) comp.scene.blur_passes = @intCast(std.math.clamp(try asInt(passes_v, "set-visuals!"), 1, 4));
+    const off_v = try mapGet(m, "blur-offset");
+    if (!off_v.isNil()) comp.scene.blur_offset = try asFloat(off_v, "set-visuals!");
+    const rad_v = try mapGet(m, "radius");
+    if (!rad_v.isNil()) comp.scene.corner_radius = try asFloat(rad_v, "set-visuals!");
+    comp.scene.markFullDamage();
+    comp.scheduleAllOutputs();
+    return .nil;
+}
+
+fn loadWallpaperF(args: []Value) E!Value {
+    try arity(args, 1, "load-wallpaper!");
+    const path = try asBytes(args[0], "load-wallpaper!");
+    const ok = comp.gpu.loadWallpaperJpeg(path);
+    comp.scene.wallpaper_loaded = ok;
+    comp.scene.markFullDamage();
+    comp.scheduleAllOutputs();
+    return if (ok) .true else .false;
+}
+
+fn screenshotF(args: []Value) E!Value {
+    try arity(args, 1, "screenshot!");
+    const path = try asBytes(args[0], "screenshot!");
+    comp.gpu.requestScreenshot(path);
+    comp.scheduleAllOutputs();
+    return .nil;
+}
+
+fn lastPixelHashF(args: []Value) E!Value {
+    try arity(args, 0, "last-pixel-hash");
+    return Value.makeFix(@intCast(comp.gpu.last_pixel_hash & 0x0000_ffff_ffff_ffff));
+}
+
+fn ipcReplyF(args: []Value) E!Value {
+    try arity(args, 2, "ipc-reply!");
+    const idx: usize = @intCast(@max(0, try asInt(args[0], "ipc-reply!")));
+    const txt = try asBytes(args[1], "ipc-reply!");
+    comp.ipc.reply(idx, txt);
+    return .nil;
+}
+
+fn ipcBroadcastF(args: []Value) E!Value {
+    try arity(args, 1, "ipc-broadcast!");
+    const txt = try asBytes(args[0], "ipc-broadcast!");
+    comp.ipc.broadcastEvent(txt);
+    return .nil;
+}
+
+fn perfF(args: []Value) E!Value {
+    try arity(args, 0, "perf");
+    const p = &comp.scene.perf;
+    return api.coll.mapFromKvs(&.{
+        try kwV("frames"),          Value.makeFix(@intCast(p.frames_total)),
+        try kwV("direct-scanout"),  Value.makeFix(@intCast(p.direct_scanout_frames)),
+        try kwV("p50-us"),          Value.makeFix(@intCast(p.percentileUs(50))),
+        try kwV("p99-us"),          Value.makeFix(@intCast(p.percentileUs(99))),
+        try kwV("last-us"),         Value.makeFix(@intCast(p.last_render_us)),
+        try kwV("blur-run"),        Value.makeFix(@intCast(p.blur_passes_run)),
+        try kwV("blur-skipped"),    Value.makeFix(@intCast(p.blur_passes_skipped)),
+        try kwV("barriers"),        Value.makeFix(@intCast(p.barriers_committed)),
+        try kwV("barrier-timeout"), Value.makeFix(@intCast(p.barriers_timed_out)),
+        try kwV("keyway-ok"),       Value.makeFix(@intCast(comp.keyway.pushes_ok)),
+        try kwV("keyway-err"),      Value.makeFix(@intCast(comp.keyway.pushes_err)),
+        try kwV("dropped-events"),  Value.makeFix(@intCast(comp.events.dropped)),
+    }, false);
+}
+
+fn defN(n: *api.value.Namespace, name: []const u8, f: *const fn ([]Value) E!Value) !void {
+    var full: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&full, "vela.core/{s}", .{name}) catch name;
+    _ = try api.ns.defNative(n, name, try api.builtins.makeNative(s, f));
+}
+
+pub fn define() !void {
+    const n = try api.ns.findOrCreateNs(try api.ns.intern(null, "vela.core"));
+    try defN(n, "step!", stepF);
+    try defN(n, "running?", runningF);
+    try defN(n, "quit!", quitF);
+    try defN(n, "socket-name", socketNameF);
+    try defN(n, "ipc-path", ipcPathF);
+    try defN(n, "output-size", outputSizeF);
+    try defN(n, "render-now!", renderNowF);
+    try defN(n, "focus!", focusF);
+    try defN(n, "close!", closeF);
+    try defN(n, "windows-raw", windowsRawF);
+    try defN(n, "commit-layout!", commitLayoutF);
+    try defN(n, "clear-bindings!", clearBindingsF);
+    try defN(n, "add-binding!", addBindingF);
+    try defN(n, "add-leader-node!", addLeaderNodeF);
+    try defN(n, "add-app-route!", addAppRouteF);
+    try defN(n, "set-overlay-grab!", setOverlayGrabF);
+    try defN(n, "set-leader-active!", setLeaderActiveF);
+    try defN(n, "inject-key!", injectKeyF);
+    try defN(n, "send-key!", sendKeyF);
+    try defN(n, "inject-pointer!", injectPointerF);
+    try defN(n, "inject-button!", injectButtonF);
+    try defN(n, "cursor-pos", cursorPosF);
+    try defN(n, "cursor-info", cursorInfoF);
+    try defN(n, "lock-software-cursors!", lockSoftwareCursorsF);
+    try defN(n, "spawn-detached!", spawnDetachedF);
+    try defN(n, "commit-ui!", commitUiF);
+    try defN(n, "set-visuals!", setVisualsF);
+    try defN(n, "load-wallpaper!", loadWallpaperF);
+    try defN(n, "screenshot!", screenshotF);
+    try defN(n, "last-pixel-hash", lastPixelHashF);
+    try defN(n, "ipc-reply!", ipcReplyF);
+    try defN(n, "ipc-broadcast!", ipcBroadcastF);
+    try defN(n, "perf", perfF);
+    try defN(n, "db-open!", db_mod.dbOpenF);
+    try defN(n, "db-exec!", db_mod.dbExecF);
+    try defN(n, "db-query", db_mod.dbQueryF);
+}

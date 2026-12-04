@@ -1,0 +1,582 @@
+(ns vela.main
+  "Main compositor event loop, Zig error boundary, IPC Clojure/EDN evaluator,
+  live ~/.config/vela/init.clj hot-reload, and public scripting API."
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
+            [vela.clipboard :as clip]
+            [vela.compat :as compat]
+            [vela.core :as core]
+            [vela.default :as defaults]
+            [vela.keys :as keys]
+            [vela.state :as state]
+            [vela.ui :as ui]))
+
+(defonce wm (atom (state/initial-state)))
+(defonce keyreg (atom (keys/make-registry)))
+(defonce ui-state
+  (atom {:notifications []
+         :osd nil
+         :osd-until 0
+         :launcher nil
+         :leader-panel nil
+         :winhints nil
+         :ipc-reply nil
+         :error-msg nil}))
+
+(defonce ^:private last-config-mtime (atom nil))
+
+(defn config-path []
+  (let [xdg (or (System/getenv "XDG_CONFIG_HOME")
+                (str (System/getenv "HOME") "/.config"))]
+    (str xdg "/vela/init.clj")))
+
+(defn state-db-path []
+  (let [xdg (or (System/getenv "XDG_STATE_HOME")
+                (str (System/getenv "HOME") "/.local/state"))
+        dir (str xdg "/vela")]
+    (try (fs/create-dirs dir) (catch Exception _ nil))
+    (str dir "/vela.db")))
+
+;; ---------------------------- scene & UI commit ----------------------------
+
+(defn sync-scene!
+  "Commit active workspace layout + unified Dusk UI tree to Zig atomically."
+  []
+  (let [st @wm
+        solved (state/solve-active st)
+        ui-s @ui-state
+        tree (ui/build-ui-tree
+              (assoc ui-s
+                     :tab-bars (:tab-bars solved)
+                     :windows (:windows st))
+              (:output st))]
+    (core/commit-layout! (:windows solved))
+    (core/commit-ui! tree)
+    (core/focus! (or (:focused st) 0))
+    solved))
+
+;; ---------------------------- public scripting API ----------------------------
+
+(defn windows [] (vec (vals (:windows @wm))))
+(defn active-workspace [] (:active-ws @wm))
+(defn focused [] (:focused @wm))
+(defn perf [] (core/perf))
+
+(defn- broadcast-focus-if-changed! [prev]
+  (let [cur (:focused @wm)]
+    (when (and cur (not= prev cur))
+      (core/ipc-broadcast! (str (pr-str {:event :window-focus :id cur}) "\n")))))
+
+(defn focus! [id]
+  (let [prev (:focused @wm)]
+    (swap! wm state/focus-window id)
+    (sync-scene!)
+    (broadcast-focus-if-changed! prev)
+    id))
+
+(defn switch-workspace! [ws]
+  (let [prev (:focused @wm)]
+    (swap! wm state/switch-workspace ws)
+    (sync-scene!)
+    (broadcast-focus-if-changed! prev)
+    ws))
+
+(defn move-window-to-workspace! [id ws]
+  (when id
+    (let [old-ws (get-in @wm [:windows id :ws])]
+      (swap! wm state/move-to-workspace id ws)
+      (sync-scene!)
+      (let [new-ws (get-in @wm [:windows id :ws])]
+        (when (and new-ws (not= old-ws new-ws))
+          (core/ipc-broadcast! (str (pr-str {:event :window-move :id id :ws new-ws}) "\n"))))
+      :ok)))
+
+(defn move-to-workspace! [ws]
+  (when-let [id (:focused @wm)]
+    (move-window-to-workspace! id ws)))
+
+(defn set-rule!
+  "Add or replace a named window rule (accepting regex or pattern string)."
+  [rule]
+  (let [rule (cond-> rule
+               (string? (:class rule)) (update :class re-pattern)
+               (string? (:title rule)) (update :title re-pattern)
+               (string? (:tag rule)) (update :tag re-pattern))]
+    (swap! wm state/set-rule rule)
+    :ok))
+
+(defn focus-dir! [dir]
+  (let [prev (:focused @wm)]
+    (swap! wm state/focus-direction dir)
+    (sync-scene!)
+    (broadcast-focus-if-changed! prev)))
+
+(defn move-dir! [dir]
+  (swap! wm state/swap-direction dir)
+  (sync-scene!))
+
+(defn toggle-float! []
+  (when-let [id (:focused @wm)]
+    (swap! wm state/toggle-float id)
+    (sync-scene!)))
+
+(defn toggle-fullscreen! []
+  (when-let [id (:focused @wm)]
+    (swap! wm state/toggle-fullscreen id)
+    (sync-scene!)))
+
+(defn close-focused! []
+  (when-let [id (:focused @wm)]
+    (core/close! id)))
+
+(defn reconcile-rex!
+  "Declarative Rex tab-group reconciliation callable directly over vela.sock."
+  [spec]
+  (let [prev (:focused @wm)]
+    (swap! wm state/reconcile-rex-tabs spec)
+    (sync-scene!)
+    (broadcast-focus-if-changed! prev)
+    :ok))
+
+(defn set-layout!
+  "Set an explicit declarative layout tree for workspace WS (defaults to active)."
+  ([tree] (set-layout! (:active-ws @wm) tree))
+  ([ws tree]
+   (swap! wm assoc-in [:ws-trees ws] tree)
+   (sync-scene!)
+   :ok))
+
+(defn notify! [summary body & {:keys [id urgency timeout-ms] :or {urgency 1 timeout-ms -1}}]
+  (let [nid (or id (long (mod (System/nanoTime) 1000000)))
+        effective-ms (cond
+                       (nil? timeout-ms) 5000
+                       (neg? timeout-ms) 5000
+                       :else timeout-ms)
+        expires-at (when (pos? effective-ms) (+ (System/currentTimeMillis) effective-ms))
+        item {:id nid :summary (or summary "") :body (or body "") :urgency urgency :expires-at expires-at}]
+    (swap! ui-state update :notifications
+           (fn [ns]
+             (vec (take 8 (cons item (remove #(= (:id %) nid) ns))))))
+    (sync-scene!)
+    nid))
+
+(defn dismiss-notification! [id]
+  (swap! ui-state update :notifications #(vec (remove (fn [n] (= (:id n) id)) %)))
+  (sync-scene!))
+
+(defn show-osd! [label percent muted?]
+  (swap! ui-state assoc
+         :osd {:label label :percent percent :muted? muted?}
+         :osd-until (+ (System/currentTimeMillis) 1400))
+  (sync-scene!))
+
+;; ---------------------------- overlays (Palette / Hints) ----------------------------
+
+(defn- finish-ipc-reply! [val]
+  (let [[old _] (swap-vals! ui-state assoc :ipc-reply nil)]
+    (when-let [client-idx (:ipc-reply old)]
+      (core/ipc-reply! client-idx (pr-str {:ok true :value val})))))
+
+(defn close-overlays! []
+  (finish-ipc-reply! nil)
+  (swap! ui-state assoc :launcher nil :winhints nil :leader-panel nil)
+  (core/set-overlay-grab! false)
+  (core/set-leader-active! nil)
+  (sync-scene!))
+
+(defn default-palette-entries []
+  (concat
+   (for [w (vals (:windows @wm))]
+     {:label (str (:class w) " — " (:title w))
+      :keys (str "ws " (:ws w))
+      :source "win"
+      :on-select #(focus! (:id w))})
+   (for [b (:bindings @keyreg)]
+     {:label (:label b)
+      :keys (:chord b)
+      :source "vela"
+      :on-select (fn []
+                   (when-let [f (get-in @keyreg [:actions (:id b) :on-press])]
+                     (f)))})))
+
+(defn open-palette!
+  ([] (open-palette! (vec (default-palette-entries)) "Command Palette" nil))
+  ([items prompt] (open-palette! items prompt nil))
+  ([items prompt opts]
+   (finish-ipc-reply! nil)
+   (let [items (vec items)]
+     (swap! ui-state assoc
+            :launcher {:items items
+                       :matches (ui/rank-entries items "")
+                       :query ""
+                       :selected 0
+                       :prompt prompt
+                       :free (boolean (:free opts))
+                       :on-pick (:on-pick opts)}
+            :winhints nil :leader-panel nil
+            :ipc-reply (:ipc-reply opts))
+     (core/set-overlay-grab! true)
+     (sync-scene!)
+     :open)))
+
+(defn open-clipboard! []
+  (let [entries (mapv (fn [e]
+                        (assoc e :on-select #(defaults/spawn! "wl-copy" (:value e))))
+                      (clip/search ""))]
+    (open-palette! entries "Clipboard (FTS5)")))
+
+(def ^:private hint-chars ["a" "s" "d" "f" "g" "h" "j" "k" "l" "q" "w" "e" "r" "u" "i" "o" "p"])
+
+(defn open-winhints!
+  ([]
+   (let [solved (state/solve-active @wm)
+         targets (vec (map-indexed
+                       (fn [i r]
+                         (assoc r :label (nth hint-chars (mod i (count hint-chars)))))
+                       (:windows solved)))]
+     (when (seq targets)
+       (open-winhints! targets nil))))
+  ([targets opts]
+   (finish-ipc-reply! nil)
+   (let [targets (vec targets)]
+     (if (seq targets)
+       (do (swap! ui-state assoc
+                  :winhints {:targets targets
+                             :typed ""
+                             :style (:style opts)
+                             :on-pick (:on-pick opts)}
+                  :launcher nil :leader-panel nil
+                  :ipc-reply (:ipc-reply opts))
+           (core/set-overlay-grab! true)
+           (sync-scene!)
+           :open)
+       (when-let [client-idx (:ipc-reply opts)]
+         (core/ipc-reply! client-idx (pr-str {:ok true :value nil})))))))
+
+(defn- handle-launcher-key! [{:keys [key char ctrl? shift?]}]
+  (let [{:keys [items query matches selected free on-pick]} (:launcher @ui-state)]
+    (cond
+      (= key "escape") (close-overlays!)
+      (= key "enter")
+      (let [choice (get matches selected)]
+        (if on-pick
+          (let [val (if choice (:value choice) (when free query))]
+            (on-pick val)
+            (close-overlays!))
+          (do (close-overlays!)
+              (when-let [f (:on-select choice)] (f)))))
+      (or (= key "down") (and (= key "tab") (not shift?)) (and ctrl? (#{"n" "j"} key)))
+      (when (pos? (count matches))
+        (swap! ui-state update-in [:launcher :selected] #(mod (inc %) (count matches)))
+        (sync-scene!))
+      (or (= key "up") (and (= key "tab") shift?) (and ctrl? (#{"p" "k"} key)))
+      (when (pos? (count matches))
+        (swap! ui-state update-in [:launcher :selected] #(mod (dec %) (count matches)))
+        (sync-scene!))
+      (= key "backspace")
+      (let [q' (if (pos? (count query)) (subs query 0 (dec (count query))) "")]
+        (swap! ui-state assoc-in [:launcher :query] q')
+        (swap! ui-state assoc-in [:launcher :matches] (ui/rank-entries items q'))
+        (swap! ui-state assoc-in [:launcher :selected] 0)
+        (sync-scene!))
+      (and char (not ctrl?))
+      (let [q' (str query char)]
+        (swap! ui-state assoc-in [:launcher :query] q')
+        (swap! ui-state assoc-in [:launcher :matches] (ui/rank-entries items q'))
+        (swap! ui-state assoc-in [:launcher :selected] 0)
+        (sync-scene!)))))
+
+(defn- handle-winhints-key! [{:keys [key char]}]
+  (let [{:keys [targets typed on-pick]} (:winhints @ui-state)]
+    (cond
+      (= key "escape") (close-overlays!)
+      (= key "backspace")
+      (do (swap! ui-state update-in [:winhints :typed] #(if (pos? (count %)) (subs % 0 (dec (count %))) ""))
+          (sync-scene!))
+      char
+      (let [t' (str typed (str/lower-case char))
+            hits (filter #(str/starts-with? (:label %) t') targets)]
+        (cond
+          (empty? hits) (close-overlays!)
+          (= 1 (count hits))
+          (let [target (first hits)]
+            (if on-pick
+              (do (on-pick target)
+                  (close-overlays!))
+              (do (close-overlays!)
+                  (focus! (:id target)))))
+          :else
+          (do (swap! ui-state assoc-in [:winhints :typed] t')
+              (sync-scene!)))))))
+
+(defn- handle-ui-click! [click-id]
+  (cond
+    ;; Tab bar click: 10000 + win_id
+    (and (>= click-id 10000) (< click-id 20000))
+    (focus! (- click-id 10000))
+    ;; Notification dismiss: 20000 + notif_id
+    (and (>= click-id 20000) (< click-id 30000))
+    (dismiss-notification! (- click-id 20000))
+    ;; Launcher row click: 30000 + index
+    (and (>= click-id 30000) (< click-id 40000))
+    (let [{:keys [matches on-pick]} (:launcher @ui-state)
+          choice (get matches (- click-id 30000))]
+      (if on-pick
+        (do (on-pick (:value choice))
+            (close-overlays!))
+        (do (close-overlays!)
+            (when-let [f (:on-select choice)] (f)))))
+    ;; Win-hint click by window id: 40000 + win_id
+    (and (>= click-id 40000) (< click-id 50000))
+    (do (close-overlays!)
+        (focus! (- click-id 40000)))
+    ;; Token/index hint click: 50000 + filtered index
+    (>= click-id 50000)
+    (let [{:keys [targets typed on-pick]} (:winhints @ui-state)
+          vis (vec (filter (fn [{:keys [label x]}] (and x (str/starts-with? label typed))) targets))
+          target (get vis (- click-id 50000))]
+      (if (and target on-pick)
+        (do (on-pick target)
+            (close-overlays!))
+        (do (close-overlays!)
+            (when-let [id (:id target)] (focus! id)))))))
+
+;; ---------------------------- config loading & hot reload ----------------------------
+
+(defn reload-config!
+  "Load defaults + optional ~/.config/vela/init.clj inside an error boundary.
+  If user config throws, retains the last valid keymap/state and displays an error banner."
+  []
+  (let [prev-reg @keyreg]
+    (try
+      (let [reg (defaults/install-defaults!
+                 (keys/make-registry)
+                 {:focus-dir! focus-dir!
+                  :move-dir! move-dir!
+                  :switch-ws! switch-workspace!
+                  :move-ws! move-to-workspace!
+                  :close-focused! close-focused!
+                  :toggle-float! toggle-float!
+                  :toggle-fullscreen! toggle-fullscreen!
+                  :open-palette! open-palette!
+                  :open-clipboard! open-clipboard!
+                  :open-winhints! open-winhints!
+                  :show-osd! show-osd!})]
+        (reset! keyreg reg)
+        (let [cfg (config-path)]
+          (when (fs/exists? cfg)
+            (reset! last-config-mtime (fs/last-modified-time cfg))
+            (load-file cfg)))
+        (keys/sync-to-zig! @keyreg)
+        (swap! ui-state assoc :error-msg nil)
+        (sync-scene!)
+        :ok)
+      (catch Exception e
+        (reset! keyreg prev-reg)
+        (keys/sync-to-zig! prev-reg)
+        (swap! ui-state assoc :error-msg (or (ex-message e) (str e)))
+        (sync-scene!)
+        :error))))
+
+(defn- maybe-hot-reload! []
+  (let [cfg (config-path)]
+    (when (fs/exists? cfg)
+      (let [mt (fs/last-modified-time cfg)]
+        (when (and @last-config-mtime (not= mt @last-config-mtime))
+          (reload-config!))))))
+
+;; ---------------------------- event dispatch ----------------------------
+
+(defn- eval-ipc-expr [expr-str]
+  (try
+    (let [form (read-string expr-str)]
+      (cond
+        ;; Fast shorthand for hyprctl compat shim: [:hyprctl "clients"]
+        (and (vector? form) (= :hyprctl (first form)))
+        (compat/hyprctl-json @wm (core/output-size) (second form))
+
+        :else
+        (binding [*ns* (find-ns 'vela.main)]
+          (pr-str (eval form)))))
+    (catch Exception e
+      (pr-str {:error (or (ex-message e) (str e))}))))
+
+(defn- handle-ipc-request! [client-idx req]
+  (let [req-name (or (:name req) (:op req))
+        args (or (:args req) req)]
+    (case req-name
+      :palette
+      (let [{:keys [prompt free source entries]} args
+            items (mapv (fn [e]
+                          (if (vector? e)
+                            {:label (first e) :value (first e) :keys (second e) :source source}
+                            (cond-> e
+                              (and source (nil? (:source e))) (assoc :source source))))
+                        (or entries []))]
+        (open-palette! items (or prompt "Search...")
+                       {:free (boolean free)
+                        :ipc-reply client-idx
+                        :on-pick #(finish-ipc-reply! %)}))
+
+      :window-hints
+      (let [{:keys [targets style]} args]
+        (open-winhints! (or targets [])
+                        {:style style
+                         :ipc-reply client-idx
+                         :on-pick #(finish-ipc-reply! (:label %))}))
+
+      (core/ipc-reply! client-idx (pr-str {:ok false :error (str "unknown request: " req-name)})))))
+
+(defn- handle-ipc-eval! [client-idx expr-str]
+  (let [form (try (read-string expr-str) (catch Exception e ::parse-error))]
+    (cond
+      (= form ::parse-error)
+      (core/ipc-reply! client-idx (eval-ipc-expr expr-str))
+
+      (and (vector? form) (= :request (first form)) (map? (second form)))
+      (handle-ipc-request! client-idx (second form))
+
+      (and (map? form) (= :request (:op form)))
+      (handle-ipc-request! client-idx form)
+
+      :else
+      (core/ipc-reply! client-idx (eval-ipc-expr expr-str)))))
+
+(defn handle-event! [{:keys [kind id a b text extra]}]
+  (try
+    (case kind
+      :window-map
+      (let [prev (:focused @wm)]
+        (swap! wm state/map-window {:id id :class text :title extra})
+        (sync-scene!)
+        (core/ipc-broadcast! (str (pr-str {:event :window-map :id id :class text :title extra}) "\n"))
+        (broadcast-focus-if-changed! prev))
+
+      (:window-unmap :window-destroy)
+      (let [prev (:focused @wm)]
+        (swap! wm state/unmap-window id)
+        (sync-scene!)
+        (core/ipc-broadcast! (str (pr-str {:event kind :id id}) "\n"))
+        (broadcast-focus-if-changed! prev))
+
+      :window-title
+      (do (swap! wm state/update-title id text)
+          (sync-scene!))
+
+      :window-class
+      (do (swap! wm state/update-class id text)
+          (sync-scene!))
+
+      :window-tag
+      (do (swap! wm state/update-tag id text)
+          (core/ipc-broadcast! (str (pr-str {:event :window-tag :id id :tag text}) "\n")))
+
+      :window-urgent
+      (do (swap! wm state/mark-urgent id true)
+          (sync-scene!))
+
+      :window-fullscreen-req
+      (do (swap! wm state/toggle-fullscreen id)
+          (sync-scene!))
+
+      :window-focus
+      (focus! id)
+
+      :bind-fire
+      (when-let [{:keys [on-press chord label]} (get-in @keyreg [:actions id])]
+        (clip/log-key! :action chord label)
+        (when on-press (on-press)))
+
+      :hold-start
+      (when-let [{:keys [on-press chord label]} (get-in @keyreg [:actions id])]
+        (clip/log-key! :hold-start chord label)
+        (when on-press
+          (let [v (on-press)]
+            (swap! keyreg assoc-in [:hold-values id] v))))
+
+      :hold-end
+      (when-let [{:keys [on-release]} (get-in @keyreg [:actions id])]
+        (let [v (get-in @keyreg [:hold-values id])]
+          (swap! keyreg update :hold-values dissoc id)
+          (when on-release (on-release v))))
+
+      :leader-enter
+      (when-let [node (get-in @keyreg [:leader-nodes id])]
+        (swap! ui-state assoc :leader-panel {:title (:title node) :rows (:rows node)})
+        (sync-scene!))
+
+      :leader-fire
+      (do (swap! ui-state assoc :leader-panel nil)
+          (sync-scene!)
+          (when-let [{:keys [on-press chord label]} (get-in @keyreg [:actions id])]
+            (clip/log-key! :leader chord label)
+            (when on-press (on-press))))
+
+      :leader-cancel
+      (do (swap! ui-state assoc :leader-panel nil)
+          (sync-scene!))
+
+      :overlay-key
+      (let [k (keys/decode-overlay-key a b)]
+        (when (:pressed? k)
+          (cond
+            (:launcher @ui-state) (handle-launcher-key! k)
+            (:winhints @ui-state) (handle-winhints-key! k))))
+
+      :ui-click
+      (handle-ui-click! id)
+
+      :notification
+      (let [timeout-ms (if (>= b 0x80000000) (- b 0x100000000) b)]
+        (notify! text extra :id (when (pos? id) id) :urgency a :timeout-ms timeout-ms))
+
+      :notification-close
+      (dismiss-notification! id)
+
+      :ipc-eval
+      (handle-ipc-eval! id text)
+
+      :emergency-reload
+      (reload-config!)
+
+      nil)
+    (catch Exception e
+      (swap! ui-state assoc :error-msg (or (ex-message e) (str e)))
+      (sync-scene!))))
+
+(defn init-runtime!
+  "Initialize output size, SQLite DB, wallpaper, and default/user config."
+  []
+  (let [[vw vh _] (core/output-size)]
+    (reset! wm (state/initial-state [vw vh])))
+  (clip/init! (state-db-path))
+  ;; Load existing Dusk wallpaper if present on this machine.
+  (let [wp (str (System/getenv "HOME") "/.config/dusk/wallpaper.jpg")]
+    (when (fs/exists? wp)
+      (core/load-wallpaper! wp)))
+  (reload-config!))
+
+(defn main []
+  (init-runtime!)
+  (loop [tick 0]
+    (when (core/running?)
+      (let [events (core/step! 16)]
+        (doseq [ev events]
+          (handle-event! ev))
+        ;; Expire OSD popup & timed notifications cleanly
+        (let [now (System/currentTimeMillis)
+              {:keys [osd osd-until notifications]} @ui-state
+              osd-expired? (and osd (>= now osd-until))
+              notif-expired? (some #(and (:expires-at %) (>= now (:expires-at %))) notifications)]
+          (when (or osd-expired? notif-expired?)
+            (swap! ui-state
+                   (fn [u]
+                     (cond-> u
+                       osd-expired? (assoc :osd nil)
+                       notif-expired? (update :notifications
+                                              #(vec (remove (fn [n] (and (:expires-at n) (>= now (:expires-at n)))) %))))))
+            (sync-scene!)))
+        ;; Poll config hot-reload every ~0.5 s (30 ticks)
+        (when (zero? (mod tick 30))
+          (maybe-hot-reload!))
+        (recur (inc tick))))))

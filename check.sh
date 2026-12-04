@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# vela verification gates:
+#   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI)
+#   2. ReleaseSafe build with appended pre-booted fastbb core image
+#   3. Clojure unit & integration tests (layout, Rex tabs, rules, SQLite FTS5, hyprctl compat)
+#   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
+#   5. Headless real-Wayland E2E (3 real xdg-shell SHM clients, 2560x1600@1.6, screenshots,
+#      Command Palette < 2 ms, hold-to-talk, leader trie, vela ctl IPC, perf & RSS)
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Never touch the user's live Wayland session or live keyway daemon!
+unset WAYLAND_DISPLAY VELA_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
+export KEYWAY_SOCKET="/tmp/vela-test-keyway-$$.sock"
+
+if [ ! -e deps/fastbb ] && [ -d ../fastbb ]; then
+  mkdir -p deps
+  ln -sfn "$PWD/../fastbb" deps/fastbb
+fi
+
+GUIX_PKGS=(zig@0.15 wlroots wayland wayland-protocols libinput libxkbcommon pixman mesa freetype libjpeg-turbo libdrm dbus pkg-config)
+run_in_env() {
+  if command -v guix >/dev/null; then
+    guix shell "${GUIX_PKGS[@]}" -- "$@"
+  else
+    "$@"
+  fi
+}
+
+echo "== 1. Zig unit & invariant tests"
+run_in_env zig build test
+
+echo "== 2. ReleaseSafe build + pre-booted core image"
+run_in_env zig build -p build --release -Dstrip=true
+
+echo "== 3. Clojure unit, layout, FTS5 & compat tests"
+run_in_env ./build/vela --eval '(load-file "test/clj_tests.clj")'
+
+echo "== 4. Quint formal verification (2,000 traces x 40 steps)"
+if command -v quint >/dev/null; then
+  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/vela.qnt | tail -n 6
+else
+  echo "SKIPPED: quint not on PATH"
+fi
+
+echo "== 5. Headless real-Wayland E2E & performance gates (2560x1600 @ 1.6x)"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  wayland-scanner client-header "$WP/stable/xdg-shell/xdg-shell.xml" build/xdg-shell-client-protocol.h
+  wayland-scanner private-code "$WP/stable/xdg-shell/xdg-shell.xml" build/xdg-shell-client-protocol.c
+  zig cc -O2 -Ibuild test/wl_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/wl_client
+  VELA_TEST_CLIENT=build/wl_client VELA_BIN=build/vela ./build/vela --headless-eval "(load-file \"test/headless_e2e.clj\")"
+'
+
+echo "== all vela checks pass"

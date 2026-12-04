@@ -1,0 +1,84 @@
+//! Hard bounds for every runtime table, queue, and render batch in vela.
+//! Follows TigerStyle (fastbb/docs/style.md): every static structure has a
+//! named capacity chosen once, asserted at write and read sites, never
+//! resized silently on the hot frame path.
+
+/// Maximum simultaneously tracked Wayland toplevel windows.
+pub const windows_max: usize = 256;
+
+/// Maximum layer-shell surfaces (e.g., slurp or third-party overlays).
+pub const layers_max: usize = 32;
+
+/// Maximum workspaces (1..10, matching bindings.edn).
+pub const workspaces_max: usize = 10;
+
+/// Maximum outputs (built-in eDP-1 + optional USB-C DP alt-mode displays).
+pub const outputs_max: usize = 4;
+
+/// Maximum rectangles submitted by a single declarative layout commit.
+pub const layout_rects_max: usize = 256;
+
+/// Maximum pending configure-serial barriers waiting for atomic frame flip.
+pub const barrier_slots_max: usize = 32;
+
+/// Maximum atomic barrier hold duration before flipping anyway (ms).
+/// Less than one 60 Hz frame (16.67 ms) so a stalled client never freezes input.
+pub const barrier_timeout_ms: i64 = 12;
+
+/// Maximum keybindings compiled into the flat Zig dispatch table.
+pub const bindings_max: usize = 512;
+
+/// Maximum simultaneously active hold-to-talk key slots.
+pub const active_holds_max: usize = 8;
+
+/// Maximum nodes in the Doom-style leader key prefix trie.
+pub const leader_nodes_max: usize = 256;
+
+/// Maximum depth of a leader key sequence (e.g., Alt+Space w h).
+pub const leader_depth_max: usize = 8;
+
+/// Maximum app-specific key routing rules (Chrome, Rex, Ghostty, etc.).
+pub const app_routes_max: usize = 64;
+
+/// Maximum UI SDF quads (cards, pills, borders, shadows, progress bars) per frame.
+pub const ui_quads_max: usize = 2048;
+
+/// Maximum glyph instances batched into the single GPU text draw call per frame.
+pub const ui_glyphs_max: usize = 16384;
+
+/// Maximum UI declarative layout nodes per tree rebuild.
+pub const ui_nodes_max: usize = 1024;
+
+/// Maximum cached blurred backdrop regions (damage-gated Kawase cache).
+pub const blur_slots_max: usize = 16;
+
+/// Glyph atlas dimensions (R8 texture, 2048x2048 = 4 MB GPU memory).
+pub const atlas_width: u32 = 2048;
+pub const atlas_height: u32 = 2048;
+
+/// Maximum cached glyph entries across font faces/sizes.
+pub const glyph_cache_max: usize = 4096;
+
+/// Maximum simultaneous IPC control socket clients (vela ctl / event streams).
+pub const ipc_clients_max: usize = 32;
+
+/// Maximum IPC message payload bytes (256 KB).
+pub const ipc_msg_bytes_max: usize = 256 * 1024;
+
+/// Maximum clipboard text snapshot stored in memory per selection event (1 MB).
+pub const clipboard_bytes_max: usize = 1024 * 1024;
+
+/// Default M1 MacBook Air (J313) display geometry & exact rational scale (8/5).
+pub const m1_phys_width: i32 = 2560;
+pub const m1_phys_height: i32 = 1600;
+pub const m1_scale: f32 = 1.6;
+pub const m1_scale_num: u32 = 8;
+pub const m1_scale_den: u32 = 5;
+pub const m1_logical_width: i32 = 1600;
+pub const m1_logical_height: i32 = 1000;
+
+/// Cursor inactivity auto-hide timeout (ms), matching hyprland.lua.
+pub const cursor_hide_ms: i64 = 2000;
+
+/// Number of recent frame timings retained in the ring buffer for `(vela/perf)`.
+pub const perf_ring_max: usize = 256;

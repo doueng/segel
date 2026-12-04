@@ -1,0 +1,120 @@
+const std = @import("std");
+
+// vela: a bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux),
+// written in Zig 0.15 with fastbb embedded in-process so policy, layouts,
+// tabs, Dusk-style UI overlays, launcher, notifications, and clipboard share
+// one heap and one epoll loop.
+//
+//   zig build -p build --release      build/vela (ReleaseSafe, with core image)
+//   zig build test                    Zig unit + invariant tests
+//
+// Dynamic glibc linkage is required for Mesa (asahi_dri.so) and wlroots-0.20.
+// pie = false fixes the main executable's addresses so fastbb's pre-booted
+// core image (--dump-image) maps in ~1 ms without pointer fix-ups.
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{
+        .default_target = .{
+            .abi = .gnu,
+            .cpu_model = .native,
+        },
+    });
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
+    const home = b.graph.env_map.get("HOME") orelse "/";
+    const pcre2_dir = b.option([]const u8, "pcre2", "unpacked pcre2 source directory") orelse
+        b.pathJoin(&.{ home, ".cache/fastbb/src/pcre2-10.47" });
+    const sqlite_dir = b.option([]const u8, "sqlite", "unpacked sqlite-autoconf source directory") orelse
+        b.pathJoin(&.{ home, ".cache/fastbb/src/sqlite-autoconf-3530400" });
+    const zlib_dir = b.option([]const u8, "zlib", "unpacked zlib source directory") orelse
+        b.pathJoin(&.{ home, ".cache/fastbb/src/zlib-1.3.1" });
+    const strip = b.option(bool, "strip", "strip debug info before appending image (default false)");
+    const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
+
+    const fastbb_dep = b.dependency("fastbb", .{
+        .target = target,
+        .release = optimize != .Debug,
+        .pcre2 = pcre2_dir,
+        .sqlite = sqlite_dir,
+        .zlib = zlib_dir,
+    });
+    const fastbb = fastbb_dep.module("fastbb");
+
+    // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
+    // xdg-shell-enum.h and other staging enums itself, but still includes this header).
+    const scan_layer = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
+    scan_layer.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
+    const layer_hdr = scan_layer.addOutputFileArg("wlr-layer-shell-unstable-v1-protocol.h");
+
+    const gen_headers = b.addWriteFiles();
+    _ = gen_headers.addCopyFile(layer_hdr, "wlr-layer-shell-unstable-v1-protocol.h");
+
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .stack_protector = false,
+        .strip = strip,
+    });
+    mod.addImport("fastbb", fastbb);
+    mod.addIncludePath(gen_headers.getDirectory());
+    mod.addCMacro("WLR_USE_UNSTABLE", "1");
+
+    linkSystemLibs(mod);
+
+    const exe = b.addExecutable(.{
+        .name = "vela",
+        .root_module = mod,
+    });
+    // Fix executable load address so fastbb's --dump-image native pointers
+    // remain valid across launches while still dynamically linking Mesa/wlroots.
+    exe.pie = false;
+
+    if (with_image) {
+        const dump = b.addRunArtifact(exe);
+        dump.addArg("--dump-image");
+        const img = dump.addOutputFileArg("vela.img");
+        const join = b.addSystemCommand(&.{
+            "sh",
+            "-c",
+            "cp \"$1\" \"$3\" && chmod u+w \"$3\" && truncate -s %65536 \"$3\" && cat \"$2\" >> \"$3\"",
+            "_",
+        });
+        join.addArtifactArg(exe);
+        join.addFileArg(img);
+        const out = join.addOutputFileArg("vela");
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(out, .prefix, "vela").step);
+    } else {
+        b.getInstallStep().dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .prefix } }).step);
+    }
+
+    // Zig unit and invariant tests (pure modules: key router, scene, flexbox UI —
+    // zero display server required).
+    const tmod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const tests = b.addTest(.{ .root_module = tmod });
+    const run_tests = b.addRunArtifact(tests);
+    b.step("test", "Zig unit and invariant tests").dependOn(&run_tests.step);
+}
+
+fn linkSystemLibs(mod: *std.Build.Module) void {
+    const libs = [_][]const u8{
+        "wlroots-0.20",
+        "wayland-server",
+        "libinput",
+        "xkbcommon",
+        "pixman-1",
+        "glesv2",
+        "egl",
+        "freetype2",
+        "libjpeg",
+        "libdrm",
+        "dbus-1",
+    };
+    for (libs) |lib| {
+        mod.linkSystemLibrary(lib, .{});
+    }
+}

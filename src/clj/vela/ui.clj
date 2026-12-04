@@ -1,0 +1,250 @@
+(ns vela.ui
+  "Built-in Dusk replacement rendered directly by vela's GPU SDF + FreeType pass.
+
+  Covers every visual surface Dusk + Hyprland groupbar draw:
+    1. Tab group bars (active #89b4fa / #1e1e2e, inactive #1f2430 / #c8ccd4)
+    2. Notification toasts (top-right stack, max 5, critical error border)
+    3. OSD popup (volume / mic / brightness progress pill)
+    4. Command Palette / Launcher (Cmd+Space) & Clipboard FTS5 picker (Cmd+Ctrl+V)
+    5. Which-Key Leader Hint panel (Alt+Space ...)
+    6. Window & Token Hints (Cmd+F / Cmd+Y)"
+  (:require [clojure.string :as str]))
+
+(def theme
+  {:primary            "#cba6f7"
+   :on-primary         "#11111b"
+   :surface            "#1e1e2e"
+   :on-surface         "#cdd6f4"
+   :surface-variant    "#313244"
+   :on-surface-variant "#a3b4eb"
+   :outline            "#4c4f69"
+   :error              "#f38ba8"
+   :tab-active-bg      "#89b4fa"
+   :tab-active-fg      "#1e1e2e"
+   :tab-inactive-bg    "#1f2430"
+   :tab-inactive-fg    "#c8ccd4"})
+
+(def radius 11.7)
+
+(defn hex-alpha
+  "Append 2-digit hex alpha (0.0..1.0) to a #RRGGBB string."
+  [hex a]
+  (let [h (if (str/starts-with? hex "#") (subs hex 1) hex)
+        byte-v (max 0 (min 255 (long (Math/round (* 255.0 (double a))))))]
+    (format "#%s%02x" h byte-v)))
+
+;; ---------------------------- fuzzy palette ranking ----------------------------
+
+(defn subsequence? [item query]
+  (loop [cs (seq query) from 0]
+    (if-not cs
+      true
+      (when-let [i (str/index-of item (first cs) from)]
+        (recur (next cs) (inc i))))))
+
+(defn score-entry [{:keys [label keys shortcut]} query]
+  (let [q (str/trim (or query ""))
+        lq (str/lower-case q)
+        ll (str/lower-case (or label ""))]
+    (cond
+      (str/blank? q) 0
+      (and shortcut (= shortcut (str/replace q " " ""))) 4
+      (str/starts-with? ll lq) 3
+      (str/includes? ll lq) 2
+      (subsequence? ll lq) 1
+      (and keys (str/includes? (str/lower-case keys) lq)) 0.5
+      :else nil)))
+
+(defn rank-entries [items query]
+  (if (str/blank? query)
+    (vec (map-indexed (fn [i it] (assoc it :idx i)) items))
+    (->> items
+         (keep-indexed (fn [i it]
+                         (when-let [s (score-entry it query)]
+                           [s i it])))
+         (sort-by (fn [[s i]] [(- s) i]))
+         (mapv (fn [[_ i it]] (assoc it :idx i))))))
+
+;; ---------------------------- UI tree builders ----------------------------
+
+(defn- tab-bars-nodes [tab-bars windows]
+  (for [{:keys [x y w h members active]} tab-bars
+        :let [n (max 1 (count members))
+              gap 2
+              pill-w (max 20 (quot (- w (* gap (dec n))) n))]]
+    {:kind :row
+     :position :absolute
+     :left x :top y :width w :height h :gap gap
+     :children
+     (vec
+      (for [mid members
+            :let [act? (= mid active)
+                  win (get windows mid)
+                  title (let [t (or (:title win) (:class win) (str "tab " mid))]
+                          (if (str/blank? t) (str "pane " mid) t))]]
+        {:kind :row
+         :width pill-w :height h :padding [0 8] :radius 4 :align :center
+         :bg (if act? (:tab-active-bg theme) (:tab-inactive-bg theme))
+         :click-id (+ 10000 mid)
+         :children [{:kind :text
+                     :text title
+                     :font-size 11
+                     :bold act?
+                     :color (if act? (:tab-active-fg theme) (:tab-inactive-fg theme))}]}))}))
+
+(defn- notifications-node [notifs vw]
+  (when (seq notifs)
+    {:kind :column
+     :position :absolute
+     :left (- vw 374) :top 12 :width 360 :gap 8
+     :children
+     (vec
+      (for [{:keys [id summary body urgency]} (take 5 notifs)
+            :let [sum-lines (when-not (str/blank? summary) (str/split-lines summary))
+                  body-lines (when-not (str/blank? body) (str/split-lines body))
+                  line-nodes
+                  (vec
+                   (concat
+                    (map-indexed
+                     (fn [i line]
+                       {:kind :text
+                        :width :full
+                        :text line
+                        :font-size (if (and (zero? i) (seq body-lines)) 14 13)
+                        :bold (boolean (and (zero? i) (or (seq body-lines) (= 1 (count sum-lines)))))
+                        :color (:on-surface theme)})
+                     sum-lines)
+                    (for [line body-lines]
+                      {:kind :text :width :full :text line :font-size 12 :color (:on-surface-variant theme)})))]]
+        {:kind :column
+         :width :full :padding [10 12] :gap 4 :radius radius :border 1 :shadow :md :blur true
+         :bg (hex-alpha (:surface theme) 0.78)
+         :border-color (if (= urgency 2) (:error theme) (:outline theme))
+         :click-id (+ 20000 id)
+         :children line-nodes}))}))
+
+(defn- osd-node [osd vw]
+  (when-let [{:keys [label percent muted?]} osd]
+    {:kind :row
+     :position :absolute
+     :left (- vw 284) :top 12 :width 270 :height 46 :padding [0 14] :gap 12
+     :align :center :radius radius :border 1 :shadow :md :blur true
+     :bg (hex-alpha (:surface theme) 0.72)
+     :border-color (:outline theme)
+     :children
+     [{:kind :text :text (or label "Vol") :width 42 :font-size 12 :bold true :color (:primary theme)}
+      {:kind :progress :grow true :height 6
+       :value (if muted? 0.0 (/ (double (min 100 (max 0 percent))) 100.0))
+       :fill (:primary theme) :track (:surface-variant theme)}
+      {:kind :text :text (if muted? "Off" (str percent "%")) :width 38 :font-size 12 :color (:on-surface theme)}]}))
+
+(defn- launcher-node [launcher vw vh]
+  (when-let [{:keys [query matches selected prompt free]} launcher]
+    (let [visible (if (seq matches)
+                    (let [start (min (max 0 (- (count matches) 8)) (max 0 (- selected 7)))]
+                      (map-indexed (fn [i m] [(+ start i) m])
+                                   (subvec matches start (min (count matches) (+ start 8)))))
+                    [])
+          card-w 760
+          card-h (+ (if (and free (empty? visible)) 56 78) (* 34 (count visible)))
+          left (quot (- vw card-w) 2)
+          top (max 24 (- vh card-h 24))]
+      {:kind :column
+       :position :absolute
+       :left left :top top :width card-w :padding 12 :gap 6
+       :radius radius :border 1 :shadow :lg :blur true
+       :bg (hex-alpha (:surface theme) 0.88)
+       :border-color (:outline theme)
+       :children
+       (into
+        [{:kind :input
+          :width :full :height 32 :padding [0 12] :radius 7.8
+          :bg (hex-alpha (:surface-variant theme) 0.85)
+          :text (if (str/blank? query) (or prompt "Search...") (str query "_"))
+          :font-size 14
+          :color (if (str/blank? query) (:on-surface-variant theme) (:on-surface theme))}]
+        (for [[i {:keys [label keys source]}] visible
+              :let [chosen? (= i selected)
+                    fg (if chosen? (:on-primary theme) (:on-surface theme))
+                    dim (if chosen? (:on-primary theme) (:on-surface-variant theme))]]
+          {:kind :row
+           :width :full :height 28 :padding [0 12] :gap 12 :radius 7.8 :align :center
+           :bg (if chosen? (:primary theme) "#00000000")
+           :click-id (+ 30000 i)
+           :children (vec (keep identity
+                                [{:kind :text :grow true :text (or label "") :font-size 12 :color fg}
+                                 (when keys {:kind :text :width 110 :text keys :font-size 11 :color dim})
+                                 (when source {:kind :text :width 64 :text source :font-size 10 :color dim})]))}))})))
+
+(defn- leader-panel-node [leader-info vw vh]
+  (when-let [{:keys [title rows]} leader-info]
+    (when (seq rows)
+      (let [card-w 420
+            card-h (+ 58 (* 24 (count rows)))
+            left (quot (- vw card-w) 2)
+            top (max 24 (- vh card-h 24))]
+        {:kind :column
+         :position :absolute
+         :left left :top top :width card-w :padding [10 14] :gap 4
+         :radius radius :border 1 :shadow :lg :blur true
+         :bg (hex-alpha (:surface theme) 0.92)
+         :border-color (:outline theme)
+         :children
+         (-> [{:kind :text :text (or title "Leader") :font-size 13 :bold true :color (:on-surface-variant theme)}]
+             (into (for [[k label] rows]
+                     {:kind :row :height 22 :gap 12 :align :center
+                      :children [{:kind :text :width 44 :text k :font-size 13 :bold true :color (:primary theme)}
+                                 {:kind :text :text label :font-size 13 :color (:on-surface theme)}]}))
+             (conj {:kind :text :text "Esc  Cancel" :font-size 11 :color (:on-surface-variant theme)}))}))))
+
+(defn- winhints-nodes [hints]
+  (when-let [{:keys [targets typed style]} hints]
+    (map-indexed
+     (fn [idx {:keys [label x y w h cw id]}]
+       (if (= :token style)
+         (let [bw (max 22 (long (Math/ceil (+ 10 (* (count label) (or cw 8.5))))))
+               bh (max 18 (or h 18))]
+           {:kind :row
+            :position :absolute
+            :left x :top y :width bw :height bh :padding [0 5] :align :center :justify :center
+            :radius 4 :border 1 :border-color (:primary theme)
+            :bg (:surface theme)
+            :click-id (+ 50000 idx)
+            :children [{:kind :text :text label :font-size 12 :bold true :color (:primary theme)}]})
+         {:kind :column
+          :position :absolute
+          :left x :top y :width w :height h :align :center :justify :center
+          :radius radius :border 2 :border-color (:primary theme)
+          :bg (hex-alpha (:surface theme) 0.25)
+          :click-id (if id (+ 40000 id) (+ 50000 idx))
+          :children
+          [{:kind :row :padding [8 18] :radius radius :border 1 :shadow :lg
+            :bg (hex-alpha (:surface theme) 0.92) :border-color (:outline theme)
+            :children [{:kind :text :text label :font-size 36 :bold true :color (:primary theme)}]}]}))
+     (filter (fn [{:keys [label x]}] (and x (str/starts-with? label typed))) targets))))
+
+(defn- error-banner-node [err-msg vw]
+  (when (and err-msg (not (str/blank? err-msg)))
+    {:kind :row
+     :position :absolute
+     :left (quot (- vw 680) 2) :top 12 :width 680 :padding [8 14] :radius 8 :border 1
+     :bg (hex-alpha (:surface theme) 0.95) :border-color (:error theme)
+     :children [{:kind :text :text (str "vela config error: " err-msg) :font-size 12 :bold true :color (:error theme)}]}))
+
+(defn build-ui-tree
+  "Assemble the single unified declarative UI tree for the current frame.
+  Returns nil when no UI element is visible (so direct scanout can engage!)."
+  [{:keys [tab-bars windows notifications osd launcher leader-panel winhints error-msg]} [vw vh]]
+  (let [children (vec (concat
+                       (tab-bars-nodes tab-bars windows)
+                       (keep identity
+                             [(notifications-node notifications vw)
+                              (osd-node osd vw)
+                              (leader-panel-node leader-panel vw vh)
+                              (launcher-node launcher vw vh)
+                              (error-banner-node error-msg vw)])
+                       (winhints-nodes winhints)))]
+    (when (seq children)
+      {:kind :box
+       :width vw :height vh
+       :children children})))

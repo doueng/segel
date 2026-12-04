@@ -1,0 +1,9 @@
+.zig-cache/
+zig-out/
+build/
+rel/
+deps/
+results/
+local.env
+*.img
+/tmp/

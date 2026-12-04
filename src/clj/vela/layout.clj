@@ -1,0 +1,200 @@
+(ns vela.layout
+  "Pure declarative window layout solver for vela.
+
+  A workspace layout is Clojure data (Hiccup for windows):
+    [:win id]
+    [:hsplit {:ratio 0.55} left right]
+    [:vsplit {:ratio 0.5}  top bottom]
+    [:tabs   {:id :rex :active id :bar-height 18} [id1 id2 id3]]
+    [:dwindle [id1 id2 id3 ...]]
+
+  Solving takes (tree, bounds, opts) -> {:windows [...] :tab-bars [...]}
+  with exact integer coordinates snapped cleanly for the M1 Air's 1.6x (8/5) scale."
+  (:require [clojure.string :as str]))
+
+(def default-opts
+  {:gaps-in 5
+   :gaps-out 9
+   :radius 11
+   :tab-bar-height 18
+   :tab-bar-gap 2
+   :scale 1.6})
+
+(defn snap-coord
+  "Snap a logical coordinate so (logical * scale) lands near a physical pixel."
+  [v]
+  (long (Math/round (double v))))
+
+(defn- dwindle-tree
+  "Build a balanced dwindle spiral tree from a vector of window IDs,
+  matching Hyprland's dwindle (force_split = 2, preserve_split = true)."
+  [ids horiz?]
+  (let [n (count ids)]
+    (cond
+      (= n 0) nil
+      (= n 1) [:win (first ids)]
+      :else
+      [(if horiz? :hsplit :vsplit)
+       {:ratio 0.5}
+       [:win (first ids)]
+       (dwindle-tree (subvec (vec ids) 1) (not horiz?))])))
+
+(defn solve-node
+  "Recursively solve a declarative layout node within rect {:x :y :w :h}.
+  Returns {:windows [...] :tab-bars [...]}."
+  [node {:keys [x y w h]} opts]
+  (if (or (nil? node) (<= w 0) (<= h 0))
+    {:windows [] :tab-bars []}
+    (let [tag (first node)
+          gap (:gaps-in opts 5)
+          rad (:radius opts 11)]
+      (case tag
+        :win
+        (let [id (second node)]
+          {:windows [{:id id
+                      :x (snap-coord x)
+                      :y (snap-coord y)
+                      :w (max 1 (snap-coord w))
+                      :h (max 1 (snap-coord h))
+                      :radius rad
+                      :border-w 0
+                      :opacity 1.0
+                      :floating false
+                      :fullscreen false}]
+           :tab-bars []})
+
+        :dwindle
+        (let [ids (vec (second node))]
+          (if (empty? ids)
+            {:windows [] :tab-bars []}
+            (solve-node (dwindle-tree ids (>= w h)) {:x x :y y :w w :h h} opts)))
+
+        :hsplit
+        (let [[_ meta-or-a b maybe-c] node
+              has-meta? (map? meta-or-a)
+              ratio (double (if has-meta? (:ratio meta-or-a 0.5) 0.5))
+              left-node (if has-meta? b meta-or-a)
+              right-node (if has-meta? maybe-c b)
+              avail (max 2 (- w gap))
+              lw (snap-coord (* avail ratio))
+              rw (max 1 (- avail lw))
+              lres (solve-node left-node {:x x :y y :w lw :h h} opts)
+              rres (solve-node right-node {:x (+ x lw gap) :y y :w rw :h h} opts)]
+          {:windows (into (:windows lres) (:windows rres))
+           :tab-bars (into (:tab-bars lres) (:tab-bars rres))})
+
+        :vsplit
+        (let [[_ meta-or-a b maybe-c] node
+              has-meta? (map? meta-or-a)
+              ratio (double (if has-meta? (:ratio meta-or-a 0.5) 0.5))
+              top-node (if has-meta? b meta-or-a)
+              bot-node (if has-meta? maybe-c b)
+              avail (max 2 (- h gap))
+              th (snap-coord (* avail ratio))
+              bh (max 1 (- avail th))
+              tres (solve-node top-node {:x x :y y :w w :h th} opts)
+              bres (solve-node bot-node {:x x :y (+ y th gap) :w w :h bh} opts)]
+          {:windows (into (:windows tres) (:windows bres))
+           :tab-bars (into (:tab-bars tres) (:tab-bars bres))})
+
+        :tabs
+        (let [[_ meta-map members] node
+              members (vec members)]
+          (if (empty? members)
+            {:windows [] :tab-bars []}
+            (let [active (if (some #(= % (:active meta-map)) members)
+                           (:active meta-map)
+                           (first members))
+                  show-bar? (or (> (count members) 1) (:always-bar meta-map true))
+                  bar-h (if show-bar? (:bar-height meta-map (:tab-bar-height opts 18)) 0)
+                  bar-gap (if show-bar? (:tab-bar-gap opts 2) 0)
+                  win-y (+ y bar-h bar-gap)
+                  win-h (max 1 (- h bar-h bar-gap))]
+              {:windows [{:id active
+                          :x (snap-coord x)
+                          :y (snap-coord win-y)
+                          :w (max 1 (snap-coord w))
+                          :h (max 1 (snap-coord win-h))
+                          :radius rad
+                          :border-w 0
+                          :opacity 1.0
+                          :floating false
+                          :fullscreen false}]
+               :tab-bars (if show-bar?
+                           [{:id (:id meta-map :tabs)
+                             :x (snap-coord x)
+                             :y (snap-coord y)
+                             :w (max 1 (snap-coord w))
+                             :h bar-h
+                             :members members
+                             :active active}]
+                           [])})))
+
+        {:windows [] :tab-bars []}))))
+
+(defn solve-workspace
+  "Solve an entire workspace given:
+    - tree: declarative layout tree for tiled windows (or nil)
+    - floats: seq of {:id :w :h :x :y :center :border-w :border-color}
+    - fullscreen-id: optional window ID occupying the entire output (direct scanout!)
+    - [vw vh]: logical output dimensions (1600x1000 on M1 Air)
+    - opts: gaps & corner radius"
+  [tree floats fullscreen-id [vw vh] opts]
+  (let [opts (merge default-opts opts)]
+    (if fullscreen-id
+      {:windows [{:id fullscreen-id
+                  :x 0 :y 0 :w (snap-coord vw) :h (snap-coord vh)
+                  :radius 0 :border-w 0 :opacity 1.0
+                  :floating false :fullscreen true}]
+       :tab-bars []}
+      (let [out (:gaps-out opts 9)
+            inner {:x out :y out :w (- vw (* 2 out)) :h (- vh (* 2 out))}
+            tiled (solve-node tree inner opts)
+            float-rects
+            (mapv (fn [{:keys [id x y w h center border-w border-color]}]
+                    (let [fw (min (or w 800) (- vw 20))
+                          fh (min (or h 500) (- vh 20))
+                          fx (if (or center (nil? x)) (quot (- vw fw) 2) x)
+                          fy (if (or center (nil? y)) (quot (- vh fh) 2) y)]
+                      {:id id
+                       :x (snap-coord fx)
+                       :y (snap-coord fy)
+                       :w (max 1 (snap-coord fw))
+                       :h (max 1 (snap-coord fh))
+                       :radius (:radius opts 11)
+                       :border-w (or border-w 0)
+                       :border-color border-color
+                       :opacity 1.0
+                       :floating true
+                       :fullscreen false}))
+                  floats)]
+        {:windows (into (:windows tiled) float-rects)
+         :tab-bars (:tab-bars tiled)}))))
+
+(defn neighbor-in-direction
+  "Pure geometric directional focus/move lookup among placed window rects."
+  [rects cur-id dir]
+  (when-let [cur (some #(when (= (:id %) cur-id) %) rects)]
+    (let [cx (+ (:x cur) (* 0.5 (:w cur)))
+          cy (+ (:y cur) (* 0.5 (:h cur)))
+          candidates
+          (for [r rects
+                :when (not= (:id r) cur-id)
+                :let [rx (+ (:x r) (* 0.5 (:w r)))
+                      ry (+ (:y r) (* 0.5 (:h r)))
+                      dx (- rx cx)
+                      dy (- ry cy)]
+                :when (case dir
+                        :left  (< dx -5)
+                        :right (> dx 5)
+                        :up    (< dy -5)
+                        :down  (> dy 5)
+                        false)]
+            (let [primary (case dir
+                            (:left :right) (Math/abs dx)
+                            (:up :down)    (Math/abs dy))
+                  perp    (case dir
+                            (:left :right) (Math/abs dy)
+                            (:up :down)    (Math/abs dx))]
+              [(+ primary (* 2.5 perp)) (:id r)]))]
+      (second (first (sort-by first candidates))))))

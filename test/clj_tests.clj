@@ -1,0 +1,158 @@
+(ns clj-tests
+  "Unit and property tests for vela's pure Clojure policy, layout solver,
+  declarative Rex tab groups, key chord parser, Dusk UI ranking, SQLite FTS5
+  clipboard/keylog, and hyprctl JSON compatibility."
+  (:require [cheshire.core :as json]
+            [clojure.test :refer [deftest is testing run-tests]]
+            [vela.clipboard :as clip]
+            [vela.compat :as compat]
+            [vela.keys :as keys]
+            [vela.layout :as layout]
+            [vela.state :as state]
+            [vela.ui :as ui]))
+
+(deftest layout-dwindle-and-gaps-test
+  (testing "Single window respects M1 9px outer gap on 1600x1000 logical output"
+    (let [{:keys [windows tab-bars]} (layout/solve-workspace [:dwindle [1]] [] nil [1600 1000] {})]
+      (is (= 1 (count windows)))
+      (is (empty? tab-bars))
+      (is (= {:x 9 :y 9 :w 1582 :h 982 :radius 11}
+             (select-keys (first windows) [:x :y :w :h :radius])))))
+  (testing "Two windows split horizontally with exact 5px inner gap"
+    (let [{:keys [windows]} (layout/solve-workspace [:dwindle [1 2]] [] nil [1600 1000] {})
+          [a b] windows]
+      (is (= 2 (count windows)))
+      (is (= 5 (- (:x b) (+ (:x a) (:w a)))))
+      (is (= 1582 (+ (:w a) 5 (:w b))))))
+  (testing "Fullscreen covers 1600x1000 with radius 0 (direct scanout eligible)"
+    (let [{:keys [windows]} (layout/solve-workspace [:dwindle [1 2]] [] 2 [1600 1000] {})]
+      (is (= 1 (count windows)))
+      (is (= {:id 2 :x 0 :y 0 :w 1600 :h 1000 :radius 0 :fullscreen true}
+             (select-keys (first windows) [:id :x :y :w :h :radius :fullscreen]))))))
+
+(deftest declarative-rex-tabs-test
+  (testing "Rex tab group renders 18px tab bar and shows only active tab + tiled panes beside it"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "tab-1"})
+                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "tab-2"})
+                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "tab-3"})
+                 (state/map-window {:id 4 :class "dev.engstrand.RexPane" :title "side-pane"})
+                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 2 :tiled [4] :focus 2}))
+          {:keys [windows tab-bars]} (state/solve-active st)]
+      (is (= 2 (count windows)))
+      (is (= #{2 4} (set (map :id windows))))
+      (is (= 1 (count tab-bars)))
+      (is (= [1 2 3] (:members (first tab-bars))))
+      (is (= 2 (:active (first tab-bars))))
+      (is (= 18 (:h (first tab-bars))))
+      ;; Focusing tab 3 switches active tab automatically!
+      (let [st2 (state/focus-window st 3)
+            solved2 (state/solve-active st2)]
+        (is (= #{3 4} (set (map :id (:windows solved2)))))
+        (is (= 3 (:active (first (:tab-bars solved2))))))
+      ;; A non-Rex window mapped onto the same workspace tiles beside Rex, while hidden panes stay hidden!
+      (let [st3 (-> st
+                    (state/map-window {:id 5 :class "dev.engstrand.RexPane" :title "hidden-pane"})
+                    (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 2 :tiled [4] :hidden [5] :focus 2})
+                    (state/map-window {:id 6 :class "com.mitchellh.ghostty" :title "Ghostty"}))
+            vis3 (set (map :id (:windows (state/solve-active st3))))]
+        (is (= #{2 4 6} vis3))
+        (is (not (contains? vis3 5)))))))
+
+(deftest window-rules-and-focus-invariants-test
+  (testing "IntelliJ goes to workspace 4, bbh-popup floats centered with 1px #4c4f69 border"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 10 :class "jetbrains-idea" :title "IDEA"})
+                 (state/map-window {:id 11 :class "dev.engstrand.BbhPopup" :title "Router"}))
+          solved (state/solve-active st)
+          popup (first (:windows solved))]
+      (is (= 4 (get-in st [:windows 10 :ws])))
+      (is (= 1 (get-in st [:windows 11 :ws])))
+      (is (= {:id 11 :w 760 :h 300 :x 420 :y 350 :border-w 1 :border-color "#4c4f69" :floating true}
+             (select-keys popup [:id :w :h :x :y :border-w :border-color :floating])))))
+  (testing "Unmapping focused window restores focus to remaining window on active workspace"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 1 :class "a" :title "A"})
+                 (state/map-window {:id 2 :class "b" :title "B"})
+                 (state/unmap-window 2))]
+      (is (= 1 (:focused st)))
+      (is (nil? (:focused (state/unmap-window st 1))))))
+  (testing "set-rule with :no-focus maps windows without stealing focus, and reconcile-rex-tabs respects :ours? and :hidden"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 1 :class "google-chrome" :title "Chrome"})
+                 (state/set-rule {:name "ghostty-rex-home" :class #"^dev\.engstrand\.RexPane$" :workspace 1 :no-focus true})
+                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "tab-1"})
+                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "hidden-pane"}))]
+      (is (= 1 (:focused st)))
+      (let [st2 (state/reconcile-rex-tabs st {:workspace 1 :tabs [2] :active 2 :hidden [3] :focus 2 :ours? false})]
+        (is (= 1 (:focused st2)))
+        ;; Chrome (1) stays visible beside Rex tab (2), while hidden Rex pane (3) stays hidden.
+        (is (= #{1 2} (set (map :id (:windows (state/solve-active st2)))))))
+      (let [st3 (state/reconcile-rex-tabs st {:workspace 1 :tabs [2] :active 2 :hidden [3] :focus 2 :ours? false :raise? true})]
+        (is (= 2 (:focused st3)))))))
+
+(deftest chord-parser-and-leader-trie-test
+  (is (= {:mods 10 :keycode 50} (keys/parse-chord "SUPER+CTRL+M")))
+  (is (= {:mods 9 :keycode 50} (keys/parse-chord "SUPER+SHIFT+M")))
+  (is (= {:mods 6 :keycode 35} (keys/parse-chord "CTRL+ALT+H")))
+  (is (= {:mods 0 :keycode 248} (keys/parse-chord "XF86AudioMicMute")))
+  (is (= {:mods 0 :keycode 190} (keys/parse-chord "F20")))
+  (is (= {:mods 0 :keycode 120} (keys/parse-chord "XF86LaunchA")))
+  (let [reg (keys/register-leader-tree
+             (keys/make-registry) :local-rex
+             {:title "Rex"
+              :keys [["w" {:title "Window" :keys [["h" {:label "Left" :fn identity}]]}]
+                     ["," {:label "Buffer" :fn identity}]]})]
+    (is (= 1 (get-in reg [:leader-roots :local-rex])))
+    (is (= 4 (count (:leader-nodes reg))))))
+
+(deftest palette-ranking-and-ui-tree-test
+  (let [items [{:label "Switch workspace" :keys "ALT+1" :shortcut "ws"}
+               {:label "Workspace 2 (Chrome)" :keys "SUPER+U"}
+               {:label "Close window" :keys "ALT+W"}]
+        r1 (ui/rank-entries items "ws")
+        r2 (ui/rank-entries items "alt+w")]
+    (is (= "Switch workspace" (:label (first r1))))
+    (is (= "Close window" (:label (first r2)))))
+  (testing "Empty UI returns nil so direct scanout can activate"
+    (is (nil? (ui/build-ui-tree {:tab-bars [] :windows {} :notifications [] :osd nil
+                                 :launcher nil :leader-panel nil :winhints nil :error-msg nil}
+                                [1600 1000]))))
+  (testing "Multiline system-info notification splits into separate text lines"
+    (let [tree (ui/build-ui-tree
+                {:tab-bars [] :windows {} :osd nil :launcher nil :leader-panel nil :winhints nil :error-msg nil
+                 :notifications [{:id 7 :summary "Line 1\nLine 2\nLine 3\nLine 4\nLine 5" :body "" :urgency 1}]}
+                [1600 1000])
+          notif-card (-> tree :children first :children first)]
+      (is (= 5 (count (:children notif-card))))
+      (is (= "Line 5" (:text (last (:children notif-card))))))))
+
+(deftest sqlite-fts5-clipboard-and-keylog-test
+  (let [tmp-db (str "/tmp/vela-test-" (System/nanoTime) ".db")]
+    (try
+      (clip/init! tmp-db)
+      (clip/record! "guix home reconfigure desktop/home.scm")
+      (clip/record! "zig build -p build --release")
+      (clip/record! "clojure fastbb wayland compositor")
+      (is (= 3 (count (clip/search ""))))
+      (let [hits (clip/search "wayland")]
+        (is (= 1 (count hits)))
+        (is (= "clojure fastbb wayland compositor" (:value (first hits)))))
+      (clip/log-key! :action "SUPER+SPACE" "Command Palette")
+      (let [rows (vela.core/db-query "SELECT kind, keys, effect FROM keylog")]
+        (is (= [["action" "SUPER+SPACE" "Command Palette"]] rows)))
+      (finally
+        (.delete (java.io.File. tmp-db))))))
+
+(deftest hyprctl-compat-json-test
+  (let [st (-> (state/initial-state [1600 1000])
+               (state/map-window {:id 5 :class "google-chrome" :title "GitHub"}))
+        clients (json/parse-string (compat/hyprctl-json st [1600 1000 1.6] "clients") true)
+        active (json/parse-string (compat/hyprctl-json st [1600 1000 1.6] "activewindow") true)]
+    (is (= 1 (count clients)))
+    (is (= "0x5" (:address (first clients))))
+    (is (= "google-chrome" (:class active)))))
+
+(let [{:keys [fail error]} (run-tests)]
+  (when (pos? (+ fail error))
+    (System/exit 1)))

@@ -1,0 +1,130 @@
+;; vela for Guix: `guix build -f guix.scm` builds bin/vela from this checkout
+;; and a fastbb checkout, dynamically linked against wlroots 0.20, Mesa,
+;; FreeType, libjpeg-turbo, libinput, libxkbcommon, and D-Bus, with fastbb's
+;; pre-booted core image appended for ~1 ms Clojure startup.
+(use-modules (guix packages)
+             (guix gexp)
+             (guix build-system zig)
+             ((guix licenses) #:prefix license:)
+             (gnu packages compression)
+             (gnu packages fontutils)
+             (gnu packages freedesktop)
+             (gnu packages gl)
+             (gnu packages glib)
+             (gnu packages image)
+             (gnu packages pcre)
+             (gnu packages pkg-config)
+             (gnu packages sqlite)
+             (gnu packages window-management)
+             (gnu packages xdisorg)
+             (gnu packages zig)
+             (ice-9 match))
+
+(define %source-dir (dirname (current-filename)))
+
+(define %fastbb-dir
+  (canonicalize-path
+   (let ((linked (string-append %source-dir "/deps/fastbb")))
+     (cond ((file-exists? linked) linked)
+           ((getenv "FASTBB_DIR") => identity)
+           (else (string-append (dirname %source-dir) "/fastbb"))))))
+
+(define (source-file? file stat)
+  (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".git" "local.env"))))
+
+(define-public vela
+  (package
+    (name "vela")
+    (version "0.1.0")
+    (source (local-file %source-dir "vela-checkout" #:recursive? #t #:select? source-file?))
+    (build-system zig-build-system)
+    (native-inputs
+     (list pkg-config wayland wayland-protocols))
+    (inputs
+     (list wlroots
+           wayland
+           libinput
+           libxkbcommon
+           pixman
+           mesa
+           freetype
+           libjpeg-turbo
+           libdrm
+           dbus))
+    (arguments
+     (list
+      #:zig zig-0.15
+      #:zig-build-target "aarch64-linux-gnu"
+      #:zig-release-type "safe"
+      #:install-source? #f
+      #:zig-build-flags
+      #~(list "-Dstrip=true"
+              "-Dpcre2=/tmp/pcre2-src/pcre2-10.47"
+              "-Dsqlite=/tmp/sqlite-src"
+              "-Dzlib=/tmp/zlib-src")
+      #:phases
+      #~(modify-phases %standard-phases
+          (add-after 'unpack 'add-fastbb
+            (lambda _
+              (mkdir-p "deps")
+              (copy-recursively #$(local-file %fastbb-dir "fastbb-checkout"
+                                              #:recursive? #t
+                                              #:select? source-file?)
+                                "deps/fastbb")))
+          (add-after 'unpack 'unpack-pcre2
+            (lambda _
+              (mkdir-p "/tmp/pcre2-src")
+              (invoke "tar" "xf" #$(package-source pcre2) "-C" "/tmp/pcre2-src")))
+          (add-after 'unpack 'unpack-zlib
+            (lambda _
+              (mkdir-p "/tmp/zlib-src")
+              (invoke "tar" "xf" #$(package-source zlib) "-C" "/tmp/zlib-src" "--strip-components=1")))
+          (add-after 'unpack 'unpack-sqlite
+            (lambda _
+              (mkdir-p "/tmp/sqlite-src")
+              (invoke "tar" "xf" #$(package-source sqlite-next) "-C" "/tmp/sqlite-src" "--strip-components=1")))
+          ;; Core image is appended to the ELF; strip after install would cut it off.
+          (delete 'strip)
+          (add-after 'install 'move-to-bin
+            (lambda _
+              (let ((bin (string-append #$output "/bin"))
+                    (sessions (string-append #$output "/share/wayland-sessions"))
+                    (portals (string-append #$output "/share/xdg-desktop-portal")))
+                (mkdir-p bin)
+                (rename-file (string-append #$output "/vela")
+                             (string-append bin "/vela"))
+                (mkdir-p sessions)
+                (call-with-output-file (string-append sessions "/vela.desktop")
+                  (lambda (port)
+                    (display
+                     (string-append
+                      "[Desktop Entry]\n"
+                      "Name=vela\n"
+                      "Comment=Bespoke Zig + fastbb Wayland compositor\n"
+                      "Exec=" bin "/vela\n"
+                      "Type=Application\n"
+                      "DesktopNames=vela\n"
+                      "Keywords=tiling;wayland;compositor;\n")
+                     port)))
+                (mkdir-p portals)
+                (call-with-output-file (string-append portals "/vela-portals.conf")
+                  (lambda (port)
+                    (display
+                     (string-append
+                      "[preferred]\n"
+                      "default=gtk\n"
+                      "org.freedesktop.impl.portal.ScreenCast=wlr\n"
+                      "org.freedesktop.impl.portal.Screenshot=wlr\n")
+                     port)))))))))
+    (supported-systems '("aarch64-linux"))
+    (home-page "https://github.com/doueng/vela")
+    (synopsis "Bespoke Zig + fastbb Wayland compositor for the M1 MacBook Air")
+    (description
+     "vela is a single-process Wayland compositor written in Zig 0.15 on wlroots
+0.20 with fastbb embedded in-process. It combines an Apple AGX TBDR GLES
+renderer (single-pass SDF rounded corners, damage-gated Kawase blur, direct
+scanout), declarative Clojure window trees and first-class tab groups, a
+Quint-verified input router, and built-in Dusk-style UI overlays.")
+    (license license:expat)))
+
+vela
