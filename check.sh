@@ -26,10 +26,11 @@ if [ ! -e deps/fastbb ] && [ -d ../fastbb ]; then
   ln -sfn "$PWD/../fastbb" deps/fastbb
 fi
 
-GUIX_PKGS=(zig@0.15 wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype libjpeg-turbo libdrm dbus libnotify pkg-config)
+# Zig 0.17.1 comes from fastbb's zig.scm, since Guix packages Zig only up to 0.16.
+GUIX_PKGS=(wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype libjpeg-turbo libdrm dbus libnotify pkg-config)
 run_in_env() {
   if command -v guix >/dev/null; then
-    guix shell "${GUIX_PKGS[@]}" -- "$@"
+    guix shell -e "(load \"$PWD/deps/fastbb/zig.scm\")" "${GUIX_PKGS[@]}" -- "$@"
   else
     "$@"
   fi

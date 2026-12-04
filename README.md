@@ -1,7 +1,7 @@
 # vela
 
 A bespoke Wayland compositor for the Apple MacBook Air (M1, J313, Asahi Linux),
-written in **Zig 0.15** on **wlroots 0.20** with **[fastbb](../fastbb)** embedded
+written in **Zig 0.17** on **wlroots 0.20** with **[fastbb](../fastbb)** embedded
 in-process.
 
 One binary replaces Hyprland, Dusk (GPUI + `dusk-bb`), `hyprkan`, `keyleader`,
@@ -10,11 +10,11 @@ single-threaded `epoll` loop, and one Apple AGX TBDR OpenGL ES render pass.
 
 ## Install
 
-Requires Zig 0.15.2, [fastbb](../fastbb), and `wlroots 0.20` (plus Wayland,
+Requires Zig 0.17.1, [fastbb](../fastbb), and `wlroots 0.20` (plus Wayland,
 libinput, xkbcommon, pixman, Mesa GLES2/EGL, FreeType 2, libjpeg-turbo, libdrm,
 and D-Bus).
 
-    guix shell zig@0.15 wlroots wayland wayland-protocols libinput libxkbcommon \
+    guix shell -e '(load "deps/fastbb/zig.scm")' wlroots wayland wayland-protocols libinput libxkbcommon \
       pixman mesa freetype libjpeg-turbo libdrm dbus pkg-config \
       -- zig build -p build --release
 

@@ -91,7 +91,7 @@ pub const AppRouteKind = enum(u8) {
 };
 
 pub const AppRoute = struct {
-    class_buf: [64]u8 = [_]u8{0} ** 64,
+    class_buf: [64]u8 = @splat(0),
     class_len: u8 = 0,
     mods: u8 = 0,
     keycode: u32 = 0,
@@ -130,16 +130,16 @@ pub const Decision = union(enum) {
 };
 
 pub const Router = struct {
-    bindings: [limits.bindings_max]Binding = [_]Binding{.{}} ** limits.bindings_max,
+    bindings: [limits.bindings_max]Binding = @splat(.{}),
     bindings_len: usize = 0,
 
-    leader_nodes: [limits.leader_nodes_max]LeaderNode = [_]LeaderNode{.{}} ** limits.leader_nodes_max,
+    leader_nodes: [limits.leader_nodes_max]LeaderNode = @splat(.{}),
     leader_nodes_len: usize = 0,
 
-    app_routes: [limits.app_routes_max]AppRoute = [_]AppRoute{.{}} ** limits.app_routes_max,
+    app_routes: [limits.app_routes_max]AppRoute = @splat(.{}),
     app_routes_len: usize = 0,
 
-    holds: [limits.active_holds_max]ActiveHold = [_]ActiveHold{.{}} ** limits.active_holds_max,
+    holds: [limits.active_holds_max]ActiveHold = @splat(.{}),
 
     active_leader: ?u16 = null,
     overlay_grab: bool = false,
@@ -149,8 +149,8 @@ pub const Router = struct {
     /// release is vela's too, never a stray release in the newly focused
     /// window. Keys whose press went to a client: their release goes
     /// to it, even when an overlay grabbed the keyboard in between.
-    consumed: std.StaticBitSet(keys_tracked) = std.StaticBitSet(keys_tracked).initEmpty(),
-    forwarded: std.StaticBitSet(keys_tracked) = std.StaticBitSet(keys_tracked).initEmpty(),
+    consumed: std.StaticBitSet(keys_tracked) = .empty,
+    forwarded: std.StaticBitSet(keys_tracked) = .empty,
 
     pub fn clearBindings(self: *Router) void {
         self.bindings_len = 0;

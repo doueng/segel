@@ -2,6 +2,7 @@
 //! Single GPU texture shared by tab bars, notification toasts, OSD, launcher,
 //! which-key leader hints, and window/token hints.
 const std = @import("std");
+const sys = @import("../sys.zig");
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 
@@ -62,7 +63,7 @@ pub const FontAtlas = struct {
     gl_tex: c.GLuint = 0,
 
     // Open-addressed fixed glyph cache
-    cache: [limits.glyph_cache_max]GlyphInfo = [_]GlyphInfo{.{}} ** limits.glyph_cache_max,
+    cache: [limits.glyph_cache_max]GlyphInfo = @splat(.{}),
 
     pub fn init(self: *FontAtlas) void {
         self.pixels = std.heap.page_allocator.alloc(u8, limits.atlas_width * limits.atlas_height) catch null;
@@ -106,15 +107,15 @@ pub const FontAtlas = struct {
     }
 
     fn findAnyTtf(dir_path: []const u8) ?[256]u8 {
-        var dir = std.fs.openDirAbsolute(dir_path, .{ .iterate = true }) catch return null;
-        defer dir.close();
+        var dir = std.Io.Dir.openDirAbsolute(sys.io(), dir_path, .{ .iterate = true }) catch return null;
+        defer dir.close(sys.io());
         var walker = dir.walk(std.heap.page_allocator) catch return null;
         defer walker.deinit();
         var count: usize = 0;
         while (count < 256) : (count += 1) {
-            const entry = (walker.next() catch break) orelse break;
+            const entry = (walker.next(sys.io()) catch break) orelse break;
             if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".ttf")) {
-                var out: [256]u8 = [_]u8{0} ** 256;
+                var out: [256]u8 = @splat(0);
                 const s = std.fmt.bufPrint(&out, "{s}/{s}", .{ dir_path, entry.path }) catch continue;
                 if (s.len < out.len) {
                     out[s.len] = 0;

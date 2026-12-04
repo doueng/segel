@@ -11,6 +11,7 @@
 //!      - Draw analytical Gaussian SDF drop shadows + rounded borders in one pass.
 //!   5. Sync dirty FreeType glyph atlas rows and render all UI text runs.
 const std = @import("std");
+const sys = @import("../sys.zig");
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const shaders = @import("shaders.zig");
@@ -90,7 +91,7 @@ pub const GpuRenderer = struct {
     atlas: font.FontAtlas = .{},
 
     // Last captured screenshot buffer (RGBA8) when requested by headless E2E or user.
-    pending_screenshot_path: [256]u8 = [_]u8{0} ** 256,
+    pending_screenshot_path: [256]u8 = @splat(0),
     pending_screenshot_len: usize = 0,
     last_pixel_hash: u64 = 0,
 
@@ -299,7 +300,7 @@ pub const GpuRenderer = struct {
         scale: f32,
         lookup: WindowTexLookup,
     ) bool {
-        const t0 = std.time.nanoTimestamp();
+        const t0 = sys.nanoTimestamp();
 
         const phys_w: i32 = output.width;
         const phys_h: i32 = output.height;
@@ -320,7 +321,7 @@ pub const GpuRenderer = struct {
                         c.wlr_output_state_set_buffer(&state, &client_buf.*.base);
                         if (c.wlr_output_test_state(output, &state)) {
                             if (c.wlr_output_commit_state(output, &state)) {
-                                const dt_us: u32 = @intCast(@max(0, @divTrunc(std.time.nanoTimestamp() - t0, 1000)));
+                                const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                 scene.perf.recordFrame(dt_us, true);
                                 scene.clearDamage();
                                 return true;
@@ -337,7 +338,7 @@ pub const GpuRenderer = struct {
         // 2. Custom AGX GLES 2/3 path (direct FBO access inside wlroots' EGL context).
         if (c.wlr_renderer_is_gles2(wlr_renderer)) {
             if (self.renderGles(wlr_renderer, output, &state, scene, phys_w, phys_h, logical_w, logical_h, scale, lookup)) {
-                const dt_us: u32 = @intCast(@max(0, @divTrunc(std.time.nanoTimestamp() - t0, 1000)));
+                const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                 scene.perf.recordFrame(dt_us, false);
                 scene.clearDamage();
                 return true;
@@ -346,7 +347,7 @@ pub const GpuRenderer = struct {
 
         // 3. Pixman / software fallback path (guarantees headless tests run everywhere).
         const ok = self.renderFallbackPass(output, &state, scene, phys_w, phys_h, scale, lookup);
-        const dt_us: u32 = @intCast(@max(0, @divTrunc(std.time.nanoTimestamp() - t0, 1000)));
+        const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
         scene.perf.recordFrame(dt_us, false);
         scene.clearDamage();
         return ok;
@@ -789,11 +790,11 @@ pub const GpuRenderer = struct {
         hasher.update(rgba);
         self.last_pixel_hash = hasher.final();
 
-        const file = std.fs.cwd().createFile(path, .{}) catch return;
-        defer file.close();
+        const file = std.Io.Dir.cwd().createFile(sys.io(), path, .{}) catch return;
+        defer file.close(sys.io());
         var hdr_buf: [64]u8 = undefined;
         const hdr = std.fmt.bufPrint(&hdr_buf, "P6\n{d} {d}\n255\n", .{ uw, uh }) catch return;
-        file.writeAll(hdr) catch return;
+        file.writeStreamingAll(sys.io(), hdr) catch return;
 
         // Write top-down RGB (FBO row 0 is already the top scanline).
         const row_rgb = std.heap.page_allocator.alloc(u8, uw * 3) catch return;
@@ -805,7 +806,7 @@ pub const GpuRenderer = struct {
                 row_rgb[x * 3 + 1] = src_row[x * 4 + 1];
                 row_rgb[x * 3 + 2] = src_row[x * 4 + 2];
             }
-            file.writeAll(row_rgb) catch return;
+            file.writeStreamingAll(sys.io(), row_rgb) catch return;
         }
     }
 

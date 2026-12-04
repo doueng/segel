@@ -9,6 +9,7 @@
 //!   vela --headless-eval EX  boot headless compositor, evaluate EXPR, and exit cleanly
 //!   vela ctl EXPR            send EDN/Clojure expression to running $VELA_SOCKET
 const std = @import("std");
+const sys = @import("sys.zig");
 const fastbb = @import("fastbb");
 const api = fastbb.api;
 const limits = @import("limits.zig");
@@ -34,25 +35,25 @@ const libs = [_]fastbb.Lib{
 /// VELA_LOG=1 does the same in nested and headless runs.
 fn openSessionLog() void {
     var dir_buf: [512]u8 = undefined;
-    const dir = if (std.posix.getenv("XDG_STATE_HOME")) |s|
+    const dir = if (sys.getenv("XDG_STATE_HOME")) |s|
         std.fmt.bufPrint(&dir_buf, "{s}/vela", .{s}) catch return
-    else if (std.posix.getenv("HOME")) |h|
+    else if (sys.getenv("HOME")) |h|
         std.fmt.bufPrint(&dir_buf, "{s}/.local/state/vela", .{h}) catch return
     else
         return;
-    std.fs.cwd().makePath(dir) catch return;
+    std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch return;
     var path_buf: [600]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/vela.log", .{dir}) catch return;
     var old_buf: [600]u8 = undefined;
     const old = std.fmt.bufPrint(&old_buf, "{s}/vela.log.1", .{dir}) catch return;
-    if (std.fs.cwd().statFile(path)) |st| {
-        if (st.size > 4 * 1024 * 1024) std.fs.cwd().rename(path, old) catch {};
+    if (std.Io.Dir.cwd().statFile(sys.io(), path, .{})) |st| {
+        if (st.size > 4 * 1024 * 1024) std.Io.Dir.rename(.cwd(), path, .cwd(), old, sys.io()) catch {};
     } else |_| {}
-    const file = std.fs.cwd().createFile(path, .{ .truncate = false }) catch return;
-    defer file.close();
-    file.seekFromEnd(0) catch {};
-    std.posix.dup2(file.handle, 2) catch return;
-    std.debug.print("vela: session start pid {d} at {d}\n", .{ std.os.linux.getpid(), std.time.timestamp() });
+    const file = std.Io.Dir.cwd().createFile(sys.io(), path, .{ .truncate = false }) catch return;
+    defer file.close(sys.io());
+    _ = std.os.linux.lseek(file.handle, 0, std.os.linux.SEEK.END);
+    sys.dup2(file.handle, 2) catch return;
+    std.debug.print("vela: session start pid {d} at {d}\n", .{ std.os.linux.getpid(), sys.timestamp() });
 }
 
 fn evalStr(src: []const u8) !api.value.Value {
@@ -72,7 +73,7 @@ fn initImage() anyerror!void {
 fn entry(args: []const [:0]const u8) anyerror!void {
     // Subcommand: `vela ctl EXPR` (zero compositor boot, talks straight to socket)
     if (args.len >= 2 and std.mem.eql(u8, args[0], "ctl")) {
-        const sock = std.posix.getenv("VELA_SOCKET") orelse "/tmp/vela.sock";
+        const sock = sys.getenv("VELA_SOCKET") orelse "/tmp/vela.sock";
         return ipc.runCtlClient(sock, args[1]);
     }
 
@@ -110,8 +111,8 @@ fn entry(args: []const [:0]const u8) anyerror!void {
         }
     }
 
-    const login_session = mode == .auto and std.posix.getenv("WAYLAND_DISPLAY") == null;
-    if (login_session or std.posix.getenv("VELA_LOG") != null) openSessionLog();
+    const login_session = mode == .auto and sys.getenv("WAYLAND_DISPLAY") == null;
+    if (login_session or sys.getenv("VELA_LOG") != null) openSessionLog();
 
     try natives.comp.init(mode, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
     defer {
@@ -133,12 +134,12 @@ fn entry(args: []const [:0]const u8) anyerror!void {
     _ = try evalStr("(vela.main/main)");
 }
 
-pub fn main() !void {
-    if (std.posix.getenv("VELA_AS_FBB") != null) return fastbb.main();
+pub fn main(init: std.process.Init.Minimal) !void {
+    if (sys.getenv("VELA_AS_FBB") != null) return fastbb.main(init);
     fastbb.embed = .{
         .init = initImage,
         .main = entry,
         .libs = &libs,
     };
-    return fastbb.main();
+    return fastbb.main(init);
 }

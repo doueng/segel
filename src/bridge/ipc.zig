@@ -15,6 +15,7 @@
 //! the line waits in its buffer. A full client table evicts its longest-idle
 //! client, else leaves the connection in the listen backlog.
 const std = @import("std");
+const sys = @import("../sys.zig");
 const posix = std.posix;
 const limits = @import("../limits.zig");
 
@@ -63,7 +64,7 @@ pub const OutBuf = struct {
     pub fn flush(self: *OutBuf, fd: posix.fd_t) !usize {
         var wrote: usize = 0;
         while (self.head < self.tail) {
-            const n = posix.write(fd, self.data[self.head..self.tail]) catch |e| switch (e) {
+            const n = sys.write(fd, self.data[self.head..self.tail]) catch |e| switch (e) {
                 error.WouldBlock => return wrote,
                 else => return e,
             };
@@ -120,9 +121,9 @@ comptime {
 
 pub const IpcServer = struct {
     listen_fd: posix.fd_t = -1,
-    path_buf: [256]u8 = [_]u8{0} ** 256,
+    path_buf: [256]u8 = @splat(0),
     path_len: usize = 0,
-    clients: [limits.ipc_clients_max]Client = [_]Client{.{}} ** limits.ipc_clients_max,
+    clients: [limits.ipc_clients_max]Client = @splat(.{}),
     /// Set by `drainClients` when work is left for the next step: a request
     /// waiting for room, or a reply part-written to a reader that is keeping up.
     busy: bool = false,
@@ -136,17 +137,17 @@ pub const IpcServer = struct {
         self.path_len = n;
 
         // Remove stale socket file if present.
-        posix.unlink(self.path_buf[0..n]) catch {};
+        sys.unlink(self.path_buf[0..n]) catch {};
 
-        const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
-        errdefer posix.close(fd);
+        const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
+        errdefer sys.close(fd);
 
-        var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = [_]u8{0} ** 108 };
+        var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) };
         if (n >= addr.path.len) return error.PathTooLong;
         @memcpy(addr.path[0..n], path[0..n]);
 
-        try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
-        try posix.listen(fd, limits.ipc_listen_backlog);
+        try sys.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+        try sys.listen(fd, limits.ipc_listen_backlog);
         self.listen_fd = fd;
     }
 
@@ -155,11 +156,11 @@ pub const IpcServer = struct {
             if (cl.fd >= 0) self.closeClient(cl);
         }
         if (self.listen_fd >= 0) {
-            posix.close(self.listen_fd);
+            sys.close(self.listen_fd);
             self.listen_fd = -1;
         }
         if (self.path_len > 0) {
-            posix.unlink(self.path_buf[0..self.path_len]) catch {};
+            sys.unlink(self.path_buf[0..self.path_len]) catch {};
         }
     }
 
@@ -169,7 +170,7 @@ pub const IpcServer = struct {
 
     fn closeClient(self: *IpcServer, cl: *Client) void {
         _ = self;
-        if (cl.fd >= 0) posix.close(cl.fd);
+        if (cl.fd >= 0) sys.close(cl.fd);
         cl.out.deinit();
         cl.fd = -1;
         cl.subscriber = false;
@@ -226,7 +227,7 @@ pub const IpcServer = struct {
                 // Else it waits in the backlog until a client leaves.
                 break :blk self.evictIdle(now_ms) orelse return;
             };
-            const cfd = posix.accept(self.listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch return;
+            const cfd = sys.accept(self.listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch return;
             const gen = slot.gen +% 1;
             slot.* = .{ .fd = cfd, .gen = gen, .last_active_ms = now_ms };
         }
@@ -393,17 +394,17 @@ pub const IpcServer = struct {
 
 /// Synchronous `vela ctl` client: sends `expr` to `sock_path` and writes reply to stdout.
 pub fn runCtlClient(sock_path: []const u8, expr: []const u8) !void {
-    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
-    defer posix.close(fd);
+    const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer sys.close(fd);
 
-    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = [_]u8{0} ** 108 };
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) };
     if (sock_path.len >= addr.path.len) return error.PathTooLong;
     @memcpy(addr.path[0..sock_path.len], sock_path);
-    try posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    try sys.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
 
     try writeAll(fd, expr);
     try writeAll(fd, "\n");
-    try posix.shutdown(fd, .send);
+    try sys.shutdown(fd, .send);
 
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -416,5 +417,5 @@ pub fn runCtlClient(sock_path: []const u8, expr: []const u8) !void {
 /// Blocking write of all of `data`.
 fn writeAll(fd: posix.fd_t, data: []const u8) !void {
     var off: usize = 0;
-    while (off < data.len) off += try posix.write(fd, data[off..]);
+    while (off < data.len) off += try sys.write(fd, data[off..]);
 }

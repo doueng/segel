@@ -5,7 +5,9 @@
 (use-modules (guix packages)
              (guix gexp)
              (guix build-system zig)
+             (guix utils)
              ((guix licenses) #:prefix license:)
+             (gnu packages base)
              (gnu packages compression)
              (gnu packages fontutils)
              (gnu packages freedesktop)
@@ -17,7 +19,6 @@
              (gnu packages sqlite)
              (gnu packages window-management)
              (gnu packages xdisorg)
-             (gnu packages zig)
              (ice-9 match))
 
 (define %source-dir (dirname (current-filename)))
@@ -28,6 +29,9 @@
      (cond ((file-exists? linked) linked)
            ((getenv "FASTBB_DIR") => identity)
            (else (string-append (dirname %source-dir) "/fastbb"))))))
+
+;; Zig 0.17.1, which Guix does not package yet: fastbb's zig.scm.
+(define zig-0.17 (load (string-append %fastbb-dir "/zig.scm")))
 
 (define (source-file? file stat)
   (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".git" "local.env"))))
@@ -53,8 +57,11 @@
            dbus))
     (arguments
      (list
-      #:zig zig-0.15
-      #:zig-build-target "aarch64-linux-gnu"
+      #:zig zig-0.17
+      ;; Guix's glibc version: Zig 0.17 links with --no-allow-shlib-undefined,
+      ;; and the libraries need symbols newer than Zig's default glibc.
+      #:zig-build-target (string-append "aarch64-linux-gnu."
+                                        (version-major+minor (package-version glibc)))
       #:zig-release-type "safe"
       #:install-source? #f
       #:zig-build-flags
@@ -120,7 +127,7 @@
     (home-page "https://github.com/doueng/vela")
     (synopsis "Bespoke Zig + fastbb Wayland compositor for the M1 MacBook Air")
     (description
-     "vela is a single-process Wayland compositor written in Zig 0.15 on wlroots
+     "vela is a single-process Wayland compositor written in Zig 0.17 on wlroots
 0.20 with fastbb embedded in-process. It combines an Apple AGX TBDR GLES
 renderer (single-pass SDF rounded corners, damage-gated Kawase blur, direct
 scanout), declarative Clojure window trees and first-class tab groups, a

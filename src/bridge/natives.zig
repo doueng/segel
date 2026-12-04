@@ -8,6 +8,7 @@
 //!   - Zero Clojure callbacks execute inside C wlroots handlers; step! returns
 //!     queued events as a Clojure vector of maps cleanly on the main fiber.
 const std = @import("std");
+const sys = @import("../sys.zig");
 const fastbb = @import("fastbb");
 const api = fastbb.api;
 const Value = api.value.Value;
@@ -21,7 +22,7 @@ const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
 const db_mod = @import("db.zig");
 
-var comp_bytes: [@sizeOf(comp_mod.Compositor)]u8 align(@alignOf(comp_mod.Compositor)) = [_]u8{0} ** @sizeOf(comp_mod.Compositor);
+var comp_bytes: [@sizeOf(comp_mod.Compositor)]u8 align(@alignOf(comp_mod.Compositor)) = @splat(0);
 pub const comp: *comp_mod.Compositor = @ptrCast(&comp_bytes);
 
 fn fail(comptime fmt: []const u8, args: anytype) E {
@@ -548,7 +549,7 @@ fn spawnDetachedF(args: []Value) E!Value {
     try arity(args, 1, "spawn-detached!");
     var arg_buf: [4096]u8 = undefined;
     var off: usize = 0;
-    var argv: [33][*c]u8 = [_][*c]u8{null} ** 33;
+    var argv: [33][*c]u8 = @splat(null);
     var argc: usize = 0;
 
     var seq = try api.seq.seq(args[0]);
@@ -572,31 +573,31 @@ fn spawnDetachedF(args: []Value) E!Value {
     // A close-on-exec pipe carries exec's errno back: it closes empty when
     // the command starts, so a launcher typo or a missing binary is reported to
     // the caller instead of vanishing in the grandchild.
-    const pipe = std.posix.pipe2(.{ .CLOEXEC = true }) catch return .false;
-    const pid1 = std.posix.fork() catch {
-        std.posix.close(pipe[0]);
-        std.posix.close(pipe[1]);
+    const pipe = sys.pipe2(.{ .CLOEXEC = true }) catch return .false;
+    const pid1 = sys.fork() catch {
+        sys.close(pipe[0]);
+        sys.close(pipe[1]);
         return .false;
     };
     if (pid1 == 0) {
-        const pid2 = std.posix.fork() catch c._exit(127);
+        const pid2 = sys.fork() catch c._exit(127);
         if (pid2 > 0) c._exit(0);
         _ = c.setsid();
-        const devnull = std.posix.open("/dev/null", .{ .ACCMODE = .RDWR }, 0) catch -1;
+        const devnull = sys.open("/dev/null", .{ .ACCMODE = .RDWR }, 0) catch -1;
         if (devnull >= 0) {
-            _ = std.posix.dup2(devnull, 0) catch {};
-            _ = std.posix.dup2(devnull, 1) catch {};
-            _ = std.posix.dup2(devnull, 2) catch {};
-            if (devnull > 2) std.posix.close(devnull);
+            _ = sys.dup2(devnull, 0) catch {};
+            _ = sys.dup2(devnull, 1) catch {};
+            _ = sys.dup2(devnull, 2) catch {};
+            if (devnull > 2) sys.close(devnull);
         }
         _ = c.execvp(argv[0], @ptrCast(&argv[0]));
         const err: i32 = std.c._errno().*;
-        _ = std.posix.write(pipe[1], std.mem.asBytes(&err)) catch {};
+        _ = sys.write(pipe[1], std.mem.asBytes(&err)) catch {};
         c._exit(127);
     }
-    std.posix.close(pipe[1]);
-    defer std.posix.close(pipe[0]);
-    const res = std.posix.waitpid(pid1, 0);
+    sys.close(pipe[1]);
+    defer sys.close(pipe[0]);
+    const res = sys.waitpid(pid1, 0);
     // Status 0: the intermediate child forked the command and left cleanly.
     if (res.status != 0) return .false;
     var err: i32 = 0;
@@ -856,7 +857,7 @@ fn perfF(args: []Value) E!Value {
 /// The clock frame-times and perf use, in us, so tests can line them up.
 fn clockUsF(args: []Value) E!Value {
     try arity(args, 0, "clock-us");
-    return Value.makeFix(@intCast(@divTrunc(std.time.nanoTimestamp(), 1_000)));
+    return Value.makeFix(@intCast(@divTrunc(sys.nanoTimestamp(), 1_000)));
 }
 
 /// Start times (us, oldest first) of the last frames, for pacing checks.

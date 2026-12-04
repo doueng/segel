@@ -10,6 +10,7 @@
 //! cleanly on the Clojure main fiber after wl_event_loop_dispatch returns.
 //! The 60 Hz output frame callback stays 100% inside pure Zig.
 const std = @import("std");
+const sys = @import("../sys.zig");
 const posix = std.posix;
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
@@ -61,9 +62,9 @@ pub const Event = struct {
     id: u64 = 0, // win_id, binding_id, leader_node_id, click_id, client_idx
     a: u32 = 0, // keycode, urgency, lid_closed, etc.
     b: u32 = 0, // mods, pressed, etc.
-    text_buf: [512]u8 = [_]u8{0} ** 512,
+    text_buf: [512]u8 = @splat(0),
     text_len: usize = 0,
-    extra_buf: [256]u8 = [_]u8{0} ** 256,
+    extra_buf: [256]u8 = @splat(0),
     extra_len: usize = 0,
 
     pub fn setText(self: *Event, s: []const u8) void {
@@ -125,11 +126,11 @@ pub const Window = struct {
     id: u64 = 0,
     comp: *Compositor = undefined,
     toplevel: ?*c.wlr_xdg_toplevel = null,
-    app_id: [64]u8 = [_]u8{0} ** 64,
+    app_id: [64]u8 = @splat(0),
     app_id_len: usize = 0,
-    title: [256]u8 = [_]u8{0} ** 256,
+    title: [256]u8 = @splat(0),
     title_len: usize = 0,
-    tag: [128]u8 = [_]u8{0} ** 128,
+    tag: [128]u8 = @splat(0),
     tag_len: usize = 0,
     last_w: i32 = 0,
     last_h: i32 = 0,
@@ -239,7 +240,7 @@ fn removeListener(listener: *c.wl_listener) void {
 }
 
 fn nowMs() i64 {
-    return @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000_000));
+    return @intCast(@divTrunc(sys.nanoTimestamp(), 1_000_000));
 }
 
 fn isInternalName(name: []const u8) bool {
@@ -259,7 +260,7 @@ fn autoScale(out: *c.wlr_output) f32 {
 }
 
 fn nowUs() i64 {
-    return @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000));
+    return @intCast(@divTrunc(sys.nanoTimestamp(), 1_000));
 }
 
 pub const Compositor = struct {
@@ -288,7 +289,7 @@ pub const Compositor = struct {
     v_ptr_mgr: ?*c.wlr_virtual_pointer_manager_v1 = null,
     session_lock_mgr: ?*c.wlr_session_lock_manager_v1 = null,
 
-    socket_name_buf: [64]u8 = [_]u8{0} ** 64,
+    socket_name_buf: [64]u8 = @splat(0),
     socket_name_len: usize = 0,
 
     next_win_id: u64 = 1,
@@ -302,10 +303,10 @@ pub const Compositor = struct {
     /// The session bus is wanted (not in plain headless tests); `dbus` reconnects as needed.
     dbus_wanted: bool = false,
 
-    windows: [limits.windows_max]Window = [_]Window{.{}} ** limits.windows_max,
-    outputs: [limits.outputs_max]OutputSlot = [_]OutputSlot{.{}} ** limits.outputs_max,
-    keyboards: [16]KeyboardSlot = [_]KeyboardSlot{.{}} ** 16,
-    switches: [8]SwitchSlot = [_]SwitchSlot{.{}} ** 8,
+    windows: [limits.windows_max]Window = @splat(.{}),
+    outputs: [limits.outputs_max]OutputSlot = @splat(.{}),
+    keyboards: [16]KeyboardSlot = @splat(.{}),
+    switches: [8]SwitchSlot = @splat(.{}),
 
     router: router_mod.Router = .{},
     scene: scene_mod.Scene = .{},
@@ -315,7 +316,7 @@ pub const Compositor = struct {
     gpu: gpu_mod.GpuRenderer = .{},
     keyway: keyway_mod.KeywayClient = .{},
     ipc: ipc_mod.IpcServer = .{},
-    ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = [_]IpcPayloadSlot{.{}} ** ipc_payload_slots,
+    ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = @splat(.{}),
     dbus: dbus_mod.DbusNotifications = .{},
     events: EventQueue = .{},
     /// ipc_eval events queued and not yet handed to Clojure.
@@ -358,10 +359,10 @@ pub const Compositor = struct {
         c.wlr_log_init(c.WLR_ERROR, null);
         self.gpu.init();
 
-        const kw_path = std.posix.getenv("KEYWAY_SOCKET") orelse "/run/keyway.sock";
+        const kw_path = sys.getenv("KEYWAY_SOCKET") orelse "/run/keyway.sock";
         self.keyway = keyway_mod.KeywayClient.init(kw_path);
 
-        const had_outer_wayland = (std.posix.getenv("WAYLAND_DISPLAY") != null);
+        const had_outer_wayland = (sys.getenv("WAYLAND_DISPLAY") != null);
 
         const display = c.wl_display_create() orelse return error.WaylandDisplayFailed;
         self.display = display;
@@ -439,8 +440,8 @@ pub const Compositor = struct {
         const cur = c.wlr_cursor_create() orelse return error.CursorFailed;
         self.cursor = cur;
         c.wlr_cursor_attach_output_layout(cur, ol);
-        const xcursor_theme: [*c]const u8 = if (std.posix.getenv("XCURSOR_THEME")) |t| t.ptr else "Adwaita";
-        const xcursor_size: u32 = if (std.posix.getenv("XCURSOR_SIZE")) |s|
+        const xcursor_theme: [*c]const u8 = if (sys.getenv("XCURSOR_THEME")) |t| t.ptr else "Adwaita";
+        const xcursor_size: u32 = if (sys.getenv("XCURSOR_SIZE")) |s|
             std.fmt.parseInt(u32, s, 10) catch 20
         else
             20;
@@ -500,10 +501,10 @@ pub const Compositor = struct {
         // Never reuse an inherited $VELA_SOCKET (which belongs to an outer compositor session
         // and would be unlinked when a nested or headless test vela starts/stops).
         var ipc_buf: [256]u8 = undefined;
-        const ipc_path = if (std.posix.getenv("VELA_LISTEN_SOCKET")) |p|
+        const ipc_path = if (sys.getenv("VELA_LISTEN_SOCKET")) |p|
             p
         else blk: {
-            const rt_dir = std.posix.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
+            const rt_dir = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
             break :blk std.fmt.bufPrint(&ipc_buf, "{s}/vela-{s}.sock", .{ rt_dir, self.socketName() }) catch "/tmp/vela.sock";
         };
         self.ipc.start(ipc_path) catch {};
@@ -526,7 +527,7 @@ pub const Compositor = struct {
         _ = c.unsetenv("SWAYSOCK");
 
         // Start D-Bus notification daemon unless headless test disables it (VELA_DBUS=1 enables in headless).
-        self.dbus_wanted = (mode != .headless or std.posix.getenv("VELA_DBUS") != null);
+        self.dbus_wanted = (mode != .headless or sys.getenv("VELA_DBUS") != null);
 
         self.cursor_last_move_ms = nowMs();
         self.running = true;

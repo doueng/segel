@@ -1,7 +1,7 @@
 const std = @import("std");
 
 // vela: a bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux),
-// written in Zig 0.15 with fastbb embedded in-process so policy, layouts,
+// written in Zig 0.17 with fastbb embedded in-process so policy, layouts,
 // tabs, Dusk-style UI overlays, launcher, notifications, and clipboard share
 // one heap and one epoll loop.
 //
@@ -13,13 +13,12 @@ const std = @import("std");
 // core image (--dump-image) maps in ~1 ms without pointer fix-ups.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{
-        .default_target = .{
-            .abi = .gnu,
-            .cpu_model = .native,
-        },
+        // Native, so the host's glibc version is detected: Zig 0.17 links
+        // with --no-allow-shlib-undefined, and Guix's libraries need its glibc.
+        .default_target = .{ .cpu_model = .native },
     });
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
-    const home = b.graph.env_map.get("HOME") orelse "/";
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
+    const home = b.graph.environ_map.get("HOME") orelse "/";
     const pcre2_dir = b.option([]const u8, "pcre2", "unpacked pcre2 source directory") orelse
         b.pathJoin(&.{ home, ".cache/fastbb/src/pcre2-10.47" });
     const sqlite_dir = b.option([]const u8, "sqlite", "unpacked sqlite-autoconf source directory") orelse
@@ -31,7 +30,7 @@ pub fn build(b: *std.Build) void {
 
     const fastbb_dep = b.dependency("fastbb", .{
         .target = target,
-        .release = optimize != .Debug,
+        .release = optimize != .debug,
         .pcre2 = pcre2_dir,
         .sqlite = sqlite_dir,
         .zlib = zlib_dir,
@@ -58,6 +57,17 @@ pub fn build(b: *std.Build) void {
     mod.addImport("fastbb", fastbb);
     mod.addIncludePath(gen_headers.getDirectory());
     mod.addCMacro("WLR_USE_UNSTABLE", "1");
+
+    // Zig 0.17 has no @cImport: src/c.h is translated here, with the
+    // libraries' pkg-config include paths, into the module src/c.zig re-exports.
+    const tc = b.addTranslateC(.{
+        .root_source_file = b.path("src/c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    tc.addIncludePath(gen_headers.getDirectory());
+    for (system_libs) |lib| tc.linkSystemLibrary(lib, .{});
+    mod.addImport("vela_c", tc.createModule());
 
     linkSystemLibs(mod);
 
@@ -100,21 +110,22 @@ pub fn build(b: *std.Build) void {
     b.step("test", "Zig unit and invariant tests").dependOn(&run_tests.step);
 }
 
+const system_libs = [_][]const u8{
+    "wlroots-0.20",
+    "wayland-server",
+    "libinput",
+    "xkbcommon",
+    "pixman-1",
+    "glesv2",
+    "egl",
+    "freetype2",
+    "libjpeg",
+    "libdrm",
+    "dbus-1",
+};
+
 fn linkSystemLibs(mod: *std.Build.Module) void {
-    const libs = [_][]const u8{
-        "wlroots-0.20",
-        "wayland-server",
-        "libinput",
-        "xkbcommon",
-        "pixman-1",
-        "glesv2",
-        "egl",
-        "freetype2",
-        "libjpeg",
-        "libdrm",
-        "dbus-1",
-    };
-    for (libs) |lib| {
+    for (system_libs) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 }

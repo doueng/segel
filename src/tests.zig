@@ -1,4 +1,5 @@
 const std = @import("std");
+const sys = @import("sys.zig");
 const limits = @import("limits.zig");
 const router_mod = @import("input/router.zig");
 const ui_mod = @import("render/ui.zig");
@@ -256,7 +257,7 @@ test "ipc output queue takes a message whole or not at all" {
     // A reply far larger than a socket buffer is held, not cut.
     var big = ipc_mod.OutBuf{};
     defer big.deinit();
-    const chunk = [_]u8{'y'} ** 4096;
+    const chunk: [4096]u8 = @splat('y');
     var k: usize = 0;
     while (k < 100) : (k += 1) try big.append(&chunk, 1 << 20);
     try std.testing.expectEqual(@as(usize, 409600), big.pending());
@@ -272,7 +273,7 @@ test "ipc reply tickets carry the slot generation" {
 test "ipc server writes a large reply whole to a late reader" {
     var fds: [2]std.posix.fd_t = undefined;
     try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
-    defer std.posix.close(fds[1]);
+    defer sys.close(fds[1]);
     var srv = ipc_mod.IpcServer{};
     srv.clients[3] = .{ .fd = fds[0], .gen = 5, .pending_replies = 1, .eof = true };
     const n: usize = 600_000;

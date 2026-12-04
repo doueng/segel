@@ -82,7 +82,7 @@ pub const BlurSlot = struct {
 };
 
 pub const PerfStats = struct {
-    frame_us: [limits.perf_ring_max]u32 = [_]u32{0} ** limits.perf_ring_max,
+    frame_us: [limits.perf_ring_max]u32 = @splat(0),
     ring_idx: usize = 0,
     ring_count: usize = 0,
     frames_total: u64 = 0,
@@ -96,7 +96,7 @@ pub const PerfStats = struct {
     /// (stretched, squashed or cropped while the client caught up): visible jank.
     mismatch_frames: u64 = 0,
     /// Monotonic start time (us) of each recent frame, for pacing.
-    frame_start_us: [limits.perf_ring_max]i64 = [_]i64{0} ** limits.perf_ring_max,
+    frame_start_us: [limits.perf_ring_max]i64 = @splat(0),
     frame_ts_idx: usize = 0,
     /// How long the last staged layout waited for its clients before it showed (us).
     last_flip_wait_us: i64 = 0,
@@ -128,15 +128,15 @@ pub const PerfStats = struct {
 
 pub const Scene = struct {
     /// Currently visible layout (swapped atomically when configure barrier finishes).
-    active_wins: [limits.layout_rects_max]PlacedWindow = [_]PlacedWindow{.{}} ** limits.layout_rects_max,
+    active_wins: [limits.layout_rects_max]PlacedWindow = @splat(.{}),
     active_len: usize = 0,
 
     /// Pending layout waiting for clients to ack their xdg_toplevel_configure serials.
-    pending_wins: [limits.layout_rects_max]PlacedWindow = [_]PlacedWindow{.{}} ** limits.layout_rects_max,
+    pending_wins: [limits.layout_rects_max]PlacedWindow = @splat(.{}),
     pending_len: usize = 0,
     has_pending: bool = false,
 
-    barrier: [limits.barrier_slots_max]BarrierEntry = [_]BarrierEntry{.{}} ** limits.barrier_slots_max,
+    barrier: [limits.barrier_slots_max]BarrierEntry = @splat(.{}),
     barrier_len: usize = 0,
     barrier_deadline_ms: i64 = 0,
     /// How long a layout may wait for its clients to draw their new sizes.
@@ -149,7 +149,7 @@ pub const Scene = struct {
     full_damage: bool = true,
 
     /// Damage-gated Kawase blur slots (re-blurred only when damage overlaps).
-    blur_slots: [limits.blur_slots_max]BlurSlot = [_]BlurSlot{.{}} ** limits.blur_slots_max,
+    blur_slots: [limits.blur_slots_max]BlurSlot = @splat(.{}),
 
     /// Built-in UI tree (wallpaper overlays, tabs, notifications, OSD, launcher, hints).
     ui_tree: ui.UiTree = .{},

@@ -11,11 +11,11 @@ const c = @import("../c.zig").c;
 
 pub const Notification = struct {
     id: u32 = 0,
-    app_buf: [64]u8 = [_]u8{0} ** 64,
+    app_buf: [64]u8 = @splat(0),
     app_len: usize = 0,
-    summary_buf: [256]u8 = [_]u8{0} ** 256,
+    summary_buf: [256]u8 = @splat(0),
     summary_len: usize = 0,
-    body_buf: [512]u8 = [_]u8{0} ** 512,
+    body_buf: [512]u8 = @splat(0),
     body_len: usize = 0,
     urgency: u8 = 1, // 0=low, 1=normal, 2=critical
     timeout_ms: i32 = 5000,

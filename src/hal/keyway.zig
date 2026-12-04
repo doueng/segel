@@ -2,12 +2,13 @@
 //! Replaces the hyprkan daemon completely: on every window focus change, vela
 //! pushes `focus <class>\n` directly from Zig in < 10 us.
 const std = @import("std");
+const sys = @import("../sys.zig");
 const posix = std.posix;
 
 pub const KeywayClient = struct {
-    sock_path_buf: [128]u8 = [_]u8{0} ** 128,
+    sock_path_buf: [128]u8 = @splat(0),
     sock_path_len: usize = 0,
-    last_class: [64]u8 = [_]u8{0} ** 64,
+    last_class: [64]u8 = @splat(0),
     last_class_len: usize = 0,
     pushes_ok: u64 = 0,
     pushes_err: u64 = 0,
@@ -36,25 +37,25 @@ pub const KeywayClient = struct {
         @memcpy(self.last_class[0..clen], cls[0..clen]);
         self.last_class_len = clen;
 
-        const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0) catch {
+        const fd = sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0) catch {
             self.pushes_err += 1;
             return;
         };
-        defer posix.close(fd);
+        defer sys.close(fd);
 
-        var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = [_]u8{0} ** 108 };
+        var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) };
         const p = self.pathSlice();
         if (p.len >= addr.path.len) return;
         @memcpy(addr.path[0..p.len], p);
 
-        posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch {
+        sys.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch {
             self.pushes_err += 1;
             return;
         };
 
         var msg: [96]u8 = undefined;
         const line = std.fmt.bufPrint(&msg, "focus {s}\n", .{cls[0..clen]}) catch return;
-        _ = posix.write(fd, line) catch {
+        _ = sys.write(fd, line) catch {
             self.pushes_err += 1;
             return;
         };
