@@ -247,6 +247,11 @@ pub const Compositor = struct {
     cursor_last_move_ms: i64 = 0,
     cursor_hidden: bool = false,
     cursor_initialized: bool = false,
+    /// One-shot session-log lines for diagnosing the pointer on bare metal.
+    logged_first_motion: bool = false,
+    logged_first_button: bool = false,
+    /// The session bus is wanted (not in plain headless tests); `dbus` reconnects as needed.
+    dbus_wanted: bool = false,
 
     windows: [limits.windows_max]Window = [_]Window{.{}} ** limits.windows_max,
     outputs: [limits.outputs_max]OutputSlot = [_]OutputSlot{.{}} ** limits.outputs_max,
@@ -372,6 +377,7 @@ pub const Compositor = struct {
         // Seat + Hardware Cursor + Adwaita XCursor + cursor-shape-v1
         const seat = c.wlr_seat_create(display, "seat0") orelse return error.SeatFailed;
         self.seat = seat;
+        self.updateSeatCaps();
         addListener(&seat.*.events.request_set_selection, &self.l_req_set_selection, onRequestSetSelection);
         addListener(&seat.*.events.request_set_cursor, &self.l_req_set_cursor, onRequestSetCursor);
 
@@ -465,9 +471,7 @@ pub const Compositor = struct {
         _ = c.unsetenv("SWAYSOCK");
 
         // Start D-Bus notification daemon unless headless test disables it (VELA_DBUS=1 enables in headless).
-        if (mode != .headless or std.posix.getenv("VELA_DBUS") != null) {
-            self.dbus.start();
-        }
+        self.dbus_wanted = (mode != .headless or std.posix.getenv("VELA_DBUS") != null);
 
         self.cursor_last_move_ms = nowMs();
         self.running = true;
@@ -475,7 +479,7 @@ pub const Compositor = struct {
 
     pub fn deinit(self: *Compositor) void {
         self.running = false;
-        self.dbus.stop();
+        self.dbus.close();
         self.ipc.stop();
         removeListener(&self.l_new_output);
         removeListener(&self.l_new_input);
@@ -538,13 +542,13 @@ pub const Compositor = struct {
         self.ipc.acceptPending();
         self.ipc.drainClients(self, onIpcLine);
 
-        // Drain D-Bus notifications
-        if (self.dbus.active) {
-            self.dbus.poll(@ptrCast(self), onDbusNotification, onDbusNotificationClose);
+        // D-Bus notifications: (re)connects while the bus is down, serves it while owned.
+        const now = nowMs();
+        if (self.dbus_wanted) {
+            self.dbus.tick(now, @ptrCast(self), onDbusNotification, onDbusNotificationClose);
         }
 
         // Check atomic configure-serial barrier timeout (12 ms cap)
-        const now = nowMs();
         if (self.scene.checkBarrierTimeout(now)) {
             self.scheduleAllOutputs();
         }
@@ -882,7 +886,7 @@ pub const Compositor = struct {
         if (c.wlr_output_preferred_mode(out)) |mode| {
             c.wlr_output_state_set_mode(&st, mode);
         }
-        _ = c.wlr_output_commit_state(out, &st);
+        const committed = c.wlr_output_commit_state(out, &st);
 
         if (self.output_layout) |ol| _ = c.wlr_output_layout_add_auto(ol, out);
         if (self.xcursor_mgr) |mgr| {
@@ -908,6 +912,14 @@ pub const Compositor = struct {
             }
             self.setDefaultCursor();
         }
+        std.debug.print("vela: output: \"{s}\" {d}x{d} scale {d:.2} commit {s}, cursor {s}\n", .{
+            if (out.name != null) std.mem.span(out.name) else "",
+            out.width,
+            out.height,
+            out.scale,
+            if (committed) "ok" else "FAILED",
+            if (out.hardware_cursor != null) "on a hardware plane" else "drawn by vela",
+        });
     }
 
     fn onOutputFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
@@ -944,6 +956,14 @@ pub const Compositor = struct {
     fn onNewInput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_new_input", @as(*c.wl_listener, @ptrCast(listener)));
         const dev: *c.wlr_input_device = @ptrCast(@alignCast(data orelse return));
+        const kind: []const u8 = switch (dev.type) {
+            c.WLR_INPUT_DEVICE_KEYBOARD => "keyboard",
+            c.WLR_INPUT_DEVICE_POINTER => "pointer",
+            c.WLR_INPUT_DEVICE_SWITCH => "switch",
+            c.WLR_INPUT_DEVICE_TOUCH => "touch",
+            else => "other",
+        };
+        std.debug.print("vela: input: {s} \"{s}\"\n", .{ kind, if (dev.name != null) std.mem.span(dev.name) else "" });
 
         switch (dev.type) {
             c.WLR_INPUT_DEVICE_KEYBOARD => self.attachKeyboard(c.wlr_keyboard_from_input_device(dev)),
@@ -964,17 +984,20 @@ pub const Compositor = struct {
             },
             else => {},
         }
+    }
 
-        if (self.seat) |seat| {
-            var caps: u32 = c.WL_SEAT_CAPABILITY_POINTER;
-            for (self.keyboards) |k| {
-                if (k.used) {
-                    caps |= c.WL_SEAT_CAPABILITY_KEYBOARD;
-                    break;
-                }
+    /// vela always has a cursor, so the seat always offers a pointer; it offers a
+    /// keyboard while any keyboard (hardware or virtual) is attached.
+    fn updateSeatCaps(self: *Compositor) void {
+        const seat = self.seat orelse return;
+        var caps: u32 = c.WL_SEAT_CAPABILITY_POINTER;
+        for (self.keyboards) |k| {
+            if (k.used) {
+                caps |= c.WL_SEAT_CAPABILITY_KEYBOARD;
+                break;
             }
-            c.wlr_seat_set_capabilities(seat, caps);
         }
+        c.wlr_seat_set_capabilities(seat, caps);
     }
 
     /// Exact Apple SPI Trackpad tuning matching desktop/configs/hypr/hyprland.lua.
@@ -1018,20 +1041,20 @@ pub const Compositor = struct {
                 break;
             }
         }
+        self.updateSeatCaps();
     }
 
     fn onNewVirtualKbd(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_new_vkbd", @as(*c.wl_listener, @ptrCast(listener)));
         const vk: *c.wlr_virtual_keyboard_v1 = @ptrCast(@alignCast(data orelse return));
+        std.debug.print("vela: input: virtual keyboard\n", .{});
         self.attachKeyboard(&vk.keyboard);
-        if (self.seat) |seat| {
-            c.wlr_seat_set_capabilities(seat, c.WL_SEAT_CAPABILITY_POINTER | c.WL_SEAT_CAPABILITY_KEYBOARD);
-        }
     }
 
     fn onNewVirtualPtr(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_new_vptr", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_virtual_pointer_v1_new_pointer_event = @ptrCast(@alignCast(data orelse return));
+        std.debug.print("vela: input: virtual pointer\n", .{});
         if (self.cursor) |cur| c.wlr_cursor_attach_input_device(cur, &ev.new_pointer.*.pointer.base);
     }
 
@@ -1066,6 +1089,7 @@ pub const Compositor = struct {
         removeListener(&slot.l_destroy);
         slot.used = false;
         slot.wlr_kbd = null;
+        slot.comp.updateSeatCaps();
     }
 
     fn onSwitchToggle(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -1157,12 +1181,29 @@ pub const Compositor = struct {
         }
     }
 
+    /// One line in the session log for the first motion and the first button, so a
+    /// bare-metal log shows whether the pointer reached vela and a client.
+    fn logPointerOnce(self: *Compositor, what: []const u8, flag: *bool) void {
+        if (flag.*) return;
+        flag.* = true;
+        const cur = self.cursor orelse return;
+        const seat = self.seat orelse return;
+        std.debug.print("vela: pointer: first {s} at {d:.0},{d:.0}; client focus {s}; seat caps {d}\n", .{
+            what,
+            cur.x,
+            cur.y,
+            if (seat.pointer_state.focused_surface != null) "yes" else "no",
+            seat.capabilities,
+        });
+    }
+
     fn onCursorMotion(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_cursor_motion", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_pointer_motion_event = @ptrCast(@alignCast(data orelse return));
         self.showCursor();
         if (self.cursor) |cur| c.wlr_cursor_move(cur, &ev.pointer.*.base, ev.delta_x, ev.delta_y);
         self.updatePointerFocus(ev.time_msec);
+        self.logPointerOnce("motion", &self.logged_first_motion);
         self.scheduleAllOutputs();
     }
 
@@ -1172,6 +1213,7 @@ pub const Compositor = struct {
         self.showCursor();
         if (self.cursor) |cur| c.wlr_cursor_warp_absolute(cur, &ev.pointer.*.base, ev.x, ev.y);
         self.updatePointerFocus(ev.time_msec);
+        self.logPointerOnce("motion", &self.logged_first_motion);
         self.scheduleAllOutputs();
     }
 
@@ -1194,6 +1236,7 @@ pub const Compositor = struct {
             }
         }
         self.updatePointerFocus(time_msec);
+        self.logPointerOnce("button", &self.logged_first_button);
         if (self.seat) |seat| {
             _ = c.wlr_seat_pointer_notify_button(seat, time_msec, button, state);
         }

@@ -467,10 +467,13 @@ fn spawnDetachedF(args: []Value) E!Value {
     if (argc == 0) return .false;
     argv[argc] = null;
 
+    // The forked children are copies of the compositor: they leave with _exit so
+    // they never run its atexit handlers (Mesa's tear down GPU state shared with
+    // the parent through the DRM file description).
     const pid1 = std.posix.fork() catch return .false;
     if (pid1 == 0) {
-        const pid2 = std.posix.fork() catch std.posix.exit(127);
-        if (pid2 > 0) std.posix.exit(0);
+        const pid2 = std.posix.fork() catch c._exit(127);
+        if (pid2 > 0) c._exit(0);
         _ = c.setsid();
         const devnull = std.posix.open("/dev/null", .{ .ACCMODE = .RDWR }, 0) catch -1;
         if (devnull >= 0) {
@@ -480,10 +483,11 @@ fn spawnDetachedF(args: []Value) E!Value {
             if (devnull > 2) std.posix.close(devnull);
         }
         _ = c.execvp(argv[0], @ptrCast(&argv[0]));
-        std.posix.exit(127);
+        c._exit(127);
     }
-    _ = std.posix.waitpid(pid1, 0);
-    return .true;
+    const res = std.posix.waitpid(pid1, 0);
+    // Status 0: the intermediate child forked the command and left cleanly.
+    return if (res.status == 0) .true else .false;
 }
 
 fn parseAlign(v: Value) ui_mod.Align {
@@ -719,6 +723,7 @@ fn perfF(args: []Value) E!Value {
         try kwV("keyway-ok"),       Value.makeFix(@intCast(comp.keyway.pushes_ok)),
         try kwV("keyway-err"),      Value.makeFix(@intCast(comp.keyway.pushes_err)),
         try kwV("dropped-events"),  Value.makeFix(@intCast(comp.events.dropped)),
+        try kwV("dbus"),            try strV(if (!comp.dbus_wanted) "off" else @tagName(comp.dbus.state)),
     }, false);
 }
 

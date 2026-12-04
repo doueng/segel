@@ -9,7 +9,8 @@
 #            forked child (Mesa teardown segfaulted there).
 #   notify   Notifications work when the session bus appears after vela starts.
 #   bus      vela survives its session bus going away.
-# usage: test/session_repro.sh [--only early|pointer|spawn|notify|bus]...
+#   log      VELA_LOG=1 (and a login session) writes stderr to $XDG_STATE_HOME/vela/vela.log.
+# usage: test/session_repro.sh [--only early|pointer|spawn|notify|bus|log]...
 # Runs on a private D-Bus and a headless vela; never touches the user's session.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -18,7 +19,7 @@ only=()
 while [ $# -gt 0 ]; do
   case $1 in
     --only) only+=("$2"); shift 2 ;;
-    *) echo "usage: $0 [--only early|pointer|spawn|notify|bus]..." >&2; exit 2 ;;
+    *) echo "usage: $0 [--only early|pointer|spawn|notify|bus|log]..." >&2; exit 2 ;;
   esac
 done
 want() { [ ${#only[@]} -eq 0 ] && return 0; local x; for x in "${only[@]}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
@@ -95,7 +96,7 @@ if want pointer; then
   client "$T/ptr.out" X=1 build/wl_client ptr.test Ptr 89b4fa
   sleep 1
   build/vptr_client abs 1590 990 1600 1000 > /dev/null 2>&1
-  r=$(ctl '(let [w (first (filter #(= "ptr.test" (:class %)) (:windows (vela.state/solve-active @vela.main/wm))))] [(+ (:x w) (quot (:w w) 2)) (+ (:y w) (quot (:h w) 2))])')
+  r=$(ctl '(let [id (:id (first (filter #(= "ptr.test" (:class %)) (vela.main/windows)))) w (first (filter #(= id (:id %)) (:windows (vela.state/solve-active @vela.main/wm))))] [(+ (:x w) (quot (:w w) 2)) (+ (:y w) (quot (:h w) 2))])')
   x=$(echo "$r" | tr -d '[]' | cut -d' ' -f1); y=$(echo "$r" | tr -d '[]' | cut -d' ' -f2)
   build/vptr_client abs "${x:-800}" "${y:-500}" 1600 1000 move 3 3 click 272 > /dev/null 2>&1
   sleep 0.5
@@ -117,6 +118,19 @@ fi
 if want bus; then
   kill "$BP"; sleep 1.5
   if alive; then pass "vela survives the session bus exiting"; else fail "vela survives the session bus exiting (vela exited)"; fi
+fi
+
+if want log; then
+  L=$T/logstate
+  ( export XDG_STATE_HOME=$L VELA_LOG=1 VELA_LISTEN_SOCKET=$T/log.sock VELA_SOCKET=$T/log.sock
+    "$VELA" --headless > /dev/null 2>&1 & p=$!
+    for _ in $(seq 50); do [ -S "$T/log.sock" ] && break; sleep 0.1; done
+    kill $p; wait $p 2>/dev/null )
+  if grep -q '^vela: session start' "$L/vela/vela.log" 2>/dev/null && grep -q '^vela: output:' "$L/vela/vela.log"; then
+    pass "session log written"
+  else
+    fail "session log written"
+  fi
 fi
 
 echo "${#fails[@]} failure(s); log: $T/vela.log"

@@ -30,6 +30,12 @@ Or build the Guix package directly:
     vela ctl '(vela.main/windows)'
     vela ctl '(vela.main/perf)'
 
+In a login session vela appends its stderr (wlroots errors, aborts, and one-line
+notes on inputs, outputs, the first pointer motion and click, and the D-Bus
+notification name) to `~/.local/state/vela/vela.log`; `VELA_LOG=1` does the same
+for `--nested` and `--headless`. `(vela.core/perf)` reports the notification
+bus as `:dbus` (`owner`, `queued`, `down` or `off`).
+
 Your config lives at `~/.config/vela/init.clj` and hot-reloads on save inside
 an error boundary (a broken config keeps the previous working keymap and flashes
 an error banner). See [docs/init.example.clj](docs/init.example.clj) and
@@ -52,10 +58,12 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 
     ./check.sh
 
-Runs all 5 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
+Runs all 6 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
 core image, Clojure unit/FTS5/compat tests, Quint formal model check
 (`specs/quint/vela.qnt`), and headless real-Wayland E2E with 3 real `xdg-shell`
-SHM clients at `2560x1600 @ 1.6x`.
+SHM clients at `2560x1600 @ 1.6x`, and `test/session_repro.sh`, which checks on a
+private D-Bus that Chrome-style early decoration and maximize requests, a late
+pointer, spawned children, a late or lost session bus, and the session log behave.
 
 ## License
 

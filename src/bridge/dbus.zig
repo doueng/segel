@@ -1,5 +1,11 @@
 //! Lightweight non-blocking D-Bus org.freedesktop.Notifications server.
 //! Replaces Dusk's Rust D-Bus notification daemon inside vela's main epoll loop.
+//!
+//! The session bus may start after vela, restart, or hand the name to another
+//! daemon, so the connection is a small state machine driven by `tick`:
+//! down -> queued | owner, queued <-> owner (NameAcquired/NameLost), any -> down
+//! on disconnect, with a retry each second while down. Only the owner serves
+//! Notify. The connection is private and never exits the process on disconnect.
 const std = @import("std");
 const c = @import("../c.zig").c;
 
@@ -28,49 +34,105 @@ pub const Notification = struct {
 pub const NotifCallback = *const fn (ctx: *anyopaque, notif: *const Notification) void;
 pub const CloseNotifCallback = *const fn (ctx: *anyopaque, id: u32) void;
 
+pub const BusState = enum { down, queued, owner };
+
+const bus_name = "org.freedesktop.Notifications";
+const retry_ms: i64 = 1000;
+
 pub const DbusNotifications = struct {
     conn: ?*c.DBusConnection = null,
     next_id: u32 = 1,
-    active: bool = false,
+    state: BusState = .down,
+    retry_at_ms: i64 = 0,
 
-    pub fn start(self: *DbusNotifications) void {
+    /// One non-blocking step: connect while down (at most once a second), then
+    /// serve queued messages. Called from the compositor loop when the bus is wanted.
+    pub fn tick(self: *DbusNotifications, now_ms: i64, ctx: *anyopaque, cb: NotifCallback, close_cb: CloseNotifCallback) void {
+        if (self.conn == null) {
+            if (now_ms < self.retry_at_ms) return;
+            self.retry_at_ms = now_ms + retry_ms;
+            self.connect();
+            if (self.conn == null) return;
+        }
+        const conn = self.conn.?;
+        if (c.dbus_connection_read_write(conn, 0) == 0 or c.dbus_connection_get_is_connected(conn) == 0) {
+            self.drop(now_ms, "disconnected");
+            return;
+        }
+        var guard: usize = 0;
+        while (guard < 16) : (guard += 1) {
+            const msg = c.dbus_connection_pop_message(conn) orelse break;
+            defer c.dbus_message_unref(msg);
+            if (c.dbus_message_is_signal(msg, "org.freedesktop.DBus.Local", "Disconnected") != 0) {
+                self.drop(now_ms, "disconnected");
+                return;
+            }
+            self.handleMessage(conn, msg, ctx, cb, close_cb);
+        }
+    }
+
+    pub fn close(self: *DbusNotifications) void {
+        if (self.conn) |conn| {
+            c.dbus_connection_close(conn);
+            c.dbus_connection_unref(conn);
+            self.conn = null;
+        }
+        self.state = .down;
+    }
+
+    fn drop(self: *DbusNotifications, now_ms: i64, why: []const u8) void {
+        self.close();
+        self.retry_at_ms = now_ms + retry_ms;
+        std.debug.print("vela: dbus: {s}; retrying every {d} ms\n", .{ why, retry_ms });
+    }
+
+    fn connect(self: *DbusNotifications) void {
         var err_buf: [64]u8 align(8) = std.mem.zeroes([64]u8);
         const err: *c.DBusError = @ptrCast(&err_buf);
         c.dbus_error_init(err);
         defer c.dbus_error_free(err);
 
-        const conn = c.dbus_bus_get(c.DBUS_BUS_SESSION, err) orelse return;
-        if (c.dbus_error_is_set(err) != 0) return;
+        const conn = c.dbus_bus_get_private(c.DBUS_BUS_SESSION, err) orelse {
+            logError("connect", err);
+            return;
+        };
+        c.dbus_connection_set_exit_on_disconnect(conn, 0);
 
-        const ret = c.dbus_bus_request_name(
-            conn,
-            "org.freedesktop.Notifications",
-            c.DBUS_NAME_FLAG_REPLACE_EXISTING,
-            err,
-        );
-        if (c.dbus_error_is_set(err) != 0 or ret < 0) return;
-
-        self.conn = conn;
-        self.active = true;
-    }
-
-    pub fn stop(self: *DbusNotifications) void {
-        if (self.conn) |conn| {
+        const ret = c.dbus_bus_request_name(conn, bus_name, c.DBUS_NAME_FLAG_REPLACE_EXISTING, err);
+        if (c.dbus_error_is_set(err) != 0 or ret < 0) {
+            logError("RequestName", err);
+            c.dbus_connection_close(conn);
             c.dbus_connection_unref(conn);
-            self.conn = null;
+            return;
         }
-        self.active = false;
+        self.conn = conn;
+        self.setState(if (ret == c.DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER or ret == c.DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER) .owner else .queued);
     }
 
-    pub fn poll(self: *DbusNotifications, ctx: *anyopaque, cb: NotifCallback, close_cb: CloseNotifCallback) void {
-        const conn = self.conn orelse return;
-        _ = c.dbus_connection_read_write(conn, 0);
-        var guard: usize = 0;
-        while (guard < 16) : (guard += 1) {
-            const msg = c.dbus_connection_pop_message(conn) orelse break;
-            defer c.dbus_message_unref(msg);
-            self.handleMessage(conn, msg, ctx, cb, close_cb);
+    fn setState(self: *DbusNotifications, s: BusState) void {
+        self.state = s;
+        switch (s) {
+            .owner => std.debug.print("vela: dbus: connected, owner of " ++ bus_name ++ "\n", .{}),
+            .queued => std.debug.print("vela: dbus: connected, queued for " ++ bus_name ++ " (another daemon owns it)\n", .{}),
+            .down => {},
         }
+    }
+
+    fn logError(what: []const u8, err: *c.DBusError) void {
+        // DBusError is opaque to Zig (bitfields); it starts with `name` and `message`.
+        const fields: *const [2][*c]const u8 = @ptrCast(@alignCast(err));
+        const msg: []const u8 = if (c.dbus_error_is_set(err) != 0 and fields[1] != null) std.mem.span(fields[1]) else "failed";
+        std.debug.print("vela: dbus: {s}: {s}\n", .{ what, msg });
+    }
+
+    /// The name argument of a NameAcquired/NameLost signal is ours.
+    fn signalIsForOurName(msg: *c.DBusMessage) bool {
+        var iter: c.DBusMessageIter = undefined;
+        if (c.dbus_message_iter_init(msg, &iter) == 0) return false;
+        if (c.dbus_message_iter_get_arg_type(&iter) != c.DBUS_TYPE_STRING) return false;
+        var p: [*c]const u8 = null;
+        c.dbus_message_iter_get_basic(&iter, @ptrCast(&p));
+        return p != null and std.mem.eql(u8, std.mem.span(p), bus_name);
     }
 
     fn handleMessage(
@@ -81,6 +143,15 @@ pub const DbusNotifications = struct {
         cb: NotifCallback,
         close_cb: CloseNotifCallback,
     ) void {
+        if (c.dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameAcquired") != 0) {
+            if (signalIsForOurName(msg) and self.state != .owner) self.setState(.owner);
+            return;
+        }
+        if (c.dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameLost") != 0) {
+            if (signalIsForOurName(msg) and self.state == .owner) self.setState(.queued);
+            return;
+        }
+        if (self.state != .owner) return;
         if (c.dbus_message_is_method_call(msg, "org.freedesktop.Notifications", "GetCapabilities") != 0) {
             const reply = c.dbus_message_new_method_return(msg) orelse return;
             defer c.dbus_message_unref(reply);

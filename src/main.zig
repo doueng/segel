@@ -28,6 +28,33 @@ const libs = [_]fastbb.Lib{
     .{ .name = "vela.main", .src = @embedFile("clj/vela/main.clj") },
 };
 
+/// In a login session (backend auto, no outer compositor) sddm discards stderr,
+/// so a crash leaves no trace. Point fd 2 at $XDG_STATE_HOME/vela/vela.log
+/// (append; the previous log moves to vela.log.1 once it passes 4 MiB).
+/// VELA_LOG=1 does the same in nested and headless runs.
+fn openSessionLog() void {
+    var dir_buf: [512]u8 = undefined;
+    const dir = if (std.posix.getenv("XDG_STATE_HOME")) |s|
+        std.fmt.bufPrint(&dir_buf, "{s}/vela", .{s}) catch return
+    else if (std.posix.getenv("HOME")) |h|
+        std.fmt.bufPrint(&dir_buf, "{s}/.local/state/vela", .{h}) catch return
+    else
+        return;
+    std.fs.cwd().makePath(dir) catch return;
+    var path_buf: [600]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/vela.log", .{dir}) catch return;
+    var old_buf: [600]u8 = undefined;
+    const old = std.fmt.bufPrint(&old_buf, "{s}/vela.log.1", .{dir}) catch return;
+    if (std.fs.cwd().statFile(path)) |st| {
+        if (st.size > 4 * 1024 * 1024) std.fs.cwd().rename(path, old) catch {};
+    } else |_| {}
+    const file = std.fs.cwd().createFile(path, .{ .truncate = false }) catch return;
+    defer file.close();
+    file.seekFromEnd(0) catch {};
+    std.posix.dup2(file.handle, 2) catch return;
+    std.debug.print("vela: session start pid {d} at {d}\n", .{ std.os.linux.getpid(), std.time.timestamp() });
+}
+
 fn evalStr(src: []const u8) !api.value.Value {
     return api.rt.loadString(src, .nil);
 }
@@ -82,6 +109,9 @@ fn entry(args: []const [:0]const u8) anyerror!void {
             startup_cmd = args[i];
         }
     }
+
+    const login_session = mode == .auto and std.posix.getenv("WAYLAND_DISPLAY") == null;
+    if (login_session or std.posix.getenv("VELA_LOG") != null) openSessionLog();
 
     try natives.comp.init(mode, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
     defer {
