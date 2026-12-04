@@ -63,11 +63,20 @@
         (into (or (tree-ids a) #{}) (tree-ids b)))
       #{})))
 
+(declare prune-tree)
+
 (defn- effective-tree
   "Build the workspace layout tree combining any explicit declarative tree (e.g.
   Rex tab groups) with any other non-floating, non-hidden tiled windows on WS."
   [st ws]
   (let [tree (get-in st [:ws-trees ws])
+        ;; A tree may name windows that are gone, elsewhere or floating (a
+        ;; stale Rex reconcile, a nil id, a tab made to float): they get no
+        ;; tiled rect (T317).
+        tree (when tree
+               (reduce prune-tree tree (remove #(let [w (get-in st [:windows %])]
+                                                   (and (= ws (:ws w)) (not (:floating w))))
+                                                (tree-ids tree))))
         order (get-in st [:ws-order ws] [])
         hidden (get-in st [:ws-hidden ws] #{})
         tiled-ids (vec (remove #(or (:floating (get-in st [:windows %]))
@@ -254,6 +263,8 @@
                        (update-in [:ws-order old-ws] #(vec (remove #{id} %)))
                        (update-in [:ws-trees old-ws] #(prune-tree % id))
                        (update-in [:ws-hidden old-ws] #(disj (or % #{}) id))
+                       ;; Its fullscreen stays behind, else it covers the old workspace (T317).
+                       (update :ws-fullscreen #(if (= (get % old-ws) id) (dissoc % old-ws) %))
                        (update-in [:ws-order ws] (fnil conj []) id)
                        (assoc-in [:ws-focus ws] id))]
             (if (= (:focused st) id)

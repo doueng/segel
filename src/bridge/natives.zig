@@ -188,6 +188,37 @@ fn renderNowF(args: []Value) E!Value {
     return if (comp.renderNow()) .true else .false;
 }
 
+/// Plug in a headless output of W x H pixels, as a monitor that appears (T317's
+/// Bombadil harness tests hotplug with it). False outside --headless.
+fn addHeadlessOutputF(args: []Value) E!Value {
+    try arity(args, 2, "add-headless-output!");
+    const w: c_uint = @intCast(std.math.clamp(try asInt(args[0], "add-headless-output!"), 1, 8192));
+    const h: c_uint = @intCast(std.math.clamp(try asInt(args[1], "add-headless-output!"), 1, 8192));
+    if (comp.mode != .headless) return .false;
+    const backend = comp.backend orelse return .false;
+    return if (c.wlr_headless_add_output(backend, w, h) != null) .true else .false;
+}
+
+/// Unplug output slot I (negative counts from the last one in use), as a
+/// monitor that goes away. False outside --headless or when no such output.
+fn removeOutputF(args: []Value) E!Value {
+    try arity(args, 1, "remove-output!");
+    if (comp.mode != .headless) return .false;
+    const want = try asInt(args[0], "remove-output!");
+    var used: [limits.outputs_max]*c.wlr_output = undefined;
+    var n: usize = 0;
+    for (&comp.outputs) |*slot| {
+        if (slot.used) if (slot.wlr_output) |out| {
+            used[n] = out;
+            n += 1;
+        };
+    }
+    const i: i64 = if (want < 0) @as(i64, @intCast(n)) + want else want;
+    if (i < 0 or i >= @as(i64, @intCast(n))) return .false;
+    c.wlr_output_destroy(used[@intCast(i)]);
+    return .true;
+}
+
 fn focusF(args: []Value) E!Value {
     try arity(args, 1, "focus!");
     const wid: u64 = @intCast(@max(0, try asInt(args[0], "focus!")));
@@ -745,6 +776,8 @@ pub fn define() !void {
     try defN(n, "output-size", outputSizeF);
     try defN(n, "render-now!", renderNowF);
     try defN(n, "focus!", focusF);
+    try defN(n, "add-headless-output!", addHeadlessOutputF);
+    try defN(n, "remove-output!", removeOutputF);
     try defN(n, "close!", closeF);
     try defN(n, "windows-raw", windowsRawF);
     try defN(n, "commit-layout!", commitLayoutF);

@@ -153,6 +153,33 @@
     (is (= "0x5" (:address (first clients))))
     (is (= "google-chrome" (:class active)))))
 
+;; Found by the Bombadil harness, desktop/build/vela/bombadil in ~/guix (T317).
+(deftest bombadil-regressions-test
+  (testing "A fullscreen window moved away no longer covers its old workspace"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 1 :class "a"})
+                 (state/map-window {:id 2 :class "b"})
+                 (state/toggle-fullscreen 2)
+                 (state/move-to-workspace 2 3))]
+      (is (= #{1} (set (map :id (:windows (state/solve-active st))))))
+      (is (nil? (get-in st [:ws-fullscreen 1])))))
+  (testing "A layout tree naming a missing or nil window gives it no rect"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 1 :class "a"})
+                 (assoc-in [:ws-trees 1] [:vsplit {:ratio 0.3} [:win 1] [:win 999]]))
+          st2 (assoc-in st [:ws-trees 1] [:hsplit {:ratio 0.7} [:win nil] [:dwindle [1]]])]
+      (is (= [1] (map :id (:windows (state/solve-active st)))))
+      (is (= [1] (map :id (:windows (state/solve-active st2)))))))
+  (testing "A Rex tab made to float shows once, floating"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 1 :class "a"})
+                 (state/map-window {:id 2 :class "b"})
+                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2] :active 2 :tiled [] :focus 2})
+                 (state/toggle-float 2))
+          ids (map :id (:windows (state/solve-active st)))]
+      (is (= ids (distinct ids)))
+      (is (= 1 (count (filter #{2} ids)))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))
     (System/exit 1)))
