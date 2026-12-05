@@ -105,6 +105,7 @@ fn eventToMap(ev: *const comp_mod.Event) E!Value {
         .ipc_eval => "ipc-eval",
         .emergency_reload => "emergency-reload",
         .window_new => "window-new",
+        .output_change => "output-change",
     };
     if (ev.kind == .ipc_eval and comp.ipc_queued > 0) comp.ipc_queued -= 1;
     const text_slice: []const u8 = if (ev.kind == .ipc_eval and ev.a > 0 and ev.a <= comp_mod.ipc_payload_slots) blk: {
@@ -167,14 +168,12 @@ fn outputSizeF(args: []Value) E!Value {
     var lw: i32 = limits.m1_logical_width;
     var lh: i32 = limits.m1_logical_height;
     var sc: f32 = limits.m1_scale;
-    for (comp.outputs) |slot| {
-        if (slot.used) {
-            if (slot.wlr_output) |out| {
-                sc = slot.scale;
-                lw = @intFromFloat(@round(@as(f32, @floatFromInt(out.width)) / sc));
-                lh = @intFromFloat(@round(@as(f32, @floatFromInt(out.height)) / sc));
-                break;
-            }
+    // The primary output's: the panel, or the monitor when the lid is closed (T324).
+    if (comp.primarySlot()) |slot| {
+        if (slot.wlr_output) |out| {
+            sc = slot.scale;
+            lw = @intFromFloat(@round(@as(f32, @floatFromInt(out.width)) / sc));
+            lh = @intFromFloat(@round(@as(f32, @floatFromInt(out.height)) / sc));
         }
     }
     return api.coll.vectorFrom(&.{
@@ -182,6 +181,36 @@ fn outputSizeF(args: []Value) E!Value {
         Value.makeFix(lh),
         try dblV(sc),
     });
+}
+
+/// (outputs): [{:name :enabled :internal :primary :w :h :scale} ...] (T324).
+fn outputsF(args: []Value) E!Value {
+    try arity(args, 0, "outputs");
+    var items: [limits.outputs_max]Value = undefined;
+    var n: usize = 0;
+    const prim = comp.primarySlot();
+    for (&comp.outputs) |*slot| {
+        if (!slot.used) continue;
+        const out = slot.wlr_output orelse continue;
+        items[n] = try api.coll.mapFromKvs(&.{
+            try kwV("name"),     try strV(if (out.name != null) std.mem.span(out.name) else ""),
+            try kwV("enabled"),  if (out.enabled) Value.true else Value.false,
+            try kwV("internal"), if (slot.internal) Value.true else Value.false,
+            try kwV("primary"),  if (prim == slot) Value.true else Value.false,
+            try kwV("w"),        Value.makeFix(@intCast(out.width)),
+            try kwV("h"),        Value.makeFix(@intCast(out.height)),
+            try kwV("scale"),    try dblV(slot.scale),
+        }, false);
+        n += 1;
+    }
+    return api.coll.vectorFrom(items[0..n]);
+}
+
+/// (set-lid! closed?): what the lid switch does, for tests and scripts (T324).
+fn setLidF(args: []Value) E!Value {
+    try arity(args, 1, "set-lid!");
+    comp.setLid(asBool(args[0]));
+    return .nil;
 }
 
 fn renderNowF(args: []Value) E!Value {
@@ -539,7 +568,16 @@ fn spawnDetachedF(args: []Value) E!Value {
     // The forked children are copies of the compositor: they leave with _exit so
     // they never run its atexit handlers (Mesa's tear down GPU state shared with
     // the parent through the DRM file description).
-    const pid1 = std.posix.fork() catch return .false;
+    //
+    // A close-on-exec pipe carries exec's errno back (T324): it closes empty when
+    // the command starts, so a launcher typo or a missing binary is reported to
+    // the caller instead of vanishing in the grandchild.
+    const pipe = std.posix.pipe2(.{ .CLOEXEC = true }) catch return .false;
+    const pid1 = std.posix.fork() catch {
+        std.posix.close(pipe[0]);
+        std.posix.close(pipe[1]);
+        return .false;
+    };
     if (pid1 == 0) {
         const pid2 = std.posix.fork() catch c._exit(127);
         if (pid2 > 0) c._exit(0);
@@ -552,11 +590,25 @@ fn spawnDetachedF(args: []Value) E!Value {
             if (devnull > 2) std.posix.close(devnull);
         }
         _ = c.execvp(argv[0], @ptrCast(&argv[0]));
+        const err: i32 = std.c._errno().*;
+        _ = std.posix.write(pipe[1], std.mem.asBytes(&err)) catch {};
         c._exit(127);
     }
+    std.posix.close(pipe[1]);
+    defer std.posix.close(pipe[0]);
     const res = std.posix.waitpid(pid1, 0);
     // Status 0: the intermediate child forked the command and left cleanly.
-    return if (res.status == 0) .true else .false;
+    if (res.status != 0) return .false;
+    var err: i32 = 0;
+    const n = std.posix.read(pipe[0], std.mem.asBytes(&err)) catch 0;
+    if (n != @sizeOf(i32)) return .true;
+    const e: std.posix.E = @enumFromInt(@as(u16, @intCast(err & 0xfff)));
+    return strV(switch (e) {
+        .NOENT => "command not found",
+        .ACCES => "permission denied",
+        .NOEXEC => "not an executable",
+        else => @tagName(e),
+    });
 }
 
 fn parseAlign(v: Value) ui_mod.Align {
@@ -838,6 +890,8 @@ pub fn define() !void {
     try defN(n, "ipc-path", ipcPathF);
     try defN(n, "output-size", outputSizeF);
     try defN(n, "render-now!", renderNowF);
+    try defN(n, "set-lid!", setLidF);
+    try defN(n, "outputs", outputsF);
     try defN(n, "focus!", focusF);
     try defN(n, "add-headless-output!", addHeadlessOutputF);
     try defN(n, "remove-output!", removeOutputF);

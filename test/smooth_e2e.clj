@@ -32,6 +32,10 @@
 (def client-bin (or (System/getenv "VELA_SCENE_CLIENT") "build/scene_client"))
 (fs/create-dirs out-dir)
 
+;; Natives older vela builds lack (resolved late so they can still be measured).
+(def set-lid! (some-> (resolve 'vela.core/set-lid!) deref))
+(def outputs-of (some-> (resolve 'vela.core/outputs) deref))
+
 (def metrics (atom {}))
 (def failures (atom []))
 (defn record! [k v] (swap! metrics assoc k v) v)
@@ -258,6 +262,19 @@
     (check! (get-in m [:fullscreen-requests :fullscreen-after-two-requests]) "asking for fullscreen twice toggled it off")
     (check! (get-in m [:fullscreen-requests :windowed-after-leave]) "a client could not leave fullscreen")
     (check! (get-in m [:hotplug :running]) "vela died on output hotplug")
+    (let [hp (:hotplug m)]
+      (check! (= [1600 1000] (get-in hp [:mirror :output])) "plugging a monitor changed the panel's layout")
+      (check! (get-in hp [:mirror :monitor-on]) "a plugged monitor stayed dark")
+      (check! (get-in hp [:docked :monitor-on]) "closing the lid turned the monitor off")
+      (check! (get-in hp [:docked :panel-off]) "closing the lid left the panel on")
+      (check! (= [2560 1440] (get-in hp [:docked :output])) (str "lid closed: layout not sized for the monitor: " (get-in hp [:docked :output])))
+      (check! (get-in hp [:docked :fits]) "lid closed: windows hang off the monitor")
+      (check! (get-in hp [:docked :frames]) "lid closed: no frames on the monitor")
+      (check! (ok? (:docked hp)) (str "lid closed: focus lost: " (get-in hp [:docked :focus])))
+      (check! (and (get-in hp [:undocked :panel-on]) (= [1600 1000] (get-in hp [:undocked :output])) (get-in hp [:undocked :fits]))
+              "opening the lid did not bring the panel's layout back")
+      (check! (get-in hp [:lid-alone :running]) "closing the lid with no monitor stopped vela")
+      (check! (and (get-in hp [:reopened :panel-on]) (get-in hp [:reopened :frames])) "the panel stayed dark after reopening the lid"))
     (check! (ok? (:hotplug m)) (str "focus lost on hotplug: " (get-in m [:hotplug :focus])))
     (check! (ok? (:close m)) (str "focus after closing a window: " (get-in m [:close :focus])))
     (check! (<= (get-in m [:pacing :late-frames] 0) 2) (str "frames late while a client animates: " (:pacing m)))
@@ -407,20 +424,49 @@
         (record! :fullscreen-requests {:fullscreen-after-two-requests fs-after-two
                                        :windowed-after-leave (nil? (get-in @vm/wm [:ws-fullscreen 1]))})))
 
-    ;; 9. An external monitor comes and goes (USB-C), then the lid.
-    (let [before (visible-rects)
-          added (try (core/add-headless-output! 2560 1440) (catch Exception _ false))
+    ;; 9. A monitor (USB-C, 27\" 1440p) comes, the lid closes and opens on it,
+    ;;    it goes, and the lid closes with no monitor.
+    (if-not (and set-lid! outputs-of)
+      (record! :hotplug {:skipped "this vela has no set-lid! or outputs"})
+    (let [fits? (fn [[w h]] (every? (fn [r] (and (<= (+ (:x r) (:w r)) w) (<= (+ (:y r) (:h r)) h)))
+                                    (vals (visible-rects))))
+          on? (fn [pred] (boolean (some #(and (pred %) (:enabled %)) (outputs-of))))
+          frames-run? (fn [] (let [f0 (:frames (core/perf))] (press! 4 2) (pump! 120) (> (:frames (core/perf)) f0)))
+          before (visible-rects)
+          added (core/add-headless-output! 2560 1440)
           _ (pump! 200)
-          during (visible-rects)
-          _ (shot! "07-external-monitor")
-          outs (try (count (:outputs (core/cursor-info))) (catch Exception _ nil))
-          removed (try (core/remove-output! 1) (catch Exception _ false))
+          mirror {:output (vec (take 2 (core/output-size)))
+                  :monitor-on (on? (complement :internal))
+                  :layout-kept (= (set (keys before)) (set (keys (visible-rects))))
+                  :outputs (outputs-of)}
+          _ (set-lid! true)
+          _ (pump-until! #(settled? all) 1000)
+          docked {:output (vec (take 2 (core/output-size)))
+                  :panel-off (not (on? :internal))
+                  :monitor-on (on? (complement :internal))
+                  :fits (fits? (take 2 (core/output-size)))
+                  :frames (frames-run?)
+                  :focus (focus-agrees? all)}
+          _ (shot! "07-docked-lid-closed")
+          _ (set-lid! false)
+          _ (pump-until! #(settled? all) 1000)
+          undocked {:output (vec (take 2 (core/output-size)))
+                    :panel-on (on? :internal)
+                    :fits (fits? (take 2 (core/output-size)))}
+          removed (core/remove-output! -1)
           _ (pump! 200)
-          after (visible-rects)]
+          _ (set-lid! true)
+          _ (pump! 200)
+          lid-alone {:running (core/running?) :panel-off (not (on? :internal))}
+          _ (set-lid! false)
+          _ (pump! 200)
+          reopened {:panel-on (on? :internal) :frames (frames-run?) :output (vec (take 2 (core/output-size)))}]
       (record! :hotplug {:added added :removed removed
-                         :layout-kept (= (keys before) (keys after))
+                         :mirror (dissoc mirror :outputs) :mirror-outputs (:outputs mirror)
+                         :docked docked :undocked undocked
+                         :lid-alone lid-alone :reopened reopened
                          :running (core/running?)
-                         :focus (focus-agrees? all)}))
+                         :focus (focus-agrees? all)})))
 
     ;; 10. Close windows: focus goes to the previous one, no window is left blank.
     (vm/focus! (window-of t2))
@@ -432,6 +478,15 @@
                         r)))]
       (record! :close {:settle-ms (summary runs :settle-ms)
                        :focus (focus-agrees? [t1 ch])}))
+
+    ;; 11. Launching: how long vela's loop stops per launch (it forks itself).
+    (let [ts (vec (for [_ (range 20)]
+                    (let [t0 (core/clock-us)]
+                      (core/spawn-detached! ["true"])
+                      (/ (- (core/clock-us) t0) 1000.0))))
+          sorted (vec (sort ts))]
+      (pump! 100)
+      (record! :spawn {:block-p50-ms (nth sorted 10) :block-max-ms (peek sorted)}))
 
     (record! :perf (core/perf))
     (spit (str out-dir "/layouts.log") (str/join "\n" (map pr-str @layouts)))

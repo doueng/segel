@@ -113,6 +113,11 @@ if want spawn; then
   sleep 0.5
   after=$(grep -c 'Segmentation fault' "$T/vela.log")
   if [ "$r" = "true" ] && [ "$before" = "$after" ]; then pass "spawn child exits cleanly"; else fail "spawn child exits cleanly (returned $r, segfaults $before -> $after)"; fi
+  # A missing command is reported, not swallowed (T324).
+  r=$(ctl '(vela.core/spawn-detached! ["vela-no-such-command"])')
+  if [ "$r" = '"command not found"' ]; then pass "spawn reports a missing command"; else fail "spawn reports a missing command (returned $r)"; fi
+  r=$(ctl '(vela.default/spawn! "vela-no-such-command")')
+  if [ "$r" = "false" ] && grep -q 'launch failed.*vela-no-such-command' "$T/vela.log"; then pass "spawn! logs a failed launch"; else fail "spawn! logs a failed launch (returned $r)"; fi
 fi
 
 if want bus; then

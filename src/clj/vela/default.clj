@@ -4,10 +4,26 @@
   (:require [vela.core :as core]
             [vela.keys :as keys]))
 
-(defn spawn! [& cmd]
-  (try
-    (core/spawn-detached! (mapv str cmd))
-    (catch Exception _ nil)))
+(defn- report-spawn-failure!
+  "A launch that failed is said out loud (T324): in the session log, and as a
+  toast when vela.main is loaded, so a missing binary isn't a silent no-op."
+  [cmd why]
+  (binding [*out* *err*] (println "vela: launch failed:" (pr-str cmd) "-" why))
+  (when-let [notify (resolve 'vela.main/notify!)]
+    (try (@notify (str "Couldn't launch " (first cmd)) why :timeout-ms 6000)
+         (catch Exception _ nil))))
+
+(defn spawn!
+  "Start CMD detached from vela. True when it started; on failure (missing
+  command, fork failure) reports why and returns false."
+  [& cmd]
+  (let [cmd (mapv str cmd)
+        r (try (core/spawn-detached! cmd)
+               (catch Exception e (or (ex-message e) "error")))]
+    (if (true? r)
+      true
+      (do (report-spawn-failure! cmd (if (string? r) r "could not fork"))
+          false))))
 
 (defn install-defaults!
   "Register all default M1 keybindings, hold-to-talk dictation, Doom-style

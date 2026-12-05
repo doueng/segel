@@ -469,6 +469,14 @@
                                  (boolean (and r (not (:floating r))))
                                  (boolean (:fullscreen r))))
 
+      (:output-change :lid-toggle)
+      (let [[w h] (core/output-size)]
+        ;; The layout follows the primary output: the panel, or the monitor
+        ;; when the lid is closed (T324).
+        (when (not= [w h] (:output @wm))
+          (swap! wm assoc :output [w h]))
+        (resync!))
+
       :window-map
       (let [prev (:focused @wm)]
         (swap! wm state/map-window {:id id :class text :title extra})

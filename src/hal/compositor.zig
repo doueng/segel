@@ -52,6 +52,8 @@ pub const EventKind = enum(u8) {
     emergency_reload,
     /// A toplevel's first commit: Clojure answers with its initial size (T324).
     window_new,
+    /// Outputs, the lid or the primary output's size changed (T324).
+    output_change,
 };
 
 pub const Event = struct {
@@ -195,6 +197,12 @@ pub const OutputSlot = struct {
     comp: *Compositor = undefined,
     wlr_output: ?*c.wlr_output = null,
     scale: f32 = limits.m1_scale,
+    /// The laptop's own panel (eDP), which the lid turns off; in --nested and
+    /// --headless the first output plays it (T324).
+    internal: bool = false,
+    /// The scale this output has when it is the primary one (the panel's 1.6,
+    /// or one picked from an external monitor's DPI).
+    natural_scale: f32 = limits.m1_scale,
     l_frame: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_request_state: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -232,6 +240,22 @@ fn removeListener(listener: *c.wl_listener) void {
 
 fn nowMs() i64 {
     return @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000_000));
+}
+
+fn isInternalName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "eDP") or std.mem.startsWith(u8, name, "LVDS") or std.mem.startsWith(u8, name, "DSI");
+}
+
+/// A scale for an external monitor from its DPI (about 110 dpi per 1.0, in
+/// quarter steps, 1 to 2); by resolution when it reports no size.
+fn autoScale(out: *c.wlr_output) f32 {
+    var w: i32 = out.width;
+    if (c.wlr_output_preferred_mode(out)) |m| w = m.*.width;
+    if (out.phys_width > 0 and w > 0) {
+        const dpi = @as(f32, @floatFromInt(w)) / (@as(f32, @floatFromInt(out.phys_width)) / 25.4);
+        return std.math.clamp(@round(dpi / 110.0 * 4.0) / 4.0, 1.0, 2.0);
+    }
+    return if (w >= 3840) 1.5 else 1.0;
 }
 
 fn nowUs() i64 {
@@ -285,6 +309,9 @@ pub const Compositor = struct {
 
     router: router_mod.Router = .{},
     scene: scene_mod.Scene = .{},
+    lid_closed: bool = false,
+    /// The fractional scale clients are told: the primary output's.
+    client_scale: f32 = 0,
     gpu: gpu_mod.GpuRenderer = .{},
     keyway: keyway_mod.KeywayClient = .{},
     ipc: ipc_mod.IpcServer = .{},
@@ -616,6 +643,7 @@ pub const Compositor = struct {
         for (&self.outputs) |*slot| {
             if (!slot.used) continue;
             const out = slot.wlr_output orelse continue;
+            if (!out.enabled) continue;
             self.scene.perf.recordFrameStart(nowUs());
             self.auditFrame();
             if (self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
@@ -861,6 +889,80 @@ pub const Compositor = struct {
         return tl.*.base.*.surface;
     }
 
+    /// The lid turns the laptop's panel off or on, at once and in Zig, and
+    /// leaves external monitors alone (T324: it turned every output off, so
+    /// working with the lid closed on a monitor went black).
+    pub fn setLid(self: *Compositor, closed: bool) void {
+        self.lid_closed = closed;
+        for (&self.outputs) |*slot| {
+            if (!slot.used or !slot.internal) continue;
+            const out = slot.wlr_output orelse continue;
+            var st: c.wlr_output_state = undefined;
+            c.wlr_output_state_init(&st);
+            defer c.wlr_output_state_finish(&st);
+            c.wlr_output_state_set_enabled(&st, !closed);
+            if (!closed) {
+                c.wlr_output_state_set_scale(&st, slot.natural_scale);
+                if (c.wlr_output_preferred_mode(out)) |mode| c.wlr_output_state_set_mode(&st, mode);
+            }
+            _ = c.wlr_output_commit_state(out, &st);
+        }
+        self.events.push(.{ .kind = .lid_toggle, .a = if (closed) 1 else 0 });
+        self.applyOutputRoles();
+    }
+
+    /// The output the layout is sized for: the panel while it is on, else
+    /// the first monitor that is on.
+    pub fn primarySlot(self: *Compositor) ?*OutputSlot {
+        var first: ?*OutputSlot = null;
+        for (&self.outputs) |*slot| {
+            if (!slot.used) continue;
+            const out = slot.wlr_output orelse continue;
+            if (!out.enabled) continue;
+            if (slot.internal) return slot;
+            if (first == null) first = slot;
+        }
+        if (first) |f| return f;
+        for (&self.outputs) |*slot| {
+            if (slot.used and slot.wlr_output != null) return slot;
+        }
+        return null;
+    }
+
+    /// Give the primary output its natural scale and every other one the
+    /// scale that fits the primary's logical size in it, so a mirror shows
+    /// the whole layout and the cursor lines up. Then tell clients the scale
+    /// and Clojure the new size (T324).
+    pub fn applyOutputRoles(self: *Compositor) void {
+        const prim = self.primarySlot() orelse return;
+        const pout = prim.wlr_output orelse return;
+        if (prim.scale != prim.natural_scale) self.configureOutputScale(pout, prim.natural_scale);
+        const pw: f32 = @floatFromInt(@max(1, pout.width));
+        const ph: f32 = @floatFromInt(@max(1, pout.height));
+        const lw = pw / prim.natural_scale;
+        const lh = ph / prim.natural_scale;
+        for (&self.outputs) |*slot| {
+            if (!slot.used or slot == prim) continue;
+            const out = slot.wlr_output orelse continue;
+            if (!out.enabled) continue;
+            const fit = @min(@as(f32, @floatFromInt(out.width)) / lw, @as(f32, @floatFromInt(out.height)) / lh);
+            const s = std.math.clamp(@floor(fit * 120.0) / 120.0, 0.5, 4.0);
+            if (@abs(slot.scale - s) > 0.001) self.configureOutputScale(out, s);
+        }
+        if (@abs(self.client_scale - prim.natural_scale) > 0.001) {
+            self.client_scale = prim.natural_scale;
+            for (&self.windows) |*w| {
+                if (!w.used) continue;
+                const tl = w.toplevel orelse continue;
+                c.wlr_fractional_scale_v1_notify_scale(tl.base.*.surface, self.client_scale);
+                c.wlr_surface_set_preferred_buffer_scale(tl.base.*.surface, @intFromFloat(@ceil(self.client_scale)));
+            }
+        }
+        self.scene.markFullDamage();
+        self.scheduleAllOutputs();
+        self.events.push(.{ .kind = .output_change });
+    }
+
     fn configureOutputScale(self: *Compositor, out: *c.wlr_output, scale: f32) void {
         var st: c.wlr_output_state = undefined;
         c.wlr_output_state_init(&st);
@@ -1004,24 +1106,33 @@ pub const Compositor = struct {
 
         _ = c.wlr_output_init_render(out, a, r);
 
+        const name: []const u8 = if (out.name != null) std.mem.span(out.name) else "";
+        var any_used = false;
+        for (self.outputs) |s| any_used = any_used or s.used;
+        const internal = isInternalName(name) or (self.mode != .auto and !any_used);
+        const natural = if (internal) limits.m1_scale else autoScale(out);
+
         var st: c.wlr_output_state = undefined;
         c.wlr_output_state_init(&st);
         defer c.wlr_output_state_finish(&st);
         c.wlr_output_state_set_enabled(&st, true);
-        c.wlr_output_state_set_scale(&st, limits.m1_scale);
+        c.wlr_output_state_set_scale(&st, natural);
         if (c.wlr_output_preferred_mode(out)) |mode| {
             c.wlr_output_state_set_mode(&st, mode);
         }
         const committed = c.wlr_output_commit_state(out, &st);
 
-        if (self.output_layout) |ol| _ = c.wlr_output_layout_add_auto(ol, out);
+        // Every output at 0,0: the others mirror the primary one, so the
+        // pointer means the same window on each (T324; was add_auto, which put
+        // a monitor to the right where nothing could be clicked).
+        if (self.output_layout) |ol| _ = c.wlr_output_layout_add(ol, out, 0, 0);
         if (self.xcursor_mgr) |mgr| {
-            _ = c.wlr_xcursor_manager_load(mgr, limits.m1_scale);
+            _ = c.wlr_xcursor_manager_load(mgr, natural);
         }
 
         for (&self.outputs) |*slot| {
             if (!slot.used) {
-                slot.* = .{ .used = true, .comp = self, .wlr_output = out, .scale = limits.m1_scale };
+                slot.* = .{ .used = true, .comp = self, .wlr_output = out, .scale = natural, .internal = internal, .natural_scale = natural };
                 addListener(&out.events.frame, &slot.l_frame, onOutputFrame);
                 addListener(&out.events.request_state, &slot.l_request_state, onOutputRequestState);
                 addListener(&out.events.destroy, &slot.l_destroy, onOutputDestroy);
@@ -1029,11 +1140,13 @@ pub const Compositor = struct {
             }
         }
 
+        self.applyOutputRoles();
+
         if (!self.cursor_initialized) {
             self.cursor_initialized = true;
             if (self.cursor) |cur| {
-                const lw: f64 = @as(f64, @floatFromInt(out.width)) / @as(f64, limits.m1_scale);
-                const lh: f64 = @as(f64, @floatFromInt(out.height)) / @as(f64, limits.m1_scale);
+                const lw: f64 = @as(f64, @floatFromInt(out.width)) / @as(f64, natural);
+                const lh: f64 = @as(f64, @floatFromInt(out.height)) / @as(f64, natural);
                 _ = c.wlr_cursor_warp(cur, null, lw * 0.5, lh * 0.5);
             }
             self.setDefaultCursor();
@@ -1079,6 +1192,7 @@ pub const Compositor = struct {
         removeListener(&slot.l_destroy);
         slot.used = false;
         slot.wlr_output = null;
+        slot.comp.applyOutputRoles();
     }
 
     fn onNewInput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -1224,19 +1338,7 @@ pub const Compositor = struct {
         const slot: *SwitchSlot = @fieldParentPtr("l_toggle", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_switch_toggle_event = @ptrCast(@alignCast(data orelse return));
         if (ev.switch_type == c.WLR_SWITCH_TYPE_LID) {
-            const closed = (ev.switch_state == c.WLR_SWITCH_STATE_ON);
-            // Toggle eDP-1 DPMS immediately in Zig for zero-latency lid sleep/wake.
-            for (&slot.comp.outputs) |*oslot| {
-                if (!oslot.used) continue;
-                if (oslot.wlr_output) |out| {
-                    var st: c.wlr_output_state = undefined;
-                    c.wlr_output_state_init(&st);
-                    defer c.wlr_output_state_finish(&st);
-                    c.wlr_output_state_set_enabled(&st, !closed);
-                    _ = c.wlr_output_commit_state(out, &st);
-                }
-            }
-            slot.comp.events.push(.{ .kind = .lid_toggle, .a = if (closed) 1 else 0 });
+            slot.comp.setLid(ev.switch_state == c.WLR_SWITCH_STATE_ON);
         }
     }
 
@@ -1452,7 +1554,7 @@ pub const Compositor = struct {
                 tl.base.*.data = @ptrCast(slot);
 
                 // Notify client of exact 1.6x fractional scale immediately.
-                c.wlr_fractional_scale_v1_notify_scale(tl.base.*.surface, limits.m1_scale);
+                c.wlr_fractional_scale_v1_notify_scale(tl.base.*.surface, if (self.client_scale > 0) self.client_scale else limits.m1_scale);
 
                 addListener(&tl.base.*.surface.*.events.map, &slot.l_map, onWinMap);
                 addListener(&tl.base.*.surface.*.events.unmap, &slot.l_unmap, onWinUnmap);
