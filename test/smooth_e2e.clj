@@ -543,4 +543,44 @@
     (println " " k (pr-str v)))
   @metrics)
 
-(run!)
+(defn film!
+  "Save each of the N frames shown after ACTION as NAME-00.ppm ... (one
+  readback per frame, so it runs slower than life but shows every frame)."
+  [name n action]
+  (action)
+  (dotimes [i n]
+    (let [t0 (or (last (core/frame-times)) 0)]
+      (core/screenshot! (format "%s/%s-%02d.ppm" out-dir name i))
+      (pump-until! #(> (or (last (core/frame-times)) 0) t0) 300))))
+
+(defn run-film!
+  "Frame-by-frame films of opening a split and switching workspaces, for the
+  before/after doc (SMOOTH_MODE=film). Each frame's readback is slow, so clients
+  here take 400 ms to redraw: slow motion, with the same frames in between."
+  []
+  (let [kb (attach-keyboard!)
+        [t1] (open-window! [] "com.mitchellh.ghostty" "tab-1" "3060a0" 400)
+        _ (pump! 200)
+        t2 (atom nil)
+        _ (film! "open-split" 14 #(reset! t2 (spawn-client! "com.mitchellh.ghostty" "tab-2" "40a060" 400)))
+        _ (pump-until! #(settled? [t1 @t2]) 2000)
+        [ch] (open-window! [t1 @t2] "google-chrome" "Inbox - Chrome" "c05030" 400)
+        all [t1 @t2 ch]]
+    (pump-until! #(settled? all) 2000)
+    (vm/focus! (window-of ch))
+    (press! 5 3)
+    (pump-until! #(settled? all) 2000)
+    (press! 4 3)
+    (pump-until! #(settled? all) 2000)
+    (press! 4 2)
+    (pump-until! #(settled? all) 2000)
+    (film! "ws-switch" 12 #(press! 4 3))
+    (doseq [c all] (try (send! c "quit") (catch Exception _ nil)))
+    (pump! 200)
+    (doseq [c all] (p/destroy (:proc c)))
+    (p/destroy kb)
+    (println "smooth: film in" out-dir)))
+
+(case (System/getenv "SMOOTH_MODE")
+  "film" (run-film!)
+  (run!))

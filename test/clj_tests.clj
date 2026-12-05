@@ -216,7 +216,14 @@
             "an inactive tab gets its group's size")))
     (testing "layout-key ignores titles (a busy terminal retitles itself constantly)"
       (is (= (state/layout-key st) (state/layout-key (state/update-title st 1 "build 42%"))))
-      (is (not= (state/layout-key st) (state/layout-key (state/move-to-workspace st 2 3)))))))
+      (is (not= (state/layout-key st) (state/layout-key (state/move-to-workspace st 2 3)))))
+    (testing "Focusing a window under another's fullscreen ends that fullscreen (vela-netem)"
+      (let [fs (state/set-fullscreen st 2 true)
+            f1 (state/focus-window fs 1)
+            f2 (state/focus-window fs 2)]
+        (is (nil? (get-in f1 [:ws-fullscreen 1])))
+        (is (some #(= 1 (:id %)) (:windows (state/solve-active f1))) "the focused window shows")
+        (is (= 2 (get-in f2 [:ws-fullscreen 1])) "focusing the fullscreen window keeps it")))))
 
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))

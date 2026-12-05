@@ -91,8 +91,19 @@ static void draw(struct app *a) {
     if (fd < 0 || ftruncate(fd, (off_t)size) < 0) return;
     uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) { close(fd); return; }
+    /* Drawn like a terminal at fixed pixel sizes: a light 6 px frame and
+     * text-like rows, so a buffer shown stretched or cropped is visible in a
+     * screenshot (a solid fill looks the same at any scale). */
     uint32_t c = 0xff000000u | (a->color & 0x00ffffffu);
-    for (int i = 0; i < w * h; i++) px[i] = c;
+    uint32_t light = 0xff000000u | ((a->color & 0x00fefefeu) >> 1) + 0x00808080u;
+    for (int y = 0; y < h; y++) {
+        bool row = (y % 40) >= 24 && (y % 40) < 36 && y > 30 && y < h - 30;
+        for (int x = 0; x < w; x++) {
+            bool edge = x < 6 || y < 6 || x >= w - 6 || y >= h - 6;
+            bool text = row && x >= 24 && x < 24 + ((y / 40) * 97 % 500) + 120 && x < w - 24;
+            px[y * w + x] = (edge || text) ? light : c;
+        }
+    }
     munmap(px, size);
     struct wl_shm_pool *pool = wl_shm_create_pool(a->shm, fd, (int32_t)size);
     struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);

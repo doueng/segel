@@ -280,13 +280,20 @@
                 (:hsplit :vsplit)
                 (let [[tag m a b] node] [tag m (rec a) (rec b)])
                 node)))]
-      (-> st
-          (assoc :last-ws (if (= ws (:active-ws st)) (:last-ws st) (:active-ws st)))
-          (assoc :active-ws ws)
-          (assoc :focused id)
-          (assoc-in [:ws-focus ws] id)
-          (assoc-in [:windows id :urgent] false)
-          (update-in [:ws-trees ws] activate-in-tree)))
+      (let [st' (-> st
+                    (assoc :last-ws (if (= ws (:active-ws st)) (:last-ws st) (:active-ws st)))
+                    (assoc :active-ws ws)
+                    (assoc :focused id)
+                    (assoc-in [:ws-focus ws] id)
+                    (assoc-in [:windows id :urgent] false)
+                    (update-in [:ws-trees ws] activate-in-tree))
+            fs (get-in st' [:ws-fullscreen ws])]
+        ;; A window focused under another's fullscreen would take the keys
+        ;; unseen (vela-netem, T324): that fullscreen ends instead.
+        (if (and fs (not= fs id)
+                 (not-any? #(= id (:id %)) (:windows (solve-active st'))))
+          (update st' :ws-fullscreen dissoc ws)
+          st')))
     st))
 
 (defn switch-workspace [st ws]
