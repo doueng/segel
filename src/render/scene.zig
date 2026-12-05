@@ -37,6 +37,22 @@ pub fn toPhysical(logical: f32, scale: f32) i32 {
     return @intFromFloat(@round(logical * scale));
 }
 
+pub const FRect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+/// Where an IW x IH image goes to cover an OW x OH output without changing its
+/// shape, as Dusk's `:fit :cover` draws the wallpaper under Hyprland: one
+/// scale factor, the larger of the two that fill each side, centred, with the
+/// overflow off-screen.
+pub fn coverRect(iw: i32, ih: i32, ow: f32, oh: f32) FRect {
+    if (iw <= 0 or ih <= 0) return .{ .x = 0, .y = 0, .w = ow, .h = oh };
+    const fw: f32 = @floatFromInt(iw);
+    const fh: f32 = @floatFromInt(ih);
+    const k = @max(ow / fw, oh / fh);
+    const w = fw * k;
+    const h = fh * k;
+    return .{ .x = (ow - w) / 2.0, .y = (oh - h) / 2.0, .w = w, .h = h };
+}
+
 pub const PlacedWindow = struct {
     win_id: u64 = 0,
     x: i32 = 0,

@@ -68,12 +68,16 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 
     ./check.sh
 
-Runs all 6 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
+Runs all 8 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
 core image, Clojure unit/FTS5/compat tests, Quint formal model check
 (`specs/quint/vela.qnt`), and headless real-Wayland E2E with 3 real `xdg-shell`
 SHM clients at `2560x1600 @ 1.6x`, and `test/session_repro.sh`, which checks on a
 private D-Bus that Chrome-style early decoration and maximize requests, a late
-pointer, spawned children, a late or lost session bus, and the session log behave.
+pointer, spawned children, a late or lost session bus, and the session log behave;
+`test/smooth_e2e.clj`'s day-in-the-life scenarios; and `test/aspect_e2e.bb`, which
+checks that the wallpaper covers the panel without changing shape (as Dusk's
+`:fit :cover` under Hyprland) and that a fractional-scale client's circle stays a
+circle, shown 1:1.
 
 ## License
 

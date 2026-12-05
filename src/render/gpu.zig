@@ -413,15 +413,18 @@ pub const GpuRenderer = struct {
             c.glClearColor(0.067, 0.067, 0.106, 1.0); // Catppuccin Mocha crust #11111b
             c.glClear(c.GL_COLOR_BUFFER_BIT);
             if (self.wp_tex != 0) {
+                // Covered, not stretched: the image keeps its shape and the
+                // overflow falls outside the viewport.
+                const wp = scene_mod.coverRect(self.wp_w, self.wp_h, fw, fh);
                 self.drawTexturedQuad(
                     &self.p_win2d,
                     c.GL_TEXTURE_2D,
                     self.wp_tex,
                     proj,
-                    0,
-                    0,
-                    fw,
-                    fh,
+                    wp.x,
+                    wp.y,
+                    wp.w,
+                    wp.h,
                     0,
                     0,
                     .{},

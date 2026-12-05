@@ -11,6 +11,9 @@
 #   7. Day-in-the-life smoothness (test/smooth_e2e.clj): opening windows, workspace and
 #      Rex tab switches, leader/palette/hints, title churn, hidden animation, fullscreen
 #      requests, hotplug; gates on stretched frames, stray keys, focus and layout churn
+#   8. Proportions at 2560x1600 @ 1.6 (test/aspect_e2e.bb): the wallpaper covers the panel
+#      as Dusk's :fit :cover does under Hyprland, and a fractional-scale client's circle
+#      stays a circle, shown 1:1
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -78,5 +81,16 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
   XDG_STATE_HOME="$1/state" SMOOTH_OUT="$1" SMOOTH_GATE=1 VELA_SCENE_CLIENT=build/scene_client ./build/vela --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20
 ' sh "$SMOOTH_DIR"
+
+echo "== 8. Proportions at the panel's scale (wallpaper covers, circles stay circles)"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen "$WP/stable/viewporter/viewporter.xml" viewporter
+  gen "$WP/staging/fractional-scale/fractional-scale-v1.xml" fractional-scale-v1
+  zig cc -O2 -Ibuild test/pattern_client.c build/xdg-shell-client-protocol.c build/viewporter-client-protocol.c build/fractional-scale-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pattern_client
+  VELA_BIN=build/vela PATTERN_CLIENT=build/pattern_client bb test/aspect_e2e.bb
+'
 
 echo "== all vela checks pass"

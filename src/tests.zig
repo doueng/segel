@@ -304,3 +304,21 @@ test "ipc server writes a large reply whole to a late reader" {
     try std.testing.expectEqual(n + 1, got);
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), srv.clients[3].fd);
 }
+
+test "the wallpaper covers the panel at one scale, as Dusk's :fit :cover does" {
+    // The person's 1672x941 (16:9) wallpaper on the 2560x1600 (16:10) panel.
+    const r = scene_mod.coverRect(1672, 941, 2560, 1600);
+    // One factor for both axes: the image keeps its shape.
+    try std.testing.expectApproxEqAbs(@as(f32, 1672.0 / 941.0), r.w / r.h, 0.0001);
+    // It covers the panel: the taller fit (1600 / 941) wins, the sides overflow.
+    try std.testing.expectApproxEqAbs(@as(f32, 1600), r.h, 0.01);
+    try std.testing.expect(r.w >= 2560);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), r.y, 0.01);
+    // Centred: the overflow is split evenly.
+    try std.testing.expectApproxEqAbs(@as(f32, 2560), 2 * r.x + r.w, 0.01);
+    // A tall image overflows top and bottom instead.
+    const t = scene_mod.coverRect(1000, 2000, 2560, 1600);
+    try std.testing.expectApproxEqAbs(@as(f32, 2560), t.w, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 5120), t.h, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1600), 2 * t.y + t.h, 0.01);
+}
