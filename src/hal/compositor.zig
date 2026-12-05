@@ -1732,7 +1732,11 @@ pub const Compositor = struct {
             if (w.used) {
                 if (w.toplevel) |tl| {
                     if (tl.base.*.surface == ev.surface) {
-                        self.events.push(.{ .kind = .window_urgent, .id = w.id });
+                        // a=1: the token came with a seat serial, so the
+                        // person's own input (a clicked link, a launcher key)
+                        // asked for this window; a bare token only marks it.
+                        const from_input = ev.token.*.seat != null;
+                        self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = if (from_input) 1 else 0 });
                         break;
                     }
                 }

@@ -72,8 +72,9 @@ run_in_env sh -c '
   gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
   gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
   gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
+  gen $WP/staging/xdg-activation/xdg-activation-v1.xml xdg-activation-v1
   WL=$(pkg-config --cflags --libs wayland-client)
-  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c $WL -o build/scene_client
+  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c $WL -o build/scene_client
   zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
   XDG_STATE_HOME="$1/state" SMOOTH_OUT="$1" SMOOTH_GATE=1 VELA_SCENE_CLIENT=build/scene_client ./build/vela --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20
 ' sh "$SMOOTH_DIR"

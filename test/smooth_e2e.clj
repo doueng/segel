@@ -277,6 +277,14 @@
       (check! (and (get-in hp [:reopened :panel-on]) (get-in hp [:reopened :frames])) "the panel stayed dark after reopening the lid"))
     (check! (ok? (:hotplug m)) (str "focus lost on hotplug: " (get-in m [:hotplug :focus])))
     (check! (ok? (:close m)) (str "focus after closing a window: " (get-in m [:close :focus])))
+    (let [ac (:activation m)]
+      (check! (:token ac) "no xdg-activation token for a key press")
+      (check! (not (get-in ac [:bare :focused-chrome])) "a window took focus without the person's input")
+      (check! (get-in ac [:bare :urgent]) "an activation request without input was dropped, not marked urgent")
+      (check! (some-> (get-in ac [:bare :palette-first]) (str/starts-with? "● ")) "a window that wants attention is not first in the palette")
+      (check! (get-in ac [:linked :focused-chrome]) "a link clicked in a terminal did not bring Chrome forward")
+      (check! (ok? (:linked ac)) (str "focus after activation: " (get-in ac [:linked :focus])))
+      (check! (zero? (get-in ac [:linked :mismatch-frames] 0)) "activation showed a stretched window"))
     (check! (<= (get-in m [:pacing :late-frames] 0) 2) (str "frames late while a client animates: " (:pacing m)))
     (check! (<= (get-in m [:perf :barrier-timeout]) 1) (str "layouts gave up waiting for clients: " (get-in m [:perf :barrier-timeout])))
     (when (seq @failures)
@@ -478,6 +486,38 @@
                         r)))]
       (record! :close {:settle-ms (summary runs :settle-ms)
                        :focus (focus-agrees? [t1 ch])}))
+
+    ;; 12. Activation: a link clicked in a terminal brings Chrome (on another
+    ;; workspace) forward; a request without the person's input only marks it.
+    (let [token-of (fn [c t0]
+                     (when (pump-until! #(seq (lines-since c t0 "token ")) 1000)
+                       (subs (second (last (lines-since c t0 "token "))) 6)))
+          home-ws (:active-ws @vm/wm)
+          _ (vm/focus! (window-of t1))
+          _ (pump! 30)
+          t0 (core/clock-us)
+          _ (send! t1 "token-bare")
+          bare (token-of t1 t0)
+          _ (when bare (send! ch (str "activate " bare)))
+          _ (pump! 150)
+          bare-r {:focused-chrome (= (vm/focused) (window-of ch))
+                  :urgent (boolean (get-in @vm/wm [:windows (window-of ch) :urgent]))
+                  :ws-kept (= home-ws (:active-ws @vm/wm))
+                  :palette-first (some #(when (= "win" (:source %)) (:label %)) (vm/default-palette-entries))}
+          _ (press! 0 30)
+          _ (pump! 30)
+          t1-0 (core/clock-us)
+          _ (send! t1 "token")
+          tok (token-of t1 t1-0)
+          r (measure! all #(when tok (send! ch (str "activate " tok))))]
+      (record! :activation {:token (boolean tok)
+                            :bare bare-r
+                            :linked {:focused-chrome (= (vm/focused) (window-of ch))
+                                     :ws (:active-ws @vm/wm)
+                                     :urgent (boolean (get-in @vm/wm [:windows (window-of ch) :urgent]))
+                                     :input-to-frame-ms (:input-to-frame-ms r)
+                                     :mismatch-frames (:mismatch-frames r)
+                                     :focus (focus-agrees? [t1 ch])}}))
 
     ;; 11. Launching: how long vela's loop stops per launch (it forks itself).
     (let [ts (vec (for [_ (range 20)]

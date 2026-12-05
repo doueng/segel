@@ -13,6 +13,10 @@
  *   title T | fs | unfs | quit
  *   anim (draw on every frame callback, as a playing video does) | count
  *     (prints `frames N`, the frame callbacks it has had)
+ *   token (an xdg-activation token tied to the last key, as a terminal gets
+ *     for a clicked link) | token-bare (one without a serial, as a background
+ *     app gets) | activate TOKEN (ask for this window to come forward);
+ *     a token prints `token T`
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -28,6 +32,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 
 struct app {
     struct wl_display *display;
@@ -36,6 +41,8 @@ struct app {
     struct xdg_wm_base *wm_base;
     struct wl_seat *seat;
     struct wl_keyboard *kbd;
+    struct xdg_activation_v1 *activation;
+    uint32_t key_serial;        /* serial of the last key event, for tokens */
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
@@ -160,7 +167,7 @@ static const struct xdg_toplevel_listener toplevel_listener = {
 static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t s) { (void)d; (void)k; (void)f; (void)s; close(fd); }
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) { (void)d; (void)k; (void)s; (void)sf; (void)keys; out("kbd enter"); }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) { (void)d; (void)k; (void)s; (void)sf; out("kbd leave"); }
-static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) { (void)d; (void)k; (void)s; (void)t; out("key %u %u", key, st); }
+static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) { (void)k; (void)t; ((struct app *)d)->key_serial = s; out("key %u %u", key, st); }
 static void kb_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c; (void)g; }
 static void kb_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) { (void)d; (void)k; (void)r; (void)dl; }
 static const struct wl_keyboard_listener kb_listener = {
@@ -186,6 +193,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
     else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         a->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 5 ? ver : 5);
         xdg_wm_base_add_listener(a->wm_base, &wm_base_listener, a);
+    } else if (strcmp(iface, xdg_activation_v1_interface.name) == 0) {
+        a->activation = wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
         a->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
         wl_seat_add_listener(a->seat, &seat_listener, a);
@@ -194,8 +203,30 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
 static void reg_remove(void *data, struct wl_registry *reg, uint32_t name) { (void)data; (void)reg; (void)name; }
 static const struct wl_registry_listener reg_listener = { .global = reg_global, .global_remove = reg_remove };
 
+static void token_done(void *data, struct xdg_activation_token_v1 *t, const char *token) {
+    (void)data;
+    out("token %s", token);
+    xdg_activation_token_v1_destroy(t);
+}
+static const struct xdg_activation_token_v1_listener token_listener = { .done = token_done };
+
+static void request_token(struct app *a, bool with_serial) {
+    if (!a->activation) { out("token none"); return; }
+    struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(a->activation);
+    xdg_activation_token_v1_add_listener(t, &token_listener, a);
+    if (with_serial && a->seat) xdg_activation_token_v1_set_serial(t, a->key_serial, a->seat);
+    xdg_activation_token_v1_set_surface(t, a->surface);
+    xdg_activation_token_v1_commit(t);
+}
+
 static void command(struct app *a, char *line) {
     line[strcspn(line, "\n")] = 0;
+    if (strcmp(line, "token") == 0) { request_token(a, true); return; }
+    if (strcmp(line, "token-bare") == 0) { request_token(a, false); return; }
+    if (strncmp(line, "activate ", 9) == 0) {
+        if (a->activation) xdg_activation_v1_activate(a->activation, line + 9, a->surface);
+        return;
+    }
     if (strncmp(line, "title ", 6) == 0) xdg_toplevel_set_title(a->toplevel, line + 6);
     else if (strcmp(line, "fs") == 0) xdg_toplevel_set_fullscreen(a->toplevel, NULL);
     else if (strcmp(line, "unfs") == 0) xdg_toplevel_unset_fullscreen(a->toplevel);

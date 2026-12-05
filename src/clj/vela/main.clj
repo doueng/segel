@@ -204,9 +204,11 @@
 
 (defn default-palette-entries []
   (concat
-   (for [w (vals (:windows @wm))]
-     {:label (str (:class w) " — " (:title w))
-      :keys (str "ws " (:ws w))
+   ;; Windows that asked for attention (T324: activation without the
+   ;; person's input) come first, marked, so they are one key away.
+   (for [w (sort-by (comp not :urgent) (vals (:windows @wm)))]
+     {:label (str (when (:urgent w) "● ") (:class w) " — " (:title w))
+      :keys (str "ws " (:ws w) (when (:urgent w) " · wants attention"))
       :source "win"
       :on-select #(focus! (:id w))})
    (for [b (:bindings @keyreg)]
@@ -504,8 +506,13 @@
           (core/ipc-broadcast! (str (pr-str {:event :window-tag :id id :tag text}) "\n")))
 
       :window-urgent
-      (do (swap! wm state/mark-urgent id true)
-          (sync-scene!))
+      ;; Activation the person caused (a link clicked in a terminal brings
+      ;; Chrome forward) focuses the window, on its workspace; any other
+      ;; request only marks it urgent, so nothing steals focus (T324).
+      (if (= 1 a)
+        (focus! id)
+        (do (swap! wm state/mark-urgent id true)
+            (sync-scene!)))
 
       :window-fullscreen-req
       (do (swap! wm state/set-fullscreen id (= 1 a))
