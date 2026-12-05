@@ -31,7 +31,7 @@
            (else (string-append (dirname %source-dir) "/fastbb"))))))
 
 ;; Zig 0.17.1, which Guix does not package yet: fastbb's zig.scm.
-(define zig-0.17 (load (string-append %fastbb-dir "/zig.scm")))
+(define zig-0.17 (primitive-load (string-append %fastbb-dir "/zig.scm")))
 
 (define (source-file? file stat)
   (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".git" "local.env"))))
@@ -58,11 +58,19 @@
     (arguments
      (list
       #:zig zig-0.17
+      #:modules '((guix build zig-build-system)
+                  (guix build utils)
+                  (ice-9 match)
+                  (ice-9 popen)
+                  (ice-9 rdelim))
       ;; Guix's glibc version: Zig 0.17 links with --no-allow-shlib-undefined,
       ;; and the libraries need symbols newer than Zig's default glibc.
       #:zig-build-target (string-append "aarch64-linux-gnu."
                                         (version-major+minor (package-version glibc)))
       #:zig-release-type "safe"
+      ;; check.sh's gate 1 runs the Zig tests. Here `zig build test` would
+      ;; target the container's guess at the host (musl, /lib's linker).
+      #:tests? #f
       #:install-source? #f
       #:zig-build-flags
       #~(list "-Dstrip=true"
@@ -90,6 +98,40 @@
             (lambda _
               (mkdir-p "/tmp/sqlite-src")
               (invoke "tar" "xf" #$(package-source sqlite-next) "-C" "/tmp/sqlite-src" "--strip-components=1")))
+          ;; Guix writes Zig's libc paths file in Zig 0.13's format. Zig 0.17
+          ;; needs cc_dir (where gcc's crtbegin.o lives) on Linux and a
+          ;; darwin_sdk_dir line, empty off macOS.
+          (add-before 'build 'libc-paths-for-zig-0.17
+            (lambda _
+              (let ((file (getenv "ZIG_LIBC")))
+                (when (and file (file-exists? file))
+                  (let* ((pipe (open-pipe* OPEN_READ "gcc" "-print-file-name=crtbegin.o"))
+                         (crt (read-line pipe)))
+                    (close-pipe pipe)
+                    (substitute* file
+                      (("^gcc_dir=.*$")
+                       (string-append "cc_dir=" (dirname crt) "\ndarwin_sdk_dir=\n"))))))))
+          ;; The store's dynamic linker, not /lib's, and a RUNPATH of the
+          ;; inputs' libraries, so the build can run vela to dump its core
+          ;; image and the installed vela runs on Guix.
+          (replace 'build
+            (lambda* (#:key inputs zig-build-flags #:allow-other-keys #:rest args)
+              (let loop ((rest args) (kept '()))
+                (match rest
+                  ((#:zig-build-flags _ . more) (loop more kept))
+                  ((x . more) (loop more (cons x kept)))
+                  (()
+                   (apply (assoc-ref %standard-phases 'build)
+                          #:zig-build-flags
+                          (cons* (string-append "-Ddynamic-linker="
+                                                (search-input-file inputs "lib/ld-linux-aarch64.so.1"))
+                                 (string-append "-Drpath="
+                                                (string-join
+                                                 (filter (lambda (dir) (not (string-contains dir "-zig-")))
+                                                         (string-split (getenv "LIBRARY_PATH") #\:))
+                                                 ":"))
+                                 zig-build-flags)
+                          (reverse kept)))))))
           ;; Core image is appended to the ELF; strip after install would cut it off.
           (delete 'strip)
           (add-after 'install 'move-to-bin

@@ -70,6 +70,13 @@ pub fn build(b: *std.Build) void {
     mod.addImport("vela_c", tc.createModule());
 
     linkSystemLibs(mod);
+    // A non-native target gets no RUNPATH from the library paths (Guix's own
+    // Zig is patched to add one; the release Zig 0.17 is not), so a package
+    // build names them: -Drpath=dir:dir:...
+    if (b.option([]const u8, "rpath", "Colon-separated RUNPATH directories")) |rpath| {
+        var dirs = std.mem.tokenizeScalar(u8, rpath, ':');
+        while (dirs.next()) |dir| mod.addRPath(.{ .cwd_relative = dir });
+    }
 
     const exe = b.addExecutable(.{
         .name = "vela",
