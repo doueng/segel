@@ -5,7 +5,7 @@
             [vela.keys :as keys]))
 
 (defn- report-spawn-failure!
-  "A launch that failed is said out loud (T324): in the session log, and as a
+  "A launch that failed is said out loud: in the session log, and as a
   toast when vela.main is loaded, so a missing binary isn't a silent no-op."
   [cmd why]
   (binding [*out* *err*] (println "vela: launch failed:" (pr-str cmd) "-" why))

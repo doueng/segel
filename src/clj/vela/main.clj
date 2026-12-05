@@ -45,7 +45,7 @@
   "Commit active workspace layout + unified Dusk UI tree to Zig atomically.
   Only what changed goes to Zig: a title or an overlay does not re-commit the
   layout (each commit redraws the screen and its blur), and windows that do
-  not show are sized ahead for their workspace or tab (T324)."
+  not show are sized ahead for their workspace or tab."
   []
   (let [st @wm
         solved (state/solve-active st)
@@ -204,8 +204,8 @@
 
 (defn default-palette-entries []
   (concat
-   ;; Windows that asked for attention (T324: activation without the
-   ;; person's input) come first, marked, so they are one key away.
+   ;; Windows that asked for attention (activation without the person's
+   ;; input) come first, marked, so they are one key away.
    (for [w (sort-by (comp not :urgent) (vals (:windows @wm)))]
      {:label (str (when (:urgent w) "● ") (:class w) " — " (:title w))
       :keys (str "ws " (:ws w) (when (:urgent w) " · wants attention"))
@@ -474,7 +474,7 @@
       (:output-change :lid-toggle)
       (let [[w h] (core/output-size)]
         ;; The layout follows the primary output: the panel, or the monitor
-        ;; when the lid is closed (T324).
+        ;; when the lid is closed.
         (when (not= [w h] (:output @wm))
           (swap! wm assoc :output [w h]))
         (resync!))
@@ -508,7 +508,7 @@
       :window-urgent
       ;; Activation the person caused (a link clicked in a terminal brings
       ;; Chrome forward) focuses the window, on its workspace; any other
-      ;; request only marks it urgent, so nothing steals focus (T324).
+      ;; request only marks it urgent, so nothing steals focus.
       (if (= 1 a)
         (focus! id)
         (do (swap! wm state/mark-urgent id true)

@@ -181,7 +181,7 @@
       (is (= 1 (count (filter #{2} ids)))))))
 
 (deftest smoothness-regressions-test
-  ;; T324: found by test/smooth_e2e.clj (day-in-the-life scenarios).
+  ;; Found by test/smooth_e2e.clj (day-in-the-life scenarios).
   (let [st (-> (state/initial-state [1600 1000])
                (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "tab-1"})
                (state/map-window {:id 2 :class "google-chrome" :title "Inbox"}))]

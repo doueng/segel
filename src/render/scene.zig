@@ -79,7 +79,7 @@ pub const PerfStats = struct {
     /// Frames that showed a window whose buffer did not match its layout rect
     /// (stretched, squashed or cropped while the client caught up): visible jank.
     mismatch_frames: u64 = 0,
-    /// Monotonic start time (us) of each recent frame, for pacing (T324).
+    /// Monotonic start time (us) of each recent frame, for pacing.
     frame_start_us: [limits.perf_ring_max]i64 = [_]i64{0} ** limits.perf_ring_max,
     frame_ts_idx: usize = 0,
     /// How long the last staged layout waited for its clients before it showed (us).
@@ -125,8 +125,7 @@ pub const Scene = struct {
     barrier_deadline_ms: i64 = 0,
     /// How long a layout may wait for its clients to draw their new sizes.
     /// Only layout changes wait (input, focus and overlays never do), so this
-    /// can be long enough for Ghostty and Chrome to redraw (T324: 12 ms was not,
-    /// and their old buffers showed stretched).
+    /// can be long enough for Ghostty and Chrome to redraw.
     barrier_timeout_ms: i64 = limits.barrier_timeout_ms,
 
     /// Cumulative damage rect in physical pixels since last frame commit.
@@ -180,7 +179,7 @@ pub const Scene = struct {
         const n = @min(wins.len, limits.layout_rects_max);
         // A layout still waiting keeps waiting for its windows that are still
         // placed: a restage for a title, a focus change or an overlay must not
-        // flip it early and show windows that have not drawn their size (T324).
+        // flip it early and show windows that have not drawn their size.
         var merged: [limits.barrier_slots_max]BarrierEntry = undefined;
         var m: usize = 0;
         if (self.has_pending) {
@@ -258,7 +257,7 @@ pub const Scene = struct {
         return false;
     }
 
-    /// Flush pending atomic layout if the 12 ms deadline expired.
+    /// Flush pending atomic layout if its deadline expired.
     pub fn checkBarrierTimeout(self: *Scene, now_ms: i64) bool {
         if (!self.has_pending) return false;
         if (now_ms >= self.barrier_deadline_ms) {

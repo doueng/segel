@@ -121,7 +121,7 @@
 (defn predict-window
   "The rect window W ({:id :class :title :tag}) will get once it maps, for its
   initial configure: an app that draws its first frame at its final size opens
-  without a resize (T324). Nil when it will not show (explicitly hidden)."
+  without a resize. Nil when it will not show (explicitly hidden)."
   [st {:keys [id] :as w}]
   (let [st' (map-window st w)
         ws (get-in st' [:windows id :ws])]
@@ -142,7 +142,7 @@
 
 (defn hidden-placements
   "Rects for every window that does not show now but will once its workspace
-  or tab does, so vela can size it ahead and a switch shows it at once (T324)."
+  or tab does, so vela can size it ahead and a switch shows it at once."
   [st]
   (let [active (:active-ws st)
         shown (set (map :id (:windows (solve-active st))))
@@ -289,7 +289,7 @@
                     (update-in [:ws-trees ws] activate-in-tree))
             fs (get-in st' [:ws-fullscreen ws])]
         ;; A window focused under another's fullscreen would take the keys
-        ;; unseen (vela-netem, T324): that fullscreen ends instead.
+        ;; unseen: that fullscreen ends instead.
         (if (and fs (not= fs id)
                  (not-any? #(= id (:id %)) (:windows (solve-active st'))))
           (update st' :ws-fullscreen dissoc ws)
@@ -339,7 +339,7 @@
 
 (defn set-fullscreen
   "Make ID fullscreen on its workspace, or windowed, as its client asked: a
-  request names the state it wants, so asking twice must not toggle (T324)."
+  request names the state it wants, so asking twice must not toggle."
   [st id on?]
   (if-let [w (get-in st [:windows id])]
     (let [ws (:ws w)]

@@ -50,9 +50,9 @@ pub const EventKind = enum(u8) {
     notification_close,
     ipc_eval,
     emergency_reload,
-    /// A toplevel's first commit: Clojure answers with its initial size (T324).
+    /// A toplevel's first commit: Clojure answers with its initial size.
     window_new,
-    /// Outputs, the lid or the primary output's size changed (T324).
+    /// Outputs, the lid or the primary output's size changed.
     output_change,
 };
 
@@ -198,7 +198,7 @@ pub const OutputSlot = struct {
     wlr_output: ?*c.wlr_output = null,
     scale: f32 = limits.m1_scale,
     /// The laptop's own panel (eDP), which the lid turns off; in --nested and
-    /// --headless the first output plays it (T324).
+    /// --headless the first output plays it.
     internal: bool = false,
     /// The scale this output has when it is the primary one (the panel's 1.6,
     /// or one picked from an external monitor's DPI).
@@ -690,7 +690,7 @@ pub const Compositor = struct {
         const win = self.getWindowById(win_id) orelse return;
         const tl = win.toplevel orelse return;
         // Every scene sync asks for the focus again; when nothing changed, do
-        // not re-activate or re-push it to keyway (T324).
+        // not re-activate or re-push it to keyway.
         if (seat.keyboard_state.focused_surface == tl.*.base.*.surface and tl.*.current.activated) return;
         _ = c.wlr_xdg_toplevel_set_activated(tl, true);
 
@@ -736,7 +736,7 @@ pub const Compositor = struct {
                 }
             } else if (win.mapped and win.configureInFlight() and win.sizeDiffers(pw.w, pw.h) and b_len < limits.barrier_slots_max) {
                 // Sized while hidden (preconfigure) and not drawn yet: wait for it
-                // like a fresh resize instead of showing its old buffer (T324).
+                // like a fresh resize instead of showing its old buffer.
                 barriers[b_len] = .{ .win_id = pw.win_id, .serial = win.last_serial, .acked = false };
                 b_len += 1;
             }
@@ -750,7 +750,7 @@ pub const Compositor = struct {
 
     /// Size windows that do not show now (other workspaces, inactive Rex tabs)
     /// to where they will show, so switching to them needs no resize and no
-    /// wait (T324). Windows that show are commitLayout's.
+    /// wait. Windows that show are commitLayout's.
     pub fn preconfigure(self: *Compositor, id: u64, w: i32, h: i32, fullscreen: bool) void {
         if (w <= 0 or h <= 0) return;
         if (self.scene.isPlaced(id)) return;
@@ -767,7 +767,7 @@ pub const Compositor = struct {
     }
 
     /// Answer a toplevel's initial commit with the size it will have once it
-    /// maps, so its first frame is right and it opens without a resize (T324).
+    /// maps, so its first frame is right and it opens without a resize.
     /// W x H of 0 lets the client pick (floating windows without a rule size).
     pub fn initialConfigure(self: *Compositor, id: u64, w: i32, h: i32, tiled: bool, fullscreen: bool) void {
         const win = self.getWindowById(id) orelse return;
@@ -799,7 +799,7 @@ pub const Compositor = struct {
 
     /// Count a frame that shows a window whose committed size differs from its
     /// layout rect by more than a pixel: the renderer stretches or crops it, which
-    /// reads as a flicker or a wobble (T324 smoothness metric).
+    /// reads as a flicker or a wobble (a smoothness metric).
     fn auditFrame(self: *Compositor) void {
         for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
             const w = self.getWindowById(pw.win_id) orelse continue;
@@ -871,7 +871,7 @@ pub const Compositor = struct {
             if (w.used and w.mapped) {
                 // Hidden windows get no frame callbacks, as on sway: a video or
                 // animation on another workspace must not run at 60 fps and
-                // redraw the screen (T324). One sized while hidden still gets
+                // redraw the screen. One sized while hidden still gets
                 // them until it has drawn that size.
                 if (!self.scene.isPlaced(w.id) and !w.configureInFlight()) continue;
                 if (w.toplevel) |tl| {
@@ -890,8 +890,7 @@ pub const Compositor = struct {
     }
 
     /// The lid turns the laptop's panel off or on, at once and in Zig, and
-    /// leaves external monitors alone (T324: it turned every output off, so
-    /// working with the lid closed on a monitor went black).
+    /// leaves external monitors alone, so a closed lid on a monitor keeps working.
     pub fn setLid(self: *Compositor, closed: bool) void {
         self.lid_closed = closed;
         for (&self.outputs) |*slot| {
@@ -932,7 +931,7 @@ pub const Compositor = struct {
     /// Give the primary output its natural scale and every other one the
     /// scale that fits the primary's logical size in it, so a mirror shows
     /// the whole layout and the cursor lines up. Then tell clients the scale
-    /// and Clojure the new size (T324).
+    /// and Clojure the new size.
     pub fn applyOutputRoles(self: *Compositor) void {
         const prim = self.primarySlot() orelse return;
         const pout = prim.wlr_output orelse return;
@@ -1123,8 +1122,7 @@ pub const Compositor = struct {
         const committed = c.wlr_output_commit_state(out, &st);
 
         // Every output at 0,0: the others mirror the primary one, so the
-        // pointer means the same window on each (T324; was add_auto, which put
-        // a monitor to the right where nothing could be clicked).
+        // pointer means the same window on each.
         if (self.output_layout) |ol| _ = c.wlr_output_layout_add(ol, out, 0, 0);
         if (self.xcursor_mgr) |mgr| {
             _ = c.wlr_xcursor_manager_load(mgr, natural);
@@ -1619,7 +1617,7 @@ pub const Compositor = struct {
             w.comp.scene.perf.last_flip_wait_us = nowUs() - w.comp.scene.perf.staged_at_us;
             w.comp.scheduleAllOutputs();
         }
-        // A hidden window's frames change nothing on screen: no redraw (T324).
+        // A hidden window's frames change nothing on screen: no redraw.
         if (!w.comp.scene.isPlaced(w.id)) return;
         w.comp.scene.markFullDamage();
         w.comp.scheduleAllOutputs();

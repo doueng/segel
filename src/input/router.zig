@@ -147,7 +147,7 @@ pub const Router = struct {
 
     /// Keys whose press vela kept (a bind, leader, overlay or remap): their
     /// release is vela's too, never a stray release in the newly focused
-    /// window (T324). Keys whose press went to a client: their release goes
+    /// window. Keys whose press went to a client: their release goes
     /// to it, even when an overlay grabbed the keyboard in between.
     consumed: std.StaticBitSet(keys_tracked) = std.StaticBitSet(keys_tracked).initEmpty(),
     forwarded: std.StaticBitSet(keys_tracked) = std.StaticBitSet(keys_tracked).initEmpty(),

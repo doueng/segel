@@ -1,4 +1,4 @@
-/* A Wayland client for vela's day-in-the-life smoothness scenarios (T324).
+/* A Wayland client for vela's day-in-the-life smoothness scenarios.
  *
  * Usage: scene_client <app_id> <title> <hex_rrggbb>
  *

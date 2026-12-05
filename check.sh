@@ -8,7 +8,7 @@
 #      Command Palette < 2 ms, hold-to-talk, leader trie, vela ctl IPC, perf & RSS)
 #   6. Session regressions on a private D-Bus (test/session_repro.sh): Chrome-style early
 #      decoration/maximize, late pointer, spawn child exit, late and lost session bus
-#   7. Day-in-the-life smoothness (test/smooth_e2e.clj, T324): opening windows, workspace and
+#   7. Day-in-the-life smoothness (test/smooth_e2e.clj): opening windows, workspace and
 #      Rex tab switches, leader/palette/hints, title churn, hidden animation, fullscreen
 #      requests, hotplug; gates on stretched frames, stray keys, focus and layout churn
 set -euo pipefail
@@ -65,7 +65,7 @@ run_in_env sh -c '
 echo "== 6. Session regressions (private D-Bus, headless)"
 run_in_env test/session_repro.sh
 
-echo "== 7. Day-in-the-life smoothness scenarios (T324)"
+echo "== 7. Day-in-the-life smoothness scenarios"
 SMOOTH_DIR=$(mktemp -d /tmp/vela-smooth-XXXXXX)
 run_in_env sh -c '
   WP=$(pkg-config --variable=pkgdatadir wayland-protocols)

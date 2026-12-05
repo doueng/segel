@@ -1,4 +1,4 @@
-;; Day-in-the-life smoothness scenarios for vela (T324).
+;; Day-in-the-life smoothness scenarios for vela.
 ;;
 ;; Runs inside `vela --headless-eval` with real Wayland clients (test/scene_client.c)
 ;; that take as long to redraw at a new size as Ghostty (25 ms) and Chrome (60 ms).
@@ -229,7 +229,7 @@
     kb))
 
 (defn gate!
-  "The smoothness regressions T324 fixed, as gates. Each names what the person
+  "Smoothness regressions as gates. Each names what the person
   would see if it came back."
   [m]
   (let [ok? #(get-in % [:focus :ok])]

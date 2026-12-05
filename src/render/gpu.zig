@@ -453,7 +453,7 @@ pub const GpuRenderer = struct {
 
             // A window that has not drawn its new size yet (the layout stopped
             // waiting for it) shows its buffer at its own size, clipped to its
-            // slot over a plain backdrop, as on sway: never stretched (T324).
+            // slot over a plain backdrop, as on sway: never stretched.
             var dw = pwidth;
             var dh = pheight;
             const sw = surf.*.current.width;
@@ -832,7 +832,7 @@ pub const GpuRenderer = struct {
             const tex = c.wlr_surface_get_texture(surf) orelse continue;
             var alpha = pw.opacity;
             // As in renderGles: a lagging buffer shows at its own size, clipped
-            // to its slot over a backdrop, never stretched (T324).
+            // to its slot over a backdrop, never stretched.
             const rx = scene_mod.toPhysical(@floatFromInt(pw.x), scale);
             const ry = scene_mod.toPhysical(@floatFromInt(pw.y), scale);
             const rw = scene_mod.toPhysical(@floatFromInt(pw.w), scale);

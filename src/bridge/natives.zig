@@ -168,7 +168,7 @@ fn outputSizeF(args: []Value) E!Value {
     var lw: i32 = limits.m1_logical_width;
     var lh: i32 = limits.m1_logical_height;
     var sc: f32 = limits.m1_scale;
-    // The primary output's: the panel, or the monitor when the lid is closed (T324).
+    // The primary output's: the panel, or the monitor when the lid is closed.
     if (comp.primarySlot()) |slot| {
         if (slot.wlr_output) |out| {
             sc = slot.scale;
@@ -183,7 +183,7 @@ fn outputSizeF(args: []Value) E!Value {
     });
 }
 
-/// (outputs): [{:name :enabled :internal :primary :w :h :scale} ...] (T324).
+/// (outputs): [{:name :enabled :internal :primary :w :h :scale} ...].
 fn outputsF(args: []Value) E!Value {
     try arity(args, 0, "outputs");
     var items: [limits.outputs_max]Value = undefined;
@@ -206,7 +206,7 @@ fn outputsF(args: []Value) E!Value {
     return api.coll.vectorFrom(items[0..n]);
 }
 
-/// (set-lid! closed?): what the lid switch does, for tests and scripts (T324).
+/// (set-lid! closed?): what the lid switch does, for tests and scripts.
 fn setLidF(args: []Value) E!Value {
     try arity(args, 1, "set-lid!");
     comp.setLid(asBool(args[0]));
@@ -327,7 +327,7 @@ fn commitLayoutF(args: []Value) E!Value {
     return Value.makeFix(@intCast(n));
 }
 
-/// (initial-configure! id w h tiled? fullscreen?): a new window's first size (T324).
+/// (initial-configure! id w h tiled? fullscreen?): a new window's first size.
 fn initialConfigureF(args: []Value) E!Value {
     try arity(args, 5, "initial-configure!");
     const id: u64 = @intCast(@max(0, try asInt(args[0], "initial-configure!")));
@@ -338,7 +338,7 @@ fn initialConfigureF(args: []Value) E!Value {
 }
 
 /// (preconfigure! [{:id :w :h :fullscreen} ...]): size windows that do not show
-/// yet to where they will (T324).
+/// yet to where they will.
 fn preconfigureF(args: []Value) E!Value {
     try arity(args, 1, "preconfigure!");
     var n: i64 = 0;
@@ -355,7 +355,7 @@ fn preconfigureF(args: []Value) E!Value {
     return Value.makeFix(n);
 }
 
-/// (set-layout-wait! ms): how long a layout change waits for its clients (T324).
+/// (set-layout-wait! ms): how long a layout change waits for its clients.
 fn setLayoutWaitF(args: []Value) E!Value {
     try arity(args, 1, "set-layout-wait!");
     comp.scene.barrier_timeout_ms = std.math.clamp(try asInt(args[0], "set-layout-wait!"), 0, 1000);
@@ -569,7 +569,7 @@ fn spawnDetachedF(args: []Value) E!Value {
     // they never run its atexit handlers (Mesa's tear down GPU state shared with
     // the parent through the DRM file description).
     //
-    // A close-on-exec pipe carries exec's errno back (T324): it closes empty when
+    // A close-on-exec pipe carries exec's errno back: it closes empty when
     // the command starts, so a launcher typo or a missing binary is reported to
     // the caller instead of vanishing in the grandchild.
     const pipe = std.posix.pipe2(.{ .CLOEXEC = true }) catch return .false;
@@ -853,13 +853,13 @@ fn perfF(args: []Value) E!Value {
     }, false);
 }
 
-/// The clock frame-times and perf use, in us, so tests can line them up (T324).
+/// The clock frame-times and perf use, in us, so tests can line them up.
 fn clockUsF(args: []Value) E!Value {
     try arity(args, 0, "clock-us");
     return Value.makeFix(@intCast(@divTrunc(std.time.nanoTimestamp(), 1_000)));
 }
 
-/// Start times (us, oldest first) of the last frames, for pacing checks (T324).
+/// Start times (us, oldest first) of the last frames, for pacing checks.
 fn frameTimesF(args: []Value) E!Value {
     try arity(args, 0, "frame-times");
     const p = &comp.scene.perf;

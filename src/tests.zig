@@ -18,11 +18,11 @@ test "hold-to-talk releases exactly once on key or modifier up" {
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("chrome", Mod.super, 50, true, false));
     try std.testing.expectEqual(router_mod.Decision{ .hold_end = 1 }, r.process("chrome", Mod.shift, Key.lmeta, false, false));
     try std.testing.expectEqual(@as(usize, 0), r.activeHoldCount());
-    // The held key's own release is vela's: the window never saw its press (T324).
+    // The held key's own release is vela's: the window never saw its press.
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("chrome", 0, 50, false, false));
 }
 
-test "a bound key's release never reaches the window that gains focus (T324)" {
+test "a bound key's release never reaches the window that gains focus" {
     var r = Router{};
     try r.addBinding(.{ .id = 7, .mods = Mod.alt, .keycode = 3 });
     // Alt+2 switches workspace; its release, with or without Alt still held,
@@ -36,7 +36,7 @@ test "a bound key's release never reaches the window that gains focus (T324)" {
     try std.testing.expectEqual(router_mod.Decision.forward, r.process("b", 0, 30, false, false));
 }
 
-test "a typed key's release reaches its window even if an overlay opened meanwhile (T324)" {
+test "a typed key's release reaches its window even if an overlay opened meanwhile" {
     var r = Router{};
     try std.testing.expectEqual(router_mod.Decision.forward, r.process("a", 0, 30, true, false));
     r.overlay_grab = true;
@@ -48,7 +48,7 @@ test "a typed key's release reaches its window even if an overlay opened meanwhi
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("a", 0, 31, false, false));
 }
 
-test "a remapped key sends its own release; the physical one is swallowed (T324)" {
+test "a remapped key sends its own release; the physical one is swallowed" {
     var r = Router{};
     try r.addAppRoute("google-chrome", Mod.ctrl, 38, .remap, Mod.ctrl | Mod.shift, 35, 0, 0);
     _ = r.process("google-chrome", Mod.ctrl, 38, true, false);
@@ -114,7 +114,7 @@ test "scene atomic configure-serial barrier holds visual swap until all clients 
     try std.testing.expectEqual(@as(u64, 0), sc.perf.barriers_timed_out);
 }
 
-test "a restaged layout keeps waiting for windows that have not drawn their size (T324)" {
+test "a restaged layout keeps waiting for windows that have not drawn their size" {
     var sc = scene_mod.Scene{};
     const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 1582, .h = 982 }};
     sc.stageLayout(&w_old, &.{}, 100);
@@ -124,8 +124,8 @@ test "a restaged layout keeps waiting for windows that have not drawn their size
     };
     sc.stageLayout(&w_new, &.{.{ .win_id = 1, .serial = 10 }}, 200);
     try std.testing.expect(sc.has_pending);
-    // A title or focus change restages the same layout with no new waits: it
-    // used to flip at once and show window 1 stretched.
+    // A title or focus change restages the same layout with no new waits:
+    // the layout keeps waiting for window 1 instead of showing it stretched.
     sc.stageLayout(&w_new, &.{}, 210);
     try std.testing.expect(sc.has_pending);
     try std.testing.expectEqual(@as(usize, 1), sc.active_len);
@@ -142,7 +142,7 @@ test "a restaged layout keeps waiting for windows that have not drawn their size
     try std.testing.expectEqual(@as(usize, 1), sc.active_len);
 }
 
-test "a layout waits as long as the timeout, then shows anyway (T324)" {
+test "a layout waits as long as the timeout, then shows anyway" {
     var sc = scene_mod.Scene{};
     const w = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 788, .h = 982 }};
     sc.stageLayout(&w, &.{.{ .win_id = 1, .serial = 3 }}, 1000);

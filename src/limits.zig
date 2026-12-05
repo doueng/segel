@@ -24,8 +24,7 @@ pub const barrier_slots_max: usize = 32;
 
 /// Longest a layout change waits for its clients to draw their new sizes
 /// before it shows anyway (ms). Input, focus and overlays never wait on it.
-/// 12 ms (under one frame) was shorter than Ghostty or Chrome take to redraw,
-/// so their old buffers showed stretched for a frame or three (T324).
+/// Long enough for Ghostty and Chrome to redraw at a new size.
 pub const barrier_timeout_ms: i64 = 80;
 
 /// Longest a new window waits for Clojure to size its initial configure (ms)

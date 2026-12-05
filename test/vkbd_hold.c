@@ -1,6 +1,6 @@
 /* Attach one virtual keyboard to vela's seat and hold it until stdin closes,
  * so a headless run has a keyboard: clients get wl_keyboard focus and the keys
- * vela.core/inject-key! forwards (T324; after T317's Bombadil vkbd.c).
+ * vela.core/inject-key! forwards (after T317's Bombadil vkbd.c).
  * Prints "ready" once vela has the keymap. */
 #define _GNU_SOURCE
 #include <stdio.h>
