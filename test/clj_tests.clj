@@ -8,6 +8,7 @@
             [vela.compat :as compat]
             [vela.keys :as keys]
             [vela.layout :as layout]
+            [vela.levels :as levels]
             [vela.state :as state]
             [vela.ui :as ui]))
 
@@ -280,6 +281,35 @@
         (is (= (vec (range 10 18)) (order st)))
         (is (= (order st) (order (state/map-window st {:id 30 :class "jetbrains-idea"}))))
         (is (= 12 (peek (order (state/focus-window st 12)))))))))
+
+(deftest osd-levels-test
+  (testing "wpctl get-volume parses to a clamped percent and a mute flag"
+    (is (= {:percent 55 :muted? false} (levels/parse-wpctl-volume "Volume: 0.55\n")))
+    (is (= {:percent 40 :muted? true} (levels/parse-wpctl-volume "Volume: 0.40 [MUTED]\n")))
+    (is (= {:percent 100 :muted? false} (levels/parse-wpctl-volume "Volume: 1.50\n")))
+    (is (nil? (levels/parse-wpctl-volume "")))
+    (is (nil? (levels/parse-wpctl-volume nil))))
+  (testing "brightnessctl -m names the backlight's percent"
+    (is (= 13 (levels/parse-brightnessctl "apple-panel-bl,backlight,56,13%,420\n")))
+    (is (nil? (levels/parse-brightnessctl "kbd_backlight,leds,1,50%,2\n")))
+    (is (nil? (levels/parse-brightnessctl nil))))
+  (testing "the backlight's sysfs level, when brightnessctl reports none"
+    (let [d (str (babashka.fs/create-temp-dir))]
+      (babashka.fs/create-dirs (str d "/bl"))
+      (spit (str d "/bl/brightness") "105\n")
+      (spit (str d "/bl/max_brightness") "420\n")
+      (is (= 25 (levels/backlight-percent d)))
+      (is (nil? (levels/backlight-percent (str d "/missing"))))
+      (babashka.fs/delete-tree d)))
+  (testing "the OSD pill shows the level, Off when muted, bar clamped"
+    (let [texts #(vec (keep (fn [n] (when (= :text (:kind n)) (:text n)))
+                            (tree-seq map? :children (ui/build-ui-tree {:osd %} [1600 1000]))))
+          bar #(some (fn [n] (when (= :progress (:kind n)) (:value n)))
+                     (tree-seq map? :children (ui/build-ui-tree {:osd %} [1600 1000])))]
+      (is (= ["Vol" "55%"] (texts {:label "Vol" :percent 55 :muted? false})))
+      (is (= ["Vol" "Off"] (texts {:label "Vol" :percent 55 :muted? true})))
+      (is (= 0.0 (bar {:label "Vol" :percent 55 :muted? true})))
+      (is (= 1.0 (bar {:label "Vol" :percent 150 :muted? false}))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))

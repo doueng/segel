@@ -4,6 +4,7 @@ const limits = @import("limits.zig");
 const router_mod = @import("input/router.zig");
 const ui_mod = @import("render/ui.zig");
 const scene_mod = @import("render/scene.zig");
+const emoji_mod = @import("render/emoji.zig");
 
 const Router = router_mod.Router;
 const Mod = router_mod.Mod;
@@ -374,4 +375,54 @@ test "the wallpaper covers the panel at one scale, as Dusk's :fit :cover does" {
     try std.testing.expectApproxEqAbs(@as(f32, 2560), t.w, 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 5120), t.h, 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 1600), 2 * t.y + t.h, 0.01);
+}
+
+/// Coverage like JetBrains Mono plus Noto Color Emoji: ASCII, λ, ❤ and ★ in
+/// the text face; emoji, ❤, digits and # in the emoji face.
+const FakeFaces = struct {
+    pub fn primaryHas(_: FakeFaces, cp: u21) bool {
+        return cp < 0x80 or cp == 0x3BB or cp == 0x2764 or cp == 0x2605;
+    }
+    pub fn emojiHas(_: FakeFaces, cp: u21) bool {
+        return cp >= 0x1F000 or cp == 0x2764 or cp == 0x200D or cp == 0xFE0F or cp == 0x20E3 or
+            (cp >= '0' and cp <= '9') or cp == '#';
+    }
+};
+
+fn segments(text: []const u8, out: [][]const u8) usize {
+    const ctx = FakeFaces{};
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const cp = emoji_mod.peek(text, i);
+        if (emoji_mod.startsEmoji(cp, emoji_mod.peek(text, i + len), ctx)) {
+            const end = emoji_mod.segmentEnd(text, i, ctx);
+            out[n] = text[i..end];
+            n += 1;
+            i = end;
+        } else i += len;
+    }
+    return n;
+}
+
+test "emoji segments keep ZWJ sequences, skin tones, flags and keycaps whole" {
+    var out: [8][]const u8 = undefined;
+    // family (man ZWJ woman ZWJ girl), thumbs up with a skin tone, a flag,
+    // a keycap 1, a red heart with VS16; λ, plain ❤ and ★ stay text.
+    const text = "hi 👨\u{200D}👩\u{200D}👧 λ 👍🏽! 🇸🇪 1\u{FE0F}\u{20E3} ❤\u{FE0F} ❤ ★ 3";
+    const n = segments(text, &out);
+    try std.testing.expectEqual(@as(usize, 5), n);
+    try std.testing.expectEqualStrings("👨\u{200D}👩\u{200D}👧", out[0]);
+    try std.testing.expectEqualStrings("👍🏽", out[1]);
+    try std.testing.expectEqualStrings("🇸🇪", out[2]);
+    try std.testing.expectEqualStrings("1\u{FE0F}\u{20E3}", out[3]);
+    try std.testing.expectEqualStrings("❤\u{FE0F}", out[4]);
+}
+
+test "adjacent emoji share a segment; text after them does not" {
+    var out: [4][]const u8 = undefined;
+    const n = segments("🎉🚀done", &out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("🎉🚀", out[0]);
 }

@@ -21,6 +21,11 @@
 #  11. Tiling latency (test/tiling_e2e.clj): map-to-tiled and close-to-retiled budgets with
 #      fast, Ghostty-, Chrome-speed and stuck clients, the screen checked against the model,
 #      no redundant configures, workspace, float and fullscreen requests over the IPC socket
+#  12. OSD levels (test/osd_e2e.bb): the default volume and brightness keys show the level
+#      wpctl reports on a private PipeWire with a dummy sink (and a fake backlight),
+#      clamped to 0-100%, Off when muted, in one pill
+#  13. Colour emoji in notifications (test/emoji_e2e.bb): emoji fall back to the colour
+#      emoji face, ZWJ sequences and keycaps shape to one glyph, plain text stays plain
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -34,7 +39,7 @@ if [ ! -e deps/fastbb ] && [ -d ../fastbb ]; then
 fi
 
 # Zig 0.17.1 comes from fastbb's zig.scm, since Guix packages Zig only up to 0.16.
-GUIX_PKGS=(wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype libjpeg-turbo libdrm dbus libnotify pkg-config)
+GUIX_PKGS=(wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype fontconfig harfbuzz font-google-noto-emoji libjpeg-turbo libdrm dbus libnotify pkg-config pipewire wireplumber)
 run_in_env() {
   if command -v guix >/dev/null; then
     guix shell -e "(load \"$PWD/deps/fastbb/zig.scm\")" "${GUIX_PKGS[@]}" -- "$@"
@@ -125,5 +130,11 @@ mkdir -p "$TILING_DIR/config"
 run_in_env sh -c '
   XDG_CONFIG_HOME="$1/config" XDG_STATE_HOME="$1/state" TILING_OUT="$1" TILING_GATE=1 VELA_SCENE_CLIENT=build/scene_client VELA_BIN=build/vela ./build/vela --headless-eval "(load-file \"test/tiling_e2e.clj\")"
 ' sh "$TILING_DIR"
+
+echo "== 12. OSD shows the real volume and brightness (private PipeWire, dummy sink)"
+run_in_env env VELA_BIN=build/vela bb test/osd_e2e.bb
+
+echo "== 13. Colour emoji, ZWJ sequences and keycaps in notifications (headless)"
+run_in_env env VELA_BIN=build/vela bb test/emoji_e2e.bb
 
 echo "== all vela checks pass"

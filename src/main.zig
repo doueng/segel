@@ -25,6 +25,7 @@ const libs = [_]fastbb.Lib{
     .{ .name = "vela.keys", .src = @embedFile("clj/vela/keys.clj") },
     .{ .name = "vela.ui", .src = @embedFile("clj/vela/ui.clj") },
     .{ .name = "vela.compat", .src = @embedFile("clj/vela/compat.clj") },
+    .{ .name = "vela.levels", .src = @embedFile("clj/vela/levels.clj") },
     .{ .name = "vela.default", .src = @embedFile("clj/vela/default.clj") },
     .{ .name = "vela.main", .src = @embedFile("clj/vela/main.clj") },
 };
@@ -66,7 +67,7 @@ fn initImage() anyerror!void {
     try natives.define();
     _ = try evalStr(
         \\(require 'vela.layout 'vela.state 'vela.clipboard 'vela.keys
-        \\         'vela.ui 'vela.compat 'vela.default 'vela.main)
+        \\         'vela.ui 'vela.compat 'vela.levels 'vela.default 'vela.main)
     );
 }
 

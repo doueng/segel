@@ -56,7 +56,8 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 - **Zero-Lisp-per-frame hot path (Zig):** `wl_event_loop`, Apple SPI Trackpad &
   lid switch, key routing, `/run/keyway.sock` focus push (< 10 us), atomic
   configure-serial barrier, direct scanout gate, single-pass SDF rounded corners
-  (11 px), damage-gated 2-pass Dual-Kawase blur, and FreeType 2 glyph atlas.
+  (11 px), damage-gated 2-pass Dual-Kawase blur, and FreeType 2 glyph atlases
+  (text, and colour emoji found through fontconfig and shaped by HarfBuzz).
 - **Declarative Clojure brain (`fastbb`):** Workspace layout trees (`:hsplit`,
   `:vsplit`, `:tabs`, `:dwindle`), first-class Rex tab-group reconciliation,
   Doom-style leader trees, press/release hold-to-talk, built-in Dusk UI
@@ -68,7 +69,7 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 
     ./check.sh
 
-Runs all 11 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
+Runs all 13 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
 core image, Clojure unit/FTS5/compat tests, Quint formal model check
 (`specs/quint/vela.qnt`), and headless real-Wayland E2E with 3 real `xdg-shell`
 SHM clients at `2560x1600 @ 1.6x`, and `test/session_repro.sh`, which checks on a
@@ -86,7 +87,11 @@ overlaps or holes, focus always on a window that shows, open-then-close and swit
 change nothing, unrelated events leave the layout alone); and `test/tiling_e2e.clj`, which
 holds map-to-tiled and close-to-retiled latency to budgets with fast, Ghostty-, Chrome-speed
 and stuck clients and checks the screen (`vela.core/scene-windows`) against the model after
-every step, including requests sent over the IPC socket. `test/nested_ghostty.bb` (not a gate;
+every step, including requests sent over the IPC socket; `test/osd_e2e.bb`, which presses
+the volume and brightness keys on a private PipeWire with a dummy sink and a fake backlight
+and checks that the OSD pill shows the level `wpctl get-volume` reports, clamped, Off when
+muted; and `test/emoji_e2e.bb`, which shows notifications with emoji, ZWJ sequences, keycaps
+and λ and checks from the frame that they draw in colour as single glyphs. `test/nested_ghostty.bb` (not a gate;
 it needs test-display) checks real Ghostty windows in a nested vela. [docs/testing.html](docs/testing.html)
 explains the approach.
 

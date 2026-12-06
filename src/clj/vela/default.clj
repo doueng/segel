@@ -2,7 +2,8 @@
   "Default M1 MacBook Air configuration matching desktop/configs/hypr/*.lua
   and desktop/configs/dusk/config.clj."
   (:require [vela.core :as core]
-            [vela.keys :as keys]))
+            [vela.keys :as keys]
+            [vela.levels :as levels]))
 
 (defn- report-spawn-failure!
   "A launch that failed is said out loud: in the session log, and as a
@@ -89,23 +90,18 @@
                                    :on-press #(do (spawn! "hex" "dictation" "start") :hex)
                                    :on-release (fn [_] (spawn! "hex" "dictation" "stop"))})
               ;; Hardware keys (work even when locked!)
-              (bind "XF86AudioRaiseVolume" #(do (spawn! "wpctl" "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" "5%+")
-                                                (show-osd! "Vol" 50 false))
+              (bind "XF86AudioRaiseVolume" #(levels/volume-up! show-osd!)
                     :locked true :repeating true :label "Volume up")
-              (bind "XF86AudioLowerVolume" #(do (spawn! "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%-")
-                                                (show-osd! "Vol" 45 false))
+              (bind "XF86AudioLowerVolume" #(levels/volume-down! show-osd!)
                     :locked true :repeating true :label "Volume down")
-              (bind "XF86AudioMute" #(do (spawn! "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle")
-                                         (show-osd! "Vol" 0 true))
+              (bind "XF86AudioMute" #(levels/mute-toggle! show-osd!)
                     :locked true :label "Mute")
               (bind "XF86AudioMicMute" #(spawn! "sh" "-c" "~/.local/bin/system-info") :label "System info")
               (bind "F20" #(spawn! "sh" "-c" "~/.local/bin/system-info") :label "System info (F20)")
               (bind "XF86LaunchA" #(spawn! "sh" "-c" "~/.local/bin/connect-airpods") :label "Connect AirPods")
-              (bind "XF86MonBrightnessUp" #(do (spawn! "brightnessctl" "set" "+5%")
-                                               (show-osd! "Bri" 60 false))
+              (bind "XF86MonBrightnessUp" #(levels/brightness-up! show-osd!)
                     :locked true :repeating true :label "Brightness up")
-              (bind "XF86MonBrightnessDown" #(do (spawn! "brightnessctl" "set" "5%-")
-                                                 (show-osd! "Bri" 55 false))
+              (bind "XF86MonBrightnessDown" #(levels/brightness-down! show-osd!)
                     :locked true :repeating true :label "Brightness down")
               (bind "PRINT" #(spawn! "sh" "-c" "mkdir -p ~/Pictures; grim ~/Pictures/screenshot-$(date +%Y%m%d-%H%M%S).png")
                     :label "Screenshot")

@@ -126,6 +126,8 @@ const system_libs = [_][]const u8{
     "glesv2",
     "egl",
     "freetype2",
+    "fontconfig",
+    "harfbuzz",
     "libjpeg",
     "libdrm",
     "dbus-1",

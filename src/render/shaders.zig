@@ -209,6 +209,20 @@ pub const ui_sdf_frag: [:0]const u8 =
     \\}
 ;
 
+/// Colour emoji from the RGBA atlas (premultiplied), faded by the run's alpha.
+pub const color_glyph_frag: [:0]const u8 =
+    \\#version 100
+    \\precision mediump float;
+    \\varying vec2 v_uv;
+    \\uniform sampler2D u_atlas;
+    \\uniform vec4 u_color;
+    \\void main() {
+    \\    vec4 t = texture2D(u_atlas, v_uv) * u_color.a;
+    \\    if (t.a <= 0.001) discard;
+    \\    gl_FragColor = t;
+    \\}
+;
+
 /// Single-channel glyph atlas text shader.
 pub const glyph_frag: [:0]const u8 =
     \\#version 100

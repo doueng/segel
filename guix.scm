@@ -1,6 +1,6 @@
 ;; vela for Guix: `guix build -f guix.scm` builds bin/vela from this checkout
 ;; and a fastbb checkout, dynamically linked against wlroots 0.20, Mesa,
-;; FreeType, libjpeg-turbo, libinput, libxkbcommon, and D-Bus, with fastbb's
+;; FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libinput, libxkbcommon, and D-Bus, with fastbb's
 ;; pre-booted core image appended for ~1 ms Clojure startup.
 (use-modules (guix packages)
              (guix gexp)
@@ -13,6 +13,7 @@
              (gnu packages freedesktop)
              (gnu packages gl)
              (gnu packages glib)
+             (gnu packages gtk)
              (gnu packages image)
              (gnu packages pcre)
              (gnu packages pkg-config)
@@ -52,6 +53,8 @@
            pixman
            mesa
            freetype
+           fontconfig
+           harfbuzz
            libjpeg-turbo
            libdrm
            dbus))

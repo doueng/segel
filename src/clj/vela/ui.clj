@@ -125,18 +125,19 @@
 
 (defn- osd-node [osd vw]
   (when-let [{:keys [label percent muted?]} osd]
-    {:kind :row
-     :position :absolute
-     :left (- vw 284) :top 12 :width 270 :height 46 :padding [0 14] :gap 12
-     :align :center :radius radius :border 1 :shadow :md :blur true
-     :bg (hex-alpha (:surface theme) 0.72)
-     :border-color (:outline theme)
-     :children
-     [{:kind :text :text (or label "Vol") :width 42 :font-size 12 :bold true :color (:primary theme)}
-      {:kind :progress :grow true :height 6
-       :value (if muted? 0.0 (/ (double (min 100 (max 0 percent))) 100.0))
-       :fill (:primary theme) :track (:surface-variant theme)}
-      {:kind :text :text (if muted? "Off" (str percent "%")) :width 38 :font-size 12 :color (:on-surface theme)}]}))
+    (let [pct (long (min 100 (max 0 (or percent 0))))]
+      {:kind :row
+       :position :absolute
+       :left (- vw 284) :top 12 :width 270 :height 46 :padding [0 14] :gap 12
+       :align :center :radius radius :border 1 :shadow :md :blur true
+       :bg (hex-alpha (:surface theme) 0.72)
+       :border-color (:outline theme)
+       :children
+       [{:kind :text :text (or label "Vol") :width 42 :font-size 12 :bold true :color (:primary theme)}
+        {:kind :progress :grow true :height 6
+         :value (if muted? 0.0 (/ (double pct) 100.0))
+         :fill (:primary theme) :track (:surface-variant theme)}
+        {:kind :text :text (if muted? "Off" (str pct "%")) :width 38 :font-size 12 :color (:on-surface theme)}]})))
 
 (defn- launcher-node [launcher vw vh]
   (when-let [{:keys [query matches selected prompt free]} launcher]

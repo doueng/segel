@@ -88,6 +88,7 @@ pub const GpuRenderer = struct {
     p_kawase_up: QuadProg = .{},
     p_ui_sdf: QuadProg = .{},
     p_glyph: QuadProg = .{},
+    p_glyph_color: QuadProg = .{},
 
     // Quarter-res ping-pong FBOs for 2-pass Dual-Kawase backdrop blur.
     blur_fbo: [2]c.GLuint = .{ 0, 0 },
@@ -250,6 +251,7 @@ pub const GpuRenderer = struct {
         self.p_kawase_up = linkProgram(shaders.quad_vert, shaders.kawase_up_frag);
         self.p_ui_sdf = linkProgram(shaders.quad_vert, shaders.ui_sdf_frag);
         self.p_glyph = linkProgram(shaders.quad_vert, shaders.glyph_frag);
+        self.p_glyph_color = linkProgram(shaders.quad_vert, shaders.color_glyph_frag);
 
         self.gles_ready = (self.p_win2d.prog != 0 and self.p_ui_sdf.prog != 0 and self.p_glyph.prog != 0);
         return self.gles_ready;
@@ -719,60 +721,65 @@ pub const GpuRenderer = struct {
     fn drawUiTextRuns(self: *GpuRenderer, scene: *scene_mod.Scene, proj: [4]f32, scale: f32) void {
         if (scene.ui_tree.runs_len == 0 or self.p_glyph.prog == 0) return;
 
-        // First pass: ensure all glyphs are rasterized in CPU atlas.
+        var placed: [512]font.Placed = undefined;
+        var bound: enum { none, alpha, color } = .none;
         for (scene.ui_tree.runs[0..scene.ui_tree.runs_len]) |run| {
             const text = scene.ui_tree.textSlice(run.text_off, run.text_len);
             const px_size: u16 = @intFromFloat(@max(8.0, @round(run.font_size * scale)));
-            var view = std.unicode.Utf8View.initUnchecked(text);
-            var it = view.iterator();
-            while (it.nextCodepoint()) |cp| {
-                _ = self.atlas.getGlyph(cp, px_size, run.bold);
-            }
-        }
-        self.atlas.syncGpu();
-        if (self.atlas.gl_tex == 0) return;
-
-        c.glUseProgram(self.p_glyph.prog);
-        c.glUniform4fv(self.p_glyph.u_proj, 1, &proj);
-        c.glActiveTexture(c.GL_TEXTURE0);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.atlas.gl_tex);
-        c.glUniform1i(self.p_glyph.u_atlas, 0);
-
-        for (scene.ui_tree.runs[0..scene.ui_tree.runs_len]) |run| {
-            const text = scene.ui_tree.textSlice(run.text_off, run.text_len);
-            const px_size: u16 = @intFromFloat(@max(8.0, @round(run.font_size * scale)));
-            c.glUniform4f(self.p_glyph.u_color, run.color.r, run.color.g, run.color.b, run.color.a);
-
-            var pen_x: f32 = run.x * scale;
+            const pen0: f32 = run.x * scale;
             const baseline_y: f32 = (run.y + run.h * 0.5 + run.font_size * 0.35) * scale;
             const max_x: f32 = (run.x + run.w) * scale;
 
-            var view = std.unicode.Utf8View.initUnchecked(text);
-            var it = view.iterator();
-            while (it.nextCodepoint()) |cp| {
-                const g = self.atlas.getGlyph(cp, px_size, run.bold) orelse continue;
-                if (pen_x + g.advance_x > max_x + 4.0) break;
-                if (g.w > 0 and g.h > 0) {
-                    // Whole pixels: the atlas holds glyphs at physical size, and
-                    // a fractional pen would smear them over two pixels.
-                    const gx = @round(pen_x) + @as(f32, @floatFromInt(g.bearing_x));
-                    const gy = @round(baseline_y) - @as(f32, @floatFromInt(g.bearing_y));
-                    const gw: f32 = @floatFromInt(g.w);
-                    const gh: f32 = @floatFromInt(g.h);
-                    // Draw glyph sub-quad with exact atlas UVs.
-                    const verts = [_]f32{
-                        0.0, 0.0, g.u0, g.v0,
-                        1.0, 0.0, g.u1, g.v0,
-                        0.0, 1.0, g.u0, g.v1,
-                        1.0, 1.0, g.u1, g.v1,
-                    };
-                    c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
-                    c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 4 * @sizeOf(f32), &verts[0]);
-                    c.glVertexAttribPointer(1, 2, c.GL_FLOAT, c.GL_FALSE, 4 * @sizeOf(f32), &verts[2]);
-                    c.glUniform4f(self.p_glyph.u_rect, gx, gy, gw, gh);
-                    c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+            // Lay the run out first (rasterizing what's new), then upload the
+            // atlases once, so every glyph drawn is already on the GPU.
+            var n: usize = 0;
+            var it = self.atlas.layout(text, px_size, run.bold);
+            while (n < placed.len) {
+                const p = it.next() orelse break;
+                if (pen0 + p.pen_x + p.g.advance_x > max_x + 4.0) break;
+                placed[n] = p;
+                n += 1;
+            }
+            if (n == 0) continue;
+            self.atlas.syncGpu();
+            // Uploading binds the atlas textures, so bind again below.
+            bound = .none;
+
+            for (placed[0..n]) |p| {
+                const g = p.g;
+                if (g.w <= 0 or g.h <= 0) continue;
+                const want: @TypeOf(bound) = if (g.color) .color else .alpha;
+                if (want != bound) {
+                    const prog = if (g.color) &self.p_glyph_color else &self.p_glyph;
+                    const tex = if (g.color) self.atlas.gl_tex_color else self.atlas.gl_tex;
+                    if (prog.prog == 0 or tex == 0) continue;
+                    c.glUseProgram(prog.prog);
+                    c.glUniform4fv(prog.u_proj, 1, &proj);
+                    c.glActiveTexture(c.GL_TEXTURE0);
+                    c.glBindTexture(c.GL_TEXTURE_2D, tex);
+                    c.glUniform1i(prog.u_atlas, 0);
+                    bound = want;
                 }
-                pen_x += g.advance_x;
+                const prog = if (g.color) &self.p_glyph_color else &self.p_glyph;
+                c.glUniform4f(prog.u_color, run.color.r, run.color.g, run.color.b, run.color.a);
+                // Whole pixels: the atlas holds glyphs at physical size, and
+                // a fractional pen would smear them over two pixels.
+                const gx = @round(pen0 + p.pen_x) + @as(f32, @floatFromInt(g.bearing_x));
+                const gy = @round(baseline_y) - @as(f32, @floatFromInt(g.bearing_y));
+                const gw: f32 = @floatFromInt(g.w);
+                const gh: f32 = @floatFromInt(g.h);
+                // Draw glyph sub-quad with exact atlas UVs.
+                const verts = [_]f32{
+                    0.0, 0.0, g.u0, g.v0,
+                    1.0, 0.0, g.u1, g.v0,
+                    0.0, 1.0, g.u0, g.v1,
+                    1.0, 1.0, g.u1, g.v1,
+                };
+                c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
+                c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 4 * @sizeOf(f32), &verts[0]);
+                c.glVertexAttribPointer(1, 2, c.GL_FLOAT, c.GL_FALSE, 4 * @sizeOf(f32), &verts[2]);
+                c.glUniform4f(prog.u_rect, gx, gy, gw, gh);
+                c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
             }
         }
         self.bindQuadVbo();

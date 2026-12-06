@@ -1,21 +1,36 @@
-//! FreeType 2 glyph rasterizer and 2048x2048 shelf-packed R8/Alpha texture atlas.
-//! Single GPU texture shared by tab bars, notification toasts, OSD, launcher,
-//! which-key leader hints, and window/token hints.
+//! FreeType 2 glyph rasterizer with two shelf-packed texture atlases shared by
+//! tab bars, notification toasts, OSD, launcher, which-key leader hints and
+//! window/token hints: a 2048x2048 alpha atlas for text glyphs and a
+//! 1024x1024 RGBA atlas for colour emoji.
+//!
+//! A code point the text face lacks falls back, through fontconfig, to the
+//! colour emoji face (Noto Color Emoji or whatever fontconfig calls emoji) or
+//! to any face that covers it. Emoji runs, found by emoji.zig, are shaped with
+//! HarfBuzz on the emoji face, so ZWJ sequences, skin tones, flags and
+//! keycaps become the one glyph the font has for them. Bitmap colour fonts
+//! (CBDT) come in one strike and are box-filtered down to the text's size.
 const std = @import("std");
 const sys = @import("../sys.zig");
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
+const emoji = @import("emoji.zig");
 
 pub const GlyphKey = packed struct(u64) {
+    /// A Unicode code point, or for shaped glyphs `glyph_index_bit | index`.
     codepoint: u32,
     px_size: u16,
     bold: u8,
-    _pad: u8 = 0,
+    /// Index into FontAtlas.faces.
+    face: u8 = 0,
 };
+
+const glyph_index_bit: u32 = 0x8000_0000;
 
 pub const GlyphInfo = struct {
     key: GlyphKey = .{ .codepoint = 0, .px_size = 0, .bold = 0 },
     used: bool = false,
+    /// In the RGBA colour atlas (premultiplied) rather than the alpha atlas.
+    color: bool = false,
     u0: f32 = 0,
     v0: f32 = 0,
     u1: f32 = 0,
@@ -25,6 +40,12 @@ pub const GlyphInfo = struct {
     bearing_x: i32 = 0,
     bearing_y: i32 = 0,
     advance_x: f32 = 0,
+};
+
+/// A glyph and its pen position from the start of its run.
+pub const Placed = struct {
+    g: GlyphInfo,
+    pen_x: f32,
 };
 
 const font_candidates = [_][:0]const u8{
@@ -43,54 +64,181 @@ const bold_candidates = [_][:0]const u8{
     "/run/current-system/profile/share/fonts/truetype/DejaVuSans-Bold.ttf",
 };
 
-pub const FontAtlas = struct {
-    ft_lib: c.FT_Library = null,
-    face_regular: c.FT_Face = null,
-    face_bold: c.FT_Face = null,
-    cur_px_reg: u16 = 0,
-    cur_px_bold: u16 = 0,
+/// Tried when fontconfig names no colour emoji face.
+const emoji_candidates = [_][:0]const u8{
+    "/run/current-system/profile/share/fonts/truetype/NotoColorEmoji.ttf",
+    "/home/engstrand/.guix-home/profile/share/fonts/truetype/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+};
 
-    // Shelf packer cursor inside 2048x2048 atlas
-    shelf_x: u32 = 1,
-    shelf_y: u32 = 1,
-    shelf_h: u32 = 0,
+const face_regular = 0;
+const face_bold = 1;
+const face_emoji = 2;
+const face_fallback0 = 3;
+const faces_max = 8;
+const missing_max = 64;
 
-    // CPU shadow bitmap (allocated once via page_allocator on init)
+const color_atlas_w: u32 = 1024;
+const color_atlas_h: u32 = 1024;
+
+/// A shelf-packed atlas: CPU pixels, the dirty row band, the GL texture.
+const Shelf = struct {
+    width: u32,
+    height: u32,
+    bpp: u32,
     pixels: ?[]u8 = null,
+    x: u32 = 1,
+    y: u32 = 1,
+    row_h: u32 = 0,
     dirty: bool = false,
-    dirty_y0: u32 = limits.atlas_height,
+    dirty_y0: u32 = std.math.maxInt(u32),
     dirty_y1: u32 = 0,
     gl_tex: c.GLuint = 0,
+
+    fn alloc(self: *Shelf) bool {
+        if (self.pixels != null) return true;
+        self.pixels = std.heap.page_allocator.alloc(u8, self.width * self.height * self.bpp) catch return false;
+        @memset(self.pixels.?, 0);
+        return true;
+    }
+
+    fn free(self: *Shelf) void {
+        if (self.pixels) |p| std.heap.page_allocator.free(p);
+        self.pixels = null;
+    }
+
+    /// Room for a W x H glyph: its top-left corner, and whether the atlas
+    /// had to be cleared to make it (then every glyph in it is gone).
+    const Spot = struct { x: u32, y: u32, reset: bool };
+
+    fn place(self: *Shelf, w: u32, h: u32) ?Spot {
+        const pixels = self.pixels orelse return null;
+        if (w + 2 >= self.width or h + 2 >= self.height) return null;
+        var reset = false;
+        if (self.x + w + 2 >= self.width) {
+            self.x = 1;
+            self.y += self.row_h + 2;
+            self.row_h = 0;
+        }
+        if (self.y + h + 2 >= self.height) {
+            self.x = 1;
+            self.y = 1;
+            self.row_h = 0;
+            @memset(pixels, 0);
+            self.dirty_y0 = 0;
+            self.dirty_y1 = self.height;
+            self.dirty = true;
+            reset = true;
+        }
+        const at = Spot{ .x = self.x, .y = self.y, .reset = reset };
+        self.x += w + 2;
+        self.row_h = @max(self.row_h, h);
+        self.dirty = true;
+        self.dirty_y0 = @min(self.dirty_y0, at.y);
+        self.dirty_y1 = @max(self.dirty_y1, at.y + h);
+        return at;
+    }
+
+    fn uv(self: *const Shelf, x: u32, y: u32, w: u32, h: u32, info: *GlyphInfo) void {
+        const aw: f32 = @floatFromInt(self.width);
+        const ah: f32 = @floatFromInt(self.height);
+        info.u0 = @as(f32, @floatFromInt(x)) / aw;
+        info.v0 = @as(f32, @floatFromInt(y)) / ah;
+        info.u1 = @as(f32, @floatFromInt(x + w)) / aw;
+        info.v1 = @as(f32, @floatFromInt(y + h)) / ah;
+        info.w = @intCast(w);
+        info.h = @intCast(h);
+    }
+
+    /// Upload only the dirty row band to GL.
+    fn sync(self: *Shelf, format: c.GLenum) void {
+        const pixels = self.pixels orelse return;
+        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+        if (self.gl_tex == 0) {
+            c.glGenTextures(1, &self.gl_tex);
+            c.glBindTexture(c.GL_TEXTURE_2D, self.gl_tex);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+            c.glTexImage2D(c.GL_TEXTURE_2D, 0, @intCast(format), @intCast(self.width), @intCast(self.height), 0, format, c.GL_UNSIGNED_BYTE, pixels.ptr);
+            self.dirty = false;
+            self.dirty_y0 = std.math.maxInt(u32);
+            self.dirty_y1 = 0;
+            return;
+        }
+        if (!self.dirty or self.dirty_y1 <= self.dirty_y0) return;
+        c.glBindTexture(c.GL_TEXTURE_2D, self.gl_tex);
+        const h = self.dirty_y1 - self.dirty_y0;
+        const off = @as(usize, self.dirty_y0) * self.width * self.bpp;
+        c.glTexSubImage2D(c.GL_TEXTURE_2D, 0, 0, @intCast(self.dirty_y0), @intCast(self.width), @intCast(h), format, c.GL_UNSIGNED_BYTE, pixels[off..].ptr);
+        self.dirty = false;
+        self.dirty_y0 = std.math.maxInt(u32);
+        self.dirty_y1 = 0;
+    }
+};
+
+pub const FontAtlas = struct {
+    ft_lib: c.FT_Library = null,
+    /// regular, bold, colour emoji, then fallbacks fontconfig found.
+    faces: [faces_max]c.FT_Face = @splat(null),
+    cur_px: [faces_max]u16 = @splat(0),
+    faces_len: usize = face_fallback0,
+    /// The emoji face's strike, when it is a bitmap font.
+    emoji_strike_ppem: u16 = 0,
+    emoji_hb: ?*c.hb_font_t = null,
+    hb_buf: ?*c.hb_buffer_t = null,
+    fallback_ready: bool = false,
+    /// Code points no face covers, so fontconfig isn't asked every frame.
+    missing: [missing_max]u21 = @splat(0),
+    missing_next: usize = 0,
+
+    alpha: Shelf = .{ .width = limits.atlas_width, .height = limits.atlas_height, .bpp = 1 },
+    rgba: Shelf = .{ .width = color_atlas_w, .height = color_atlas_h, .bpp = 4 },
+    gl_tex: c.GLuint = 0,
+    gl_tex_color: c.GLuint = 0,
 
     // Open-addressed fixed glyph cache
     cache: [limits.glyph_cache_max]GlyphInfo = @splat(.{}),
 
     pub fn init(self: *FontAtlas) void {
-        self.pixels = std.heap.page_allocator.alloc(u8, limits.atlas_width * limits.atlas_height) catch null;
-        if (self.pixels) |p| @memset(p, 0);
-
+        // The renderer may hand us zeroed memory, not the field defaults.
+        self.alpha = .{ .width = limits.atlas_width, .height = limits.atlas_height, .bpp = 1 };
+        self.rgba = .{ .width = color_atlas_w, .height = color_atlas_h, .bpp = 4 };
+        self.faces = @splat(null);
+        self.cur_px = @splat(0);
+        self.faces_len = face_fallback0;
+        self.emoji_strike_ppem = 0;
+        self.emoji_hb = null;
+        self.hb_buf = null;
+        self.fallback_ready = false;
+        self.missing = @splat(0);
+        self.missing_next = 0;
+        _ = self.alpha.alloc();
         if (c.FT_Init_FreeType(&self.ft_lib) != 0) {
             self.ft_lib = null;
             return;
         }
-        self.face_regular = openFirstFont(self.ft_lib, &font_candidates);
-        self.face_bold = openFirstFont(self.ft_lib, &bold_candidates) orelse self.face_regular;
+        self.faces[face_regular] = openFirstFont(self.ft_lib, &font_candidates);
+        self.faces[face_bold] = openFirstFont(self.ft_lib, &bold_candidates) orelse self.faces[face_regular];
     }
 
     pub fn deinit(self: *FontAtlas) void {
-        if (self.face_bold != null and self.face_bold != self.face_regular) {
-            _ = c.FT_Done_Face(self.face_bold);
+        if (self.emoji_hb) |f| c.hb_font_destroy(f);
+        if (self.hb_buf) |b| c.hb_buffer_destroy(b);
+        self.emoji_hb = null;
+        self.hb_buf = null;
+        for (self.faces, 0..) |face, i| {
+            if (face == null) continue;
+            if (i == face_bold and face == self.faces[face_regular]) continue;
+            _ = c.FT_Done_Face(face);
         }
-        if (self.face_regular != null) {
-            _ = c.FT_Done_Face(self.face_regular);
-        }
-        if (self.ft_lib != null) {
-            _ = c.FT_Done_FreeType(self.ft_lib);
-        }
-        if (self.pixels) |p| {
-            std.heap.page_allocator.free(p);
-            self.pixels = null;
-        }
+        self.faces = @splat(null);
+        if (self.ft_lib != null) _ = c.FT_Done_FreeType(self.ft_lib);
+        self.ft_lib = null;
+        self.alpha.free();
+        self.rgba.free();
     }
 
     fn openFirstFont(lib: c.FT_Library, candidates: []const [:0]const u8) c.FT_Face {
@@ -126,148 +274,354 @@ pub const FontAtlas = struct {
         return null;
     }
 
+    // ------------------------------------------------------------ fallback
+
+    /// The file fontconfig matches PATTERN to, opened, or null. Takes PATTERN.
+    fn openMatch(self: *FontAtlas, pattern: ?*c.FcPattern) c.FT_Face {
+        const pat = pattern orelse return null;
+        defer c.FcPatternDestroy(pat);
+        if (c.FcConfigSubstitute(null, pat, c.FcMatchPattern) == 0) return null;
+        c.FcDefaultSubstitute(pat);
+        var result: c.FcResult = undefined;
+        const match = c.FcFontMatch(null, pat, &result) orelse return null;
+        defer c.FcPatternDestroy(match);
+        var file: [*c]c.FcChar8 = null;
+        if (c.FcPatternGetString(match, c.FC_FILE, 0, &file) != c.FcResultMatch or file == null) return null;
+        var index: c_int = 0;
+        _ = c.FcPatternGetInteger(match, c.FC_INDEX, 0, &index);
+        var face: c.FT_Face = null;
+        if (c.FT_New_Face(self.ft_lib, @ptrCast(file), index, &face) != 0) return null;
+        return face;
+    }
+
+    /// Open the colour emoji face and HarfBuzz on it, the first time a code
+    /// point needs it, so plain text never pays for fontconfig.
+    fn ensureFallback(self: *FontAtlas) void {
+        if (self.fallback_ready or self.ft_lib == null) return;
+        self.fallback_ready = true;
+        _ = c.FcInit();
+        var face: c.FT_Face = null;
+        if (c.FcPatternCreate()) |pat| {
+            _ = c.FcPatternAddString(pat, c.FC_FAMILY, "emoji");
+            _ = c.FcPatternAddBool(pat, c.FC_COLOR, c.FcTrue);
+            face = self.openMatch(pat);
+            if (face != null and !hasColor(face)) {
+                _ = c.FT_Done_Face(face);
+                face = null;
+            }
+        }
+        if (face == null) face = openFirstFont(self.ft_lib, &emoji_candidates);
+        if (face == null) return;
+        if ((face.*.face_flags & c.FT_FACE_FLAG_SCALABLE) == 0 and face.*.num_fixed_sizes > 0) {
+            // A bitmap font (CBDT): take its largest strike and scale down.
+            var best: c_int = 0;
+            var i: c_int = 1;
+            while (i < face.*.num_fixed_sizes) : (i += 1) {
+                if (face.*.available_sizes[@intCast(i)].y_ppem > face.*.available_sizes[@intCast(best)].y_ppem) best = i;
+            }
+            if (c.FT_Select_Size(face, best) != 0) {
+                _ = c.FT_Done_Face(face);
+                return;
+            }
+            self.emoji_strike_ppem = @intCast(@max(1, face.*.size.*.metrics.y_ppem));
+        }
+        self.faces[face_emoji] = face;
+        self.emoji_hb = c.hb_ft_font_create_referenced(face);
+        self.hb_buf = c.hb_buffer_create();
+    }
+
+    fn hasColor(face: c.FT_Face) bool {
+        return (face.*.face_flags & c.FT_FACE_FLAG_COLOR) != 0;
+    }
+
+    fn hasChar(face: c.FT_Face, cp: u21) bool {
+        return face != null and c.FT_Get_Char_Index(face, cp) != 0;
+    }
+
+    /// Faces the emoji segmenter asks about (emoji.zig's context).
+    const Coverage = struct {
+        atlas: *FontAtlas,
+        bold: bool,
+        pub fn primaryHas(self: Coverage, cp: u21) bool {
+            return hasChar(self.atlas.faces[if (self.bold) face_bold else face_regular], cp);
+        }
+        pub fn emojiHas(self: Coverage, cp: u21) bool {
+            self.atlas.ensureFallback();
+            return hasChar(self.atlas.faces[face_emoji], cp);
+        }
+    };
+
+    /// The face that draws CP: the text face, else a fallback that covers it
+    /// (asking fontconfig once per code point), else the text face's tofu.
+    fn faceFor(self: *FontAtlas, cp: u21, bold: bool) u8 {
+        const primary: u8 = if (bold) face_bold else face_regular;
+        if (cp < 0x80 or hasChar(self.faces[primary], cp)) return primary;
+        var i: usize = face_fallback0;
+        while (i < self.faces_len) : (i += 1) {
+            if (hasChar(self.faces[i], cp)) return @intCast(i);
+        }
+        for (self.missing) |m| if (m == cp) return primary;
+        self.ensureFallback();
+        if (self.faces_len < faces_max) {
+            if (c.FcPatternCreate()) |pat| {
+                if (c.FcCharSetCreate()) |cs| {
+                    _ = c.FcCharSetAddChar(cs, cp);
+                    _ = c.FcPatternAddCharSet(pat, c.FC_CHARSET, cs);
+                    c.FcCharSetDestroy(cs);
+                }
+                _ = c.FcPatternAddString(pat, c.FC_FAMILY, "sans-serif");
+                const face = self.openMatch(pat);
+                // Colour faces are drawn through the emoji path only.
+                if (face != null and hasChar(face, cp) and !hasColor(face)) {
+                    self.faces[self.faces_len] = face;
+                    self.faces_len += 1;
+                    return @intCast(self.faces_len - 1);
+                }
+                if (face != null) _ = c.FT_Done_Face(face);
+            }
+        }
+        self.missing[self.missing_next] = cp;
+        self.missing_next = (self.missing_next + 1) % missing_max;
+        return primary;
+    }
+
+    // --------------------------------------------------------------- cache
+
     fn hashKey(k: GlyphKey) usize {
         const raw: u64 = @bitCast(k);
         return @intCast((raw *% 0x9e3779b97f4a7c15) >> 52);
     }
 
-    pub fn getGlyph(self: *FontAtlas, codepoint: u32, px_size: u16, bold: bool) ?GlyphInfo {
-        const key = GlyphKey{ .codepoint = codepoint, .px_size = px_size, .bold = if (bold) 1 else 0 };
+    fn cached(self: *FontAtlas, key: GlyphKey) struct { hit: ?GlyphInfo, slot: usize } {
         const mask = limits.glyph_cache_max - 1;
         var slot = hashKey(key) & mask;
         var probes: usize = 0;
         while (probes < 32) : (probes += 1) {
             const g = self.cache[slot];
             if (!g.used) break;
-            if (@as(u64, @bitCast(g.key)) == @as(u64, @bitCast(key))) return g;
+            if (@as(u64, @bitCast(g.key)) == @as(u64, @bitCast(key))) return .{ .hit = g, .slot = slot };
             slot = (slot + 1) & mask;
         }
+        return .{ .hit = null, .slot = slot };
+    }
 
-        const rendered = self.rasterize(key) orelse return null;
-        self.cache[slot] = rendered;
+    /// Drop the cached glyphs of one atlas after it was cleared.
+    fn forget(self: *FontAtlas, color: bool) void {
+        for (&self.cache) |*e| {
+            if (e.used and e.color == color) e.used = false;
+        }
+    }
+
+    /// The text glyph for CODEPOINT, from whichever face covers it.
+    pub fn getGlyph(self: *FontAtlas, codepoint: u32, px_size: u16, bold: bool) ?GlyphInfo {
+        const face = self.faceFor(@intCast(@min(codepoint, 0x10FFFF)), bold);
+        const key = GlyphKey{ .codepoint = codepoint, .px_size = px_size, .bold = if (bold) 1 else 0, .face = face };
+        const look = self.cached(key);
+        if (look.hit) |g| return g;
+        const index = c.FT_Get_Char_Index(self.faces[face], codepoint);
+        const rendered = self.rasterize(key, index) orelse return null;
+        self.cache[look.slot] = rendered;
         return rendered;
     }
 
-    fn rasterize(self: *FontAtlas, key: GlyphKey) ?GlyphInfo {
-        const face = if (key.bold != 0) self.face_bold else self.face_regular;
-        if (face == null) return null;
-        const pixels = self.pixels orelse return null;
+    /// Glyph INDEX of the emoji face, as HarfBuzz shaped it.
+    fn getEmojiGlyph(self: *FontAtlas, index: u32, px_size: u16) ?GlyphInfo {
+        const key = GlyphKey{ .codepoint = glyph_index_bit | index, .px_size = px_size, .bold = 0, .face = face_emoji };
+        const look = self.cached(key);
+        if (look.hit) |g| return g;
+        const rendered = self.rasterize(key, index) orelse return null;
+        // A reset of the atlas may have emptied the slot's neighbours; the
+        // slot itself is still the right place for this key.
+        self.cache[look.slot] = rendered;
+        return rendered;
+    }
 
-        if (key.bold != 0) {
-            if (self.cur_px_bold != key.px_size) {
-                _ = c.FT_Set_Pixel_Sizes(face, 0, key.px_size);
-                self.cur_px_bold = key.px_size;
-            }
-        } else {
-            if (self.cur_px_reg != key.px_size) {
-                _ = c.FT_Set_Pixel_Sizes(face, 0, key.px_size);
-                self.cur_px_reg = key.px_size;
-            }
+    fn setSize(self: *FontAtlas, face_i: u8, px: u16) void {
+        if (face_i == face_emoji and self.emoji_strike_ppem != 0) return;
+        if (self.cur_px[face_i] == px) return;
+        _ = c.FT_Set_Pixel_Sizes(self.faces[face_i], 0, px);
+        self.cur_px[face_i] = px;
+        // The bold face may be the regular one.
+        if (self.faces[face_bold] == self.faces[face_regular]) {
+            self.cur_px[face_regular] = px;
+            self.cur_px[face_bold] = px;
         }
+    }
 
-        if (c.FT_Load_Char(face, key.codepoint, c.FT_LOAD_RENDER) != 0) return null;
+    fn rasterize(self: *FontAtlas, key: GlyphKey, index: c.FT_UInt) ?GlyphInfo {
+        const face = self.faces[key.face];
+        if (face == null) return null;
+        self.setSize(key.face, key.px_size);
+        const flags: i32 = if (key.face == face_emoji) @intCast(c.FT_LOAD_COLOR) else @intCast(c.FT_LOAD_DEFAULT);
+        const le = c.FT_Load_Glyph(face, index, flags);
+        if (le != 0) return null;
         const slot = face.*.glyph;
+        if (slot.*.format != c.FT_GLYPH_FORMAT_BITMAP) {
+            const re = c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_NORMAL);
+            if (re != 0) return null;
+        }
+        const bmp = slot.*.bitmap;
+        if (bmp.pixel_mode == c.FT_PIXEL_MODE_BGRA) return self.placeColor(key, slot);
+        return self.placeAlpha(key, slot);
+    }
+
+    fn placeAlpha(self: *FontAtlas, key: GlyphKey, slot: c.FT_GlyphSlot) ?GlyphInfo {
         const bmp = slot.*.bitmap;
         const bw: u32 = bmp.width;
         const bh: u32 = bmp.rows;
-
-        if (self.shelf_x + bw + 2 >= limits.atlas_width) {
-            self.shelf_x = 1;
-            self.shelf_y += self.shelf_h + 2;
-            self.shelf_h = 0;
-        }
-        if (self.shelf_y + bh + 2 >= limits.atlas_height) {
-            // Atlas full: reset cleanly.
-            self.shelf_x = 1;
-            self.shelf_y = 1;
-            self.shelf_h = 0;
-            @memset(pixels, 0);
-            for (&self.cache) |*e| e.used = false;
-            self.dirty_y0 = 0;
-            self.dirty_y1 = limits.atlas_height;
-            self.dirty = true;
-        }
-
-        const dst_x = self.shelf_x;
-        const dst_y = self.shelf_y;
+        const at = self.alpha.place(bw, bh) orelse return null;
+        if (at.reset) self.forget(false);
+        const pixels = self.alpha.pixels.?;
         if (bw > 0 and bh > 0 and bmp.buffer != null) {
             const pitch: usize = @intCast(@abs(bmp.pitch));
             var row: u32 = 0;
             while (row < bh) : (row += 1) {
-                const dst_off = (@as(usize, dst_y + row) * limits.atlas_width) + dst_x;
-                const src_off = @as(usize, row) * pitch;
-                @memcpy(pixels[dst_off .. dst_off + bw], bmp.buffer[src_off .. src_off + bw]);
+                const dst_off = (@as(usize, at.y + row) * self.alpha.width) + at.x;
+                const src = bmp.buffer[@as(usize, row) * pitch ..][0..bw];
+                if (bmp.pixel_mode == c.FT_PIXEL_MODE_MONO) {
+                    for (0..bw) |x| pixels[dst_off + x] = if ((src[x / 8] >> @intCast(7 - x % 8)) & 1 != 0) 255 else 0;
+                } else @memcpy(pixels[dst_off .. dst_off + bw], src);
             }
-            self.dirty = true;
-            self.dirty_y0 = @min(self.dirty_y0, dst_y);
-            self.dirty_y1 = @max(self.dirty_y1, dst_y + bh);
         }
-
-        self.shelf_x += bw + 2;
-        self.shelf_h = @max(self.shelf_h, bh);
-
-        const aw: f32 = @floatFromInt(limits.atlas_width);
-        const ah: f32 = @floatFromInt(limits.atlas_height);
-        return GlyphInfo{
+        var info = GlyphInfo{
             .key = key,
             .used = true,
-            .u0 = @as(f32, @floatFromInt(dst_x)) / aw,
-            .v0 = @as(f32, @floatFromInt(dst_y)) / ah,
-            .u1 = @as(f32, @floatFromInt(dst_x + bw)) / aw,
-            .v1 = @as(f32, @floatFromInt(dst_y + bh)) / ah,
-            .w = @intCast(bw),
-            .h = @intCast(bh),
             .bearing_x = slot.*.bitmap_left,
             .bearing_y = slot.*.bitmap_top,
             .advance_x = @as(f32, @floatFromInt(slot.*.advance.x)) / 64.0,
         };
+        self.alpha.uv(at.x, at.y, bw, bh, &info);
+        return info;
     }
 
-    /// Upload only the dirty row band of the glyph atlas to GL.
-    pub fn syncGpu(self: *FontAtlas) void {
-        const pixels = self.pixels orelse return;
-        if (self.gl_tex == 0) {
-            c.glGenTextures(1, &self.gl_tex);
-            c.glBindTexture(c.GL_TEXTURE_2D, self.gl_tex);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
-            c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-            c.glTexImage2D(
-                c.GL_TEXTURE_2D,
-                0,
-                c.GL_ALPHA,
-                @intCast(limits.atlas_width),
-                @intCast(limits.atlas_height),
-                0,
-                c.GL_ALPHA,
-                c.GL_UNSIGNED_BYTE,
-                pixels.ptr,
-            );
-            self.dirty = false;
-            self.dirty_y0 = limits.atlas_height;
-            self.dirty_y1 = 0;
-            return;
+    /// A BGRA (premultiplied) glyph into the RGBA atlas, box-filtered from a
+    /// bitmap strike down to the text's pixel size.
+    fn placeColor(self: *FontAtlas, key: GlyphKey, slot: c.FT_GlyphSlot) ?GlyphInfo {
+        if (!self.rgba.alloc()) return null;
+        const bmp = slot.*.bitmap;
+        const sw: u32 = bmp.width;
+        const sh: u32 = bmp.rows;
+        const scale: f32 = if (self.emoji_strike_ppem != 0)
+            @as(f32, @floatFromInt(key.px_size)) / @as(f32, @floatFromInt(self.emoji_strike_ppem))
+        else
+            1.0;
+        const dw: u32 = if (sw == 0) 0 else @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(sw)) * scale))));
+        const dh: u32 = if (sh == 0) 0 else @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(sh)) * scale))));
+        const at = self.rgba.place(dw, dh) orelse return null;
+        if (at.reset) self.forget(true);
+        const pixels = self.rgba.pixels.?;
+        if (dw > 0 and dh > 0 and bmp.buffer != null) {
+            const pitch: usize = @intCast(@abs(bmp.pitch));
+            var dy: u32 = 0;
+            while (dy < dh) : (dy += 1) {
+                const sy0 = dy * sh / dh;
+                const sy1 = @max(sy0 + 1, (dy + 1) * sh / dh);
+                var dx: u32 = 0;
+                while (dx < dw) : (dx += 1) {
+                    const sx0 = dx * sw / dw;
+                    const sx1 = @max(sx0 + 1, (dx + 1) * sw / dw);
+                    var sum: [4]u32 = .{ 0, 0, 0, 0 };
+                    var y = sy0;
+                    while (y < sy1) : (y += 1) {
+                        var x = sx0;
+                        while (x < sx1) : (x += 1) {
+                            const p = bmp.buffer[@as(usize, y) * pitch + @as(usize, x) * 4 ..][0..4];
+                            sum[0] += p[2]; // B G R A -> R G B A
+                            sum[1] += p[1];
+                            sum[2] += p[0];
+                            sum[3] += p[3];
+                        }
+                    }
+                    const n = (sy1 - sy0) * (sx1 - sx0);
+                    const off = ((@as(usize, at.y + dy) * self.rgba.width) + at.x + dx) * 4;
+                    for (0..4) |k| pixels[off + k] = @intCast(sum[k] / n);
+                }
+            }
         }
-        if (!self.dirty or self.dirty_y1 <= self.dirty_y0) return;
-        c.glBindTexture(c.GL_TEXTURE_2D, self.gl_tex);
-        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-        const h = self.dirty_y1 - self.dirty_y0;
-        const off = @as(usize, self.dirty_y0) * limits.atlas_width;
-        c.glTexSubImage2D(
-            c.GL_TEXTURE_2D,
-            0,
-            0,
-            @intCast(self.dirty_y0),
-            @intCast(limits.atlas_width),
-            @intCast(h),
-            c.GL_ALPHA,
-            c.GL_UNSIGNED_BYTE,
-            pixels[off..].ptr,
-        );
-        self.dirty = false;
-        self.dirty_y0 = limits.atlas_height;
-        self.dirty_y1 = 0;
+        var info = GlyphInfo{
+            .key = key,
+            .used = true,
+            .color = true,
+            .bearing_x = @intFromFloat(@round(@as(f32, @floatFromInt(slot.*.bitmap_left)) * scale)),
+            .bearing_y = @intFromFloat(@round(@as(f32, @floatFromInt(slot.*.bitmap_top)) * scale)),
+            .advance_x = @as(f32, @floatFromInt(slot.*.advance.x)) / 64.0 * scale,
+        };
+        self.rgba.uv(at.x, at.y, dw, dh, &info);
+        return info;
+    }
+
+    // -------------------------------------------------------------- layout
+
+    /// The glyphs of TEXT in order, each with its pen position: plain text
+    /// code point by code point, emoji segments shaped by HarfBuzz.
+    pub fn layout(self: *FontAtlas, text: []const u8, px_size: u16, bold: bool) RunIter {
+        return .{ .atlas = self, .text = text, .px = px_size, .bold = bold };
+    }
+
+    pub const RunIter = struct {
+        atlas: *FontAtlas,
+        text: []const u8,
+        px: u16,
+        bold: bool,
+        pos: usize = 0,
+        pen: f32 = 0,
+        shaped: u32 = 0,
+        shaped_i: u32 = 0,
+
+        pub fn next(it: *RunIter) ?Placed {
+            const a = it.atlas;
+            while (true) {
+                if (it.shaped_i < it.shaped) {
+                    var n: c_uint = 0;
+                    const infos = c.hb_buffer_get_glyph_infos(a.hb_buf, &n);
+                    const gid = infos[it.shaped_i].codepoint;
+                    it.shaped_i += 1;
+                    if (gid == 0) continue;
+                    const g = a.getEmojiGlyph(gid, it.px) orelse continue;
+                    return it.emit(g);
+                }
+                if (it.pos >= it.text.len) return null;
+                const len = std.unicode.utf8ByteSequenceLength(it.text[it.pos]) catch {
+                    it.pos += 1;
+                    continue;
+                };
+                const cp = emoji.peek(it.text, it.pos);
+                const ctx = Coverage{ .atlas = a, .bold = it.bold };
+                const next_cp = emoji.peek(it.text, it.pos + len);
+                // ASCII only starts an emoji as a keycap (1️⃣, #️⃣), so plain text never
+                // asks about the emoji face.
+                const candidate = cp >= 0x80 or next_cp == emoji.vs16 or next_cp == emoji.keycap;
+                if (candidate and emoji.startsEmoji(cp, next_cp, ctx) and a.emoji_hb != null) {
+                    const end = emoji.segmentEnd(it.text, it.pos, ctx);
+                    const buf = a.hb_buf;
+                    c.hb_buffer_clear_contents(buf);
+                    c.hb_buffer_add_utf8(buf, it.text.ptr, @intCast(it.text.len), @intCast(it.pos), @intCast(end - it.pos));
+                    c.hb_buffer_guess_segment_properties(buf);
+                    c.hb_shape(a.emoji_hb, buf, null, 0);
+                    it.shaped = c.hb_buffer_get_length(buf);
+                    it.shaped_i = 0;
+                    it.pos = end;
+                    continue;
+                }
+                it.pos += len;
+                if (cp == 0 or (cp >= 0x80 and emoji.isContinuation(cp))) continue;
+                const g = a.getGlyph(cp, it.px, it.bold) orelse continue;
+                return it.emit(g);
+            }
+        }
+
+        fn emit(it: *RunIter, g: GlyphInfo) Placed {
+            const p = Placed{ .g = g, .pen_x = it.pen };
+            it.pen += g.advance_x;
+            return p;
+        }
+    };
+
+    /// Upload the dirty rows of both atlases to GL.
+    pub fn syncGpu(self: *FontAtlas) void {
+        self.alpha.sync(c.GL_ALPHA);
+        self.rgba.sync(c.GL_RGBA);
+        self.gl_tex = self.alpha.gl_tex;
+        self.gl_tex_color = self.rgba.gl_tex;
     }
 };
