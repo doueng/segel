@@ -161,6 +161,19 @@ test "a buffer is placed by its window geometry, clipped to its slot, never stre
     try std.testing.expectEqual(@as(f32, 640), c2.w);
 }
 
+test "a client's viewport source box picks its texture coordinates" {
+    // Chrome at 1582x982 logical, 1.6: buffer 2532x1572, source 2531x1571.
+    const uv = scene_mod.sourceUv(0, 0, 2531, 1571, 2532, 1572);
+    try std.testing.expectApproxEqAbs(@as(f32, 2531.0 / 2532.0), uv[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1571.0 / 1572.0), uv[3], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), uv[0]);
+    // An offset crop starts where it says.
+    const off = scene_mod.sourceUv(10, 20, 100, 50, 200, 100);
+    try std.testing.expectEqual([4]f32{ 0.05, 0.2, 0.5, 0.5 }, off);
+    // No buffer or no box: the whole texture.
+    try std.testing.expectEqual([4]f32{ 0, 0, 1, 1 }, scene_mod.sourceUv(0, 0, 0, 0, 0, 0));
+}
+
 test "a layout that opens a window drops the waits and shows at once" {
     var sc = scene_mod.Scene{};
     const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 1582, .h = 982 }};

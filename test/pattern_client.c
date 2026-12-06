@@ -2,7 +2,13 @@
  * scale: it takes wp_fractional_scale_v1's preferred scale, draws its buffer at
  * logical size x scale, and maps it back to the logical size with wp_viewporter.
  *
- * Usage: pattern_client <log_path>
+ * Usage: pattern_client <log_path> [stripes]
+ *
+ * With stripes it draws as Chrome does: the buffer is ceil(logical x scale),
+ * one pixel larger than the window when that is fractional, and
+ * wp_viewport.set_source names the round(logical x scale) part to show. The top
+ * half is 1-px black and white columns, the bottom half 1-px rows, so a
+ * compositor that squeezes the whole buffer into the window turns them grey.
  *
  * Draws a grey buffer with a white disc in its centre, radius a quarter of the
  * buffer's shorter side, so a screenshot shows whether the compositor kept the
@@ -37,6 +43,7 @@ struct app {
     uint32_t scale120;
     bool configured;
     bool running;
+    bool stripes;
     FILE *log;
 };
 
@@ -54,6 +61,11 @@ static void draw(struct app *a) {
     /* The protocol's rounding: buffer = round(logical * scale). */
     int pw = (int)((w * s120 + 60) / 120);
     int ph = (int)((h * s120 + 60) / 120);
+    int sw = pw, sh = ph;
+    if (a->stripes) {
+        pw = (int)((w * s120 + 119) / 120);
+        ph = (int)((h * s120 + 119) / 120);
+    }
     int stride = pw * 4;
     size_t size = (size_t)stride * (size_t)ph;
     int fd = memfd_create("vela-pattern", MFD_CLOEXEC);
@@ -65,7 +77,10 @@ static void draw(struct app *a) {
     for (int y = 0; y < ph; y++) {
         for (int x = 0; x < pw; x++) {
             double dx = x + 0.5 - cx, dy = y + 0.5 - cy;
-            px[y * pw + x] = (dx * dx + dy * dy <= (double)r * r) ? 0xffffffffu : 0xff404040u;
+            if (a->stripes)
+                px[y * pw + x] = ((y < ph / 2 ? x : y) & 1) ? 0xffffffffu : 0xff000000u;
+            else
+                px[y * pw + x] = (dx * dx + dy * dy <= (double)r * r) ? 0xffffffffu : 0xff404040u;
         }
     }
     munmap(px, size);
@@ -75,7 +90,11 @@ static void draw(struct app *a) {
     close(fd);
     wl_buffer_add_listener(buf, &buf_listener, NULL);
     wl_surface_attach(a->surface, buf, 0, 0);
-    if (a->viewport) wp_viewport_set_destination(a->viewport, w, h);
+    if (a->viewport) {
+        wp_viewport_set_destination(a->viewport, w, h);
+        if (a->stripes)
+            wp_viewport_set_source(a->viewport, 0, 0, wl_fixed_from_int(sw), wl_fixed_from_int(sh));
+    }
     wl_surface_damage_buffer(a->surface, 0, 0, pw, ph);
     wl_surface_commit(a->surface);
     fprintf(a->log, "commit %d %d %d %d %u %d\n", w, h, pw, ph, s120, r);
@@ -150,7 +169,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: pattern_client <log_path>\n");
         return 2;
     }
-    struct app a = { .running = true };
+    struct app a = { .running = true, .stripes = argc > 2 && strcmp(argv[2], "stripes") == 0 };
     a.log = fopen(argv[1], "a");
     if (!a.log) return 1;
     struct wl_display *d = wl_display_connect(NULL);

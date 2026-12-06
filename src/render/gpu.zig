@@ -43,6 +43,7 @@ const QuadProg = struct {
     u_proj: c.GLint = -1,
     u_rect: c.GLint = -1,
     // Window uniforms
+    u_uv: c.GLint = -1,
     u_tex: c.GLint = -1,
     u_size: c.GLint = -1,
     u_radius: c.GLint = -1,
@@ -218,6 +219,7 @@ pub const GpuRenderer = struct {
             .a_uv = 1,
             .u_proj = c.glGetUniformLocation(p, "u_proj"),
             .u_rect = c.glGetUniformLocation(p, "u_rect"),
+            .u_uv = c.glGetUniformLocation(p, "u_uv"),
             .u_tex = c.glGetUniformLocation(p, "u_tex"),
             .u_size = c.glGetUniformLocation(p, "u_size"),
             .u_radius = c.glGetUniformLocation(p, "u_radius"),
@@ -242,8 +244,8 @@ pub const GpuRenderer = struct {
         c.glBindBuffer(c.GL_ARRAY_BUFFER, self.vbo);
         c.glBufferData(c.GL_ARRAY_BUFFER, @sizeOf(@TypeOf(unit_quad)), &unit_quad, c.GL_STATIC_DRAW);
 
-        self.p_win2d = linkProgram(shaders.quad_vert, shaders.window_2d_frag);
-        self.p_winext = linkProgram(shaders.quad_vert, shaders.window_ext_frag);
+        self.p_win2d = linkProgram(shaders.window_vert, shaders.window_2d_frag);
+        self.p_winext = linkProgram(shaders.window_vert, shaders.window_ext_frag);
         self.p_kawase_down = linkProgram(shaders.quad_vert, shaders.kawase_down_frag);
         self.p_kawase_up = linkProgram(shaders.quad_vert, shaders.kawase_up_frag);
         self.p_ui_sdf = linkProgram(shaders.quad_vert, shaders.ui_sdf_frag);
@@ -483,7 +485,13 @@ pub const GpuRenderer = struct {
                 c.glScissor(@intFromFloat(px), @intFromFloat(py), @intFromFloat(pwidth), @intFromFloat(pheight));
             }
 
-            self.drawTexturedQuad(
+            // Only the wp_viewport source box: a client that rounds its buffer
+            // up (Chrome) would otherwise be squeezed into the window and blur.
+            var src: c.wlr_fbox = undefined;
+            c.wlr_surface_get_buffer_source_box(surf, &src);
+            const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, surf.*.current.buffer_width, surf.*.current.buffer_height);
+
+            self.drawTexturedQuadUv(
                 prog,
                 attribs.target,
                 attribs.tex,
@@ -497,6 +505,7 @@ pub const GpuRenderer = struct {
                 pw.border_col,
                 pw.opacity,
                 attribs.has_alpha,
+                uv,
             );
             if (pl.clip) c.glDisable(c.GL_SCISSOR_TEST);
         }
@@ -634,11 +643,33 @@ pub const GpuRenderer = struct {
         opacity: f32,
         has_alpha: bool,
     ) void {
+        self.drawTexturedQuadUv(p, target, tex, proj, x, y, w, h, radius, border_w, border_col, opacity, has_alpha, .{ 0, 0, 1, 1 });
+    }
+
+    /// drawTexturedQuad showing only the part UV (u0, v0, du, dv) of the texture.
+    fn drawTexturedQuadUv(
+        self: *GpuRenderer,
+        p: *const QuadProg,
+        target: c.GLenum,
+        tex: c.GLuint,
+        proj: [4]f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        border_w: f32,
+        border_col: ui.Color,
+        opacity: f32,
+        has_alpha: bool,
+        uv: [4]f32,
+    ) void {
         _ = self;
         if (p.prog == 0 or w <= 0 or h <= 0) return;
         c.glUseProgram(p.prog);
         c.glUniform4fv(p.u_proj, 1, &proj);
         c.glUniform4f(p.u_rect, x, y, w, h);
+        c.glUniform4f(p.u_uv, uv[0], uv[1], uv[2], uv[3]);
         c.glUniform2f(p.u_size, w, h);
         c.glUniform1f(p.u_radius, radius);
         c.glUniform1f(p.u_border_w, border_w);
@@ -722,8 +753,10 @@ pub const GpuRenderer = struct {
                 const g = self.atlas.getGlyph(cp, px_size, run.bold) orelse continue;
                 if (pen_x + g.advance_x > max_x + 4.0) break;
                 if (g.w > 0 and g.h > 0) {
-                    const gx = pen_x + @as(f32, @floatFromInt(g.bearing_x));
-                    const gy = baseline_y - @as(f32, @floatFromInt(g.bearing_y));
+                    // Whole pixels: the atlas holds glyphs at physical size, and
+                    // a fractional pen would smear them over two pixels.
+                    const gx = @round(pen_x) + @as(f32, @floatFromInt(g.bearing_x));
+                    const gy = @round(baseline_y) - @as(f32, @floatFromInt(g.bearing_y));
                     const gw: f32 = @floatFromInt(g.w);
                     const gh: f32 = @floatFromInt(g.h);
                     // Draw glyph sub-quad with exact atlas UVs.
@@ -854,7 +887,11 @@ pub const GpuRenderer = struct {
             var dy = ry;
             var dw = rw;
             var dh = rh;
-            var src = c.wlr_fbox{ .x = 0, .y = 0, .width = 0, .height = 0 };
+            // The wp_viewport source box, as in renderGles.
+            var vsrc: c.wlr_fbox = undefined;
+            c.wlr_surface_get_buffer_source_box(surf, &vsrc);
+            if (vsrc.width <= 0 or vsrc.height <= 0) vsrc = .{ .x = 0, .y = 0, .width = @floatFromInt(tex.*.width), .height = @floatFromInt(tex.*.height) };
+            var src = vsrc;
             const pl = surfacePlacement(surf, pw, @floatFromInt(rx), @floatFromInt(ry), @floatFromInt(rw), @floatFromInt(rh), scale);
             if (pl.clip) {
                 // The part of the buffer inside the slot, and where it lands.
@@ -867,11 +904,11 @@ pub const GpuRenderer = struct {
                 dy = @intFromFloat(@round(y0));
                 dw = @intFromFloat(@round(x1 - x0));
                 dh = @intFromFloat(@round(y1 - y0));
-                const kx: f64 = @as(f64, @floatFromInt(tex.*.width)) / @as(f64, pl.w);
-                const ky: f64 = @as(f64, @floatFromInt(tex.*.height)) / @as(f64, pl.h);
+                const kx: f64 = vsrc.width / @as(f64, pl.w);
+                const ky: f64 = vsrc.height / @as(f64, pl.h);
                 src = .{
-                    .x = @as(f64, x0 - pl.x) * kx,
-                    .y = @as(f64, y0 - pl.y) * ky,
+                    .x = vsrc.x + @as(f64, x0 - pl.x) * kx,
+                    .y = vsrc.y + @as(f64, y0 - pl.y) * ky,
                     .width = @as(f64, x1 - x0) * kx,
                     .height = @as(f64, y1 - y0) * ky,
                 };

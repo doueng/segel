@@ -22,6 +22,26 @@ pub const quad_vert: [:0]const u8 =
     \\}
 ;
 
+/// quad_vert for client textures: U_UV (u0, v0, du, dv) picks the part of the
+/// texture to show, the wp_viewport source box, or (0, 0, 1, 1) for all of it.
+pub const window_vert: [:0]const u8 =
+    \\#version 100
+    \\precision highp float;
+    \\attribute vec2 a_pos;
+    \\attribute vec2 a_uv;
+    \\uniform vec4 u_proj;
+    \\uniform vec4 u_rect;
+    \\uniform vec4 u_uv;
+    \\varying vec2 v_uv;
+    \\varying vec2 v_local;
+    \\void main() {
+    \\    vec2 px = u_rect.xy + a_pos * u_rect.zw;
+    \\    gl_Position = vec4(px.x * u_proj.x + u_proj.z, px.y * u_proj.y + u_proj.w, 0.0, 1.0);
+    \\    v_uv = u_uv.xy + a_uv * u_uv.zw;
+    \\    v_local = a_pos * u_rect.zw;
+    \\}
+;
+
 /// Textured rounded-corner window shader (GL_TEXTURE_2D) with analytical 1px AA
 /// and optional 1px crisp border in a single pass (zero stencil/mask FBOs).
 pub const window_2d_frag: [:0]const u8 =

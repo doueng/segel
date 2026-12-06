@@ -15,6 +15,12 @@
 ;;    draws a disc; on screen it must stay round and keep its buffer size, one
 ;;    buffer pixel per panel pixel, as on Hyprland.
 ;;
+;; 3. Viewport source. A client that rounds its buffer up, as Chrome does
+;;    (pattern_client stripes: a 2532 px buffer for a 2531 px window, cropped
+;;    with wp_viewport.set_source), draws 1-px black and white stripes; they
+;;    must stay black and white across the whole window, not melt into grey
+;;    where a squeezed buffer samples between pixels (docs/fonts.html, T337).
+;;
 ;; Usage: bb test/aspect_e2e.bb  (VELA_BIN, default build/vela; PATTERN_CLIENT,
 ;; default build/pattern_client; needs cjpeg)
 (require '[babashka.fs :as fs]
@@ -150,6 +156,30 @@
              (format "the client's disc stays a circle (%d x %d)" w h))
       (gate! (and (<= (Math/abs (- w (* 2 r))) 3) (<= (Math/abs (- h (* 2 r))) 3))
              (format "the client's buffer is shown 1:1, disc %d px as drawn (%d x %d)" (* 2 r) w h)))))
+
+;; 3. A rounded-up buffer cropped by wp_viewport.set_source stays 1:1.
+(let [log (str dir "/stripes.log")
+      shot (vela-shot! (str dir "/stripes.ppm")
+                       (str "(babashka.process/process [\"" pattern-bin "\" \"" log "\" \"stripes\"]"
+                            " {:extra-env {\"WAYLAND_DISPLAY\" (vela.core/socket-name)}})"
+                            " (pump 1500)"))
+      lines (when (fs/exists? log) (str/split-lines (slurp log)))
+      [lw lh pw ph] (some->> lines (filter #(str/starts-with? % "commit")) last (re-seq #"\d+") (mapv parse-long))
+      ;; Columns along a row in the window's top half, rows down a column in
+      ;; its bottom half, well inside its border and corners.
+      row (mapv #(luma shot % 480) (range 160 2400))
+      col (mapv #(luma shot 1280 %) (range 960 1440))
+      grey (fn [xs] (count (remove #(or (<= % 16) (>= % 239)) xs)))
+      flips (fn [xs] (count (filter (fn [[a b]] (> (Math/abs (- a b)) 200)) (partition 2 1 xs))))]
+  (when-let [out (System/getenv "STRIPES_CROPS")]
+    (fs/copy (str dir "/stripes.ppm") out {:replace-existing true}))
+  (println "stripes: window" lw "x" lh "buffer" pw "x" ph
+           "| grey pixels: row" (grey row) "of" (count row) ", column" (grey col) "of" (count col))
+  (gate! (and pw lw (> pw (Math/round (* lw 1.6)))) "the stripes client rounds its buffer up, as Chrome does")
+  (gate! (and (zero? (grey row)) (> (flips row) (* 0.95 (count row))))
+         "1-px columns stay black and white across the window (wp_viewport source honoured)")
+  (gate! (and (zero? (grey col)) (> (flips col) (* 0.95 (count col))))
+         "1-px rows stay black and white down the window"))
 
 (if (seq @failures)
   (do (println (count @failures) "aspect gate(s) failed; screenshots in" dir) (System/exit 1))

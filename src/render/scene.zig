@@ -68,6 +68,18 @@ pub fn placeBuffer(sw: i32, sh: i32, gx: i32, gy: i32, gw: i32, gh: i32, slot_w:
 }
 
 
+/// The texture coordinates (u0, v0, du, dv) that sample a client's
+/// wp_viewport source box SX,SY,SW,SH out of its BW x BH buffer. A client
+/// such as Chrome rounds its buffer up (2532 px for a 2531 px window) and
+/// names the part to show with set_source; drawing the whole buffer into the
+/// window would squeeze it by a pixel and blur it most at the middle.
+pub fn sourceUv(sx: f64, sy: f64, sw: f64, sh: f64, bw: i32, bh: i32) [4]f32 {
+    if (bw <= 0 or bh <= 0 or sw <= 0 or sh <= 0) return .{ 0, 0, 1, 1 };
+    const fw: f64 = @floatFromInt(bw);
+    const fh: f64 = @floatFromInt(bh);
+    return .{ @floatCast(sx / fw), @floatCast(sy / fh), @floatCast(sw / fw), @floatCast(sh / fh) };
+}
+
 /// Where an IW x IH image goes to cover an OW x OH output without changing its
 /// shape, as Dusk's `:fit :cover` draws the wallpaper under Hyprland: one
 /// scale factor, the larger of the two that fill each side, centred, with the
