@@ -1,11 +1,11 @@
-//! Direct non-blocking client for keyway (/run/keyway.sock).
+//! Direct non-blocking client for roder (/run/roder.sock).
 //! Replaces the hyprkan daemon completely: on every window focus change, segel
 //! pushes `focus <class>\n` directly from Zig in < 10 us.
 const std = @import("std");
 const sys = @import("../sys.zig");
 const posix = std.posix;
 
-pub const KeywayClient = struct {
+pub const RoderClient = struct {
     sock_path_buf: [128]u8 = @splat(0),
     sock_path_len: usize = 0,
     last_class: [64]u8 = @splat(0),
@@ -13,21 +13,21 @@ pub const KeywayClient = struct {
     pushes_ok: u64 = 0,
     pushes_err: u64 = 0,
 
-    pub fn init(path: []const u8) KeywayClient {
-        var k = KeywayClient{};
+    pub fn init(path: []const u8) RoderClient {
+        var k = RoderClient{};
         const n = @min(path.len, k.sock_path_buf.len);
         @memcpy(k.sock_path_buf[0..n], path[0..n]);
         k.sock_path_len = n;
         return k;
     }
 
-    pub fn pathSlice(self: *const KeywayClient) []const u8 {
+    pub fn pathSlice(self: *const RoderClient) []const u8 {
         return self.sock_path_buf[0..self.sock_path_len];
     }
 
-    /// Notify keyway of the newly focused window class. Deduplicates identical
+    /// Notify roder of the newly focused window class. Deduplicates identical
     /// consecutive classes and never blocks the compositor main loop.
-    pub fn pushFocus(self: *KeywayClient, class_name: []const u8) void {
+    pub fn pushFocus(self: *RoderClient, class_name: []const u8) void {
         if (self.sock_path_len == 0) return;
         const cls = if (class_name.len == 0) "none" else class_name;
         const clen = @min(cls.len, self.last_class.len);

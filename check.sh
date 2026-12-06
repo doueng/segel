@@ -29,9 +29,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Never touch the user's live Wayland session or live keyway daemon!
+# Never touch the user's live Wayland session or live roder daemon!
 unset WAYLAND_DISPLAY SEGEL_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
-export KEYWAY_SOCKET="/tmp/segel-test-keyway-$$.sock"
+export RODER_SOCKET="/tmp/segel-test-roder-$$.sock"
 
 if [ ! -e deps/snabb ] && [ -d ../snabb ]; then
   mkdir -p deps

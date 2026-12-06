@@ -93,7 +93,7 @@
     (let [r (p/shell {:out :string :err :string :continue true
                       :extra-env {"HOME" home "WAYLAND_DISPLAY" "" "SEGEL_SOCKET" ""
                                   "HYPRLAND_INSTANCE_SIGNATURE" ""
-                                  "KEYWAY_SOCKET" (str dir "/keyway.sock")}}
+                                  "RODER_SOCKET" (str dir "/roder.sock")}}
                      segel-bin "--headless-eval" expr)]
       (when-not (and (zero? (:exit r)) (fs/exists? path))
         (println (:out r) (:err r))

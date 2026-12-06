@@ -104,7 +104,7 @@ td.r,th.r{text-align:right;font-variant-numeric:lining-nums tabular-nums}
 <section id=s1>
 <h2>1. One program owns the screen</h2>
 <p><span class=newthought>Sixty times a second</span>, your MacBook Air's screen reads a fresh picture of 2,560 by 1,600 dots from memory. The program that collects every window's pixels, arranges them, and hands that finished picture to the screen is the <b>compositor</b>.</p>
-<p>Before segel, five separate programs shared that job on this laptop: Hyprland composed windows, Dusk (4,457 lines of Rust and 708 crates) drew overlays, Dusk's Babashka process ran the launcher and leader menus, <code>cliphist</code> watched the clipboard, and <code>keylog</code> forked a process on every shortcut. <b>segel</b> collapses all five into one binary written in Zig with <b>snabb</b> (your millisecond Clojure runtime) linked inside it.<span class=sn></span><span class=sidenote>Three things stay outside on purpose: <code>keyway</code> (the 45&nbsp;&micro;s root remapper), the Rex server (so your shells survive any compositor restart), and <code>rexg-panes</code> (so untrusted terminal bytes are never parsed in the process holding your keyboard).</span></p>
+<p>Before segel, five separate programs shared that job on this laptop: Hyprland composed windows, Dusk (4,457 lines of Rust and 708 crates) drew overlays, Dusk's Babashka process ran the launcher and leader menus, <code>cliphist</code> watched the clipboard, and <code>keylog</code> forked a process on every shortcut. <b>segel</b> collapses all five into one binary written in Zig with <b>snabb</b> (your millisecond Clojure runtime) linked inside it.<span class=sn></span><span class=sidenote>Three things stay outside on purpose: <code>roder</code> (the 45&nbsp;&micro;s root remapper), the Rex server (so your shells survive any compositor restart), and <code>rexg-panes</code> (so untrusted terminal bytes are never parsed in the process holding your keyboard).</span></p>
 <figure>
 <figcaption>Real measurements on this M1 Air at 2,560 by 1,600 (scale 1.6). Hyprland and Dusk figures from <code>docs/own-compositor.html</code>; segel figures from <code>./check.sh</code> on 4 December 2026.</figcaption>
 <svg viewBox='0 0 360 175' role=img aria-label='segel render time 0.17 ms vs Hyprland 2.16 ms; palette 0.11 ms vs Dusk 102 ms'>
@@ -154,10 +154,10 @@ build/segel                # bare metal on TTY2 (card1 AGX + card2 DCP)</code></
 <li><b>Hold bindings</b> track the physical key and every held modifier in a fixed slot. Releasing <i>either</i> the letter <i>or</i> Cmd/Shift fires <code>:on-release</code> once, passing the value <code>:on-press</code> returned (such as a dictation take ID).</li>
 <li><b>Leader trees</b> ignore bare modifier presses by design. Entering a prefix node immediately shows the matching keys at the bottom of the screen.</li>
 <li><b>App routes</b> match the focused window class in microseconds: <code>Ctrl+L</code> in Chrome becomes <code>Ctrl+Shift+H</code> directly into Chrome with no feedback loop; elsewhere it passes untouched.</li>
-<li><b>Focus push to keyway</b> happens straight from Zig over <code>/run/keyway.sock</code> in under 10&nbsp;&micro;s, removing the <code>hyprkan</code> daemon entirely.</li>
+<li><b>Focus push to roder</b> happens straight from Zig over <code>/run/roder.sock</code> in under 10&nbsp;&micro;s, removing the <code>hyprkan</code> daemon entirely.</li>
 <li><b>Hardwired escape hatches</b> (<code>Ctrl+Alt+F1..F6</code> VT switch, <code>Ctrl+Alt+Shift+R</code> reload, <code>Ctrl+Alt+Shift+Backspace</code> exit) stay in Zig so a broken config can never lock you out.</li>
 </ul>
-<p class=so><b>So:</b> hold-to-talk, leader trees, Chrome remaps and keyway focus switching are native Zig tables instead of scripts.</p>
+<p class=so><b>So:</b> hold-to-talk, leader trees, Chrome remaps and roder focus switching are native Zig tables instead of scripts.</p>
 </section>
 
 <section id=s5>
@@ -227,7 +227,7 @@ segel ctl '[:hyprctl "clients"]'</code></pre>
 
 <section id=s12>
 <h2>12. Checked before you log in</h2>
-<p><span class=newthought><code>./check.sh</code> runs five independent gates</span> without ever touching your live Wayland session or live <code>keyway</code> socket:</p>
+<p><span class=newthought><code>./check.sh</code> runs five independent gates</span> without ever touching your live Wayland session or live <code>roder</code> socket:</p>
 <pre><code>./check.sh</code></pre>
 <pre class=out><code>== 1. Zig unit &amp; invariant tests
 == 2. ReleaseSafe build + pre-booted core image
@@ -252,7 +252,7 @@ E2E PASS | palette_open=0.107 ms | render_p50=172 us | render_p99=248 us | blur_
 <section id=whole>
 <h2>The whole picture</h2>
 <figure>
-<figcaption>Everything inside <code>segel</code> (red box) shares one process and one thread. Hardware remapping (<code>keyway</code>) and shell persistence (Rex) stay cleanly outside.</figcaption>
+<figcaption>Everything inside <code>segel</code> (red box) shares one process and one thread. Hardware remapping (<code>roder</code>) and shell persistence (Rex) stay cleanly outside.</figcaption>
 <svg viewBox='0 0 360 225' role=img aria-label='segel single-process architecture diagram'>
 <g font-size='12' fill='#33302e'>
 <rect x='4' y='6' width='168' height='34' fill='none' stroke='#33302e'/><text x='88' y='21' text-anchor='middle'>Wayland clients</text><text x='88' y='34' text-anchor='middle' fill='#66605c'>rexg-panes, Chrome, bbh</text>
@@ -264,7 +264,7 @@ E2E PASS | palette_open=0.107 ms | render_p50=172 us | render_p99=248 us | blur_
 <rect x='12' y='124' width='336' height='38' fill='none' stroke='#33302e'/><text x='180' y='140' text-anchor='middle'>wlroots 0.20 HAL (DRM card1+card2, libinput, 20+ protocols)</text><text x='180' y='154' text-anchor='middle' fill='#66605c'>SDF rounded windows, damage-gated Kawase blur, FreeType atlas</text>
 <line x1='88' y1='40' x2='88' y2='52' stroke='#33302e'/><line x1='272' y1='40' x2='272' y2='52' stroke='#33302e'/>
 <line x1='174' y1='96' x2='186' y2='96' stroke='#33302e'/>
-<rect x='4' y='184' width='108' height='32' fill='none' stroke='#33302e'/><text x='58' y='204' text-anchor='middle'>keyway.sock</text>
+<rect x='4' y='184' width='108' height='32' fill='none' stroke='#33302e'/><text x='58' y='204' text-anchor='middle'>roder.sock</text>
 <rect x='124' y='184' width='232' height='32' fill='none' stroke='#33302e'/><text x='240' y='204' text-anchor='middle'>M1: card1 AGX + card2 DCP (2560x1600)</text>
 <line x1='58' y1='172' x2='58' y2='184' stroke='#33302e'/><line x1='240' y1='172' x2='240' y2='184' stroke='#33302e'/>
 </g>

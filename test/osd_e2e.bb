@@ -38,7 +38,7 @@
               "DBUS_SESSION_BUS_ADDRESS" (str "unix:path=" dir "/no-bus")
               "WAYLAND_DISPLAY" "" "SEGEL_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
               "SEGEL_NO_AUTOSTART" "1" "SEGEL_MODE" "test"
-              "KEYWAY_SOCKET" (str dir "/keyway.sock")})))
+              "RODER_SOCKET" (str dir "/roder.sock")})))
 
 (def pipewire-conf
   (str "context.properties = { core.daemon = true core.name = pipewire-0 }\n"

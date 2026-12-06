@@ -54,7 +54,7 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 ## Architecture
 
 - **Zero-Lisp-per-frame hot path (Zig):** `wl_event_loop`, Apple SPI Trackpad &
-  lid switch, key routing, `/run/keyway.sock` focus push (< 10 us), atomic
+  lid switch, key routing, `/run/roder.sock` focus push (< 10 us), atomic
   configure-serial barrier, direct scanout gate, single-pass SDF rounded corners
   (11 px), damage-gated 2-pass Dual-Kawase blur, and FreeType 2 glyph atlases
   (text, and colour emoji found through fontconfig and shaped by HarfBuzz).

@@ -17,7 +17,7 @@ const limits = @import("../limits.zig");
 const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
 const gpu_mod = @import("../render/gpu.zig");
-const keyway_mod = @import("keyway.zig");
+const roder_mod = @import("roder.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
 const ring_mod = @import("../ring.zig");
@@ -321,7 +321,7 @@ pub const Compositor = struct {
     /// The fractional scale clients are told: the primary output's.
     client_scale: f32 = 0,
     gpu: gpu_mod.GpuRenderer = .{},
-    keyway: keyway_mod.KeywayClient = .{},
+    roder: roder_mod.RoderClient = .{},
     ipc: ipc_mod.IpcServer = .{},
     ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = @splat(.{}),
     dbus: dbus_mod.DbusNotifications = .{},
@@ -374,8 +374,8 @@ pub const Compositor = struct {
         c.wlr_log_init(c.WLR_ERROR, null);
         self.gpu.init();
 
-        const kw_path = sys.getenv("KEYWAY_SOCKET") orelse "/run/keyway.sock";
-        self.keyway = keyway_mod.KeywayClient.init(kw_path);
+        const kw_path = sys.getenv("RODER_SOCKET") orelse "/run/roder.sock";
+        self.roder = roder_mod.RoderClient.init(kw_path);
 
         const had_outer_wayland = (sys.getenv("WAYLAND_DISPLAY") != null);
 
@@ -706,7 +706,7 @@ pub const Compositor = struct {
     }
 
     /// Focus a window by integer ID: updates seat keyboard focus, xdg activated state,
-    /// and pushes `focus <class>\n` directly to /run/keyway.sock in < 10 us!
+    /// and pushes `focus <class>\n` directly to /run/roder.sock in < 10 us!
     pub fn focusWindow(self: *Compositor, win_id: u64) void {
         if (self.focused_win_id != 0 and self.focused_win_id != win_id) {
             if (self.getWindowById(self.focused_win_id)) |prev| {
@@ -717,13 +717,13 @@ pub const Compositor = struct {
         const seat = self.seat orelse return;
         if (win_id == 0) {
             c.wlr_seat_keyboard_notify_clear_focus(seat);
-            self.keyway.pushFocus("");
+            self.roder.pushFocus("");
             return;
         }
         const win = self.getWindowById(win_id) orelse return;
         const tl = win.toplevel orelse return;
         // Every scene sync asks for the focus again; when nothing changed, do
-        // not re-activate or re-push it to keyway.
+        // not re-activate or re-push it to roder.
         if (seat.keyboard_state.focused_surface == tl.*.base.*.surface and tl.*.current.activated) return;
         _ = c.wlr_xdg_toplevel_set_activated(tl, true);
 
@@ -739,7 +739,7 @@ pub const Compositor = struct {
         } else {
             c.wlr_seat_keyboard_notify_enter(seat, tl.*.base.*.surface, null, 0, null);
         }
-        self.keyway.pushFocus(win.appIdSlice());
+        self.roder.pushFocus(win.appIdSlice());
     }
 
     pub fn closeWindow(self: *Compositor, win_id: u64) void {

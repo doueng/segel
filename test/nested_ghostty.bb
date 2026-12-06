@@ -14,7 +14,7 @@
 (def sock (str dir "/segel.sock"))
 (def base (-> (into {} (System/getenv)) (dissoc "SEGEL_SOCKET")
               (assoc "XDG_CONFIG_HOME" (str dir "/cfg") "XDG_STATE_HOME" (str dir "/state")
-                     "KEYWAY_SOCKET" (str dir "/keyway.sock") "SEGEL_LISTEN_SOCKET" sock)))
+                     "RODER_SOCKET" (str dir "/roder.sock") "SEGEL_LISTEN_SOCKET" sock)))
 (def segel (p/process [bin "--nested"] {:env base :out (str dir "/segel.out") :err (str dir "/segel.err")}))
 (defn ready [] (some->> (slurp (str dir "/segel.err")) (re-find #"WAYLAND_DISPLAY=(\S+)") second))
 (loop [i 0] (when (and (< i 100) (not (ready))) (Thread/sleep 100) (recur (inc i))))

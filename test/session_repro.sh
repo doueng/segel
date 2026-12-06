@@ -29,7 +29,7 @@ fails=()
 fail() { fails+=("$1"); echo "FAIL: $1"; }
 pass() { echo "ok:   $1"; }
 
-export KEYWAY_SOCKET=$T/keyway.sock SEGEL_LISTEN_SOCKET=$T/segel.sock SEGEL_SOCKET=$T/segel.sock
+export RODER_SOCKET=$T/roder.sock SEGEL_LISTEN_SOCKET=$T/segel.sock SEGEL_SOCKET=$T/segel.sock
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$T/bus SEGEL_DBUS=1 SEGEL_NO_AUTOSTART=1
 export XDG_RUNTIME_DIR=$T/run XDG_STATE_HOME=$T/state
 mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"

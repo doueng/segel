@@ -84,7 +84,7 @@
   (let [r (p/shell {:out :string :err :string :continue true
                     :extra-env {"HOME" home "WAYLAND_DISPLAY" "" "SEGEL_SOCKET" ""
                                 "HYPRLAND_INSTANCE_SIGNATURE" ""
-                                "KEYWAY_SOCKET" (str dir "/keyway.sock")}}
+                                "RODER_SOCKET" (str dir "/roder.sock")}}
                    segel-bin "--headless-eval" expr)
         lines (if (fs/exists? log) (str/split-lines (slurp log)) [])
         got (filterv #(re-find #"^(pinch|swipe|hold)_" %) lines)]
