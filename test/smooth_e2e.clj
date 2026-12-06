@@ -330,7 +330,7 @@
     (press! 4 2) (pump! 50)
 
     ;; 3. Rex tabs: put both terminals in one tab group, then switch tabs the way
-    ;;    ghostty-rex does (one reconcile per switch), and with Super+Enter's
+    ;;    brygga does (one reconcile per switch), and with Super+Enter's
     ;;    focus-then-reconcile (T301).
     (let [a (window-of t1) b (window-of t2)]
       (vm/reconcile-rex! {:workspace 1 :tabs [a b] :active a :tiled [] :focus a})

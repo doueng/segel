@@ -434,7 +434,7 @@
       st)))
 
 (defn reconcile-rex-tabs
-  "First-class declarative Rex tab-group reconciliation (replaces 555 LOC of rexg.hypr!).
+  "First-class declarative Rex tab-group reconciliation (replaces 555 LOC of brygga.hypr!).
   Given {:workspace ws :tabs [w1 w2 ...] :active w1 :tiled [w4 w5] :hidden [w6] :focus w1},
   produces an exact declarative layout tree with zero directional hacks or hidden workspaces."
   [st {:keys [workspace tabs active tiled hidden focus ours? raise?] :or {ours? true}}]

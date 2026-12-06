@@ -5,7 +5,7 @@ written in **Zig 0.17** on **wlroots 0.20** with **[snabb](../snabb)** embedded
 in-process.
 
 One binary replaces Hyprland, Dusk (GPUI + `dusk-bb`), `hyprkan`, `keyleader`,
-`palette`, `cliphist`, and `rexg.hypr`'s Lua hacks — sharing one heap, one
+`palette`, `cliphist`, and `brygga.hypr`'s Lua hacks — sharing one heap, one
 single-threaded `epoll` loop, and one Apple AGX TBDR OpenGL ES render pass.
 
 ## Install

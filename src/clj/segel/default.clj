@@ -70,9 +70,9 @@
               (bind "SUPER+SHIFT+U" #(switch-ws! 3) :label "Workspace 3")
               (bind "SUPER+E" #(spawn! "sh" "-c" "~/.local/bin/mux-tab 2") :label "Rex tab 2")
               (bind "SUPER+G" #(spawn! "sh" "-c" "~/.local/bin/mux-tab 3") :label "Rex tab 3")
-              (bind "SUPER+B" #(spawn! "sh" "-c" "GHOSTTY_REX_FOCUS=1 ~/.local/bin/mux-terminal") :label "Mux terminal")
+              (bind "SUPER+B" #(spawn! "sh" "-c" "BRYGGA_FOCUS=1 ~/.local/bin/mux-terminal") :label "Mux terminal")
               (bind "SUPER+I" #(spawn! "sh" "-c" "~/.local/bin/bbh-popup") :label "bbh popup")
-              (bind "SUPER+Y" #(spawn! "rex" "-C" "ghostty-rex" "do" "mx.hints.open") :label "Copy visible text by hint")
+              (bind "SUPER+Y" #(spawn! "rex" "-C" "brygga" "do" "mx.hints.open") :label "Copy visible text by hint")
               (bind "SUPER+COMMA" #(spawn! "sh" "-c" "ghostty -e tern ~/.config/segel/init.clj") :label "Edit segel config")
               (bind "SUPER+SLASH" #(spawn! "sh" "-c" "~/.local/bin/keyguide") :label "Key guide")
               ;; Clean native hold-to-talk (release fires ONCE on key or modifier up!)
@@ -108,7 +108,7 @@
               (bind "SHIFT+PRINT" #(spawn! "sh" "-c" "region=$(slurp) && grim -g \"$region\" - | wl-copy --type image/png")
                     :label "Region screenshot"))
         ;; Doom-style leader trees (local-rex & local-chrome)
-        rex-do (fn [action] #(spawn! "rex" "-C" "ghostty-rex" "do" action))
+        rex-do (fn [action] #(spawn! "rex" "-C" "brygga" "do" action))
         r (keys/register-leader-tree
            r :local-rex
            {:title "Rex"

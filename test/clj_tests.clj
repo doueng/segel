@@ -99,7 +99,7 @@
   (testing "set-rule with :no-focus maps windows without stealing focus, and reconcile-rex-tabs respects :ours? and :hidden"
     (let [st (-> (state/initial-state [1600 1000])
                  (state/map-window {:id 1 :class "google-chrome" :title "Chrome"})
-                 (state/set-rule {:name "ghostty-rex-home" :class #"^dev\.engstrand\.RexPane$" :workspace 1 :no-focus true})
+                 (state/set-rule {:name "brygga-home" :class #"^dev\.engstrand\.RexPane$" :workspace 1 :no-focus true})
                  (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "tab-1"})
                  (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "hidden-pane"}))]
       (is (= 1 (:focused st)))
