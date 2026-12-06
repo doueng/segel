@@ -31,6 +31,7 @@
     :ws-trees {}         ;; optional explicit declarative tree per workspace (e.g., Rex tabs!)
     :ws-hidden {}        ;; ws -> #{win-id} explicitly hidden (e.g., inactive Rex tab panes)
     :ws-focus {}         ;; ws -> last focused win id
+    :focus-history {}    ;; ws -> win ids in the order they had focus, most recent last
     :ws-fullscreen {}    ;; ws -> win id or nil
     :rules default-rules
     :opts layout/default-opts}))
@@ -158,16 +159,31 @@
   [(:output st) (:opts st) (:ws-order st) (:ws-trees st) (:ws-hidden st) (:ws-fullscreen st)
    (into {} (map (fn [[id w]] [id (select-keys w [:ws :floating :w :h :center])])) (:windows st))])
 
+(defn- note-focus
+  "Record that ID has focus on workspace WS."
+  [st ws id]
+  (-> st
+      (assoc-in [:ws-focus ws] id)
+      (update-in [:focus-history ws] #(conj (vec (remove #{id} %)) id))))
+
+(defn- forget-focus
+  "Drop ID from workspace WS's focus history, as it closes or leaves WS."
+  [st ws id]
+  (update-in st [:focus-history ws] #(vec (remove #{id} %))))
+
 (defn- pick-focus
-  "Select a valid focus target on workspace WS after a window closes or moves."
+  "Select a valid focus target on workspace WS after a window closes or moves:
+  the window that had focus most recently (T336: closing a popup returns to
+  the window it was opened over, not to the last one mapped), else the last
+  one mapped."
   [st ws]
-  (let [last-f (get-in st [:ws-focus ws])
+  (let [on-ws? #(and % (contains? (:windows st) %) (= ws (get-in st [:windows % :ws])))
+        last-f (get-in st [:ws-focus ws])
         order (get-in st [:ws-order ws] [])]
     (cond
-      (and last-f (contains? (:windows st) last-f) (= ws (get-in st [:windows last-f :ws])))
-      last-f
-      (seq order) (peek order)
-      :else nil)))
+      (on-ws? last-f) last-f
+      :else (or (last (filter on-ws? (get-in st [:focus-history ws])))
+                (peek order)))))
 
 (defn set-rule
   "Add or replace a named window rule in ST."
@@ -199,7 +215,7 @@
     (if (and (= ws (:active-ws st)) (not (:no-focus rule)))
       (-> st
           (assoc :focused id)
-          (assoc-in [:ws-focus ws] id))
+          (note-focus ws id))
       st)))
 
 (defn- prune-tree
@@ -236,13 +252,14 @@
                  (update-in [:ws-trees ws] #(prune-tree % id))
                  (update-in [:ws-hidden ws] #(disj (or % #{}) id))
                  (update :ws-fullscreen #(if (= (get % ws) id) (dissoc % ws) %))
-                 (update :ws-focus #(if (= (get % ws) id) (dissoc % ws) %)))
+                 (update :ws-focus #(if (= (get % ws) id) (dissoc % ws) %))
+                 (forget-focus ws id))
           new-focus (if (= (:focused st) id)
                       (pick-focus st (:active-ws st))
                       (:focused st))]
       (-> st
           (assoc :focused new-focus)
-          (cond-> new-focus (assoc-in [:ws-focus (:active-ws st)] new-focus))))
+          (cond-> new-focus (note-focus (:active-ws st) new-focus))))
     st))
 
 (defn update-title [st id title]
@@ -284,7 +301,7 @@
                     (assoc :last-ws (if (= ws (:active-ws st)) (:last-ws st) (:active-ws st)))
                     (assoc :active-ws ws)
                     (assoc :focused id)
-                    (assoc-in [:ws-focus ws] id)
+                    (note-focus ws id)
                     (assoc-in [:windows id :urgent] false)
                     (update-in [:ws-trees ws] activate-in-tree))
             fs (get-in st' [:ws-fullscreen ws])]
@@ -320,7 +337,8 @@
                        ;; Its fullscreen stays behind, else it covers the old workspace (T317).
                        (update :ws-fullscreen #(if (= (get % old-ws) id) (dissoc % old-ws) %))
                        (update-in [:ws-order ws] (fnil conj []) id)
-                       (assoc-in [:ws-focus ws] id))]
+                       (forget-focus old-ws id)
+                       (note-focus ws id))]
             (if (= (:focused st) id)
               (assoc st :focused (pick-focus st old-ws))
               st))))

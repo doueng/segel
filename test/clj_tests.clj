@@ -77,6 +77,24 @@
                  (state/unmap-window 2))]
       (is (= 1 (:focused st)))
       (is (nil? (:focused (state/unmap-window st 1))))))
+  (testing "Closing a popup returns focus and the active tab to the window it opened over, not the last one mapped (T336)"
+    (let [st (-> (state/initial-state [1600 1000])
+                 (state/map-window {:id 1 :class "com.mitchellh.ghostty" :title "A"})
+                 (state/map-window {:id 2 :class "com.mitchellh.ghostty" :title "B"})
+                 (state/map-window {:id 3 :class "com.mitchellh.ghostty" :title "C"})
+                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 1 :focus 1}))
+          tree (get-in st [:ws-trees 1])
+          closed (-> st
+                     (state/map-window {:id 9 :class "dev.engstrand.BbhPopup" :title "bbh"})
+                     (state/unmap-window 9))]
+      (is (= 1 (:focused closed)))
+      (is (= tree (get-in closed [:ws-trees 1])))
+      (testing "and when that window closed meanwhile, the one focused before it"
+        (let [st (-> st (state/focus-window 2) (state/focus-window 1)
+                     (state/map-window {:id 9 :class "dev.engstrand.BbhPopup" :title "bbh"})
+                     (state/unmap-window 1)
+                     (state/unmap-window 9))]
+          (is (= 2 (:focused st)))))))
   (testing "set-rule with :no-focus maps windows without stealing focus, and reconcile-rex-tabs respects :ours? and :hidden"
     (let [st (-> (state/initial-state [1600 1000])
                  (state/map-window {:id 1 :class "google-chrome" :title "Chrome"})
