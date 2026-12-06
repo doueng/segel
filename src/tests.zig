@@ -143,6 +143,45 @@ test "a restaged layout keeps waiting for windows that have not drawn their size
     try std.testing.expectEqual(@as(usize, 1), sc.active_len);
 }
 
+test "a buffer is placed by its window geometry, clipped to its slot, never stretched" {
+    // Exact: drawn in the slot.
+    const a = scene_mod.placeBuffer(800, 600, 0, 0, 800, 600, 800, 600, 16, 16, 1280, 960, 1.6);
+    try std.testing.expect(!a.clip);
+    try std.testing.expectEqual(@as(f32, 1280), a.w);
+    // A GTK window with a 20 px shadow: geometry at (20,20), buffer 40 px larger.
+    // Its geometry's corner lands on the slot's corner, at its own size, clipped.
+    const b = scene_mod.placeBuffer(840, 640, 20, 20, 800, 600, 800, 600, 16, 16, 1280, 960, 1.6);
+    try std.testing.expect(b.clip and !b.backdrop);
+    try std.testing.expectEqual(@as(f32, 16 - 32), b.x);
+    try std.testing.expectEqual(@as(f32, 16 - 32), b.y);
+    try std.testing.expectEqual(@as(f32, 1344), b.w);
+    // Not drawn its new, larger size yet: own size, with the backdrop beside it.
+    const c2 = scene_mod.placeBuffer(400, 600, 0, 0, 0, 0, 800, 600, 0, 0, 1280, 960, 1.6);
+    try std.testing.expect(c2.clip and c2.backdrop);
+    try std.testing.expectEqual(@as(f32, 640), c2.w);
+}
+
+test "a layout that opens a window drops the waits and shows at once" {
+    var sc = scene_mod.Scene{};
+    const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 1582, .h = 982 }};
+    sc.stageLayout(&w_old, &.{}, 100);
+    const w_new = [_]scene_mod.PlacedWindow{
+        .{ .win_id = 1, .w = 788, .h = 982 },
+        .{ .win_id = 2, .x = 802, .w = 789, .h = 982 },
+    };
+    // A resize of window 1 alone would wait for it to draw.
+    sc.stageLayout(&w_new, &.{.{ .win_id = 1, .serial = 10 }}, 200);
+    try std.testing.expect(sc.has_pending);
+    // Window 2 opening shows now, window 1 clipped until it redraws.
+    sc.cancelPending();
+    sc.stageLayout(&w_new, &.{}, 201);
+    try std.testing.expect(!sc.has_pending);
+    try std.testing.expectEqual(@as(usize, 2), sc.active_len);
+    try std.testing.expect(!sc.onClientCommit(1, 10));
+    try std.testing.expect(!sc.checkBarrierTimeout(10_000));
+    try std.testing.expectEqual(@as(u64, 0), sc.perf.barriers_timed_out);
+}
+
 test "a layout waits as long as the timeout, then shows anyway" {
     var sc = scene_mod.Scene{};
     const w = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 788, .h = 982 }};

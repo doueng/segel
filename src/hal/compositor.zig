@@ -139,7 +139,10 @@ pub const Window = struct {
     /// Initial commit seen, initial configure not sent yet (Clojure sizes it).
     awaiting_initial: bool = false,
     created_ms: i64 = 0,
-
+    /// When it mapped and when a frame first showed it placed (us; 0 = not yet):
+    /// map-to-tiled latency, the time the person waits to see a new window.
+    mapped_us: i64 = 0,
+    shown_us: i64 = 0,
 
     l_map: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_unmap: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -750,11 +753,16 @@ pub const Compositor = struct {
         var barriers: [limits.barrier_slots_max]scene_mod.BarrierEntry = undefined;
         var b_len: usize = 0;
 
+        // A layout that shows a window for the first time (it just mapped, already
+        // drawn at its tile's size by its initial configure) shows now: the person
+        // is waiting to see it. Its neighbours show clipped, never stretched, until
+        // they redraw. Any other change waits for its clients, up to the timeout.
+        var opens = false;
         for (placed) |pw| {
             const win = self.getWindowById(pw.win_id) orelse continue;
             const tl = win.toplevel orelse continue;
-            _ = c.wlr_xdg_toplevel_set_tiled(tl, if (pw.floating or pw.fullscreen) 0 else 15);
-            _ = c.wlr_xdg_toplevel_set_fullscreen(tl, pw.fullscreen);
+            if (win.mapped and win.shown_us == 0) opens = true;
+            setTiledState(tl, pw.floating, pw.fullscreen);
             if (pw.w > 0 and pw.h > 0 and (pw.w != win.last_w or pw.h != win.last_h)) {
                 const serial = c.wlr_xdg_toplevel_set_size(tl, pw.w, pw.h);
                 win.last_w = pw.w;
@@ -773,6 +781,11 @@ pub const Compositor = struct {
         }
         if (self.display) |d| c.wl_display_flush_clients(d);
         self.scene.perf.staged_at_us = nowUs();
+        if (opens) {
+            if (b_len > 0 or self.scene.has_pending) self.scene.perf.layouts_opened_now += 1;
+            self.scene.cancelPending();
+            b_len = 0;
+        }
         self.scene.stageLayout(placed, barriers[0..b_len], nowMs());
         if (!self.scene.has_pending) self.scene.perf.last_flip_wait_us = 0;
         self.scheduleAllOutputs();
@@ -788,12 +801,19 @@ pub const Compositor = struct {
         if (!win.mapped) return;
         const tl = win.toplevel orelse return;
         if (w == win.last_w and h == win.last_h) return;
-        _ = c.wlr_xdg_toplevel_set_tiled(tl, if (fullscreen) 0 else 15);
-        _ = c.wlr_xdg_toplevel_set_fullscreen(tl, fullscreen);
+        setTiledState(tl, false, fullscreen);
         const serial = c.wlr_xdg_toplevel_set_size(tl, w, h);
         win.last_w = w;
         win.last_h = h;
         if (serial != 0) win.last_serial = serial;
+    }
+
+    /// Schedule the tiled and fullscreen states only when they change: wlroots
+    /// sends a configure for every call, and each makes the client redraw.
+    fn setTiledState(tl: *c.wlr_xdg_toplevel, floating: bool, fullscreen: bool) void {
+        const tiled: u32 = if (floating or fullscreen) 0 else 15;
+        if (tl.*.scheduled.tiled != tiled) _ = c.wlr_xdg_toplevel_set_tiled(tl, tiled);
+        if (tl.*.scheduled.fullscreen != fullscreen) _ = c.wlr_xdg_toplevel_set_fullscreen(tl, fullscreen);
     }
 
     /// Answer a toplevel's initial commit with the size it will have once it
@@ -828,9 +848,15 @@ pub const Compositor = struct {
     }
 
     /// Count a frame that shows a window whose committed size differs from its
-    /// layout rect by more than a pixel: the renderer stretches or crops it, which
-    /// reads as a flicker or a wobble (a smoothness metric).
+    /// layout rect by more than a pixel: the renderer clips it to its slot, which
+    /// reads as a flicker or a wobble (a smoothness metric). A gap frame is one
+    /// where a buffer was smaller than its slot, so the backdrop showed beside it.
     fn auditFrame(self: *Compositor) void {
+        const now = nowUs();
+        for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
+            const w = self.getWindowById(pw.win_id) orelse continue;
+            if (w.mapped and w.shown_us == 0) w.shown_us = now;
+        }
         for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
             const w = self.getWindowById(pw.win_id) orelse continue;
             if (!w.mapped) continue;
@@ -842,6 +868,18 @@ pub const Compositor = struct {
             if (gw <= 0 or gh <= 0) continue;
             if (@abs(gw - pw.w) > 1 or @abs(gh - pw.h) > 1) {
                 self.scene.perf.mismatch_frames += 1;
+                for (self.scene.active_wins[0..self.scene.active_len]) |q| {
+                    const v = self.getWindowById(q.win_id) orelse continue;
+                    const vt = v.toplevel orelse continue;
+                    if (!v.mapped) continue;
+                    const vs = vt.*.base.*.surface;
+                    const vw: i32 = if (vt.*.base.*.geometry.width > 0) vt.*.base.*.geometry.width else vs.*.current.width;
+                    const vh: i32 = if (vt.*.base.*.geometry.height > 0) vt.*.base.*.geometry.height else vs.*.current.height;
+                    if (vw > 0 and vh > 0 and (q.w - vw > 1 or q.h - vh > 1)) {
+                        self.scene.perf.gap_frames += 1;
+                        break;
+                    }
+                }
                 return;
             }
         }
@@ -1730,6 +1768,8 @@ pub const Compositor = struct {
     fn onWinMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const w: *Window = @fieldParentPtr("l_map", @as(*c.wl_listener, @ptrCast(listener)));
         w.mapped = true;
+        w.mapped_us = nowUs();
+        w.shown_us = 0;
         if (w.toplevel) |tl| {
             Window.copyStr(&w.app_id, &w.app_id_len, tl.app_id);
             Window.copyStr(&w.title, &w.title_len, tl.title);

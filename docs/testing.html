@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<meta name="description" content="vela&#39;s tiling tests: xmonad-style properties of the pure model, headless real clients checked against it, and map-to-tiled latency budgets; before and after numbers (T335).">
+<meta name="bbh-doc" content="T335">
+<title>How vela tests tiling</title>
+<style>
+:root{--fg:#1c2230;--mut:#5d6678;--bg:#f7f6f2;--card:#fff;--line:#dedad0;--lap:#2f6f8f;--lapbg:#e6f0f5;--bld:#7a4fa0;--bldbg:#f0e9f6;--net:#2e7d4f;--netbg:#e4f3ea;--ext:#8a6a1f;--extbg:#f7efdc;--bad:#b3382c;--badbg:#f8e3e0;--hi:#f2b705}
+*{box-sizing:border-box}html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--fg);background:var(--bg)}
+main{max-width:920px;margin:0 auto;padding:22px 16px 64px}
+h1{font-size:25px;line-height:1.25;margin:0 0 4px}h2{font-size:20px;margin:36px 0 8px;padding-bottom:4px;border-bottom:2px solid var(--line)}h3{font-size:16.5px;margin:22px 0 6px}
+.sub{color:var(--mut);margin:0 0 12px;font-size:14px}
+nav{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+nav a{color:var(--lap);text-decoration:none;margin-right:14px;font-weight:600}
+nav summary{cursor:pointer;color:var(--lap);font-weight:600}nav ol{margin:6px 0}nav li a{margin:0;font-weight:500}
+ul,ol{padding-left:22px}li{margin:3px 0}
+a{color:var(--lap);overflow-wrap:break-word}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:#ece9e1;padding:1px 4px;border-radius:3px;overflow-wrap:break-word}
+pre{background:#ece9e1;border-radius:6px;padding:10px 12px;overflow-x:auto}pre code{background:none;padding:0}
+.cite{font:11.5px ui-monospace,Menlo,monospace;color:var(--mut);overflow-wrap:anywhere}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0}
+.card.good{border-left:6px solid var(--net)}.card.warn{border-left:6px solid var(--ext)}.card.bad{border-left:6px solid var(--bad)}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:9px;border:1px solid var(--line);background:#faf9f5;vertical-align:1px}
+.tag.measured{background:var(--netbg);color:var(--net)}.tag.inferred{background:var(--lapbg);color:var(--lap)}.tag.guess{background:var(--extbg);color:var(--ext)}
+.table{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{background:#efece4}
+svg{width:100%;height:auto;display:block}svg text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:700px){.split{grid-template-columns:1fr}}
+@media(max-width:480px){body{font-size:14.5px}main{padding:14px 12px 48px}h1{font-size:22px}}
+</style></head>
+<body><main>
+<h1>How vela tests tiling</h1>
+
+<p><b>The goal:</b> tiling in vela should be instant and correct, and a test suite should prove it, as the established tiling window managers do. This note says how vela tests tiling now, what the tests found, and the latency before and after the fix.</p>
+
+<h2>What the established projects do</h2>
+<table>
+<tr><th>Project</th><th>How it tests layout</th><th>What vela took</th></tr>
+<tr><td>xmonad</td><td>QuickCheck properties over the pure StackSet: invariants after every operation, plus laws such as <i>view reversible</i>, <i>insert then delete is identity</i> and <i>view is local</i>.</td><td>The same shape over vela.state and vela.layout, with test.check shrinking each failure to a minimal command list.</td></tr>
+<tr><td>niri</td><td>Random layout operation sequences with <code>verify_invariants</code>, and a fixture of real Wayland clients whose configure sequences are snapshot-tested, including a transaction test that a resize waits for both windows.</td><td>Random command lists over every operation; real clients that log every configure and commit.</td></tr>
+<tr><td>Hyprland</td><td>hyprtester starts the built Hyprland headless, opens real clients (kitty) and asserts on <code>hyprctl</code> output.</td><td>A headless run with real clients, read back through what is actually on screen.</td></tr>
+<tr><td>i3 and sway</td><td>i3 has about 285 Perl tests that drive i3 over its IPC socket and read the tree back. Sway has no test suite in its repo.</td><td>Requests sent over vela's IPC socket as <code>vela ctl</code> sends them, with the screen checked after each one.</td></tr>
+</table>
+
+<h2>vela's three layers</h2>
+<p><b>1. Properties of the pure model</b> (/home/engstrand/projects/vela/test/layout_props.clj, gate 10). This generates random command lists: map, unmap, focus, workspace switch and move, float, fullscreen, directional focus and swap, Rex tab reconciles and title churn, on four output sizes. Invariants are checked after every step:</p>
+<ul>
+<li>each window sits in exactly one workspace</li>
+<li>every window that should tile is tiled exactly once, with no overlaps and nothing outside the work area</li>
+<li>no hole bigger than a gap in the work area</li>
+<li>a fullscreen window covers the output alone</li>
+<li>focus is always on a window that shows</li>
+</ul>
+<p>Twelve laws are checked from every reachable state:</p>
+<ul>
+<li>open-then-close and switch-away-and-back change nothing</li>
+<li>float or fullscreen twice is the identity</li>
+<li>asking for what already holds changes nothing</li>
+<li>title changes and windows opening on another workspace leave the layout alone</li>
+<li>a new window's predicted size is its tile</li>
+<li>a hidden window's pre-size is the size it shows at</li>
+</ul>
+<p>The suite runs in vela's own runtime in about a second.</p>
+<p><b>2. Headless real clients, read back from the screen</b> (/home/engstrand/projects/vela/test/tiling_e2e.clj, gate 11). The new native <code>vela.core/scene-windows</code> returns what is on screen now, including each client's drawn buffer size. After every open, close and IPC request, the test compares the screen with the pure model.</p>
+<p><b>3. Timing budgets.</b> Every window records when it mapped and when a frame first showed it in its tile (<code>:mapped-us</code> and <code>:shown-us</code> in <code>windows-raw</code>). The test opens and closes four windows next to clients that take 0, 25 (Ghostty), 60 (Chrome) or 1000 ms (stuck) to redraw. It gates on:</p>
+<ul>
+<li>map-to-tiled of 40 ms or less</li>
+<li>close-to-retiled of 40 ms or less with fast clients, and 120 ms or less otherwise</li>
+<li>the first frame at the final size</li>
+<li>no frame with a gap beside a window</li>
+<li>no open waiting out the layout timeout</li>
+<li>zero redundant configures</li>
+</ul>
+
+<h2>Why opening a window was slow</h2>
+<p>vela waited for every resized window before it showed a new layout. This is a transaction, as sway does it. A new window was already drawn at its tile's size, but it stayed off screen until its slowest neighbour had redrawn, or until the 80 ms timeout. Now a layout that shows a window for the first time shows at once. The neighbours show clipped to their new tiles, never stretched, and redraw a few ms later. Closes, workspace switches and tab switches still wait, since waiting there avoids gaps.</p>
+<p>A second cost: every layout commit called <code>set_tiled</code> and <code>set_fullscreen</code> on every window. wlroots sends a configure for each such call, so windows whose size had not changed redrew anyway. Those calls now happen only on a change.</p>
+<svg viewBox='0 0 360 206' width='100%' role='img' aria-label='map-to-tiled before and after'><text x='0' y='14' font-size='11' fill='#555'>map-to-tiled, median ms (grey before, blue after)</text><text x='0' y='38' font-size='12'>fast</text><rect x='110' y='26' width='19.52' height='14' fill='#bbb'/><text x='133.52' y='37' font-size='11'>6.1</text><rect x='110' y='43' width='26.880000000000003' height='14' fill='#3466a8'/><text x='140.88' y='54' font-size='11'>8.4</text><text x='0' y='82' font-size='12'>Ghostty-speed</text><rect x='110' y='70' width='113.28' height='14' fill='#bbb'/><text x='227.28' y='81' font-size='11'>35.4</text><rect x='110' y='87' width='29.760000000000005' height='14' fill='#3466a8'/><text x='143.76' y='98' font-size='11'>9.3</text><text x='0' y='126' font-size='12'>Chrome-speed</text><rect x='110' y='114' width='226.56' height='14' fill='#bbb'/><text x='340.56' y='125' font-size='11'>70.8</text><rect x='110' y='131' width='31.360000000000003' height='14' fill='#3466a8'/><text x='145.36' y='142' font-size='11'>9.8</text><text x='0' y='170' font-size='12'>stuck</text><rect x='110' y='158' width='280.0' height='14' fill='#bbb'/><text x='394.0' y='169' font-size='11'>87.5</text><rect x='110' y='175' width='39.04' height='14' fill='#3466a8'/><text x='153.04' y='186' font-size='11'>12.2</text></svg>
+<table>
+<tr><th>Neighbours redraw in</th><th>map-to-tiled before</th><th>after</th><th>close-to-retiled before</th><th>after</th></tr>
+<tr><td>0 ms</td><td>6.1 (max 17.3)</td><td>8.4 (max 10.8)</td><td>13.6</td><td>14.8</td></tr>
+<tr><td>25 ms (Ghostty)</td><td>35.4 (max 38.0)</td><td>9.3 (max 12.0)</td><td>47.8</td><td>39.5</td></tr>
+<tr><td>60 ms (Chrome)</td><td>70.8 (max 72.6)</td><td>9.8 (max 10.8)</td><td>76.6</td><td>69.8</td></tr>
+<tr><td>1000 ms (stuck)</td><td>87.5 (max 97.0)</td><td>12.2 (max 14.4)</td><td>89.2</td><td>88.2</td></tr>
+</table>
+<p>The table gives medians in ms over four windows, measured headless at 60 Hz. Some other results:</p>
+<ul>
+<li>Redundant configures per four-window run fell from 3 to 0.</li>
+<li>Configures per workspace switch fell from 3 to 2.</li>
+<li>Opens that waited out the timeout fell from 3 to 0.</li>
+<li>Close-to-retiled is unchanged by design.</li>
+</ul>
+
+<h2>Windows with their own decorations were drawn offset</h2>
+<p>GTK apps and Ghostty draw a shadow around their window, so their buffer is larger than their window geometry. vela's pointer input already mapped each tile to the geometry. The renderer instead drew the buffer from its own corner, so every such window showed about 30 px down and to the right of its tile, with its close button and the end of each line cut off. Clicks then landed off from what was shown. The renderer now places the geometry on the tile and clips the shadow. A unit test covers it, and a real-Ghostty check runs it in a nested vela inside a test display (/home/engstrand/projects/vela/test/nested_ghostty.bb). In that check, Ghostty's map-to-tiled was 9.9, 26.0 and 26.6 ms before, and 8.9, 14.8 and 3.9 ms after.</p>
+
+<h2>What the properties found in the model</h2>
+<ol>
+<li>Closing a window sent the focus to the newest window on the workspace, not the one you came from. T336 fixed this at the same time with a focus history per workspace, and this change builds on it.</li>
+<li>A window opened over a fullscreen window took the focus but stayed hidden behind it, so keys went to a window you could not see. Opening it now ends the fullscreen, as focusing a window under a fullscreen one already did.</li>
+<li>A window that went fullscreen without the focus covered the window that had the focus. It now takes the focus.</li>
+<li>A window moved onto the shown workspace while nothing had the focus left the focus empty.</li>
+<li>Focus could stay on an inactive Rex tab or a hidden pane, or land there after a switch. Focus now only picks windows that show.</li>
+<li>Floating windows stacked in hash-map order, so a window opening on another workspace could swap which popup was on top. They now stack in the order they opened, with the focused one on top.</li>
+<li>A Rex reconcile that named a window as both a tab and tiled showed it twice.</li>
+</ol>
+<p>Each one has a regression test in /home/engstrand/projects/vela/test/clj_tests.clj. All of these tests fail on the old build.</p>
+
+<h2>Run it</h2>
+<pre>cd ~/projects/vela && ./check.sh        # all 11 gates
+./build/vela --eval '(load-file "test/layout_props.clj")'   # PROPS_N, PROPS_SEED</pre>
+<p>Gate 7's smoothness check used to pipe through <code>tail</code> without pipefail, so a failure there could still pass the whole check. It now fails as it should.</p>
+
+</main></body></html>

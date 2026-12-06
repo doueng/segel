@@ -203,6 +203,7 @@
   [all app-id title color resize-ms]
   (let [t0 (core/clock-us)
         m0 (:mismatch-frames (core/perf))
+        g0 (:gap-frames (core/perf) 0)
         c (spawn-client! app-id title color resize-ms)
         clients (conj all c)]
     (pump-until! #(window-of c) 3000)
@@ -215,6 +216,7 @@
           :settle-ms (/ (- (or (frame-after t-set) t-set) t0) 1000.0)
           :settled ok
           :mismatch-frames (- (:mismatch-frames (core/perf)) m0)
+          :gap-frames (- (:gap-frames (core/perf) 0) g0)
           :first-sizes (mapv second (take 3 (lines-since c 0 "commit")))
           :focus (focus-agrees? clients)}])))
 
@@ -234,7 +236,9 @@
   [m]
   (let [ok? #(get-in % [:focus :ok])]
     (doseq [[i o] (map-indexed vector (:open m))]
-      (check! (zero? (:mismatch-frames o)) (str "open " i ": stretched frames while opening: " (:mismatch-frames o)))
+      ;; A new window shows at once and its neighbours, clipped to their new
+      ;; tiles, catch up (:mismatch-frames); nothing may show a gap.
+      (check! (zero? (:gap-frames o)) (str "open " i ": frames with a gap beside a window while opening: " (:gap-frames o)))
       (check! (apply = (map #(re-find #"\d+ \d+" %) (take 2 (:first-sizes o))))
               (str "open " i ": first frame not at its final size: " (:first-sizes o)))
       (check! (ok? o) (str "open " i ": new window not focused: " (:focus o))))

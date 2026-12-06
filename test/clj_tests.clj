@@ -243,6 +243,44 @@
         (is (some #(= 1 (:id %)) (:windows (state/solve-active f1))) "the focused window shows")
         (is (= 2 (get-in f2 [:ws-fullscreen 1])) "focusing the fullscreen window keeps it")))))
 
+(deftest focus-and-stacking-regressions-test
+  ;; Minimal cases test/layout_props.clj shrinks these bugs to.
+  (let [st (-> (state/initial-state [1600 1000])
+               (state/map-window {:id 1 :class "com.mitchellh.ghostty"})
+               (state/map-window {:id 2 :class "com.mitchellh.ghostty"}))
+        shows? (fn [st id] (some #(= id (:id %)) (:windows (state/solve-active st))))]
+    (testing "Closing a window returns the focus to the one focused before it"
+      (let [st (-> st (state/focus-window 1) (state/map-window {:id 3 :class "foot"}) (state/unmap-window 3))]
+        (is (= 1 (:focused st)))))
+    (testing "A window opened over a fullscreen one shows, and has the focus"
+      (let [st (-> st (state/set-fullscreen 1 true) (state/map-window {:id 3 :class "foot"}))]
+        (is (= 3 (:focused st)))
+        (is (shows? st 3))))
+    (testing "A window that goes fullscreen takes the focus"
+      (let [st (state/toggle-fullscreen st 1)]
+        (is (= 1 (:focused st)))))
+    (testing "A window moved onto the shown workspace with nothing focused takes the focus"
+      (let [st (-> (state/initial-state [1600 1000])
+                   (state/map-window {:id 6 :class "foot"})
+                   (state/reconcile-rex-tabs {:workspace 2 :tabs [6] :active 6 :focus 6 :ours? false})
+                   (state/move-to-workspace 6 1))]
+        (is (= 6 (:focused st)))))
+    (testing "Focus never stays on an inactive tab or a hidden pane"
+      (let [tabbed (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 1 :focus 1 :ours? false})
+            hidden (state/reconcile-rex-tabs st {:workspace 1 :tiled [1] :hidden [2] :ours? false})]
+        (is (= 1 (:focused tabbed)))
+        (is (= 1 (:focused hidden)))
+        (is (= 1 (:focused (state/focus-window hidden 2))) "a hidden pane does not take the focus")))
+    (testing "A window named both a tab and tiled gets one place"
+      (let [st (state/reconcile-rex-tabs st {:workspace 1 :tabs [1] :tiled [1 2] :active 1 :focus 1})]
+        (is (= [1 2] (sort (map :id (:windows (state/solve-active st))))))))
+    (testing "Floating windows stack in open order, focused on top, whatever opens elsewhere"
+      (let [st (reduce #(state/map-window %1 {:id %2 :class "dev.engstrand.BbhPopup"}) st (range 10 18))
+            order #(mapv :id (filter :floating (:windows (state/solve-active %))))]
+        (is (= (vec (range 10 18)) (order st)))
+        (is (= (order st) (order (state/map-window st {:id 30 :class "jetbrains-idea"}))))
+        (is (= 12 (peek (order (state/focus-window st 12)))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))
     (System/exit 1)))

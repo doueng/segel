@@ -22,6 +22,20 @@ const scene_mod = @import("scene.zig");
 /// Behind a window that has not drawn its new size yet (Catppuccin Mocha base).
 const lag_backdrop = ui.Color{ .r = 0.118, .g = 0.118, .b = 0.18, .a = 1.0 };
 
+fn surfacePlacement(surf: *c.wlr_surface, pw: scene_mod.PlacedWindow, px: f32, py: f32, pwidth: f32, pheight: f32, scale: f32) scene_mod.Placement {
+    var gx: i32 = 0;
+    var gy: i32 = 0;
+    var gw: i32 = 0;
+    var gh: i32 = 0;
+    if (c.wlr_xdg_surface_try_from_wlr_surface(surf)) |xs| {
+        gx = xs.*.geometry.x;
+        gy = xs.*.geometry.y;
+        gw = xs.*.geometry.width;
+        gh = xs.*.geometry.height;
+    }
+    return scene_mod.placeBuffer(surf.*.current.width, surf.*.current.height, gx, gy, gw, gh, pw.w, pw.h, px, py, pwidth, pheight, scale);
+}
+
 const QuadProg = struct {
     prog: c.GLuint = 0,
     a_pos: c.GLint = -1,
@@ -455,18 +469,13 @@ pub const GpuRenderer = struct {
             else
                 &self.p_win2d;
 
-            // A window that has not drawn its new size yet (the layout stopped
-            // waiting for it) shows its buffer at its own size, clipped to its
-            // slot over a plain backdrop, as on sway: never stretched.
-            var dw = pwidth;
-            var dh = pheight;
-            const sw = surf.*.current.width;
-            const sh = surf.*.current.height;
-            const lagging = sw > 0 and sh > 0 and (@abs(sw - pw.w) > 1 or @abs(sh - pw.h) > 1);
-            if (lagging) {
-                dw = @floatFromInt(scene_mod.toPhysical(@floatFromInt(sw), scale));
-                dh = @floatFromInt(scene_mod.toPhysical(@floatFromInt(sh), scale));
-                if (dw < pwidth or dh < pheight) {
+            // A window whose buffer is not exactly its slot (it has not drawn its
+            // new size yet, or it draws its own shadow around its window
+            // geometry) shows at its own size, its geometry at the slot's corner,
+            // clipped to the slot over a plain backdrop: never stretched.
+            const pl = surfacePlacement(surf, pw, px, py, pwidth, pheight, scale);
+            if (pl.clip) {
+                if (pl.backdrop) {
                     self.drawUiQuad(proj, px, py, pwidth, pheight, 0, pradius, 0, lag_backdrop, .{}, 0);
                     self.bindQuadVbo();
                 }
@@ -479,17 +488,17 @@ pub const GpuRenderer = struct {
                 attribs.target,
                 attribs.tex,
                 proj,
-                px,
-                py,
-                dw,
-                dh,
+                pl.x,
+                pl.y,
+                pl.w,
+                pl.h,
                 pradius,
                 pborder,
                 pw.border_col,
                 pw.opacity,
                 attribs.has_alpha,
             );
-            if (lagging) c.glDisable(c.GL_SCISSOR_TEST);
+            if (pl.clip) c.glDisable(c.GL_SCISSOR_TEST);
         }
 
         // Check if any UI quad requests translucent backdrop blur.
@@ -841,25 +850,32 @@ pub const GpuRenderer = struct {
             const ry = scene_mod.toPhysical(@floatFromInt(pw.y), scale);
             const rw = scene_mod.toPhysical(@floatFromInt(pw.w), scale);
             const rh = scene_mod.toPhysical(@floatFromInt(pw.h), scale);
+            var dx = rx;
+            var dy = ry;
             var dw = rw;
             var dh = rh;
             var src = c.wlr_fbox{ .x = 0, .y = 0, .width = 0, .height = 0 };
-            const sw = surf.*.current.width;
-            const sh = surf.*.current.height;
-            if (sw > 0 and sh > 0 and (@abs(sw - pw.w) > 1 or @abs(sh - pw.h) > 1)) {
-                const nw = scene_mod.toPhysical(@floatFromInt(sw), scale);
-                const nh = scene_mod.toPhysical(@floatFromInt(sh), scale);
-                dw = @min(rw, nw);
-                dh = @min(rh, nh);
-                const tw: f64 = @floatFromInt(tex.*.width);
-                const th: f64 = @floatFromInt(tex.*.height);
+            const pl = surfacePlacement(surf, pw, @floatFromInt(rx), @floatFromInt(ry), @floatFromInt(rw), @floatFromInt(rh), scale);
+            if (pl.clip) {
+                // The part of the buffer inside the slot, and where it lands.
+                const x0 = @max(pl.x, @as(f32, @floatFromInt(rx)));
+                const y0 = @max(pl.y, @as(f32, @floatFromInt(ry)));
+                const x1 = @min(pl.x + pl.w, @as(f32, @floatFromInt(rx + rw)));
+                const y1 = @min(pl.y + pl.h, @as(f32, @floatFromInt(ry + rh)));
+                if (x1 <= x0 or y1 <= y0) continue;
+                dx = @intFromFloat(@round(x0));
+                dy = @intFromFloat(@round(y0));
+                dw = @intFromFloat(@round(x1 - x0));
+                dh = @intFromFloat(@round(y1 - y0));
+                const kx: f64 = @as(f64, @floatFromInt(tex.*.width)) / @as(f64, pl.w);
+                const ky: f64 = @as(f64, @floatFromInt(tex.*.height)) / @as(f64, pl.h);
                 src = .{
-                    .x = 0,
-                    .y = 0,
-                    .width = tw * @as(f64, @floatFromInt(dw)) / @as(f64, @floatFromInt(nw)),
-                    .height = th * @as(f64, @floatFromInt(dh)) / @as(f64, @floatFromInt(nh)),
+                    .x = @as(f64, x0 - pl.x) * kx,
+                    .y = @as(f64, y0 - pl.y) * ky,
+                    .width = @as(f64, x1 - x0) * kx,
+                    .height = @as(f64, y1 - y0) * ky,
                 };
-                if (dw < rw or dh < rh) {
+                if (pl.backdrop) {
                     c.wlr_render_pass_add_rect(pass, &c.wlr_render_rect_options{
                         .box = .{ .x = rx, .y = ry, .width = rw, .height = rh },
                         .color = .{ .r = lag_backdrop.r, .g = lag_backdrop.g, .b = lag_backdrop.b, .a = 1.0 },
@@ -871,7 +887,7 @@ pub const GpuRenderer = struct {
             c.wlr_render_pass_add_texture(pass, &c.wlr_render_texture_options{
                 .texture = tex,
                 .src_box = src,
-                .dst_box = .{ .x = rx, .y = ry, .width = dw, .height = dh },
+                .dst_box = .{ .x = dx, .y = dy, .width = dw, .height = dh },
                 .alpha = &alpha,
                 .clip = null,
                 .transform = c.WL_OUTPUT_TRANSFORM_NORMAL,

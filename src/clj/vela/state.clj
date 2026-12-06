@@ -91,22 +91,27 @@
           tree))
       [:dwindle tiled-ids])))
 
+(declare solve-active)
+
 (defn visible-ids
   "Return the set of window IDs currently visible on the active workspace."
   [st]
-  (let [ws (:active-ws st)
-        floats (filter #(and (= (:ws %) ws) (:floating %)) (vals (:windows st)))
-        fs (get-in st [:ws-fullscreen ws])
-        solved (layout/solve-workspace
-                (effective-tree st ws)
-                floats fs (:output st) (:opts st))]
-    (set (map :id (:windows solved)))))
+  (set (map :id (:windows (solve-active st)))))
+
+(defn- floats-of
+  "WS's floating windows, bottom to top: in the order they opened, with the
+  workspace's focused window on top. Never in hash order, which an unrelated
+  window opening can reshuffle."
+  [st ws]
+  (let [f (get-in st [:ws-focus ws])
+        fl (filterv #(get-in st [:windows % :floating]) (get-in st [:ws-order ws] []))]
+    (mapv #(get-in st [:windows %]) (cond-> (vec (remove #{f} fl)) (some #{f} fl) (conj f)))))
 
 (defn solve-active
   "Compute {:windows [...] :tab-bars [...]} for the active workspace."
   [st]
   (let [ws (:active-ws st)
-        floats (vec (filter #(and (= (:ws %) ws) (:floating %)) (vals (:windows st))))
+        floats (floats-of st ws)
         fs (get-in st [:ws-fullscreen ws])]
     (layout/solve-workspace
      (effective-tree st ws)
@@ -159,31 +164,33 @@
   [(:output st) (:opts st) (:ws-order st) (:ws-trees st) (:ws-hidden st) (:ws-fullscreen st)
    (into {} (map (fn [[id w]] [id (select-keys w [:ws :floating :w :h :center])])) (:windows st))])
 
+(defn- pick-focus
+  "Select a valid focus target on workspace WS after a window closes or moves:
+  the last focused window that shows, else the one focused before it (T336:
+  closing a popup returns to the window it was opened over, not to the last one
+  mapped), else the newest. Only a
+  window that shows can have the focus, else keys go to one the person can't see."
+  [st ws]
+  (let [shows (set (map :id (:windows (solve-ws st ws))))
+        ok? #(and % (shows %))]
+    (some #(when (ok? %) %)
+          (concat [(get-in st [:ws-focus ws])]
+                  (rseq (get-in st [:focus-history ws] []))
+                  (rseq (get-in st [:ws-order ws] []))))))
+
 (defn- note-focus
-  "Record that ID has focus on workspace WS."
+  "Record ID as WS's focused window and the newest in its focus history."
   [st ws id]
   (-> st
       (assoc-in [:ws-focus ws] id)
       (update-in [:focus-history ws] #(conj (vec (remove #{id} %)) id))))
 
 (defn- forget-focus
-  "Drop ID from workspace WS's focus history, as it closes or leaves WS."
+  "Drop ID from WS's focus memory."
   [st ws id]
-  (update-in st [:focus-history ws] #(vec (remove #{id} %))))
-
-(defn- pick-focus
-  "Select a valid focus target on workspace WS after a window closes or moves:
-  the window that had focus most recently (T336: closing a popup returns to
-  the window it was opened over, not to the last one mapped), else the last
-  one mapped."
-  [st ws]
-  (let [on-ws? #(and % (contains? (:windows st) %) (= ws (get-in st [:windows % :ws])))
-        last-f (get-in st [:ws-focus ws])
-        order (get-in st [:ws-order ws] [])]
-    (cond
-      (on-ws? last-f) last-f
-      :else (or (last (filter on-ws? (get-in st [:focus-history ws])))
-                (peek order)))))
+  (-> st
+      (update :ws-focus #(if (= (get % ws) id) (dissoc % ws) %))
+      (update :focus-history #(if (contains? % ws) (update % ws (fn [xs] (vec (remove #{id} xs)))) %))))
 
 (defn set-rule
   "Add or replace a named window rule in ST."
@@ -212,11 +219,17 @@
         st (-> st
                (assoc-in [:windows id] win)
                (update-in [:ws-order ws] (fnil conj []) id))]
-    (if (and (= ws (:active-ws st)) (not (:no-focus rule)))
+    (cond
+      (and (= ws (:active-ws st)) (not (:no-focus rule)))
+      ;; A window opened over a fullscreen one would take the keys unseen: the
+      ;; fullscreen ends, as when focusing a window under it.
       (-> st
           (assoc :focused id)
-          (note-focus ws id))
-      st)))
+          (note-focus ws id)
+          (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
+      (and (= ws (:active-ws st)) (nil? (:focused st)))
+      (-> st (assoc :focused id) (note-focus ws id))
+      :else st)))
 
 (defn- prune-tree
   "Remove window ID from an explicit declarative layout tree."
@@ -252,7 +265,6 @@
                  (update-in [:ws-trees ws] #(prune-tree % id))
                  (update-in [:ws-hidden ws] #(disj (or % #{}) id))
                  (update :ws-fullscreen #(if (= (get % ws) id) (dissoc % ws) %))
-                 (update :ws-focus #(if (= (get % ws) id) (dissoc % ws) %))
                  (forget-focus ws id))
           new-focus (if (= (:focused st) id)
                       (pick-focus st (:active-ws st))
@@ -282,8 +294,13 @@
     (assoc-in st [:windows id :urgent] (boolean urgent?))
     st))
 
-(defn focus-window [st id]
-  (if-let [w (get-in st [:windows id])]
+(defn focus-window
+  "Focus ID, showing its workspace and tab. A pane Rex hides explicitly keeps
+  hidden and does not take the focus: the keys would go to a window that does
+  not show (Rex shows it by reconciling it)."
+  [st id]
+  (if-let [w (when-not (get-in st [:ws-hidden (get-in st [:windows id :ws]) id])
+               (get-in st [:windows id]))]
     (let [ws (:ws w)
           ;; If ID is inside a :tabs node on WS, automatically activate that tab!
           activate-in-tree
@@ -318,10 +335,11 @@
     (if (= ws (:active-ws st))
       st
       (let [nf (pick-focus st ws)]
-        (-> st
-            (assoc :last-ws (:active-ws st))
-            (assoc :active-ws ws)
-            (assoc :focused nf))))))
+        (cond-> (-> st
+                    (assoc :last-ws (:active-ws st))
+                    (assoc :active-ws ws)
+                    (assoc :focused nf))
+          nf (note-focus ws nf))))))
 
 (defn move-to-workspace [st id ws]
   (let [ws (max 1 (min 10 (long ws)))]
@@ -336,12 +354,20 @@
                        (update-in [:ws-hidden old-ws] #(disj (or % #{}) id))
                        ;; Its fullscreen stays behind, else it covers the old workspace (T317).
                        (update :ws-fullscreen #(if (= (get % old-ws) id) (dissoc % old-ws) %))
-                       (update-in [:ws-order ws] (fnil conj []) id)
                        (forget-focus old-ws id)
-                       (note-focus ws id))]
-            (if (= (:focused st) id)
-              (assoc st :focused (pick-focus st old-ws))
-              st))))
+                       (update-in [:ws-order ws] (fnil conj []) id))
+                active? (= ws (:active-ws st))]
+            (cond
+              (= (:focused st) id)
+              (let [st (note-focus st ws id)
+                    nf (pick-focus st (:active-ws st))]
+                (cond-> (assoc st :focused nf) nf (note-focus (:active-ws st) nf)))
+              ;; Moved onto the workspace that shows, with nothing focused there.
+              (and active? (nil? (:focused st))) (-> st (note-focus ws id) (assoc :focused id))
+              ;; Onto the workspace that shows, beside the focused window: focus stays.
+              active? st
+              ;; Elsewhere: it has the focus there when that workspace shows.
+              :else (note-focus st ws id)))))
       st)))
 
 (defn toggle-float [st id]
@@ -349,10 +375,22 @@
     (update-in st [:windows id :floating] not)
     st))
 
+(defn- focus-fullscreen
+  "A window that goes fullscreen has the focus on its workspace: the keys go to
+  what covers the screen."
+  [st id]
+  (let [ws (get-in st [:windows id :ws])]
+    (if (= id (get-in st [:ws-fullscreen ws]))
+      (cond-> (note-focus st ws id)
+        (= ws (:active-ws st)) (assoc :focused id))
+      st)))
+
 (defn toggle-fullscreen [st id]
   (if-let [w (get-in st [:windows id])]
     (let [ws (:ws w)]
-      (update-in st [:ws-fullscreen ws] #(if (= % id) nil id)))
+      (-> st
+          (update-in [:ws-fullscreen ws] #(if (= % id) nil id))
+          (focus-fullscreen id)))
     st))
 
 (defn set-fullscreen
@@ -362,7 +400,7 @@
   (if-let [w (get-in st [:windows id])]
     (let [ws (:ws w)]
       (cond
-        on? (assoc-in st [:ws-fullscreen ws] id)
+        on? (-> st (assoc-in [:ws-fullscreen ws] id) (focus-fullscreen id))
         (= id (get-in st [:ws-fullscreen ws])) (update st :ws-fullscreen dissoc ws)
         :else st))
     st))
@@ -402,9 +440,10 @@
   [st {:keys [workspace tabs active tiled hidden focus ours? raise?] :or {ours? true}}]
   (let [ws (or workspace (:active-ws st))
         valid? #(contains? (:windows st) %)
-        tabs (vec (filter valid? tabs))
-        tiled (vec (filter valid? tiled))
-        hidden (vec (filter valid? hidden))
+        ;; Each window goes in one place: a tab, else tiled, else hidden.
+        tabs (vec (distinct (filter valid? tabs)))
+        tiled (vec (distinct (remove (set tabs) (filter valid? tiled))))
+        hidden (vec (distinct (remove (set (concat tabs tiled)) (filter valid? hidden))))
         active (if (some #{active} tabs) active (first tabs))
         tab-node (when (seq tabs) [:tabs {:id :rex-tabs :active active :always-bar true} tabs])
         tree (cond
@@ -422,6 +461,14 @@
              (-> st
                  (update :ws-trees dissoc ws)
                  (update :ws-hidden dissoc ws)))]
-    (if (and focus (valid? focus) (or raise? (and ours? (= ws (:active-ws st)))))
+    (cond
+      (and focus (valid? focus) (or raise? (and ours? (= ws (:active-ws st)))))
       (focus-window st focus)
-      st)))
+      ;; The focused window became an inactive tab or a hidden pane: the keys
+      ;; go to what shows in its place, the group's active tab.
+      (and (= ws (:active-ws st)) (:focused st)
+           (not (contains? (visible-ids st) (:focused st))))
+      (let [f (:focused st)
+            nf (if (some #{f} tabs) active (pick-focus st ws))]
+        (if nf (focus-window st nf) st))
+      :else st)))

@@ -16,6 +16,11 @@
 #      stays a circle, shown 1:1
 #   9. Touchpad gestures (test/gesture_e2e.bb): a real client under the pointer gets
 #      zwp_pointer_gestures_v1 pinch, swipe and hold, as Chrome takes pinch to zoom
+#  10. Layout properties (test/layout_props.clj): xmonad-style generative invariants and
+#      laws over the pure model (vela.state, vela.layout), shrunk to minimal command lists
+#  11. Tiling latency (test/tiling_e2e.clj): map-to-tiled and close-to-retiled budgets with
+#      fast, Ghostty-, Chrome-speed and stuck clients, the screen checked against the model,
+#      no redundant configures, workspace, float and fullscreen requests over the IPC socket
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -82,6 +87,7 @@ run_in_env sh -c '
   WL=$(pkg-config --cflags --libs wayland-client)
   zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c $WL -o build/scene_client
   zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
+  set -o pipefail  # a failed gate must fail the check, not tail
   XDG_STATE_HOME="$1/state" SMOOTH_OUT="$1" SMOOTH_GATE=1 VELA_SCENE_CLIENT=build/scene_client ./build/vela --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20
 ' sh "$SMOOTH_DIR"
 
@@ -109,5 +115,15 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
   VELA_BIN=build/vela GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client bb test/gesture_e2e.bb
 '
+
+echo "== 10. Layout properties (generative, in vela's runtime)"
+run_in_env ./build/vela --eval '(load-file "test/layout_props.clj")'
+
+echo "== 11. Tiling latency and screen-vs-model (headless, real clients, IPC)"
+TILING_DIR=$(mktemp -d /tmp/vela-tiling-XXXXXX)
+mkdir -p "$TILING_DIR/config"
+run_in_env sh -c '
+  XDG_CONFIG_HOME="$1/config" XDG_STATE_HOME="$1/state" TILING_OUT="$1" TILING_GATE=1 VELA_SCENE_CLIENT=build/scene_client VELA_BIN=build/vela ./build/vela --headless-eval "(load-file \"test/tiling_e2e.clj\")"
+' sh "$TILING_DIR"
 
 echo "== all vela checks pass"

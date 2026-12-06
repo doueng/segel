@@ -68,7 +68,7 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 
     ./check.sh
 
-Runs all 9 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
+Runs all 11 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
 core image, Clojure unit/FTS5/compat tests, Quint formal model check
 (`specs/quint/vela.qnt`), and headless real-Wayland E2E with 3 real `xdg-shell`
 SHM clients at `2560x1600 @ 1.6x`, and `test/session_repro.sh`, which checks on a
@@ -80,7 +80,15 @@ checks that the wallpaper covers the panel without changing shape (as Dusk's
 circle, shown 1:1; and `test/gesture_e2e.bb`, which checks that a client under the
 pointer gets touchpad pinch, swipe and hold through `zwp_pointer_gestures_v1`
 (pinch is how Chrome on Ozone Wayland, Tern and viewers zoom), fed through
-`(vela.core/gesture! kind phase fingers dx dy scale rotation)`.
+`(vela.core/gesture! kind phase fingers dx dy scale rotation)`; `test/layout_props.clj`,
+xmonad-style generative properties of the pure window model (every window tiled once, no
+overlaps or holes, focus always on a window that shows, open-then-close and switch-and-back
+change nothing, unrelated events leave the layout alone); and `test/tiling_e2e.clj`, which
+holds map-to-tiled and close-to-retiled latency to budgets with fast, Ghostty-, Chrome-speed
+and stuck clients and checks the screen (`vela.core/scene-windows`) against the model after
+every step, including requests sent over the IPC socket. `test/nested_ghostty.bb` (not a gate;
+it needs test-display) checks real Ghostty windows in a nested vela. [docs/testing.html](docs/testing.html)
+explains the approach.
 
 ## License
 

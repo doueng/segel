@@ -290,6 +290,44 @@ fn windowsRawF(args: []Value) E!Value {
             try kwV("class"), try strV(w.appIdSlice()),
             try kwV("title"), try strV(w.titleSlice()),
             try kwV("tag"),   try strV(w.tagSlice()),
+            try kwV("mapped-us"), Value.makeFix(@intCast(w.mapped_us)),
+            try kwV("shown-us"),  Value.makeFix(@intCast(w.shown_us)),
+        }, false);
+        n += 1;
+    }
+    return api.coll.vectorFrom(items[0..n]);
+}
+
+/// (scene-windows): the layout on screen now, as [{:id :x :y :w :h :floating
+/// :fullscreen :drawn-w :drawn-h}], where drawn is the size the client drew its
+/// window at (its xdg geometry, else its buffer).
+/// What the person sees, for tests that compare it with the pure model.
+fn sceneWindowsF(args: []Value) E!Value {
+    try arity(args, 0, "scene-windows");
+    var items: [limits.layout_rects_max]Value = undefined;
+    var n: usize = 0;
+    for (comp.scene.active_wins[0..comp.scene.active_len]) |pw| {
+        var dw: i32 = 0;
+        var dh: i32 = 0;
+        if (comp.getWindowById(pw.win_id)) |w| {
+            if (w.toplevel) |tl| {
+                // The window geometry when the client sets one (its buffer may
+                // carry a shadow around it), else the buffer.
+                const g = tl.*.base.*.geometry;
+                dw = if (g.width > 0) g.width else tl.*.base.*.surface.*.current.width;
+                dh = if (g.height > 0) g.height else tl.*.base.*.surface.*.current.height;
+            }
+        }
+        items[n] = try api.coll.mapFromKvs(&.{
+            try kwV("id"),         Value.makeFix(@intCast(pw.win_id)),
+            try kwV("x"),          Value.makeFix(pw.x),
+            try kwV("y"),          Value.makeFix(pw.y),
+            try kwV("w"),          Value.makeFix(pw.w),
+            try kwV("h"),          Value.makeFix(pw.h),
+            try kwV("floating"),   if (pw.floating) Value.true else Value.false,
+            try kwV("fullscreen"), if (pw.fullscreen) Value.true else Value.false,
+            try kwV("drawn-w"),    Value.makeFix(dw),
+            try kwV("drawn-h"),    Value.makeFix(dh),
         }, false);
         n += 1;
     }
@@ -862,6 +900,8 @@ fn perfF(args: []Value) E!Value {
         try kwV("dropped-events"),  Value.makeFix(@intCast(comp.events.dropped)),
         try kwV("dbus"),            try strV(if (!comp.dbus_wanted) "off" else @tagName(comp.dbus.state)),
         try kwV("mismatch-frames"), Value.makeFix(@intCast(p.mismatch_frames)),
+        try kwV("gap-frames"),      Value.makeFix(@intCast(p.gap_frames)),
+        try kwV("opened-now"),      Value.makeFix(@intCast(p.layouts_opened_now)),
         try kwV("staged-at-us"),    Value.makeFix(@intCast(p.staged_at_us)),
         try kwV("flip-wait-us"),    Value.makeFix(@intCast(@max(0, p.last_flip_wait_us))),
         try kwV("seat-focus"),      Value.makeFix(@intCast(comp.focused_win_id)),
@@ -914,6 +954,7 @@ pub fn define() !void {
     try defN(n, "gesture!", gestureF);
     try defN(n, "close!", closeF);
     try defN(n, "windows-raw", windowsRawF);
+    try defN(n, "scene-windows", sceneWindowsF);
     try defN(n, "commit-layout!", commitLayoutF);
     try defN(n, "clear-bindings!", clearBindingsF);
     try defN(n, "initial-configure!", initialConfigureF);

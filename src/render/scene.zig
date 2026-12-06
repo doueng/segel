@@ -39,6 +39,35 @@ pub fn toPhysical(logical: f32, scale: f32) i32 {
 
 pub const FRect = struct { x: f32, y: f32, w: f32, h: f32 };
 
+/// Where a window's buffer goes for its slot PX,PY,PW,PH (physical px).
+/// The slot is the window's xdg geometry: a client that draws a shadow or
+/// other margin around it (GTK and Chrome with client-side decorations) has a
+/// buffer larger than its geometry, offset by geometry.x/y. Pointer input
+/// already maps the slot to the geometry (updatePointerFocus), so the picture must
+/// too. CLIP when the buffer is not exactly the slot; BACKDROP when the
+/// geometry is smaller than the slot (the client has not drawn its new size).
+pub const Placement = struct { x: f32, y: f32, w: f32, h: f32, clip: bool, backdrop: bool };
+
+pub fn placeBuffer(sw: i32, sh: i32, gx: i32, gy: i32, gw: i32, gh: i32, slot_w: i32, slot_h: i32, px: f32, py: f32, pw: f32, ph: f32, scale: f32) Placement {
+    const none = Placement{ .x = px, .y = py, .w = pw, .h = ph, .clip = false, .backdrop = false };
+    if (sw <= 0 or sh <= 0) return none;
+    const geo_w = if (gw > 0) gw else sw;
+    const geo_h = if (gh > 0) gh else sh;
+    const off_x: i32 = if (gw > 0) gx else 0;
+    const off_y: i32 = if (gh > 0) gy else 0;
+    const exact = @abs(geo_w - slot_w) <= 1 and @abs(geo_h - slot_h) <= 1 and off_x == 0 and off_y == 0 and sw == geo_w and sh == geo_h;
+    if (exact) return none;
+    return .{
+        .x = px - @as(f32, @floatFromInt(toPhysical(@floatFromInt(off_x), scale))),
+        .y = py - @as(f32, @floatFromInt(toPhysical(@floatFromInt(off_y), scale))),
+        .w = @floatFromInt(toPhysical(@floatFromInt(sw), scale)),
+        .h = @floatFromInt(toPhysical(@floatFromInt(sh), scale)),
+        .clip = true,
+        .backdrop = geo_w < slot_w - 1 or geo_h < slot_h - 1,
+    };
+}
+
+
 /// Where an IW x IH image goes to cover an OW x OH output without changing its
 /// shape, as Dusk's `:fit :cover` draws the wallpaper under Hyprland: one
 /// scale factor, the larger of the two that fill each side, centred, with the
@@ -95,6 +124,12 @@ pub const PerfStats = struct {
     /// Frames that showed a window whose buffer did not match its layout rect
     /// (stretched, squashed or cropped while the client caught up): visible jank.
     mismatch_frames: u64 = 0,
+    /// Of those, frames where a buffer was smaller than its slot, so the backdrop
+    /// showed beside it (a gap). A larger buffer is only clipped at its slot's edge.
+    gap_frames: u64 = 0,
+    /// Layouts that showed at once, without the wait they would have had,
+    /// because they opened a window.
+    layouts_opened_now: u64 = 0,
     /// Monotonic start time (us) of each recent frame, for pacing.
     frame_start_us: [limits.perf_ring_max]i64 = @splat(0),
     frame_ts_idx: usize = 0,
@@ -234,6 +269,13 @@ pub const Scene = struct {
         // New waits get the full timeout; carried ones keep their deadline.
         if (!self.has_pending or m > carried) self.barrier_deadline_ms = now_ms + self.barrier_timeout_ms;
         self.has_pending = true;
+    }
+
+    /// Drop a waiting layout's waits: the next stageLayout shows at once.
+    pub fn cancelPending(self: *Scene) void {
+        if (!self.has_pending) return;
+        self.has_pending = false;
+        self.barrier_len = 0;
     }
 
     fn placedIn(wins: []const PlacedWindow, win_id: u64) bool {
