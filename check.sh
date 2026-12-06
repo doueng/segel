@@ -14,6 +14,8 @@
 #   8. Proportions at 2560x1600 @ 1.6 (test/aspect_e2e.bb): the wallpaper covers the panel
 #      as Dusk's :fit :cover does under Hyprland, and a fractional-scale client's circle
 #      stays a circle, shown 1:1
+#   9. Touchpad gestures (test/gesture_e2e.bb): a real client under the pointer gets
+#      zwp_pointer_gestures_v1 pinch, swipe and hold, as Chrome takes pinch to zoom
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -92,6 +94,20 @@ run_in_env sh -c '
   gen "$WP/staging/fractional-scale/fractional-scale-v1.xml" fractional-scale-v1
   zig cc -O2 -Ibuild test/pattern_client.c build/xdg-shell-client-protocol.c build/viewporter-client-protocol.c build/fractional-scale-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pattern_client
   VELA_BIN=build/vela PATTERN_CLIENT=build/pattern_client bb test/aspect_e2e.bb
+'
+
+echo "== 9. Touchpad gestures reach the client (pinch to zoom, swipe, hold)"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen "$WP/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml" pointer-gestures-unstable-v1
+  gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
+  WL=$(pkg-config --cflags --libs wayland-client)
+  zig cc -O2 -Ibuild test/gesture_client.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c $WL -o build/gesture_client
+  zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
+  VELA_BIN=build/vela GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client bb test/gesture_e2e.bb
 '
 
 echo "== all vela checks pass"

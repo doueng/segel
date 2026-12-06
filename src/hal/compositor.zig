@@ -287,6 +287,9 @@ pub const Compositor = struct {
     cursor_shape_mgr: ?*c.wlr_cursor_shape_manager_v1 = null,
     v_kbd_mgr: ?*c.wlr_virtual_keyboard_manager_v1 = null,
     v_ptr_mgr: ?*c.wlr_virtual_pointer_manager_v1 = null,
+    /// zwp_pointer_gestures_v1: touchpad swipe, pinch and hold, forwarded to the
+    /// client under the pointer (pinch is how Chrome and viewers zoom).
+    gestures: ?*c.wlr_pointer_gestures_v1 = null,
     session_lock_mgr: ?*c.wlr_session_lock_manager_v1 = null,
 
     socket_name_buf: [64]u8 = @splat(0),
@@ -300,6 +303,7 @@ pub const Compositor = struct {
     /// One-shot session-log lines for diagnosing the pointer on bare metal.
     logged_first_motion: bool = false,
     logged_first_button: bool = false,
+    logged_first_gesture: bool = false,
     /// The session bus is wanted (not in plain headless tests); `dbus` reconnects as needed.
     dbus_wanted: bool = false,
 
@@ -339,6 +343,14 @@ pub const Compositor = struct {
     l_cursor_frame: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_vkbd: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_vptr: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_swipe_begin: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_swipe_update: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_swipe_end: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_pinch_begin: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_pinch_update: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_pinch_end: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_hold_begin: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_hold_end: c.wl_listener = std.mem.zeroes(c.wl_listener),
 
     pub fn socketName(self: *const Compositor) []const u8 {
         return self.socket_name_buf[0..self.socket_name_len];
@@ -459,6 +471,15 @@ pub const Compositor = struct {
         addListener(&cur.*.events.button, &self.l_cursor_button, onCursorButton);
         addListener(&cur.*.events.axis, &self.l_cursor_axis, onCursorAxis);
         addListener(&cur.*.events.frame, &self.l_cursor_frame, onCursorFrame);
+        self.gestures = c.wlr_pointer_gestures_v1_create(display);
+        addListener(&cur.*.events.swipe_begin, &self.l_swipe_begin, onSwipeBegin);
+        addListener(&cur.*.events.swipe_update, &self.l_swipe_update, onSwipeUpdate);
+        addListener(&cur.*.events.swipe_end, &self.l_swipe_end, onSwipeEnd);
+        addListener(&cur.*.events.pinch_begin, &self.l_pinch_begin, onPinchBegin);
+        addListener(&cur.*.events.pinch_update, &self.l_pinch_update, onPinchUpdate);
+        addListener(&cur.*.events.pinch_end, &self.l_pinch_end, onPinchEnd);
+        addListener(&cur.*.events.hold_begin, &self.l_hold_begin, onHoldBegin);
+        addListener(&cur.*.events.hold_end, &self.l_hold_end, onHoldEnd);
 
         // Virtual keyboard & pointer (for wtype & headless E2E tests)
         if (c.wlr_virtual_keyboard_manager_v1_create(display)) |vk| {
@@ -551,6 +572,14 @@ pub const Compositor = struct {
         removeListener(&self.l_cursor_button);
         removeListener(&self.l_cursor_axis);
         removeListener(&self.l_cursor_frame);
+        removeListener(&self.l_swipe_begin);
+        removeListener(&self.l_swipe_update);
+        removeListener(&self.l_swipe_end);
+        removeListener(&self.l_pinch_begin);
+        removeListener(&self.l_pinch_update);
+        removeListener(&self.l_pinch_end);
+        removeListener(&self.l_hold_begin);
+        removeListener(&self.l_hold_end);
         removeListener(&self.l_new_vkbd);
         removeListener(&self.l_new_vptr);
         for (&self.outputs) |*slot| {
@@ -1502,6 +1531,132 @@ pub const Compositor = struct {
     fn onCursorFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_cursor_frame", @as(*c.wl_listener, @ptrCast(listener)));
         if (self.seat) |seat| c.wlr_seat_pointer_notify_frame(seat);
+    }
+
+    // Touchpad gestures. libinput's swipe, pinch and hold reach the cursor
+    // (wlroots' libinput backend turns them into wlr_pointer events) and go on
+    // to the client under the pointer through zwp_pointer_gestures_v1.
+
+    /// The gestures global and the seat, with pointer focus brought up to date,
+    /// or null when either is missing.
+    fn gestureSeat(self: *Compositor, time_msec: u32) ?struct { *c.wlr_pointer_gestures_v1, *c.wlr_seat } {
+        const g = self.gestures orelse return null;
+        const seat = self.seat orelse return null;
+        self.showCursor();
+        if (seat.pointer_state.focused_surface == null) self.updatePointerFocus(time_msec);
+        self.logPointerOnce("gesture", &self.logged_first_gesture);
+        return .{ g, seat };
+    }
+
+    fn onSwipeBegin(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_swipe_begin", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_swipe_begin_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_swipe_begin(g, seat, ev.time_msec, ev.fingers);
+    }
+
+    fn onSwipeUpdate(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_swipe_update", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_swipe_update_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_swipe_update(g, seat, ev.time_msec, ev.dx, ev.dy);
+    }
+
+    fn onSwipeEnd(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_swipe_end", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_swipe_end_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_swipe_end(g, seat, ev.time_msec, ev.cancelled);
+    }
+
+    fn onPinchBegin(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_pinch_begin", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_pinch_begin_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_pinch_begin(g, seat, ev.time_msec, ev.fingers);
+    }
+
+    fn onPinchUpdate(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_pinch_update", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_pinch_update_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_pinch_update(g, seat, ev.time_msec, ev.dx, ev.dy, ev.scale, ev.rotation);
+    }
+
+    fn onPinchEnd(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_pinch_end", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_pinch_end_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_pinch_end(g, seat, ev.time_msec, ev.cancelled);
+    }
+
+    fn onHoldBegin(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_hold_begin", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_hold_begin_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_hold_begin(g, seat, ev.time_msec, ev.fingers);
+    }
+
+    fn onHoldEnd(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_hold_end", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_pointer_hold_end_event = @ptrCast(@alignCast(data orelse return));
+        const g, const seat = self.gestureSeat(ev.time_msec) orelse return;
+        c.wlr_pointer_gestures_v1_send_hold_end(g, seat, ev.time_msec, ev.cancelled);
+    }
+
+    pub const GestureKind = enum { swipe, pinch, hold };
+    pub const GesturePhase = enum { begin, update, end, cancel };
+
+    /// A touchpad gesture as if libinput had sent it, emitted on the cursor's
+    /// signals so it takes a real one's path (for tests and scripts). UPDATE
+    /// carries dx, dy, scale and rotation (swipe uses dx and dy; hold has no
+    /// update). False when there is no cursor or the phase does not apply.
+    pub fn injectGesture(self: *Compositor, kind: GestureKind, phase: GesturePhase, fingers: u32, dx: f64, dy: f64, scale: f64, rotation: f64) bool {
+        const cur = self.cursor orelse return false;
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        const cancelled = phase == .cancel;
+        switch (kind) {
+            .swipe => switch (phase) {
+                .begin => {
+                    var ev: c.wlr_pointer_swipe_begin_event = .{ .pointer = null, .time_msec = t, .fingers = fingers };
+                    c.wl_signal_emit_mutable(&cur.*.events.swipe_begin, &ev);
+                },
+                .update => {
+                    var ev: c.wlr_pointer_swipe_update_event = .{ .pointer = null, .time_msec = t, .fingers = fingers, .dx = dx, .dy = dy };
+                    c.wl_signal_emit_mutable(&cur.*.events.swipe_update, &ev);
+                },
+                .end, .cancel => {
+                    var ev: c.wlr_pointer_swipe_end_event = .{ .pointer = null, .time_msec = t, .cancelled = cancelled };
+                    c.wl_signal_emit_mutable(&cur.*.events.swipe_end, &ev);
+                },
+            },
+            .pinch => switch (phase) {
+                .begin => {
+                    var ev: c.wlr_pointer_pinch_begin_event = .{ .pointer = null, .time_msec = t, .fingers = fingers };
+                    c.wl_signal_emit_mutable(&cur.*.events.pinch_begin, &ev);
+                },
+                .update => {
+                    var ev: c.wlr_pointer_pinch_update_event = .{ .pointer = null, .time_msec = t, .fingers = fingers, .dx = dx, .dy = dy, .scale = scale, .rotation = rotation };
+                    c.wl_signal_emit_mutable(&cur.*.events.pinch_update, &ev);
+                },
+                .end, .cancel => {
+                    var ev: c.wlr_pointer_pinch_end_event = .{ .pointer = null, .time_msec = t, .cancelled = cancelled };
+                    c.wl_signal_emit_mutable(&cur.*.events.pinch_end, &ev);
+                },
+            },
+            .hold => switch (phase) {
+                .begin => {
+                    var ev: c.wlr_pointer_hold_begin_event = .{ .pointer = null, .time_msec = t, .fingers = fingers };
+                    c.wl_signal_emit_mutable(&cur.*.events.hold_begin, &ev);
+                },
+                .update => return false,
+                .end, .cancel => {
+                    var ev: c.wlr_pointer_hold_end_event = .{ .pointer = null, .time_msec = t, .cancelled = cancelled };
+                    c.wl_signal_emit_mutable(&cur.*.events.hold_end, &ev);
+                },
+            },
+        }
+        return true;
     }
 
     fn onRequestSetCursor(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {

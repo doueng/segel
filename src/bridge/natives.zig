@@ -230,6 +230,21 @@ fn addHeadlessOutputF(args: []Value) E!Value {
     return if (c.wlr_headless_add_output(backend, w, h) != null) .true else .false;
 }
 
+/// (gesture! kind phase fingers dx dy scale rotation): a touchpad gesture as if
+/// libinput had sent it (kind :swipe, :pinch or :hold; phase :begin, :update,
+/// :end or :cancel). Update takes dx, dy, scale and rotation, the others ignore
+/// what they lack. True when it went out to the seat's gesture path.
+fn gestureF(args: []Value) E!Value {
+    try arity(args, 7, "gesture!");
+    const kind = std.meta.stringToEnum(comp_mod.Compositor.GestureKind, try asBytes(args[0], "gesture!")) orelse
+        return fail("vela.core/gesture!: kind is :swipe, :pinch or :hold", .{});
+    const phase = std.meta.stringToEnum(comp_mod.Compositor.GesturePhase, try asBytes(args[1], "gesture!")) orelse
+        return fail("vela.core/gesture!: phase is :begin, :update, :end or :cancel", .{});
+    const fingers: u32 = @intCast(std.math.clamp(try asInt(args[2], "gesture!"), 1, 5));
+    const ok = comp.injectGesture(kind, phase, fingers, try asFloat(args[3], "gesture!"), try asFloat(args[4], "gesture!"), try asFloat(args[5], "gesture!"), try asFloat(args[6], "gesture!"));
+    return if (ok) .true else .false;
+}
+
 /// Unplug output slot I (negative counts from the last one in use), as a
 /// monitor that goes away. False outside --headless or when no such output.
 fn removeOutputF(args: []Value) E!Value {
@@ -896,6 +911,7 @@ pub fn define() !void {
     try defN(n, "focus!", focusF);
     try defN(n, "add-headless-output!", addHeadlessOutputF);
     try defN(n, "remove-output!", removeOutputF);
+    try defN(n, "gesture!", gestureF);
     try defN(n, "close!", closeF);
     try defN(n, "windows-raw", windowsRawF);
     try defN(n, "commit-layout!", commitLayoutF);
