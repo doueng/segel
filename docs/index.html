@@ -4,7 +4,7 @@
      margin caption, small multiples, command + output, table, the so: line, the closing picture. -->
 <html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
 <meta name="description" content="ONE LINE: what this explains and which running example it uses">
-<meta name="bbh-doc" content="T000">
+<meta name="varv-doc" content="T000">
 <meta name="description" content="segel: a bespoke Wayland compositor for the Apple M1 MacBook Air, written in Zig 0.15 with snabb embedded in-process. How to use it, how it works, and real numbers measured on Asahi Linux.">
 <title>segel, from the ground up</title>
 <style>
@@ -255,7 +255,7 @@ E2E PASS | palette_open=0.107 ms | render_p50=172 us | render_p99=248 us | blur_
 <figcaption>Everything inside <code>segel</code> (red box) shares one process and one thread. Hardware remapping (<code>roder</code>) and shell persistence (Rex) stay cleanly outside.</figcaption>
 <svg viewBox='0 0 360 225' role=img aria-label='segel single-process architecture diagram'>
 <g font-size='12' fill='#33302e'>
-<rect x='4' y='6' width='168' height='34' fill='none' stroke='#33302e'/><text x='88' y='21' text-anchor='middle'>Wayland clients</text><text x='88' y='34' text-anchor='middle' fill='#66605c'>brygga-panes, Chrome, bbh</text>
+<rect x='4' y='6' width='168' height='34' fill='none' stroke='#33302e'/><text x='88' y='21' text-anchor='middle'>Wayland clients</text><text x='88' y='34' text-anchor='middle' fill='#66605c'>brygga-panes, Chrome, varv</text>
 <rect x='188' y='6' width='168' height='34' fill='none' stroke='#33302e'/><text x='272' y='21' text-anchor='middle'>segel ctl / init.clj</text><text x='272' y='34' text-anchor='middle' fill='#66605c'>EDN socket, hot reload</text>
 <rect x='4' y='52' width='352' height='120' fill='none' stroke='#990f3d' stroke-width='1.5'/>
 <text x='12' y='68' fill='#990f3d' font-weight='600'>segel (one Zig 0.15 + snabb process, one thread)</text>

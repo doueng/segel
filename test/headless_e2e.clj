@@ -180,10 +180,10 @@
               (let [req (pr-str [:request {:op :request :name :palette
                                            :args {:prompt "Tab:" :free false :source "Rex"
                                                   :entries [{:label "1 shell" :value "0"}
-                                                            {:label "2 bbh" :value "1"}]}}])
+                                                            {:label "2 varv" :value "1"}]}}])
                     proc (p/process [segel-bin "ctl" req] {:extra-env env :out :string :err :string})]
                 (assert! (pump-until! #(some? (:launcher @vm/ui-state)) 1000) "IPC palette request did not open")
-                (core/inject-key! 0 108 true) ;; Down -> select "2 bbh"
+                (core/inject-key! 0 108 true) ;; Down -> select "2 varv"
                 (core/inject-key! 0 28 true)  ;; Enter -> accept
                 (assert! (pump-until! #(not (.isAlive (:proc proc))) 2000) "IPC palette reply timed out")
                 (let [res @proc]

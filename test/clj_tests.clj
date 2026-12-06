@@ -61,10 +61,10 @@
         (is (not (contains? vis3 5)))))))
 
 (deftest window-rules-and-focus-invariants-test
-  (testing "IntelliJ goes to workspace 4, bbh-popup floats centered with 1px #4c4f69 border"
+  (testing "IntelliJ goes to workspace 4, varv-popup floats centered with 1px #4c4f69 border"
     (let [st (-> (state/initial-state [1600 1000])
                  (state/map-window {:id 10 :class "jetbrains-idea" :title "IDEA"})
-                 (state/map-window {:id 11 :class "dev.engstrand.BbhPopup" :title "Router"}))
+                 (state/map-window {:id 11 :class "dev.engstrand.VarvPopup" :title "Router"}))
           solved (state/solve-active st)
           popup (first (:windows solved))]
       (is (= 4 (get-in st [:windows 10 :ws])))
@@ -86,13 +86,13 @@
                  (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 1 :focus 1}))
           tree (get-in st [:ws-trees 1])
           closed (-> st
-                     (state/map-window {:id 9 :class "dev.engstrand.BbhPopup" :title "bbh"})
+                     (state/map-window {:id 9 :class "dev.engstrand.VarvPopup" :title "varv"})
                      (state/unmap-window 9))]
       (is (= 1 (:focused closed)))
       (is (= tree (get-in closed [:ws-trees 1])))
       (testing "and when that window closed meanwhile, the one focused before it"
         (let [st (-> st (state/focus-window 2) (state/focus-window 1)
-                     (state/map-window {:id 9 :class "dev.engstrand.BbhPopup" :title "bbh"})
+                     (state/map-window {:id 9 :class "dev.engstrand.VarvPopup" :title "varv"})
                      (state/unmap-window 1)
                      (state/unmap-window 9))]
           (is (= 2 (:focused st)))))))
@@ -217,7 +217,7 @@
         (is (= (select-keys actual [:w :h]) (select-keys r [:w :h])))
         (is (pos? (:w r)))))
     (testing "A rule's workspace and float size carry into the prediction"
-      (let [r (state/predict-window st {:id 4 :class "dev.engstrand.BbhPopup" :title "bbh"})]
+      (let [r (state/predict-window st {:id 4 :class "dev.engstrand.VarvPopup" :title "varv"})]
         (is (= [760 300] [(:w r) (:h r)]))
         (is (:floating r)))
       (let [r (state/predict-window st {:id 5 :class "jetbrains-idea" :title "IDE"})]
@@ -276,7 +276,7 @@
       (let [st (state/reconcile-rex-tabs st {:workspace 1 :tabs [1] :tiled [1 2] :active 1 :focus 1})]
         (is (= [1 2] (sort (map :id (:windows (state/solve-active st))))))))
     (testing "Floating windows stack in open order, focused on top, whatever opens elsewhere"
-      (let [st (reduce #(state/map-window %1 {:id %2 :class "dev.engstrand.BbhPopup"}) st (range 10 18))
+      (let [st (reduce #(state/map-window %1 {:id %2 :class "dev.engstrand.VarvPopup"}) st (range 10 18))
             order #(mapv :id (filter :floating (:windows (state/solve-active %))))]
         (is (= (vec (range 10 18)) (order st)))
         (is (= (order st) (order (state/map-window st {:id 30 :class "jetbrains-idea"}))))

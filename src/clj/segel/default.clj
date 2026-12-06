@@ -71,7 +71,7 @@
               (bind "SUPER+E" #(spawn! "sh" "-c" "~/.local/bin/mux-tab 2") :label "Rex tab 2")
               (bind "SUPER+G" #(spawn! "sh" "-c" "~/.local/bin/mux-tab 3") :label "Rex tab 3")
               (bind "SUPER+B" #(spawn! "sh" "-c" "BRYGGA_FOCUS=1 ~/.local/bin/mux-terminal") :label "Mux terminal")
-              (bind "SUPER+I" #(spawn! "sh" "-c" "~/.local/bin/bbh-popup") :label "bbh popup")
+              (bind "SUPER+I" #(spawn! "sh" "-c" "~/.local/bin/varv-popup") :label "varv popup")
               (bind "SUPER+Y" #(spawn! "rex" "-C" "brygga" "do" "mx.hints.open") :label "Copy visible text by hint")
               (bind "SUPER+COMMA" #(spawn! "sh" "-c" "ghostty -e tern ~/.config/segel/init.clj") :label "Edit segel config")
               (bind "SUPER+SLASH" #(spawn! "sh" "-c" "~/.local/bin/keyguide") :label "Key guide")
@@ -80,11 +80,11 @@
                                   {:label "Agent dictation (hold)"
                                    :on-press (fn []
                                                (let [tid (str (quot (System/currentTimeMillis) 1000) "-" (swap! take-counter inc))]
-                                                 (spawn! "sh" "-c" (str "~/.local/bin/bbh say start " tid))
+                                                 (spawn! "sh" "-c" (str "~/.local/bin/varv say start " tid))
                                                  tid))
                                    :on-release (fn [tid]
                                                  (when tid
-                                                   (spawn! "sh" "-c" (str "~/.local/bin/bbh say stop " tid))))})
+                                                   (spawn! "sh" "-c" (str "~/.local/bin/varv say stop " tid))))})
               (keys/register-bind "SUPER+M"
                                   {:label "Hex dictation (hold)"
                                    :on-press #(do (spawn! "hex" "dictation" "start") :hex)
@@ -120,7 +120,7 @@
                    ["e"   {:label "Edit scrollback" :fn (rex-do "mx.leader.e")}]
                    ["u"   {:label "Next blocked agent" :fn (rex-do "mx.leader.u")}]
                    ["U"   {:label "Next agent wanting attention" :fn (rex-do "mx.leader.shift_u")}]
-                   ["i"   {:label "bbh inbox" :fn (rex-do "mx.leader.i")}]
+                   ["i"   {:label "varv inbox" :fn (rex-do "mx.leader.i")}]
                    ["?"   {:label "Describe command" :fn (rex-do "mx.leader.question")}]
                    ["w"   {:title "Window"
                            :keys [["h" {:label "Focus left" :fn #(focus-dir! :left)}]

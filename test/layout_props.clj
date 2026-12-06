@@ -22,7 +22,7 @@
 ;; ------------------------------------------------------------------ commands
 
 (def ids (range 1 9))
-(def classes ["com.mitchellh.ghostty" "google-chrome" "jetbrains-idea" "dev.engstrand.BbhPopup" "dev.engstrand.RexPane"])
+(def classes ["com.mitchellh.ghostty" "google-chrome" "jetbrains-idea" "dev.engstrand.VarvPopup" "dev.engstrand.RexPane"])
 
 (def gen-id (gen/elements ids))
 (def gen-ws (gen/elements [1 2 3 4]))

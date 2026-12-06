@@ -14,8 +14,8 @@
    {:name "chrome-extension-popup"
     :title #"^_crx_.*"
     :float true :w 900 :h 520 :center true}
-   {:name "bbh-popup"
-    :class #"^dev\.engstrand\.BbhPopup$"
+   {:name "varv-popup"
+    :class #"^dev\.engstrand\.VarvPopup$"
     :float true :w 760 :h 300 :center true
     :border-w 1 :border-color "#4c4f69"}])
 

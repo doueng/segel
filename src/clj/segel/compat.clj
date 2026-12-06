@@ -1,6 +1,6 @@
 (ns segel.compat
   "Drop-in hyprctl JSON compatibility helpers so existing scripts in ~/guix
-  (winhint, mux-tab, bbh-popup, palette, stale) keep working during migration."
+  (winhint, mux-tab, varv-popup, palette, stale) keep working during migration."
   (:require [cheshire.core :as json]
             [segel.state :as state]))
 
