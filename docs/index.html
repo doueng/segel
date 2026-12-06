@@ -5,7 +5,7 @@
 <html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
 <meta name="description" content="ONE LINE: what this explains and which running example it uses">
 <meta name="bbh-doc" content="T000">
-<meta name="description" content="vela: a bespoke Wayland compositor for the Apple M1 MacBook Air, written in Zig 0.15 with fastbb embedded in-process. How to use it, how it works, and real numbers measured on Asahi Linux.">
+<meta name="description" content="vela: a bespoke Wayland compositor for the Apple M1 MacBook Air, written in Zig 0.15 with snabb embedded in-process. How to use it, how it works, and real numbers measured on Asahi Linux.">
 <title>vela, from the ground up</title>
 <style>
 /* Fonts, all SIL OFL 1.1, as WOFF2 Latin subsets: Source Serif 4 (Adobe, https://github.com/adobe-fonts/source-serif) at opsz 20
@@ -81,7 +81,7 @@ td.r,th.r{text-align:right;font-variant-numeric:lining-nums tabular-nums}
 </style></head>
 <body><article>
 <h1>vela, from the ground up</h1>
-<p class=subtitle>A Wayland compositor written for one laptop — an Apple MacBook Air (M1, J313) on Asahi Linux — in Zig 0.15 with fastbb embedded inside it. Twelve short steps and a summary: the first six show what it does, the last six how it is built. Every number and output below was measured on this machine on 4 December 2026.</p>
+<p class=subtitle>A Wayland compositor written for one laptop — an Apple MacBook Air (M1, J313) on Asahi Linux — in Zig 0.15 with snabb embedded inside it. Twelve short steps and a summary: the first six show what it does, the last six how it is built. Every number and output below was measured on this machine on 4 December 2026.</p>
 
 <nav class=contents><ol>
 <li><a href='#s1'>One program owns the screen</a></li>
@@ -104,7 +104,7 @@ td.r,th.r{text-align:right;font-variant-numeric:lining-nums tabular-nums}
 <section id=s1>
 <h2>1. One program owns the screen</h2>
 <p><span class=newthought>Sixty times a second</span>, your MacBook Air's screen reads a fresh picture of 2,560 by 1,600 dots from memory. The program that collects every window's pixels, arranges them, and hands that finished picture to the screen is the <b>compositor</b>.</p>
-<p>Before vela, five separate programs shared that job on this laptop: Hyprland composed windows, Dusk (4,457 lines of Rust and 708 crates) drew overlays, Dusk's Babashka process ran the launcher and leader menus, <code>cliphist</code> watched the clipboard, and <code>keylog</code> forked a process on every shortcut. <b>vela</b> collapses all five into one binary written in Zig with <b>fastbb</b> (your millisecond Clojure runtime) linked inside it.<span class=sn></span><span class=sidenote>Three things stay outside on purpose: <code>keyway</code> (the 45&nbsp;&micro;s root remapper), the Rex server (so your shells survive any compositor restart), and <code>rexg-panes</code> (so untrusted terminal bytes are never parsed in the process holding your keyboard).</span></p>
+<p>Before vela, five separate programs shared that job on this laptop: Hyprland composed windows, Dusk (4,457 lines of Rust and 708 crates) drew overlays, Dusk's Babashka process ran the launcher and leader menus, <code>cliphist</code> watched the clipboard, and <code>keylog</code> forked a process on every shortcut. <b>vela</b> collapses all five into one binary written in Zig with <b>snabb</b> (your millisecond Clojure runtime) linked inside it.<span class=sn></span><span class=sidenote>Three things stay outside on purpose: <code>keyway</code> (the 45&nbsp;&micro;s root remapper), the Rex server (so your shells survive any compositor restart), and <code>rexg-panes</code> (so untrusted terminal bytes are never parsed in the process holding your keyboard).</span></p>
 <figure>
 <figcaption>Real measurements on this M1 Air at 2,560 by 1,600 (scale 1.6). Hyprland and Dusk figures from <code>docs/own-compositor.html</code>; vela figures from <code>./check.sh</code> on 4 December 2026.</figcaption>
 <svg viewBox='0 0 360 175' role=img aria-label='vela render time 0.17 ms vs Hyprland 2.16 ms; palette 0.11 ms vs Dusk 102 ms'>
@@ -163,7 +163,7 @@ build/vela                # bare metal on TTY2 (card1 AGX + card2 DCP)</code></p
 <section id=s5>
 <h2>5. Tabs, toasts and a 0.1 ms launcher</h2>
 <p><span class=newthought>Everything Dusk drew</span> — wallpaper, notification toasts, volume and brightness pop-ups, the Command Palette, the which-key leader card, window hints and the tab bar — is now drawn by vela itself from 225 lines of Clojure (<code>vela.ui</code>).</p>
-<p>Because the launcher catalogue, window list, keybindings and SQLite FTS5 clipboard history already live in the same heap, pressing <code>Cmd+Space</code> lays out the Command Palette in <b>0.107&nbsp;ms</b> median (measured across 20 live runs in <code>./check.sh</code>) — nearly a thousand times faster than Dusk's ~100&nbsp;ms round trip. Notifications arrive directly through vela's built-in D-Bus <code>org.freedesktop.Notifications</code> listener, and every shortcut is logged straight to SQLite WAL with zero subprocess forks.<span class=sn></span><span class=sidenote>fastbb already compiles SQLite 3.53 with FTS5 into the binary. <code>src/bridge/db.zig</code> exposes it to <code>vela.clipboard</code> in 156 lines of Zig.</span></p>
+<p>Because the launcher catalogue, window list, keybindings and SQLite FTS5 clipboard history already live in the same heap, pressing <code>Cmd+Space</code> lays out the Command Palette in <b>0.107&nbsp;ms</b> median (measured across 20 live runs in <code>./check.sh</code>) — nearly a thousand times faster than Dusk's ~100&nbsp;ms round trip. Notifications arrive directly through vela's built-in D-Bus <code>org.freedesktop.Notifications</code> listener, and every shortcut is logged straight to SQLite WAL with zero subprocess forks.<span class=sn></span><span class=sidenote>snabb already compiles SQLite 3.53 with FTS5 into the binary. <code>src/bridge/db.zig</code> exposes it to <code>vela.clipboard</code> in 156 lines of Zig.</span></p>
 <p class=so><b>So:</b> every desktop overlay runs in-process at sub-millisecond speed, with no separate Rust shell or clipboard daemon.</p>
 </section>
 
@@ -181,11 +181,11 @@ vela ctl '[:hyprctl "clients"]'</code></pre>
 
 <section id=s7>
 <h2>7. Two languages, one thread</h2>
-<p><span class=newthought>A Wayland compositor is already a single-threaded event loop</span>, and fastbb is a single-threaded Clojure runtime with cooperative fibers. Putting both on the same OS thread removes every lock, mutex and IPC hop.</p>
+<p><span class=newthought>A Wayland compositor is already a single-threaded event loop</span>, and snabb is a single-threaded Clojure runtime with cooperative fibers. Putting both on the same OS thread removes every lock, mutex and IPC hop.</p>
 <p>Two strict rules keep the boundary safe:</p>
 <ol>
 <li><b>Zero Lisp per frame.</b> The 60&nbsp;Hz frame callback, cursor motion, damage tracking and GPU drawing run in pure Zig with zero heap allocation. Clojure only runs on discrete events (a window maps, a shortcut matches, a launcher key is pressed).</li>
-<li><b>No C-stack re-entrancy.</b> C callbacks from wlroots never invoke fastbb directly. They push a fixed-size struct into a ring buffer (<code>EventQueue</code>) that starts at 256 slots and doubles up to 16,384, so a burst such as 128 windows closing at once is never cut short; Clojure drains that queue cleanly after <code>wl_event_loop_dispatch</code> returns. Every window crosses as a 64-bit integer handle, never a raw C pointer.</li>
+<li><b>No C-stack re-entrancy.</b> C callbacks from wlroots never invoke snabb directly. They push a fixed-size struct into a ring buffer (<code>EventQueue</code>) that starts at 256 slots and doubles up to 16,384, so a burst such as 128 windows closing at once is never cut short; Clojure drains that queue cleanly after <code>wl_event_loop_dispatch</code> returns. Every window crosses as a 64-bit integer handle, never a raw C pointer.</li>
 </ol>
 <p class=so><b>So:</b> Zig owns the real-time frame path while Clojure owns policy, sharing one thread with no locks and no dangling pointers.</p>
 </section>
@@ -220,8 +220,8 @@ vela ctl '[:hyprctl "clients"]'</code></pre>
 
 <section id=s11>
 <h2>11. Starting fast with a mapped image</h2>
-<p><span class=newthought>Just like <code>fastbb</code>, <code>cljsh</code> and <code>Tern</code></span>, vela runs itself at build time with <code>--dump-image</code> to compile all eight <code>vela.*</code> namespaces and append the ready-to-run heap to the end of the binary on a 64&nbsp;KB boundary.</p>
-<p>One twist sets vela apart from static musl binaries: Mesa's AGX driver (<code>asahi_dri.so</code>) requires dynamic glibc linkage. Compiling the main executable with <code>exe.pie = false</code> fixes the executable's own native function addresses at <code>0x400000</code> so fastbb's mapped core image loads with zero pointer fix-ups while shared libraries still load dynamically. Placing the global <code>Compositor</code> struct in zeroed <code>.bss</code> keeps the stripped binary (106&nbsp;MiB including the mmap image, smaller than <code>fbb</code>'s 120&nbsp;MiB) free of static bloat.</p>
+<p><span class=newthought>Just like <code>snabb</code>, <code>cljsh</code> and <code>Tern</code></span>, vela runs itself at build time with <code>--dump-image</code> to compile all eight <code>vela.*</code> namespaces and append the ready-to-run heap to the end of the binary on a 64&nbsp;KB boundary.</p>
+<p>One twist sets vela apart from static musl binaries: Mesa's AGX driver (<code>asahi_dri.so</code>) requires dynamic glibc linkage. Compiling the main executable with <code>exe.pie = false</code> fixes the executable's own native function addresses at <code>0x400000</code> so snabb's mapped core image loads with zero pointer fix-ups while shared libraries still load dynamically. Placing the global <code>Compositor</code> struct in zeroed <code>.bss</code> keeps the stripped binary (106&nbsp;MiB including the mmap image, smaller than <code>snabb</code>'s 120&nbsp;MiB) free of static bloat.</p>
 <p class=so><b>So:</b> vela maps its pre-compiled Clojure world on startup and boots <code>--eval</code> in 15.0&nbsp;ms mean (measured over 216 runs with hyperfine).</p>
 </section>
 
@@ -258,9 +258,9 @@ E2E PASS | palette_open=0.107 ms | render_p50=172 us | render_p99=248 us | blur_
 <rect x='4' y='6' width='168' height='34' fill='none' stroke='#33302e'/><text x='88' y='21' text-anchor='middle'>Wayland clients</text><text x='88' y='34' text-anchor='middle' fill='#66605c'>rexg-panes, Chrome, bbh</text>
 <rect x='188' y='6' width='168' height='34' fill='none' stroke='#33302e'/><text x='272' y='21' text-anchor='middle'>vela ctl / init.clj</text><text x='272' y='34' text-anchor='middle' fill='#66605c'>EDN socket, hot reload</text>
 <rect x='4' y='52' width='352' height='120' fill='none' stroke='#990f3d' stroke-width='1.5'/>
-<text x='12' y='68' fill='#990f3d' font-weight='600'>vela (one Zig 0.15 + fastbb process, one thread)</text>
+<text x='12' y='68' fill='#990f3d' font-weight='600'>vela (one Zig 0.15 + snabb process, one thread)</text>
 <rect x='12' y='76' width='162' height='40' fill='none' stroke='#33302e'/><text x='93' y='93' text-anchor='middle'>Zig hot path (0 Lisp)</text><text x='93' y='108' text-anchor='middle' fill='#66605c'>router, barrier, AGX GLES</text>
-<rect x='186' y='76' width='162' height='40' fill='#e6d9ce' stroke='#33302e'/><text x='267' y='93' text-anchor='middle'>fastbb brain (~1 ms img)</text><text x='267' y='108' text-anchor='middle' fill='#66605c'>trees, tabs, Dusk UI, FTS5</text>
+<rect x='186' y='76' width='162' height='40' fill='#e6d9ce' stroke='#33302e'/><text x='267' y='93' text-anchor='middle'>snabb brain (~1 ms img)</text><text x='267' y='108' text-anchor='middle' fill='#66605c'>trees, tabs, Dusk UI, FTS5</text>
 <rect x='12' y='124' width='336' height='38' fill='none' stroke='#33302e'/><text x='180' y='140' text-anchor='middle'>wlroots 0.20 HAL (DRM card1+card2, libinput, 20+ protocols)</text><text x='180' y='154' text-anchor='middle' fill='#66605c'>SDF rounded windows, damage-gated Kawase blur, FreeType atlas</text>
 <line x1='88' y1='40' x2='88' y2='52' stroke='#33302e'/><line x1='272' y1='40' x2='272' y2='52' stroke='#33302e'/>
 <line x1='174' y1='96' x2='186' y2='96' stroke='#33302e'/>
@@ -270,6 +270,6 @@ E2E PASS | palette_open=0.107 ms | render_p50=172 us | render_p99=248 us | blur_
 </g>
 </svg>
 </figure>
-<p>One binary on one thread: wlroots 0.20 handles the M1's split GPU/display chips and Wayland protocols, Zig handles input routing and single-pass AGX rendering in 172&nbsp;&micro;s per frame, and embedded fastbb drives declarative window trees, Rex tab groups, Dusk overlays, SQLite FTS5 clipboard history and live hot-reloading Clojure config in 0.11&nbsp;ms.</p>
+<p>One binary on one thread: wlroots 0.20 handles the M1's split GPU/display chips and Wayland protocols, Zig handles input routing and single-pass AGX rendering in 172&nbsp;&micro;s per frame, and embedded snabb drives declarative window trees, Rex tab groups, Dusk overlays, SQLite FTS5 clipboard history and live hot-reloading Clojure config in 0.11&nbsp;ms.</p>
 </section>
 </article></body></html>

@@ -1,8 +1,8 @@
 //! Direct SQLite 3.53 (with FTS5 + WAL) bridge using the sqlite3 amalgamation
-//! already compiled into fastbb. Used for zero-fork keylog and clipboard history.
+//! already compiled into snabb. Used for zero-fork keylog and clipboard history.
 const std = @import("std");
-const fastbb = @import("fastbb");
-const api = fastbb.api;
+const snabb = @import("snabb");
+const api = snabb.api;
 const Value = api.value.Value;
 const E = api.err.Error;
 

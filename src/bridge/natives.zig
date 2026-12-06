@@ -1,16 +1,16 @@
-//! vela.core: Zig natives exposed to the embedded fastbb Clojure runtime.
+//! vela.core: Zig natives exposed to the embedded snabb Clojure runtime.
 //!
 //! Follows Tern's bridge discipline (editor/src/natives.zig):
 //!   - Every Wayland window, output, binding, or click target crosses the
 //!     boundary as an integer handle, never a raw C pointer.
-//!   - The compositor instance is one static global so fastbb's GC scans its
+//!   - The compositor instance is one static global so snabb's GC scans its
 //!     writable segment without extra root registration.
 //!   - Zero Clojure callbacks execute inside C wlroots handlers; step! returns
 //!     queued events as a Clojure vector of maps cleanly on the main fiber.
 const std = @import("std");
 const sys = @import("../sys.zig");
-const fastbb = @import("fastbb");
-const api = fastbb.api;
+const snabb = @import("snabb");
+const api = snabb.api;
 const Value = api.value.Value;
 const E = api.err.Error;
 

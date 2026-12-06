@@ -1,6 +1,6 @@
 (ns vela.clipboard
   "In-process SQLite FTS5 clipboard history (replaces cliphist + clipboard-history watch).
-  Backed by fastbb's statically compiled SQLite 3.53 with FTS5."
+  Backed by snabb's statically compiled SQLite 3.53 with FTS5."
   (:require [clojure.string :as str]
             [vela.core :as core]))
 

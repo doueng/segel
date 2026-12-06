@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vela verification gates:
 #   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI)
-#   2. ReleaseSafe build with appended pre-booted fastbb core image
+#   2. ReleaseSafe build with appended pre-booted snabb core image
 #   3. Clojure unit & integration tests (layout, Rex tabs, rules, SQLite FTS5, hyprctl compat)
 #   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
 #   5. Headless real-Wayland E2E (3 real xdg-shell SHM clients, 2560x1600@1.6, screenshots,
@@ -33,16 +33,16 @@ cd "$(dirname "$0")"
 unset WAYLAND_DISPLAY VELA_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 export KEYWAY_SOCKET="/tmp/vela-test-keyway-$$.sock"
 
-if [ ! -e deps/fastbb ] && [ -d ../fastbb ]; then
+if [ ! -e deps/snabb ] && [ -d ../snabb ]; then
   mkdir -p deps
-  ln -sfn "$PWD/../fastbb" deps/fastbb
+  ln -sfn "$PWD/../snabb" deps/snabb
 fi
 
-# Zig 0.17.1 comes from fastbb's zig.scm, since Guix packages Zig only up to 0.16.
+# Zig 0.17.1 comes from snabb's zig.scm, since Guix packages Zig only up to 0.16.
 GUIX_PKGS=(wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype fontconfig harfbuzz font-google-noto-emoji libjpeg-turbo libdrm dbus libnotify pkg-config pipewire wireplumber)
 run_in_env() {
   if command -v guix >/dev/null; then
-    guix shell -e "(load \"$PWD/deps/fastbb/zig.scm\")" "${GUIX_PKGS[@]}" -- "$@"
+    guix shell -e "(load \"$PWD/deps/snabb/zig.scm\")" "${GUIX_PKGS[@]}" -- "$@"
   else
     "$@"
   fi

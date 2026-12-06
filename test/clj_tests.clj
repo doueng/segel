@@ -152,11 +152,11 @@
       (clip/init! tmp-db)
       (clip/record! "guix home reconfigure desktop/home.scm")
       (clip/record! "zig build -p build --release")
-      (clip/record! "clojure fastbb wayland compositor")
+      (clip/record! "clojure snabb wayland compositor")
       (is (= 3 (count (clip/search ""))))
       (let [hits (clip/search "wayland")]
         (is (= 1 (count hits)))
-        (is (= "clojure fastbb wayland compositor" (:value (first hits)))))
+        (is (= "clojure snabb wayland compositor" (:value (first hits)))))
       (clip/log-key! :action "SUPER+SPACE" "Command Palette")
       (let [rows (vela.core/db-query "SELECT kind, keys, effect FROM keylog")]
         (is (= [["action" "SUPER+SPACE" "Command Palette"]] rows)))

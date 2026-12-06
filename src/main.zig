@@ -1,5 +1,5 @@
 //! vela: bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux)
-//! written in Zig 0.15 with fastbb embedded in-process.
+//! written in Zig 0.15 with snabb embedded in-process.
 //!
 //! Usage:
 //!   vela                     bare-metal DRM/KMS (or Wayland if WAYLAND_DISPLAY set)
@@ -10,15 +10,15 @@
 //!   vela ctl EXPR            send EDN/Clojure expression to running $VELA_SOCKET
 const std = @import("std");
 const sys = @import("sys.zig");
-const fastbb = @import("fastbb");
-const api = fastbb.api;
+const snabb = @import("snabb");
+const api = snabb.api;
 const limits = @import("limits.zig");
 const comp_mod = @import("hal/compositor.zig");
 const natives = @import("bridge/natives.zig");
 const ipc = @import("bridge/ipc.zig");
 const db = @import("bridge/db.zig");
 
-const libs = [_]fastbb.Lib{
+const libs = [_]snabb.Lib{
     .{ .name = "vela.layout", .src = @embedFile("clj/vela/layout.clj") },
     .{ .name = "vela.state", .src = @embedFile("clj/vela/state.clj") },
     .{ .name = "vela.clipboard", .src = @embedFile("clj/vela/clipboard.clj") },
@@ -136,11 +136,11 @@ fn entry(args: []const [:0]const u8) anyerror!void {
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
-    if (sys.getenv("VELA_AS_FBB") != null) return fastbb.main(init);
-    fastbb.embed = .{
+    if (sys.getenv("VELA_AS_FBB") != null) return snabb.main(init);
+    snabb.embed = .{
         .init = initImage,
         .main = entry,
         .libs = &libs,
     };
-    return fastbb.main(init);
+    return snabb.main(init);
 }

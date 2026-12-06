@@ -5,7 +5,7 @@
 //!   - .nested   : explicit nested Wayland backend (develop/dogfood inside Hyprland)
 //!   - .headless : deterministic 2560x1600@1.6 headless backend for fast CI & screenshot tests
 //!
-//! Crucial invariant: C wlroots callbacks NEVER invoke fastbb directly!
+//! Crucial invariant: C wlroots callbacks NEVER invoke snabb directly!
 //! Policy-relevant events are pushed into a bounded EventQueue and drained
 //! cleanly on the Clojure main fiber after wl_event_loop_dispatch returns.
 //! The 60 Hz output frame callback stays 100% inside pure Zig.

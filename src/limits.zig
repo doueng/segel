@@ -1,5 +1,5 @@
 //! Hard bounds for every runtime table, queue, and render batch in vela.
-//! Follows TigerStyle (fastbb/docs/style.md): every static structure has a
+//! Follows TigerStyle (snabb/docs/style.md): every static structure has a
 //! named capacity chosen once, asserted at write and read sites, never
 //! resized silently on the hot frame path.
 

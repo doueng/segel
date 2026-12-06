@@ -1,7 +1,7 @@
 # vela
 
 A bespoke Wayland compositor for the Apple MacBook Air (M1, J313, Asahi Linux),
-written in **Zig 0.17** on **wlroots 0.20** with **[fastbb](../fastbb)** embedded
+written in **Zig 0.17** on **wlroots 0.20** with **[snabb](../snabb)** embedded
 in-process.
 
 One binary replaces Hyprland, Dusk (GPUI + `dusk-bb`), `hyprkan`, `keyleader`,
@@ -10,11 +10,11 @@ single-threaded `epoll` loop, and one Apple AGX TBDR OpenGL ES render pass.
 
 ## Install
 
-Requires Zig 0.17.1, [fastbb](../fastbb), and `wlroots 0.20` (plus Wayland,
+Requires Zig 0.17.1, [snabb](../snabb), and `wlroots 0.20` (plus Wayland,
 libinput, xkbcommon, pixman, Mesa GLES2/EGL, FreeType 2, libjpeg-turbo, libdrm,
 and D-Bus).
 
-    guix shell -e '(load "deps/fastbb/zig.scm")' wlroots wayland wayland-protocols libinput libxkbcommon \
+    guix shell -e '(load "deps/snabb/zig.scm")' wlroots wayland wayland-protocols libinput libxkbcommon \
       pixman mesa freetype libjpeg-turbo libdrm dbus pkg-config \
       -- zig build -p build --release
 
@@ -58,7 +58,7 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
   configure-serial barrier, direct scanout gate, single-pass SDF rounded corners
   (11 px), damage-gated 2-pass Dual-Kawase blur, and FreeType 2 glyph atlases
   (text, and colour emoji found through fontconfig and shaped by HarfBuzz).
-- **Declarative Clojure brain (`fastbb`):** Workspace layout trees (`:hsplit`,
+- **Declarative Clojure brain (`snabb`):** Workspace layout trees (`:hsplit`,
   `:vsplit`, `:tabs`, `:dwindle`), first-class Rex tab-group reconciliation,
   Doom-style leader trees, press/release hold-to-talk, built-in Dusk UI
   (tab bars, D-Bus notifications, OSD, Command Palette, Which-Key, Window Hints),

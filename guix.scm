@@ -1,6 +1,6 @@
 ;; vela for Guix: `guix build -f guix.scm` builds bin/vela from this checkout
-;; and a fastbb checkout, dynamically linked against wlroots 0.20, Mesa,
-;; FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libinput, libxkbcommon, and D-Bus, with fastbb's
+;; and a snabb checkout, dynamically linked against wlroots 0.20, Mesa,
+;; FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libinput, libxkbcommon, and D-Bus, with snabb's
 ;; pre-booted core image appended for ~1 ms Clojure startup.
 (use-modules (guix packages)
              (guix gexp)
@@ -24,15 +24,15 @@
 
 (define %source-dir (dirname (current-filename)))
 
-(define %fastbb-dir
+(define %snabb-dir
   (canonicalize-path
-   (let ((linked (string-append %source-dir "/deps/fastbb")))
+   (let ((linked (string-append %source-dir "/deps/snabb")))
      (cond ((file-exists? linked) linked)
-           ((getenv "FASTBB_DIR") => identity)
-           (else (string-append (dirname %source-dir) "/fastbb"))))))
+           ((getenv "SNABB_DIR") => identity)
+           (else (string-append (dirname %source-dir) "/snabb"))))))
 
-;; Zig 0.17.1, which Guix does not package yet: fastbb's zig.scm.
-(define zig-0.17 (primitive-load (string-append %fastbb-dir "/zig.scm")))
+;; Zig 0.17.1, which Guix does not package yet: snabb's zig.scm.
+(define zig-0.17 (primitive-load (string-append %snabb-dir "/zig.scm")))
 
 (define (source-file? file stat)
   (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".git" "local.env"))))
@@ -82,13 +82,13 @@
               "-Dzlib=/tmp/zlib-src")
       #:phases
       #~(modify-phases %standard-phases
-          (add-after 'unpack 'add-fastbb
+          (add-after 'unpack 'add-snabb
             (lambda _
               (mkdir-p "deps")
-              (copy-recursively #$(local-file %fastbb-dir "fastbb-checkout"
+              (copy-recursively #$(local-file %snabb-dir "snabb-checkout"
                                               #:recursive? #t
                                               #:select? source-file?)
-                                "deps/fastbb")))
+                                "deps/snabb")))
           (add-after 'unpack 'unpack-pcre2
             (lambda _
               (mkdir-p "/tmp/pcre2-src")
@@ -152,7 +152,7 @@
                      (string-append
                       "[Desktop Entry]\n"
                       "Name=vela\n"
-                      "Comment=Bespoke Zig + fastbb Wayland compositor\n"
+                      "Comment=Bespoke Zig + snabb Wayland compositor\n"
                       "Exec=" bin "/vela\n"
                       "Type=Application\n"
                       "DesktopNames=vela\n"
@@ -170,10 +170,10 @@
                      port)))))))))
     (supported-systems '("aarch64-linux"))
     (home-page "https://github.com/doueng/vela")
-    (synopsis "Bespoke Zig + fastbb Wayland compositor for the M1 MacBook Air")
+    (synopsis "Bespoke Zig + snabb Wayland compositor for the M1 MacBook Air")
     (description
      "vela is a single-process Wayland compositor written in Zig 0.17 on wlroots
-0.20 with fastbb embedded in-process. It combines an Apple AGX TBDR GLES
+0.20 with snabb embedded in-process. It combines an Apple AGX TBDR GLES
 renderer (single-pass SDF rounded corners, damage-gated Kawase blur, direct
 scanout), declarative Clojure window trees and first-class tab groups, a
 Quint-verified input router, and built-in Dusk-style UI overlays.")

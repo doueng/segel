@@ -1,7 +1,7 @@
 const std = @import("std");
 
 // vela: a bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux),
-// written in Zig 0.17 with fastbb embedded in-process so policy, layouts,
+// written in Zig 0.17 with snabb embedded in-process so policy, layouts,
 // tabs, Dusk-style UI overlays, launcher, notifications, and clipboard share
 // one heap and one epoll loop.
 //
@@ -9,7 +9,7 @@ const std = @import("std");
 //   zig build test                    Zig unit + invariant tests
 //
 // Dynamic glibc linkage is required for Mesa (asahi_dri.so) and wlroots-0.20.
-// pie = false fixes the main executable's addresses so fastbb's pre-booted
+// pie = false fixes the main executable's addresses so snabb's pre-booted
 // core image (--dump-image) maps in ~1 ms without pointer fix-ups.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{
@@ -20,22 +20,22 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
     const home = b.graph.environ_map.get("HOME") orelse "/";
     const pcre2_dir = b.option([]const u8, "pcre2", "unpacked pcre2 source directory") orelse
-        b.pathJoin(&.{ home, ".cache/fastbb/src/pcre2-10.47" });
+        b.pathJoin(&.{ home, ".cache/snabb/src/pcre2-10.47" });
     const sqlite_dir = b.option([]const u8, "sqlite", "unpacked sqlite-autoconf source directory") orelse
-        b.pathJoin(&.{ home, ".cache/fastbb/src/sqlite-autoconf-3530400" });
+        b.pathJoin(&.{ home, ".cache/snabb/src/sqlite-autoconf-3530400" });
     const zlib_dir = b.option([]const u8, "zlib", "unpacked zlib source directory") orelse
-        b.pathJoin(&.{ home, ".cache/fastbb/src/zlib-1.3.1" });
+        b.pathJoin(&.{ home, ".cache/snabb/src/zlib-1.3.1" });
     const strip = b.option(bool, "strip", "strip debug info before appending image (default false)");
     const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
 
-    const fastbb_dep = b.dependency("fastbb", .{
+    const snabb_dep = b.dependency("snabb", .{
         .target = target,
         .release = optimize != .debug,
         .pcre2 = pcre2_dir,
         .sqlite = sqlite_dir,
         .zlib = zlib_dir,
     });
-    const fastbb = fastbb_dep.module("fastbb");
+    const snabb = snabb_dep.module("snabb");
 
     // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
     // xdg-shell-enum.h and other staging enums itself, but still includes this header).
@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
         .stack_protector = false,
         .strip = strip,
     });
-    mod.addImport("fastbb", fastbb);
+    mod.addImport("snabb", snabb);
     mod.addIncludePath(gen_headers.getDirectory());
     mod.addCMacro("WLR_USE_UNSTABLE", "1");
 
@@ -82,7 +82,7 @@ pub fn build(b: *std.Build) void {
         .name = "vela",
         .root_module = mod,
     });
-    // Fix executable load address so fastbb's --dump-image native pointers
+    // Fix executable load address so snabb's --dump-image native pointers
     // remain valid across launches while still dynamically linking Mesa/wlroots.
     exe.pie = false;
 
