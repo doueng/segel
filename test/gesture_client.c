@@ -63,7 +63,7 @@ static void draw(struct app *a) {
     int h = a->height > 0 ? a->height : 480;
     int stride = w * 4;
     size_t size = (size_t)stride * (size_t)h;
-    int fd = memfd_create("vela-gesture", MFD_CLOEXEC);
+    int fd = memfd_create("segel-gesture", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)size) < 0) return;
     uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) { close(fd); return; }

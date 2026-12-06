@@ -1,8 +1,8 @@
-(ns vela.clipboard
+(ns segel.clipboard
   "In-process SQLite FTS5 clipboard history (replaces cliphist + clipboard-history watch).
   Backed by snabb's statically compiled SQLite 3.53 with FTS5."
   (:require [clojure.string :as str]
-            [vela.core :as core]))
+            [segel.core :as core]))
 
 (def ^:private schema-sql
   "CREATE TABLE IF NOT EXISTS clipboard (

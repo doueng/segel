@@ -1,4 +1,4 @@
-//! Hard bounds for every runtime table, queue, and render batch in vela.
+//! Hard bounds for every runtime table, queue, and render batch in segel.
 //! Follows TigerStyle (snabb/docs/style.md): every static structure has a
 //! named capacity chosen once, asserted at write and read sites, never
 //! resized silently on the hot frame path.
@@ -65,7 +65,7 @@ pub const atlas_height: u32 = 2048;
 /// Maximum cached glyph entries across font faces/sizes.
 pub const glyph_cache_max: usize = 4096;
 
-/// Maximum simultaneous IPC control socket clients (vela ctl / event streams).
+/// Maximum simultaneous IPC control socket clients (segel ctl / event streams).
 pub const ipc_clients_max: usize = 32;
 
 /// Listen backlog: connections wait here while every client slot is busy.
@@ -116,5 +116,5 @@ pub const m1_logical_height: i32 = 1000;
 /// Cursor inactivity auto-hide timeout (ms), matching hyprland.lua.
 pub const cursor_hide_ms: i64 = 2000;
 
-/// Number of recent frame timings retained in the ring buffer for `(vela/perf)`.
+/// Number of recent frame timings retained in the ring buffer for `(segel/perf)`.
 pub const perf_ring_max: usize = 256;

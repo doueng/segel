@@ -1,4 +1,4 @@
-;; Generative properties of vela's pure window model (vela.state + vela.layout),
+;; Generative properties of segel's pure window model (segel.state + segel.layout),
 ;; in the style of xmonad's QuickCheck suite over its StackSet: random command
 ;; sequences (map, unmap, focus, workspace switch and move, float, fullscreen,
 ;; directional focus and swap, Rex tab reconciles, title churn) on random
@@ -6,15 +6,15 @@
 ;; (inverse, idempotent, unrelated events change nothing) checked from every
 ;; reachable state. test.check shrinks a failure to a minimal command list.
 ;;
-;;   vela --eval '(load-file "test/layout_props.clj")'   (or bb -cp src/clj ...)
+;;   segel --eval '(load-file "test/layout_props.clj")'   (or bb -cp src/clj ...)
 ;;
 ;; PROPS_N (default 300) cases per property, PROPS_SEED (default 335) the seed.
 (ns layout-props
   (:require [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            [vela.layout :as layout]
-            [vela.state :as state]))
+            [segel.layout :as layout]
+            [segel.state :as state]))
 
 (def n-tests (parse-long (or (System/getenv "PROPS_N") "300")))
 (def seed (parse-long (or (System/getenv "PROPS_SEED") "335")))

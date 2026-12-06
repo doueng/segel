@@ -1,4 +1,4 @@
-;; vela for Guix: `guix build -f guix.scm` builds bin/vela from this checkout
+;; segel for Guix: `guix build -f guix.scm` builds bin/segel from this checkout
 ;; and a snabb checkout, dynamically linked against wlroots 0.20, Mesa,
 ;; FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libinput, libxkbcommon, and D-Bus, with snabb's
 ;; pre-booted core image appended for ~1 ms Clojure startup.
@@ -37,11 +37,11 @@
 (define (source-file? file stat)
   (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".git" "local.env"))))
 
-(define-public vela
+(define-public segel
   (package
-    (name "vela")
+    (name "segel")
     (version "0.1.0")
-    (source (local-file %source-dir "vela-checkout" #:recursive? #t #:select? source-file?))
+    (source (local-file %source-dir "segel-checkout" #:recursive? #t #:select? source-file?))
     (build-system zig-build-system)
     (native-inputs
      (list pkg-config wayland wayland-protocols))
@@ -115,8 +115,8 @@
                       (("^gcc_dir=.*$")
                        (string-append "cc_dir=" (dirname crt) "\ndarwin_sdk_dir=\n"))))))))
           ;; The store's dynamic linker, not /lib's, and a RUNPATH of the
-          ;; inputs' libraries, so the build can run vela to dump its core
-          ;; image and the installed vela runs on Guix.
+          ;; inputs' libraries, so the build can run segel to dump its core
+          ;; image and the installed segel runs on Guix.
           (replace 'build
             (lambda* (#:key inputs zig-build-flags #:allow-other-keys #:rest args)
               (let loop ((rest args) (kept '()))
@@ -143,23 +143,23 @@
                     (sessions (string-append #$output "/share/wayland-sessions"))
                     (portals (string-append #$output "/share/xdg-desktop-portal")))
                 (mkdir-p bin)
-                (rename-file (string-append #$output "/vela")
-                             (string-append bin "/vela"))
+                (rename-file (string-append #$output "/segel")
+                             (string-append bin "/segel"))
                 (mkdir-p sessions)
-                (call-with-output-file (string-append sessions "/vela.desktop")
+                (call-with-output-file (string-append sessions "/segel.desktop")
                   (lambda (port)
                     (display
                      (string-append
                       "[Desktop Entry]\n"
-                      "Name=vela\n"
+                      "Name=segel\n"
                       "Comment=Bespoke Zig + snabb Wayland compositor\n"
-                      "Exec=" bin "/vela\n"
+                      "Exec=" bin "/segel\n"
                       "Type=Application\n"
-                      "DesktopNames=vela\n"
+                      "DesktopNames=segel\n"
                       "Keywords=tiling;wayland;compositor;\n")
                      port)))
                 (mkdir-p portals)
-                (call-with-output-file (string-append portals "/vela-portals.conf")
+                (call-with-output-file (string-append portals "/segel-portals.conf")
                   (lambda (port)
                     (display
                      (string-append
@@ -169,14 +169,14 @@
                       "org.freedesktop.impl.portal.Screenshot=wlr\n")
                      port)))))))))
     (supported-systems '("aarch64-linux"))
-    (home-page "https://github.com/doueng/vela")
+    (home-page "https://github.com/doueng/segel")
     (synopsis "Bespoke Zig + snabb Wayland compositor for the M1 MacBook Air")
     (description
-     "vela is a single-process Wayland compositor written in Zig 0.17 on wlroots
+     "segel is a single-process Wayland compositor written in Zig 0.17 on wlroots
 0.20 with snabb embedded in-process. It combines an Apple AGX TBDR GLES
 renderer (single-pass SDF rounded corners, damage-gated Kawase blur, direct
 scanout), declarative Clojure window trees and first-class tab groups, a
 Quint-verified input router, and built-in Dusk-style UI overlays.")
     (license license:expat)))
 
-vela
+segel

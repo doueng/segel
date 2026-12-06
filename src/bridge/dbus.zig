@@ -1,7 +1,7 @@
 //! Lightweight non-blocking D-Bus org.freedesktop.Notifications server.
-//! Replaces Dusk's Rust D-Bus notification daemon inside vela's main epoll loop.
+//! Replaces Dusk's Rust D-Bus notification daemon inside segel's main epoll loop.
 //!
-//! The session bus may start after vela, restart, or hand the name to another
+//! The session bus may start after segel, restart, or hand the name to another
 //! daemon, so the connection is a small state machine driven by `tick`:
 //! down -> queued | owner, queued <-> owner (NameAcquired/NameLost), any -> down
 //! on disconnect, with a retry each second while down. Only the owner serves
@@ -83,7 +83,7 @@ pub const DbusNotifications = struct {
     fn drop(self: *DbusNotifications, now_ms: i64, why: []const u8) void {
         self.close();
         self.retry_at_ms = now_ms + retry_ms;
-        std.debug.print("vela: dbus: {s}; retrying every {d} ms\n", .{ why, retry_ms });
+        std.debug.print("segel: dbus: {s}; retrying every {d} ms\n", .{ why, retry_ms });
     }
 
     fn connect(self: *DbusNotifications) void {
@@ -112,8 +112,8 @@ pub const DbusNotifications = struct {
     fn setState(self: *DbusNotifications, s: BusState) void {
         self.state = s;
         switch (s) {
-            .owner => std.debug.print("vela: dbus: connected, owner of " ++ bus_name ++ "\n", .{}),
-            .queued => std.debug.print("vela: dbus: connected, queued for " ++ bus_name ++ " (another daemon owns it)\n", .{}),
+            .owner => std.debug.print("segel: dbus: connected, owner of " ++ bus_name ++ "\n", .{}),
+            .queued => std.debug.print("segel: dbus: connected, queued for " ++ bus_name ++ " (another daemon owns it)\n", .{}),
             .down => {},
         }
     }
@@ -122,7 +122,7 @@ pub const DbusNotifications = struct {
         // DBusError is opaque to Zig (bitfields); it starts with `name` and `message`.
         const fields: *const [2][*c]const u8 = @ptrCast(@alignCast(err));
         const msg: []const u8 = if (c.dbus_error_is_set(err) != 0 and fields[1] != null) std.mem.span(fields[1]) else "failed";
-        std.debug.print("vela: dbus: {s}: {s}\n", .{ what, msg });
+        std.debug.print("segel: dbus: {s}: {s}\n", .{ what, msg });
     }
 
     /// The name argument of a NameAcquired/NameLost signal is ours.
@@ -173,7 +173,7 @@ pub const DbusNotifications = struct {
         if (c.dbus_message_is_method_call(msg, "org.freedesktop.Notifications", "GetServerInformation") != 0) {
             const reply = c.dbus_message_new_method_return(msg) orelse return;
             defer c.dbus_message_unref(reply);
-            var n1: [*c]const u8 = "vela";
+            var n1: [*c]const u8 = "segel";
             var n2: [*c]const u8 = "engstrand";
             var n3: [*c]const u8 = "0.1.0";
             var n4: [*c]const u8 = "1.2";

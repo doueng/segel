@@ -3,30 +3,30 @@
 ;; Runs a private PipeWire and WirePlumber in a temp runtime dir with one
 ;; dummy (null) sink and no device monitors, so nothing reaches the session's
 ;; audio, and puts a fake brightnessctl, backed by a fake backlight in the
-;; temp dir, first on PATH. Then boots headless vela with only vela.default
-;; (an empty config dir, or $VELA_INIT, to check a config keeps the keys
+;; temp dir, first on PATH. Then boots headless segel with only segel.default
+;; (an empty config dir, or $SEGEL_INIT, to check a config keeps the keys
 ;; working) and presses each key's action. After each press the
 ;; OSD's percent and mute state must equal `wpctl get-volume
 ;; @DEFAULT_AUDIO_SINK@` (or the fake backlight) and the expected level,
 ;; clamped to 0-100%, Off when muted, in one pill with one progress bar.
 ;; Saves the last frame as $OSD_OUT/osd.ppm when OSD_OUT is set.
 ;;
-;; Usage: VELA_BIN=build/vela [VELA_INIT=path/to/init.clj] bb test/osd_e2e.bb
+;; Usage: SEGEL_BIN=build/segel [SEGEL_INIT=path/to/init.clj] bb test/osd_e2e.bb
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[clojure.edn :as edn]
          '[clojure.string :as str])
 
-(def vela-bin (str (fs/absolutize (or (System/getenv "VELA_BIN") "build/vela"))))
-(def init-clj (System/getenv "VELA_INIT"))
-(def dir (str (fs/create-temp-dir {:prefix "vela-osd-"})))
-(def sink "vela-osd-test")
+(def segel-bin (str (fs/absolutize (or (System/getenv "SEGEL_BIN") "build/segel"))))
+(def init-clj (System/getenv "SEGEL_INIT"))
+(def dir (str (fs/create-temp-dir {:prefix "segel-osd-"})))
+(def sink "segel-osd-test")
 (def backlight (str dir "/backlight/test-bl"))
 (def fake-bin (str dir "/bin"))
 
 (def env
   (-> (into {} (System/getenv))
-      (dissoc "PIPEWIRE_REMOTE" "PULSE_SERVER" "PIPEWIRE_CONFIG_DIR" "VELA_SOCKET")
+      (dissoc "PIPEWIRE_REMOTE" "PULSE_SERVER" "PIPEWIRE_CONFIG_DIR" "SEGEL_SOCKET")
       (merge {"XDG_RUNTIME_DIR" (str dir "/run")
               "PIPEWIRE_RUNTIME_DIR" (str dir "/run")
               "XDG_CONFIG_HOME" (str dir "/config")
@@ -34,10 +34,10 @@
               "HOME" (str dir "/home")
               "PATH" (str fake-bin ":" (System/getenv "PATH"))
               "FAKE_BACKLIGHT" backlight
-              "VELA_BACKLIGHT_DIR" (str dir "/backlight")
+              "SEGEL_BACKLIGHT_DIR" (str dir "/backlight")
               "DBUS_SESSION_BUS_ADDRESS" (str "unix:path=" dir "/no-bus")
-              "WAYLAND_DISPLAY" "" "VELA_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
-              "VELA_NO_AUTOSTART" "1" "VELA_MODE" "test"
+              "WAYLAND_DISPLAY" "" "SEGEL_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
+              "SEGEL_NO_AUTOSTART" "1" "SEGEL_MODE" "test"
               "KEYWAY_SOCKET" (str dir "/keyway.sock")})))
 
 (def pipewire-conf
@@ -57,7 +57,7 @@
        "  { factory = spa-node-factory args = { factory.name = support.node.driver\n"
        "      node.name = Dummy-Driver priority.driver = 20000 } }\n"
        "  { factory = adapter args = { factory.name = support.null-audio-sink\n"
-       "      node.name = " sink " node.description = \"vela OSD test sink\"\n"
+       "      node.name = " sink " node.description = \"segel OSD test sink\"\n"
        "      media.class = Audio/Sink audio.position = [ FL FR ]\n"
        "      monitor.channel-volumes = true } } ]\n"))
 
@@ -88,7 +88,7 @@
 
 (defn parse-volume
   "{:percent :muted?} of `wpctl get-volume` output, parsed here, independently
-  of vela.levels."
+  of segel.levels."
   [out]
   (let [[_ v] (re-find #"Volume: ([0-9.]+)" (str out))]
     (when v {:percent (long (Math/round (* 100 (Double/parseDouble v))))
@@ -139,19 +139,19 @@
    ["XF86MonBrightnessDown" 0 false]
    ["XF86MonBrightnessUp" 5 false]])
 
-(defn vela-expr
-  "Clojure for vela to run: press each step's key and print, per press, the
+(defn segel-expr
+  "Clojure for segel to run: press each step's key and print, per press, the
   OSD, the number of OSD pills and progress bars in the UI tree, and the level
   read straight from wpctl or the fake backlight right after it."
   [shot]
   (str
    "(let [press (fn [chord]"
-   "              (let [reg @vela.main/keyreg"
+   "              (let [reg @segel.main/keyreg"
    "                    ids (keep (fn [b] (when (= chord (:chord b)) (:id b))) (:bindings reg))]"
    "                (doseq [id ids] ((get-in reg [:actions id :on-press])))"
    "                (count ids)))"
    "      nodes (fn [t] (tree-seq map? :children t))"
-   "      tree (fn [] (vela.ui/build-ui-tree @vela.main/ui-state [1600 1000]))"
+   "      tree (fn [] (segel.ui/build-ui-tree @segel.main/ui-state [1600 1000]))"
    "      wp (fn [& a] (:out (apply babashka.process/shell {:out :string :continue true} \"wpctl\" a)))"
    "      bl (fn [] (slurp (str (System/getenv \"FAKE_BACKLIGHT\") \"/brightness\")))]"
    "  (wp \"set-mute\" \"@DEFAULT_AUDIO_SINK@\" \"0\")"
@@ -161,20 +161,20 @@
    "          (= k :set-brightness) (spit (str (System/getenv \"FAKE_BACKLIGHT\") \"/brightness\") a)"
    "          :else"
    "      (let [n (press k) t (tree)]"
-   "        (println \"OSD-STEP\" (pr-str {:key k :bindings n :osd (:osd @vela.main/ui-state)"
+   "        (println \"OSD-STEP\" (pr-str {:key k :bindings n :osd (:osd @segel.main/ui-state)"
    "                                     :bars (count (filter #(= :progress (:kind %)) (nodes t)))"
    "                                     :texts (vec (keep #(when (= :text (:kind %)) (:text %)) (nodes t)))"
    "                                     :wpctl (wp \"get-volume\" \"@DEFAULT_AUDIO_SINK@\")"
    "                                     :backlight (bl)})))))"
-   (if shot (str "  (vela.main/sync-scene!) (vela.core/screenshot! " (pr-str shot) ") (vela.core/render-now!)") "")
+   (if shot (str "  (segel.main/sync-scene!) (segel.core/screenshot! " (pr-str shot) ") (segel.core/render-now!)") "")
    "  :done)"))
 
-(defn run-vela! [shot]
-  (fs/create-dirs (str dir "/config/vela"))
-  (when init-clj (fs/copy init-clj (str dir "/config/vela/init.clj")))
+(defn run-segel! [shot]
+  (fs/create-dirs (str dir "/config/segel"))
+  (when init-clj (fs/copy init-clj (str dir "/config/segel/init.clj")))
   (fs/create-dirs (str dir "/home"))
   (p/shell {:out :string :err :string :continue true :env env}
-           vela-bin "--headless-eval" (vela-expr shot)))
+           segel-bin "--headless-eval" (segel-expr shot)))
 
 (try
   (fs/create-dirs (str dir "/run"))
@@ -196,12 +196,12 @@
     (throw (ex-info "the private test sink never became the default; not touching any audio" {})))
   (println "private PipeWire up; default sink is" sink)
   (let [shot (some-> (System/getenv "OSD_OUT") (doto fs/create-dirs) (str "/osd.ppm") fs/absolutize str)
-        r (run-vela! shot)
+        r (run-segel! shot)
         lines (str/split-lines (:out r))
         osd-steps (keep #(when (str/starts-with? % "OSD-STEP ") (edn/read-string (subs % 9))) lines)
         key-steps (remove #(keyword? (first %)) steps)]
     (when-not (zero? (:exit r)) (println (:out r) (:err r)))
-    (gate! (zero? (:exit r)) "headless vela ran the steps")
+    (gate! (zero? (:exit r)) "headless segel ran the steps")
     (gate! (= (count key-steps) (count osd-steps)) (str "every press reported (" (count osd-steps) "/" (count key-steps) ")"))
     (doseq [[[k want-pct want-muted] {:keys [osd bindings bars texts backlight] :as step}] (map vector key-steps osd-steps)
             :let [shown (select-keys osd [:percent :muted?])

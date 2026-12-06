@@ -1,5 +1,5 @@
-//! Pure, bounded, zero-allocation key routing engine for vela.
-//! Specified formally by specs/quint/vela.qnt.
+//! Pure, bounded, zero-allocation key routing engine for segel.
+//! Specified formally by specs/quint/segel.qnt.
 //!
 //! Processing order on every hardware/virtual key event:
 //!   0. Hardwired Zig escape hatch (VT switch, emergency exit/reload)
@@ -145,8 +145,8 @@ pub const Router = struct {
     overlay_grab: bool = false,
     session_locked: bool = false,
 
-    /// Keys whose press vela kept (a bind, leader, overlay or remap): their
-    /// release is vela's too, never a stray release in the newly focused
+    /// Keys whose press segel kept (a bind, leader, overlay or remap): their
+    /// release is segel's too, never a stray release in the newly focused
     /// window. Keys whose press went to a client: their release goes
     /// to it, even when an overlay grabbed the keyboard in between.
     consumed: std.StaticBitSet(keys_tracked) = .empty,

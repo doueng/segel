@@ -1,9 +1,9 @@
-;; Example ~/.config/vela/init.clj — hot-reloaded automatically on save!
-;; Connect via `vela ctl '(vela.main/windows)'` or edit and save live.
+;; Example ~/.config/segel/init.clj — hot-reloaded automatically on save!
+;; Connect via `segel ctl '(segel.main/windows)'` or edit and save live.
 (ns user.config
-  (:require [vela.core :as core]
-            [vela.keys :as keys]
-            [vela.main :as vm]))
+  (:require [segel.core :as core]
+            [segel.keys :as keys]
+            [segel.main :as vm]))
 
 ;; Visual tuning for Apple M1 Air (2560x1600 @ 1.6x)
 (core/set-visuals! {:blur true
@@ -16,10 +16,10 @@
 
 ;; Example: add a custom keybinding
 (swap! vm/keyreg keys/register-bind "SUPER+SHIFT+P"
-       {:label "Show vela performance toast"
+       {:label "Show segel performance toast"
         :on-press (fn []
                     (let [p (vm/perf)]
-                      (vm/notify! "vela perf"
+                      (vm/notify! "segel perf"
                                   (format "p50=%dus p99=%dus direct=%d blur=%d/%d"
                                           (:p50-us p) (:p99-us p)
                                           (:direct-scanout p)

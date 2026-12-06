@@ -1,5 +1,5 @@
 //! Direct non-blocking client for keyway (/run/keyway.sock).
-//! Replaces the hyprkan daemon completely: on every window focus change, vela
+//! Replaces the hyprkan daemon completely: on every window focus change, segel
 //! pushes `focus <class>\n` directly from Zig in < 10 us.
 const std = @import("std");
 const sys = @import("../sys.zig");

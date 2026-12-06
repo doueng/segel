@@ -1,4 +1,4 @@
-//! wlroots 0.20 Hardware & Wayland Protocol HAL for vela.
+//! wlroots 0.20 Hardware & Wayland Protocol HAL for segel.
 //!
 //! Supports three modes:
 //!   - .auto     : bare-metal Apple Silicon DRM/KMS (card1 AGX + card2 DCP) or Wayland if WAYLAND_DISPLAY set
@@ -107,7 +107,7 @@ pub const EventQueue = struct {
     pub fn push(self: *EventQueue, ev: Event) void {
         if (!self.ring.push(ev)) {
             self.dropped += 1;
-            if (self.dropped == 1) std.debug.print("vela: event queue full at {d}; dropping events\n", .{limits.event_queue_max});
+            if (self.dropped == 1) std.debug.print("segel: event queue full at {d}; dropping events\n", .{limits.event_queue_max});
         }
     }
 
@@ -134,7 +134,7 @@ pub const Window = struct {
     tag_len: usize = 0,
     last_w: i32 = 0,
     last_h: i32 = 0,
-    /// Serial of the last size configure vela sent, to know whether one is in flight.
+    /// Serial of the last size configure segel sent, to know whether one is in flight.
     last_serial: u32 = 0,
     /// Initial commit seen, initial configure not sent yet (Clojure sizes it).
     awaiting_initial: bool = false,
@@ -515,43 +515,43 @@ pub const Compositor = struct {
         } else if (mode == .nested) {
             const out = c.wlr_wl_output_create(backend);
             if (out != null) {
-                c.wlr_wl_output_set_title(out, "vela (nested)");
-                c.wlr_wl_output_set_app_id(out, "dev.engstrand.Vela");
+                c.wlr_wl_output_set_title(out, "segel (nested)");
+                c.wlr_wl_output_set_app_id(out, "dev.engstrand.Segel");
                 self.configureOutputScale(out, scale);
             }
         }
 
-        // Start IPC control socket ($VELA_LISTEN_SOCKET or $XDG_RUNTIME_DIR/vela-<wayland>.sock).
-        // Never reuse an inherited $VELA_SOCKET (which belongs to an outer compositor session
-        // and would be unlinked when a nested or headless test vela starts/stops).
+        // Start IPC control socket ($SEGEL_LISTEN_SOCKET or $XDG_RUNTIME_DIR/segel-<wayland>.sock).
+        // Never reuse an inherited $SEGEL_SOCKET (which belongs to an outer compositor session
+        // and would be unlinked when a nested or headless test segel starts/stops).
         var ipc_buf: [256]u8 = undefined;
-        const ipc_path = if (sys.getenv("VELA_LISTEN_SOCKET")) |p|
+        const ipc_path = if (sys.getenv("SEGEL_LISTEN_SOCKET")) |p|
             p
         else blk: {
             const rt_dir = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
-            break :blk std.fmt.bufPrint(&ipc_buf, "{s}/vela-{s}.sock", .{ rt_dir, self.socketName() }) catch "/tmp/vela.sock";
+            break :blk std.fmt.bufPrint(&ipc_buf, "{s}/segel-{s}.sock", .{ rt_dir, self.socketName() }) catch "/tmp/segel.sock";
         };
         self.ipc.start(ipc_path) catch {};
 
-        // Export session environment so spawned apps and scripts connect to vela
+        // Export session environment so spawned apps and scripts connect to segel
         // rather than inheriting an outer Hyprland/Sway session (or none at all).
         const mode_str: [*c]const u8 = switch (mode) {
             .headless => "headless",
             .nested => "nested",
             .auto => if (had_outer_wayland) "nested" else "session",
         };
-        _ = c.setenv("VELA_MODE", mode_str, 1);
+        _ = c.setenv("SEGEL_MODE", mode_str, 1);
         _ = c.setenv("WAYLAND_DISPLAY", @ptrCast(&self.socket_name_buf[0]), 1);
         if (self.ipc.path_len > 0) {
-            _ = c.setenv("VELA_SOCKET", @ptrCast(&self.ipc.path_buf[0]), 1);
+            _ = c.setenv("SEGEL_SOCKET", @ptrCast(&self.ipc.path_buf[0]), 1);
         }
-        _ = c.setenv("XDG_CURRENT_DESKTOP", "vela", 1);
+        _ = c.setenv("XDG_CURRENT_DESKTOP", "segel", 1);
         _ = c.setenv("XDG_SESSION_TYPE", "wayland", 1);
         _ = c.unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
         _ = c.unsetenv("SWAYSOCK");
 
-        // Start D-Bus notification daemon unless headless test disables it (VELA_DBUS=1 enables in headless).
-        self.dbus_wanted = (mode != .headless or sys.getenv("VELA_DBUS") != null);
+        // Start D-Bus notification daemon unless headless test disables it (SEGEL_DBUS=1 enables in headless).
+        self.dbus_wanted = (mode != .headless or sys.getenv("SEGEL_DBUS") != null);
 
         self.cursor_last_move_ms = nowMs();
         self.running = true;
@@ -907,7 +907,7 @@ pub const Compositor = struct {
     }
 
     /// Inject a simulated key event through the exact same router path as hardware
-    /// input (used by headless E2E tests and `vela ctl` automation).
+    /// input (used by headless E2E tests and `segel ctl` automation).
     pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {
         self.dispatchKeyDecision(mods, keycode, pressed, false, 0, null);
     }
@@ -1217,13 +1217,13 @@ pub const Compositor = struct {
             }
             self.setDefaultCursor();
         }
-        std.debug.print("vela: output: \"{s}\" {d}x{d} scale {d:.2} commit {s}, cursor {s}\n", .{
+        std.debug.print("segel: output: \"{s}\" {d}x{d} scale {d:.2} commit {s}, cursor {s}\n", .{
             if (out.name != null) std.mem.span(out.name) else "",
             out.width,
             out.height,
             out.scale,
             if (committed) "ok" else "FAILED",
-            if (out.hardware_cursor != null) "on a hardware plane" else "drawn by vela",
+            if (out.hardware_cursor != null) "on a hardware plane" else "drawn by segel",
         });
     }
 
@@ -1271,7 +1271,7 @@ pub const Compositor = struct {
             c.WLR_INPUT_DEVICE_TOUCH => "touch",
             else => "other",
         };
-        std.debug.print("vela: input: {s} \"{s}\"\n", .{ kind, if (dev.name != null) std.mem.span(dev.name) else "" });
+        std.debug.print("segel: input: {s} \"{s}\"\n", .{ kind, if (dev.name != null) std.mem.span(dev.name) else "" });
 
         switch (dev.type) {
             c.WLR_INPUT_DEVICE_KEYBOARD => self.attachKeyboard(c.wlr_keyboard_from_input_device(dev)),
@@ -1294,7 +1294,7 @@ pub const Compositor = struct {
         }
     }
 
-    /// vela always has a cursor, so the seat always offers a pointer; it offers a
+    /// segel always has a cursor, so the seat always offers a pointer; it offers a
     /// keyboard while any keyboard (hardware or virtual) is attached.
     fn updateSeatCaps(self: *Compositor) void {
         const seat = self.seat orelse return;
@@ -1355,14 +1355,14 @@ pub const Compositor = struct {
     fn onNewVirtualKbd(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_new_vkbd", @as(*c.wl_listener, @ptrCast(listener)));
         const vk: *c.wlr_virtual_keyboard_v1 = @ptrCast(@alignCast(data orelse return));
-        std.debug.print("vela: input: virtual keyboard\n", .{});
+        std.debug.print("segel: input: virtual keyboard\n", .{});
         self.attachKeyboard(&vk.keyboard);
     }
 
     fn onNewVirtualPtr(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_new_vptr", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_virtual_pointer_v1_new_pointer_event = @ptrCast(@alignCast(data orelse return));
-        std.debug.print("vela: input: virtual pointer\n", .{});
+        std.debug.print("segel: input: virtual pointer\n", .{});
         if (self.cursor) |cur| c.wlr_cursor_attach_input_device(cur, &ev.new_pointer.*.pointer.base);
     }
 
@@ -1478,13 +1478,13 @@ pub const Compositor = struct {
     }
 
     /// One line in the session log for the first motion and the first button, so a
-    /// bare-metal log shows whether the pointer reached vela and a client.
+    /// bare-metal log shows whether the pointer reached segel and a client.
     fn logPointerOnce(self: *Compositor, what: []const u8, flag: *bool) void {
         if (flag.*) return;
         flag.* = true;
         const cur = self.cursor orelse return;
         const seat = self.seat orelse return;
-        std.debug.print("vela: pointer: first {s} at {d:.0},{d:.0}; client focus {s}; seat caps {d}\n", .{
+        std.debug.print("segel: pointer: first {s} at {d:.0},{d:.0}; client focus {s}; seat caps {d}\n", .{
             what,
             cur.x,
             cur.y,
@@ -1761,7 +1761,7 @@ pub const Compositor = struct {
         }
         // Every slot taken: an untracked toplevel would never be configured
         // and its app would hang, so fail its client loudly instead.
-        std.debug.print("vela: {d} windows open; refusing a new toplevel (no_memory)\n", .{limits.windows_max});
+        std.debug.print("segel: {d} windows open; refusing a new toplevel (no_memory)\n", .{limits.windows_max});
         c.wl_resource_post_no_memory(tl.resource);
     }
 

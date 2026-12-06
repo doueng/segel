@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
-;; Proportions at the panel's scale: does vela show things at the size and
-;; shape Hyprland does? Runs headless vela at 2560x1600 @ 1.6 and measures its
+;; Proportions at the panel's scale: does segel show things at the size and
+;; shape Hyprland does? Runs headless segel at 2560x1600 @ 1.6 and measures its
 ;; screenshots, so it never touches a live session.
 ;;
 ;; 1. Wallpaper. Under Hyprland the wallpaper is Dusk's, drawn with
@@ -21,15 +21,15 @@
 ;;    must stay black and white across the whole window, not melt into grey
 ;;    where a squeezed buffer samples between pixels (docs/fonts.html, T337).
 ;;
-;; Usage: bb test/aspect_e2e.bb  (VELA_BIN, default build/vela; PATTERN_CLIENT,
+;; Usage: bb test/aspect_e2e.bb  (SEGEL_BIN, default build/segel; PATTERN_CLIENT,
 ;; default build/pattern_client; needs cjpeg)
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[clojure.string :as str])
 
-(def vela-bin (str (fs/absolutize (or (System/getenv "VELA_BIN") "build/vela"))))
+(def segel-bin (str (fs/absolutize (or (System/getenv "SEGEL_BIN") "build/segel"))))
 (def pattern-bin (str (fs/absolutize (or (System/getenv "PATTERN_CLIENT") "build/pattern_client"))))
-(def dir (str (fs/create-temp-dir {:prefix "vela-aspect-"})))
+(def dir (str (fs/create-temp-dir {:prefix "segel-aspect-"})))
 (def phys-w 2560)
 (def phys-h 1600)
 
@@ -82,22 +82,22 @@
   (let [hits (filter #(> (f %) 128) (range n))]
     (when (seq hits) [(first hits) (last hits)])))
 
-(defn vela-shot!
-  "Boot headless vela, run FORMS (Clojure source), screenshot to PATH."
+(defn segel-shot!
+  "Boot headless segel, run FORMS (Clojure source), screenshot to PATH."
   [path forms]
   (let [home (str dir "/home")
-        pump "(fn [ms] (let [end (+ (System/currentTimeMillis) ms)] (while (< (System/currentTimeMillis) end) (doseq [ev (vela.core/step! 5)] (vela.main/handle-event! ev)))))"
+        pump "(fn [ms] (let [end (+ (System/currentTimeMillis) ms)] (while (< (System/currentTimeMillis) end) (doseq [ev (segel.core/step! 5)] (segel.main/handle-event! ev)))))"
         expr (str "(let [pump " pump "] (pump 100) " forms
-                  " (pump 300) (vela.core/screenshot! \"" path "\") (vela.core/render-now!) (pump 100))")]
+                  " (pump 300) (segel.core/screenshot! \"" path "\") (segel.core/render-now!) (pump 100))")]
     (fs/create-dirs home)
     (let [r (p/shell {:out :string :err :string :continue true
-                      :extra-env {"HOME" home "WAYLAND_DISPLAY" "" "VELA_SOCKET" ""
+                      :extra-env {"HOME" home "WAYLAND_DISPLAY" "" "SEGEL_SOCKET" ""
                                   "HYPRLAND_INSTANCE_SIGNATURE" ""
                                   "KEYWAY_SOCKET" (str dir "/keyway.sock")}}
-                     vela-bin "--headless-eval" expr)]
+                     segel-bin "--headless-eval" expr)]
       (when-not (and (zero? (:exit r)) (fs/exists? path))
         (println (:out r) (:err r))
-        (throw (ex-info "vela did not produce a screenshot" {:exit (:exit r)}))))
+        (throw (ex-info "segel did not produce a screenshot" {:exit (:exit r)}))))
     (read-ppm path)))
 
 ;; 1. Wallpaper: cover, not stretch.
@@ -105,7 +105,7 @@
       ppm (str dir "/wp.ppm") jpg (str dir "/wp.jpg")
       _ (write-ppm! ppm ww wh (/ ww 2.0) (/ wh 2.0) r)
       _ (p/shell "cjpeg" "-quality" "95" "-outfile" jpg ppm)
-      shot (vela-shot! (str dir "/wallpaper.ppm") (str "(vela.core/load-wallpaper! \"" jpg "\")"))
+      shot (segel-shot! (str dir "/wallpaper.ppm") (str "(segel.core/load-wallpaper! \"" jpg "\")"))
       cover (max (/ phys-w (double ww)) (/ phys-h (double wh)))
       want (* 2 r cover)
       cx (quot phys-w 2) cy (quot phys-h 2)
@@ -127,9 +127,9 @@
 
 ;; 2. A fractional-scale client's disc.
 (let [log (str dir "/pattern.log")
-      shot (vela-shot! (str dir "/window.ppm")
+      shot (segel-shot! (str dir "/window.ppm")
                        (str "(babashka.process/process [\"" pattern-bin "\" \"" log "\"]"
-                            " {:extra-env {\"WAYLAND_DISPLAY\" (vela.core/socket-name)}})"
+                            " {:extra-env {\"WAYLAND_DISPLAY\" (segel.core/socket-name)}})"
                             " (pump 1500)"))
       lines (when (fs/exists? log) (str/split-lines (slurp log)))
       commit (some->> lines (filter #(str/starts-with? % "commit")) last (re-seq #"\d+") (mapv parse-long))
@@ -159,9 +159,9 @@
 
 ;; 3. A rounded-up buffer cropped by wp_viewport.set_source stays 1:1.
 (let [log (str dir "/stripes.log")
-      shot (vela-shot! (str dir "/stripes.ppm")
+      shot (segel-shot! (str dir "/stripes.ppm")
                        (str "(babashka.process/process [\"" pattern-bin "\" \"" log "\" \"stripes\"]"
-                            " {:extra-env {\"WAYLAND_DISPLAY\" (vela.core/socket-name)}})"
+                            " {:extra-env {\"WAYLAND_DISPLAY\" (segel.core/socket-name)}})"
                             " (pump 1500)"))
       lines (when (fs/exists? log) (str/split-lines (slurp log)))
       [lw lh pw ph] (some->> lines (filter #(str/starts-with? % "commit")) last (re-seq #"\d+") (mapv parse-long))

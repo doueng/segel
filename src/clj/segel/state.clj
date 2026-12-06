@@ -1,11 +1,11 @@
-(ns vela.state
+(ns segel.state
   "Pure functional window manager state: workspaces 1..10, window rules,
   declarative tab groups (including first-class Rex reconciliation), focus
   history, floating windows, and fullscreen state.
 
-  Mirrors specs/quint/vela.qnt so every transition preserves focus and
+  Mirrors specs/quint/segel.qnt so every transition preserves focus and
   membership invariants."
-  (:require [vela.layout :as layout]))
+  (:require [segel.layout :as layout]))
 
 (def default-rules
   [{:name "intellij-workspace"
@@ -148,7 +148,7 @@
 
 (defn hidden-placements
   "Rects for every window that does not show now but will once its workspace
-  or tab does, so vela can size it ahead and a switch shows it at once."
+  or tab does, so segel can size it ahead and a switch shows it at once."
   [st]
   (let [active (:active-ws st)
         shown (set (map :id (:windows (solve-active st))))

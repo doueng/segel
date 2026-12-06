@@ -1,16 +1,16 @@
 (ns clj-tests
-  "Unit and property tests for vela's pure Clojure policy, layout solver,
+  "Unit and property tests for segel's pure Clojure policy, layout solver,
   declarative Rex tab groups, key chord parser, Dusk UI ranking, SQLite FTS5
   clipboard/keylog, and hyprctl JSON compatibility."
   (:require [cheshire.core :as json]
             [clojure.test :refer [deftest is testing run-tests]]
-            [vela.clipboard :as clip]
-            [vela.compat :as compat]
-            [vela.keys :as keys]
-            [vela.layout :as layout]
-            [vela.levels :as levels]
-            [vela.state :as state]
-            [vela.ui :as ui]))
+            [segel.clipboard :as clip]
+            [segel.compat :as compat]
+            [segel.keys :as keys]
+            [segel.layout :as layout]
+            [segel.levels :as levels]
+            [segel.state :as state]
+            [segel.ui :as ui]))
 
 (deftest layout-dwindle-and-gaps-test
   (testing "Single window respects M1 9px outer gap on 1600x1000 logical output"
@@ -147,7 +147,7 @@
       (is (= "Line 5" (:text (last (:children notif-card))))))))
 
 (deftest sqlite-fts5-clipboard-and-keylog-test
-  (let [tmp-db (str "/tmp/vela-test-" (System/nanoTime) ".db")]
+  (let [tmp-db (str "/tmp/segel-test-" (System/nanoTime) ".db")]
     (try
       (clip/init! tmp-db)
       (clip/record! "guix home reconfigure desktop/home.scm")
@@ -158,7 +158,7 @@
         (is (= 1 (count hits)))
         (is (= "clojure snabb wayland compositor" (:value (first hits)))))
       (clip/log-key! :action "SUPER+SPACE" "Command Palette")
-      (let [rows (vela.core/db-query "SELECT kind, keys, effect FROM keylog")]
+      (let [rows (segel.core/db-query "SELECT kind, keys, effect FROM keylog")]
         (is (= [["action" "SUPER+SPACE" "Command Palette"]] rows)))
       (finally
         (.delete (java.io.File. tmp-db))))))
@@ -172,7 +172,7 @@
     (is (= "0x5" (:address (first clients))))
     (is (= "google-chrome" (:class active)))))
 
-;; Found by the Bombadil harness, desktop/build/vela/bombadil in ~/guix (T317).
+;; Found by the Bombadil harness, desktop/build/segel/bombadil in ~/guix (T317).
 (deftest bombadil-regressions-test
   (testing "A fullscreen window moved away no longer covers its old workspace"
     (let [st (-> (state/initial-state [1600 1000])
@@ -236,7 +236,7 @@
     (testing "layout-key ignores titles (a busy terminal retitles itself constantly)"
       (is (= (state/layout-key st) (state/layout-key (state/update-title st 1 "build 42%"))))
       (is (not= (state/layout-key st) (state/layout-key (state/move-to-workspace st 2 3)))))
-    (testing "Focusing a window under another's fullscreen ends that fullscreen (vela-netem)"
+    (testing "Focusing a window under another's fullscreen ends that fullscreen (segel-netem)"
       (let [fs (state/set-fullscreen st 2 true)
             f1 (state/focus-window fs 1)
             f2 (state/focus-window fs 2)]

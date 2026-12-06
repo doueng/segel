@@ -1,11 +1,11 @@
-/* Minimal real Wayland xdg-shell + wl_shm test client for vela headless E2E.
+/* Minimal real Wayland xdg-shell + wl_shm test client for segel headless E2E.
  * Usage: wl_client <app_id> <title> <hex_rrggbb>
  *
  * Prints one line per wl_pointer event on stdout ("pointer enter X Y",
  * "pointer motion X Y", "pointer button CODE STATE", "pointer leave").
- * VELA_TEST_MAXIMIZE_EARLY=1 asks for maximize, and VELA_TEST_DECORATION_EARLY=1
+ * SEGEL_TEST_MAXIMIZE_EARLY=1 asks for maximize, and SEGEL_TEST_DECORATION_EARLY=1
  * creates an xdg-decoration object, before the first commit, as Chrome does.
- * Neither may make vela configure an uninitialized xdg_surface.
+ * Neither may make segel configure an uninitialized xdg_surface.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -39,7 +39,7 @@ struct app {
 };
 
 static int create_shm_file(size_t size) {
-    int fd = memfd_create("vela-test-shm", MFD_CLOEXEC);
+    int fd = memfd_create("segel-test-shm", MFD_CLOEXEC);
     if (fd < 0) return -1;
     if (ftruncate(fd, (off_t)size) < 0) {
         close(fd);
@@ -206,8 +206,8 @@ int main(int argc, char **argv) {
     xdg_toplevel_add_listener(a.toplevel, &toplevel_listener, &a);
     xdg_toplevel_set_app_id(a.toplevel, app_id);
     xdg_toplevel_set_title(a.toplevel, title);
-    if (getenv("VELA_TEST_MAXIMIZE_EARLY")) xdg_toplevel_set_maximized(a.toplevel);
-    if (getenv("VELA_TEST_DECORATION_EARLY") && a.deco_mgr) {
+    if (getenv("SEGEL_TEST_MAXIMIZE_EARLY")) xdg_toplevel_set_maximized(a.toplevel);
+    if (getenv("SEGEL_TEST_DECORATION_EARLY") && a.deco_mgr) {
         struct zxdg_toplevel_decoration_v1 *d = zxdg_decoration_manager_v1_get_toplevel_decoration(a.deco_mgr, a.toplevel);
         zxdg_toplevel_decoration_v1_add_listener(d, &deco_listener, &a);
     }

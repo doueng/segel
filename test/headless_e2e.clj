@@ -1,20 +1,20 @@
 (ns headless-e2e
   "Real Wayland headless end-to-end verification and performance benchmark suite.
-  Runs inside `vela --headless-eval` on a real wlroots 0.20 2560x1600@1.6 output
+  Runs inside `segel --headless-eval` on a real wlroots 0.20 2560x1600@1.6 output
   with real Wayland SHM xdg-shell clients, verifying:
     1. Exact M1 logical geometry (1600x1000 @ 1.6x) and Wayland/IPC sockets
     2. Real multi-client tiling, declarative Rex tab groups, and fullscreen scanout
     3. Command Palette open latency (< 2 ms gate) and Kawase blurred rendering
     4. Hold-to-talk release-once and Doom leader modifier safety through Zig router
-    5. Live `vela ctl` IPC round-trip and hyprctl JSON compatibility
+    5. Live `segel ctl` IPC round-trip and hyprctl JSON compatibility
     6. Config error boundary fallback without crashing the compositor
     7. Frame render time p50/p99 and resident memory (VmRSS)"
   (:require [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
-            [vela.core :as core]
-            [vela.keys :as keys]
-            [vela.main :as vm]))
+            [segel.core :as core]
+            [segel.keys :as keys]
+            [segel.main :as vm]))
 
 (defn assert! [cond msg]
   (when-not cond
@@ -45,14 +45,14 @@
   (let [wl-sock (core/socket-name)
         ipc-sock (core/ipc-path)
         [vw vh sc] (core/output-size)
-        client-bin (or (System/getenv "VELA_TEST_CLIENT") "build/wl_client")
-        vela-bin (or (System/getenv "VELA_BIN") "build/vela")
-        env {"WAYLAND_DISPLAY" wl-sock "VELA_SOCKET" ipc-sock}]
+        client-bin (or (System/getenv "SEGEL_TEST_CLIENT") "build/wl_client")
+        segel-bin (or (System/getenv "SEGEL_BIN") "build/segel")
+        env {"WAYLAND_DISPLAY" wl-sock "SEGEL_SOCKET" ipc-sock}]
 
     (assert! (= [1600 1000] [vw vh]) (str "expected M1 logical 1600x1000, got " [vw vh]))
     (assert! (< (Math/abs (- sc 1.6)) 0.01) (str "expected scale 1.6, got " sc))
     (assert! (not (str/blank? wl-sock)) "WAYLAND_DISPLAY empty")
-    (assert! (not (str/blank? ipc-sock)) "VELA_SOCKET empty")
+    (assert! (not (str/blank? ipc-sock)) "SEGEL_SOCKET empty")
 
     ;; 1. Spawn 3 real Wayland clients (2 Rex panes + Chrome)
     (let [c1 (p/process [client-bin "dev.engstrand.RexPane" "tab-1" "89b4fa"] {:extra-env env})
@@ -65,7 +65,7 @@
         (pump-until! #(pos? (:barriers (vm/perf))) 200)
 
         ;; Render tiled frame and capture screenshot 1
-        (core/screenshot! "/tmp/vela-e2e-tiled.ppm")
+        (core/screenshot! "/tmp/segel-e2e-tiled.ppm")
         (assert! (core/render-now!) "tiled render-now! failed")
         (let [h-tiled (core/last-pixel-hash)
               ws (sort-by :id (vm/windows))
@@ -75,7 +75,7 @@
           ;; 2. Reconcile declarative Rex tabs (2 tabs + 1 tiled window beside them)
           (vm/reconcile-rex! {:workspace 1 :tabs [w1 w2] :active w1 :tiled [w3] :focus w1})
           (pump-until! #(> (:barriers (vm/perf)) b-before) 200)
-          (core/screenshot! "/tmp/vela-e2e-tabs.ppm")
+          (core/screenshot! "/tmp/segel-e2e-tabs.ppm")
           (assert! (core/render-now!) "tabs render-now! failed")
           (let [h-tabs (core/last-pixel-hash)]
             (when (and (pos? h-tiled) (pos? h-tabs))
@@ -93,7 +93,7 @@
                   med-palette-ms (nth (sort times-ms) 10)]
               (assert! (< med-palette-ms 5.0) (str "palette open too slow: " med-palette-ms " ms"))
               (vm/open-palette!)
-              (core/screenshot! "/tmp/vela-e2e-palette.ppm")
+              (core/screenshot! "/tmp/segel-e2e-palette.ppm")
               (assert! (core/render-now!) "palette render-now! failed")
               (let [h-pal (core/last-pixel-hash)]
                 (when (and (pos? h-tabs) (pos? h-pal))
@@ -138,14 +138,14 @@
               (pump-until! #(nil? (:leader-panel @vm/ui-state)) 200)
               (assert! (nil? (:leader-panel @vm/ui-state)) "Escape did not cancel leader panel")
 
-              ;; 6. Live `vela ctl` IPC round-trip (native Clojure + hyprctl JSON compat)
-              (let [proc (p/process [vela-bin "ctl" "(count (vela.main/windows))"] {:extra-env env :out :string :err :string})]
-                (assert! (pump-until! #(not (.isAlive (:proc proc))) 2000) "vela ctl timed out")
+              ;; 6. Live `segel ctl` IPC round-trip (native Clojure + hyprctl JSON compat)
+              (let [proc (p/process [segel-bin "ctl" "(count (segel.main/windows))"] {:extra-env env :out :string :err :string})]
+                (assert! (pump-until! #(not (.isAlive (:proc proc))) 2000) "segel ctl timed out")
                 (let [res @proc]
-                  (assert! (= 0 (:exit res)) (str "vela ctl failed: " (:err res)))
-                  (assert! (= "3" (str/trim (:out res))) (str "vela ctl expected 3, got " (pr-str (:out res))))))
+                  (assert! (= 0 (:exit res)) (str "segel ctl failed: " (:err res)))
+                  (assert! (= "3" (str/trim (:out res))) (str "segel ctl expected 3, got " (pr-str (:out res))))))
 
-              (let [proc (p/process [vela-bin "ctl" "[:hyprctl \"clients\"]"] {:extra-env env :out :string :err :string})]
+              (let [proc (p/process [segel-bin "ctl" "[:hyprctl \"clients\"]"] {:extra-env env :out :string :err :string})]
                 (assert! (pump-until! #(not (.isAlive (:proc proc))) 2000) "hyprctl compat timed out")
                 (let [res @proc
                       parsed (json/parse-string (:out res) true)]
@@ -153,7 +153,7 @@
 
               ;; 6b. Pointer motion, click-to-focus, and tab-bar click
               (vm/focus! w1)
-              (let [solved (vela.state/solve-active @vm/wm)
+              (let [solved (segel.state/solve-active @vm/wm)
                     r3 (some #(when (= w3 (:id %)) %) (:windows solved))
                     tb (first (:tab-bars solved))]
                 (assert! (some? r3) "w3 missing from solved layout")
@@ -181,7 +181,7 @@
                                            :args {:prompt "Tab:" :free false :source "Rex"
                                                   :entries [{:label "1 shell" :value "0"}
                                                             {:label "2 bbh" :value "1"}]}}])
-                    proc (p/process [vela-bin "ctl" req] {:extra-env env :out :string :err :string})]
+                    proc (p/process [segel-bin "ctl" req] {:extra-env env :out :string :err :string})]
                 (assert! (pump-until! #(some? (:launcher @vm/ui-state)) 1000) "IPC palette request did not open")
                 (core/inject-key! 0 108 true) ;; Down -> select "2 bbh"
                 (core/inject-key! 0 28 true)  ;; Enter -> accept
@@ -195,7 +195,7 @@
                                            :args {:style :token
                                                   :targets [{:label "a" :x 100 :y 100 :w 40 :h 18 :cw 8.0}
                                                             {:label "s" :x 200 :y 100 :w 40 :h 18 :cw 8.0}]}}])
-                    proc (p/process [vela-bin "ctl" req] {:extra-env env :out :string :err :string})]
+                    proc (p/process [segel-bin "ctl" req] {:extra-env env :out :string :err :string})]
                 (assert! (pump-until! #(some? (:winhints @vm/ui-state)) 1000) "IPC hints request did not open")
                 (core/inject-key! 0 31 true) ;; 's' key (evdev 31)
                 (assert! (pump-until! #(not (.isAlive (:proc proc))) 2000) "IPC hints reply timed out")
@@ -224,7 +224,7 @@
                                  pss-mb
                                  rss-mb
                                  (:frames pstats)))
-                (spit "/tmp/vela-e2e-metrics.edn"
+                (spit "/tmp/segel-e2e-metrics.edn"
                       (pr-str (assoc pstats
                                      :steady-p50-us steady-p50
                                      :steady-p99-us steady-p99

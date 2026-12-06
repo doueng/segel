@@ -63,7 +63,7 @@ pub fn closeDb() void {
 
 pub fn dbOpenF(args: []Value) E!Value {
     if (args.len != 1 or !args[0].is(.string)) {
-        return api.err.throwf(.IllegalArgumentException, "vela.core/db-open!: expected path string", .{});
+        return api.err.throwf(.IllegalArgumentException, "segel.core/db-open!: expected path string", .{});
     }
     return if (openDb(api.str.bytesOf(args[0]))) .true else .false;
 }
@@ -90,7 +90,7 @@ fn bindParams(stmt: *sqlite3_stmt, params: Value) E!void {
 
 pub fn dbExecF(args: []Value) E!Value {
     if (args.len < 1 or args.len > 2 or !args[0].is(.string)) {
-        return api.err.throwf(.ArityException, "vela.core/db-exec!: expected (sql) or (sql params)", .{});
+        return api.err.throwf(.ArityException, "segel.core/db-exec!: expected (sql) or (sql params)", .{});
     }
     const db = g_db orelse return .false;
     const sql = api.str.bytesOf(args[0]);
@@ -113,7 +113,7 @@ pub fn dbExecF(args: []Value) E!Value {
 
 pub fn dbQueryF(args: []Value) E!Value {
     if (args.len < 1 or args.len > 2 or !args[0].is(.string)) {
-        return api.err.throwf(.ArityException, "vela.core/db-query: expected (sql) or (sql params)", .{});
+        return api.err.throwf(.ArityException, "segel.core/db-query: expected (sql) or (sql params)", .{});
     }
     const db = g_db orelse return api.coll.empty_vector;
     const sql = api.str.bytesOf(args[0]);

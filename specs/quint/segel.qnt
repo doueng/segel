@@ -1,6 +1,6 @@
-// Formal state-machine specification for vela (Wayland compositor + key router).
+// Formal state-machine specification for segel (Wayland compositor + key router).
 // Checked with `quint run` and `quint verify` inside check.sh.
-module vela {
+module segel {
   pure val WS_IDS = Set(1, 2, 3, 4)
   pure val WIN_IDS = Set(1, 2, 3, 4)
   pure val HOLD_KEYS = Set(1, 2) // 1 = SUPER+SHIFT+M, 2 = SUPER+M

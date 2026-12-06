@@ -1,4 +1,4 @@
-//! GLES 2.0 / 3.0 shaders for vela's Apple M1 AGX TBDR renderer.
+//! GLES 2.0 / 3.0 shaders for segel's Apple M1 AGX TBDR renderer.
 //!
 //! All 4 passes are written in GLSL ES 1.00 so they run identically inside
 //! wlroots 0.20's wlr_gles2 EGL context on Mesa 26 AGX (and llvmpipe headless)

@@ -1,5 +1,5 @@
-(ns vela.ui
-  "Built-in Dusk replacement rendered directly by vela's GPU SDF + FreeType pass.
+(ns segel.ui
+  "Built-in Dusk replacement rendered directly by segel's GPU SDF + FreeType pass.
 
   Covers every visual surface Dusk + Hyprland groupbar draw:
     1. Tab group bars (active #89b4fa / #1e1e2e, inactive #1f2430 / #c8ccd4)
@@ -230,7 +230,7 @@
      :position :absolute
      :left (quot (- vw 680) 2) :top 12 :width 680 :padding [8 14] :radius 8 :border 1
      :bg (hex-alpha (:surface theme) 0.95) :border-color (:error theme)
-     :children [{:kind :text :text (str "vela config error: " err-msg) :font-size 12 :bold true :color (:error theme)}]}))
+     :children [{:kind :text :text (str "segel config error: " err-msg) :font-size 12 :bold true :color (:error theme)}]}))
 
 (defn build-ui-tree
   "Assemble the single unified declarative UI tree for the current frame.

@@ -1,8 +1,8 @@
-(ns vela.compat
+(ns segel.compat
   "Drop-in hyprctl JSON compatibility helpers so existing scripts in ~/guix
   (winhint, mux-tab, bbh-popup, palette, stale) keep working during migration."
   (:require [cheshire.core :as json]
-            [vela.state :as state]))
+            [segel.state :as state]))
 
 (defn hypr-clients [st]
   (let [solved (state/solve-active st)
@@ -56,7 +56,7 @@
        :activeWorkspace {:id ws :name (str ws)}}])))
 
 (defn hyprctl-json
-  "Answer `hyprctl -j <cmd>` directly from live vela state."
+  "Answer `hyprctl -j <cmd>` directly from live segel state."
   [st output-info cmd]
   (json/generate-string
    (case cmd

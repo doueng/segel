@@ -1,5 +1,5 @@
-/* Every C header vela uses, translated once by build.zig (b.addTranslateC)
- * into the module vela_c, which src/c.zig re-exports. One translation keeps
+/* Every C header segel uses, translated once by build.zig (b.addTranslateC)
+ * into the module segel_c, which src/c.zig re-exports. One translation keeps
  * Zig from making duplicate opaque C struct types across compilation units. */
 #define WLR_USE_UNSTABLE 1
 #define EGL_NO_X11 1

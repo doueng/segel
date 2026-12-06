@@ -1,21 +1,21 @@
-(ns vela.default
+(ns segel.default
   "Default M1 MacBook Air configuration matching desktop/configs/hypr/*.lua
   and desktop/configs/dusk/config.clj."
-  (:require [vela.core :as core]
-            [vela.keys :as keys]
-            [vela.levels :as levels]))
+  (:require [segel.core :as core]
+            [segel.keys :as keys]
+            [segel.levels :as levels]))
 
 (defn- report-spawn-failure!
   "A launch that failed is said out loud: in the session log, and as a
-  toast when vela.main is loaded, so a missing binary isn't a silent no-op."
+  toast when segel.main is loaded, so a missing binary isn't a silent no-op."
   [cmd why]
-  (binding [*out* *err*] (println "vela: launch failed:" (pr-str cmd) "-" why))
-  (when-let [notify (resolve 'vela.main/notify!)]
+  (binding [*out* *err*] (println "segel: launch failed:" (pr-str cmd) "-" why))
+  (when-let [notify (resolve 'segel.main/notify!)]
     (try (@notify (str "Couldn't launch " (first cmd)) why :timeout-ms 6000)
          (catch Exception _ nil))))
 
 (defn spawn!
-  "Start CMD detached from vela. True when it started; on failure (missing
+  "Start CMD detached from segel. True when it started; on failure (missing
   command, fork failure) reports why and returns false."
   [& cmd]
   (let [cmd (mapv str cmd)
@@ -73,7 +73,7 @@
               (bind "SUPER+B" #(spawn! "sh" "-c" "GHOSTTY_REX_FOCUS=1 ~/.local/bin/mux-terminal") :label "Mux terminal")
               (bind "SUPER+I" #(spawn! "sh" "-c" "~/.local/bin/bbh-popup") :label "bbh popup")
               (bind "SUPER+Y" #(spawn! "rex" "-C" "ghostty-rex" "do" "mx.hints.open") :label "Copy visible text by hint")
-              (bind "SUPER+COMMA" #(spawn! "sh" "-c" "ghostty -e tern ~/.config/vela/init.clj") :label "Edit vela config")
+              (bind "SUPER+COMMA" #(spawn! "sh" "-c" "ghostty -e tern ~/.config/segel/init.clj") :label "Edit segel config")
               (bind "SUPER+SLASH" #(spawn! "sh" "-c" "~/.local/bin/keyguide") :label "Key guide")
               ;; Clean native hold-to-talk (release fires ONCE on key or modifier up!)
               (keys/register-bind "SUPER+SHIFT+M"
@@ -171,10 +171,10 @@
            {:title "Chrome"
             :keys [["SPC" {:label "Command Palette" :fn open-palette!}]
                    ["t"   {:title "Tab"
-                           :keys [["n" {:label "New tab" :fn #(vela.core/send-key! 3 21)}]
-                                  ["l" {:label "Next tab" :fn #(vela.core/send-key! 2 109)}]
-                                  ["h" {:label "Prev tab" :fn #(vela.core/send-key! 2 104)}]
-                                  ["d" {:label "Close tab" :fn #(vela.core/send-key! 2 17)}]]}]]})
+                           :keys [["n" {:label "New tab" :fn #(segel.core/send-key! 3 21)}]
+                                  ["l" {:label "Next tab" :fn #(segel.core/send-key! 2 109)}]
+                                  ["h" {:label "Prev tab" :fn #(segel.core/send-key! 2 104)}]
+                                  ["d" {:label "Close tab" :fn #(segel.core/send-key! 2 17)}]]}]]})
         ;; App-scoped routes (Chrome Vimium remaps + Alt+Space routing)
         r (-> r
               (keys/register-app-route {:class "google-chrome" :chord "ALT+E" :remap "CTRL+SHIFT+E"})

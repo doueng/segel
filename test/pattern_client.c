@@ -68,7 +68,7 @@ static void draw(struct app *a) {
     }
     int stride = pw * 4;
     size_t size = (size_t)stride * (size_t)ph;
-    int fd = memfd_create("vela-pattern", MFD_CLOEXEC);
+    int fd = memfd_create("segel-pattern", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)size) < 0) return;
     uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) { close(fd); return; }

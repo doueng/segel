@@ -1,7 +1,7 @@
-/* Attach one virtual keyboard to vela's seat and hold it until stdin closes,
+/* Attach one virtual keyboard to segel's seat and hold it until stdin closes,
  * so a headless run has a keyboard: clients get wl_keyboard focus and the keys
- * vela.core/inject-key! forwards (after T317's Bombadil vkbd.c).
- * Prints "ready" once vela has the keymap. */
+ * segel.core/inject-key! forwards (after T317's Bombadil vkbd.c).
+ * Prints "ready" once segel has the keymap. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -37,7 +37,7 @@ int main(void) {
     if (!km) { puts("error keymap"); return 4; }
     char *s = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
     size_t size = strlen(s) + 1;
-    int fd = memfd_create("vela-vkbd-keymap", MFD_CLOEXEC);
+    int fd = memfd_create("segel-vkbd-keymap", MFD_CLOEXEC);
     if (fd < 0 || write(fd, s, size) != (ssize_t)size) { puts("error memfd"); return 5; }
     zwp_virtual_keyboard_v1_keymap(kb, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)size);
     wl_display_roundtrip(dpy);

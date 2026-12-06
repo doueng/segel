@@ -1,8 +1,8 @@
-(ns vela.keys
+(ns segel.keys
   "Key chord parser, binding registry, hold-to-talk press/release state,
   Doom-style leader prefix trie compiler, and app-scoped route tables."
   (:require [clojure.string :as str]
-            [vela.core :as core]))
+            [segel.core :as core]))
 
 (def mod-bits
   {"SHIFT" 1

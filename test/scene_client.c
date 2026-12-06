@@ -1,11 +1,11 @@
-/* A Wayland client for vela's day-in-the-life smoothness scenarios.
+/* A Wayland client for segel's day-in-the-life smoothness scenarios.
  *
  * Usage: scene_client <app_id> <title> <hex_rrggbb>
  *
- * One xdg toplevel that draws a solid SHM buffer at the size vela configures.
+ * One xdg toplevel that draws a solid SHM buffer at the size segel configures.
  * SCENE_RESIZE_MS=N makes it take N ms to draw a new size, as Ghostty or Chrome
  * do, so the layout barrier has something to wait for. It reports on stdout,
- * each line after its CLOCK_REALTIME time in us (vela.core/clock-us's clock):
+ * each line after its CLOCK_REALTIME time in us (segel.core/clock-us's clock):
  *   configure W H ACTIVATED FULLSCREEN   (every xdg_toplevel.configure)
  *   commit W H                           (every buffer it commits)
  *   kbd enter | kbd leave | key CODE STATE
@@ -87,7 +87,7 @@ static void draw(struct app *a) {
     int h = a->height > 0 ? a->height : 480;
     int stride = w * 4;
     size_t size = (size_t)stride * (size_t)h;
-    int fd = memfd_create("vela-scene", MFD_CLOEXEC);
+    int fd = memfd_create("segel-scene", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)size) < 0) return;
     uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) { close(fd); return; }

@@ -1,13 +1,13 @@
-//! vela: bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux)
+//! segel: bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux)
 //! written in Zig 0.15 with snabb embedded in-process.
 //!
 //! Usage:
-//!   vela                     bare-metal DRM/KMS (or Wayland if WAYLAND_DISPLAY set)
-//!   vela --nested            explicit nested Wayland window (safe live dogfooding)
-//!   vela --headless          2560x1600@1.6 headless session (CI & screenshot tests)
-//!   vela --eval EXPR         evaluate Clojure inside vela (with all namespaces pre-loaded)
-//!   vela --headless-eval EX  boot headless compositor, evaluate EXPR, and exit cleanly
-//!   vela ctl EXPR            send EDN/Clojure expression to running $VELA_SOCKET
+//!   segel                     bare-metal DRM/KMS (or Wayland if WAYLAND_DISPLAY set)
+//!   segel --nested            explicit nested Wayland window (safe live dogfooding)
+//!   segel --headless          2560x1600@1.6 headless session (CI & screenshot tests)
+//!   segel --eval EXPR         evaluate Clojure inside segel (with all namespaces pre-loaded)
+//!   segel --headless-eval EX  boot headless compositor, evaluate EXPR, and exit cleanly
+//!   segel ctl EXPR            send EDN/Clojure expression to running $SEGEL_SOCKET
 const std = @import("std");
 const sys = @import("sys.zig");
 const snabb = @import("snabb");
@@ -19,34 +19,49 @@ const ipc = @import("bridge/ipc.zig");
 const db = @import("bridge/db.zig");
 
 const libs = [_]snabb.Lib{
-    .{ .name = "vela.layout", .src = @embedFile("clj/vela/layout.clj") },
-    .{ .name = "vela.state", .src = @embedFile("clj/vela/state.clj") },
-    .{ .name = "vela.clipboard", .src = @embedFile("clj/vela/clipboard.clj") },
-    .{ .name = "vela.keys", .src = @embedFile("clj/vela/keys.clj") },
-    .{ .name = "vela.ui", .src = @embedFile("clj/vela/ui.clj") },
-    .{ .name = "vela.compat", .src = @embedFile("clj/vela/compat.clj") },
-    .{ .name = "vela.levels", .src = @embedFile("clj/vela/levels.clj") },
-    .{ .name = "vela.default", .src = @embedFile("clj/vela/default.clj") },
-    .{ .name = "vela.main", .src = @embedFile("clj/vela/main.clj") },
+    .{ .name = "segel.layout", .src = @embedFile("clj/segel/layout.clj") },
+    .{ .name = "segel.state", .src = @embedFile("clj/segel/state.clj") },
+    .{ .name = "segel.clipboard", .src = @embedFile("clj/segel/clipboard.clj") },
+    .{ .name = "segel.keys", .src = @embedFile("clj/segel/keys.clj") },
+    .{ .name = "segel.ui", .src = @embedFile("clj/segel/ui.clj") },
+    .{ .name = "segel.compat", .src = @embedFile("clj/segel/compat.clj") },
+    .{ .name = "segel.levels", .src = @embedFile("clj/segel/levels.clj") },
+    .{ .name = "segel.default", .src = @embedFile("clj/segel/default.clj") },
+    .{ .name = "segel.main", .src = @embedFile("clj/segel/main.clj") },
 };
 
+/// vela is segel's old name. When DIR (.../segel) is missing and its sibling
+/// .../vela is a real folder, the folder moves to the new name and a vela link
+/// stays behind for one cycle, so the log, segel.db and core files carry over.
+fn migrateVelaDir(dir: []const u8) void {
+    if (!std.mem.endsWith(u8, dir, "/segel")) return;
+    if (std.Io.Dir.cwd().statFile(sys.io(), dir, .{})) |_| return else |_| {}
+    var old_buf: [512]u8 = undefined;
+    const old = std.fmt.bufPrint(&old_buf, "{s}/vela", .{dir[0 .. dir.len - "/segel".len]}) catch return;
+    var link_buf: [8]u8 = undefined;
+    if (std.Io.Dir.cwd().readLink(sys.io(), old, &link_buf)) |_| return else |_| {}
+    std.Io.Dir.rename(.cwd(), old, .cwd(), dir, sys.io()) catch return;
+    std.Io.Dir.cwd().symLink(sys.io(), "segel", old, .{ .is_directory = true }) catch {};
+}
+
 /// In a login session (backend auto, no outer compositor) sddm discards stderr,
-/// so a crash leaves no trace. Point fd 2 at $XDG_STATE_HOME/vela/vela.log
-/// (append; the previous log moves to vela.log.1 once it passes 4 MiB).
-/// VELA_LOG=1 does the same in nested and headless runs.
+/// so a crash leaves no trace. Point fd 2 at $XDG_STATE_HOME/segel/segel.log
+/// (append; the previous log moves to segel.log.1 once it passes 4 MiB).
+/// SEGEL_LOG=1 does the same in nested and headless runs.
 fn openSessionLog() void {
     var dir_buf: [512]u8 = undefined;
     const dir = if (sys.getenv("XDG_STATE_HOME")) |s|
-        std.fmt.bufPrint(&dir_buf, "{s}/vela", .{s}) catch return
+        std.fmt.bufPrint(&dir_buf, "{s}/segel", .{s}) catch return
     else if (sys.getenv("HOME")) |h|
-        std.fmt.bufPrint(&dir_buf, "{s}/.local/state/vela", .{h}) catch return
+        std.fmt.bufPrint(&dir_buf, "{s}/.local/state/segel", .{h}) catch return
     else
         return;
+    migrateVelaDir(dir);
     std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch return;
     var path_buf: [600]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/vela.log", .{dir}) catch return;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/segel.log", .{dir}) catch return;
     var old_buf: [600]u8 = undefined;
-    const old = std.fmt.bufPrint(&old_buf, "{s}/vela.log.1", .{dir}) catch return;
+    const old = std.fmt.bufPrint(&old_buf, "{s}/segel.log.1", .{dir}) catch return;
     if (std.Io.Dir.cwd().statFile(sys.io(), path, .{})) |st| {
         if (st.size > 4 * 1024 * 1024) std.Io.Dir.rename(.cwd(), path, .cwd(), old, sys.io()) catch {};
     } else |_| {}
@@ -54,7 +69,7 @@ fn openSessionLog() void {
     defer file.close(sys.io());
     _ = std.os.linux.lseek(file.handle, 0, std.os.linux.SEEK.END);
     sys.dup2(file.handle, 2) catch return;
-    std.debug.print("vela: session start pid {d} at {d}\n", .{ std.os.linux.getpid(), sys.timestamp() });
+    std.debug.print("segel: session start pid {d} at {d}\n", .{ std.os.linux.getpid(), sys.timestamp() });
 }
 
 fn evalStr(src: []const u8) !api.value.Value {
@@ -62,19 +77,19 @@ fn evalStr(src: []const u8) !api.value.Value {
 }
 
 /// Runs once at build time (`--dump-image`): defines all Zig natives and
-/// compiles every vela.* namespace directly into the appended core image.
+/// compiles every segel.* namespace directly into the appended core image.
 fn initImage() anyerror!void {
     try natives.define();
     _ = try evalStr(
-        \\(require 'vela.layout 'vela.state 'vela.clipboard 'vela.keys
-        \\         'vela.ui 'vela.compat 'vela.levels 'vela.default 'vela.main)
+        \\(require 'segel.layout 'segel.state 'segel.clipboard 'segel.keys
+        \\         'segel.ui 'segel.compat 'segel.levels 'segel.default 'segel.main)
     );
 }
 
 fn entry(args: []const [:0]const u8) anyerror!void {
-    // Subcommand: `vela ctl EXPR` (zero compositor boot, talks straight to socket)
+    // Subcommand: `segel ctl EXPR` (zero compositor boot, talks straight to socket)
     if (args.len >= 2 and std.mem.eql(u8, args[0], "ctl")) {
-        const sock = sys.getenv("VELA_SOCKET") orelse "/tmp/vela.sock";
+        const sock = sys.getenv("SEGEL_SOCKET") orelse "/tmp/segel.sock";
         return ipc.runCtlClient(sock, args[1]);
     }
 
@@ -85,14 +100,14 @@ fn entry(args: []const [:0]const u8) anyerror!void {
     }
 
     // Headless E2E evaluation mode: boots real wlroots 0.20 headless compositor,
-    // initializes vela.main, evaluates the test script, and tears down cleanly.
+    // initializes segel.main, evaluates the test script, and tears down cleanly.
     if (args.len >= 2 and std.mem.eql(u8, args[0], "--headless-eval")) {
         try natives.comp.init(.headless, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
         defer {
             db.closeDb();
             natives.comp.deinit();
         }
-        _ = try evalStr("(vela.main/init-runtime!)");
+        _ = try evalStr("(segel.main/init-runtime!)");
         _ = try evalStr(args[1]);
         return;
     }
@@ -113,7 +128,7 @@ fn entry(args: []const [:0]const u8) anyerror!void {
     }
 
     const login_session = mode == .auto and sys.getenv("WAYLAND_DISPLAY") == null;
-    if (login_session or sys.getenv("VELA_LOG") != null) openSessionLog();
+    if (login_session or sys.getenv("SEGEL_LOG") != null) openSessionLog();
 
     try natives.comp.init(mode, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
     defer {
@@ -121,22 +136,22 @@ fn entry(args: []const [:0]const u8) anyerror!void {
         natives.comp.deinit();
     }
 
-    std.debug.print("vela ready: WAYLAND_DISPLAY={s} VELA_SOCKET={s}\n", .{
+    std.debug.print("segel ready: WAYLAND_DISPLAY={s} SEGEL_SOCKET={s}\n", .{
         natives.comp.socketName(),
         natives.comp.ipc.pathSlice(),
     });
 
     if (startup_cmd) |cmd| {
         var buf: [512]u8 = undefined;
-        const form = std.fmt.bufPrint(&buf, "(vela.default/spawn! \"sh\" \"-c\" \"{s}\")", .{cmd}) catch "";
+        const form = std.fmt.bufPrint(&buf, "(segel.default/spawn! \"sh\" \"-c\" \"{s}\")", .{cmd}) catch "";
         if (form.len > 0) _ = evalStr(form) catch {};
     }
 
-    _ = try evalStr("(vela.main/main)");
+    _ = try evalStr("(segel.main/main)");
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
-    if (sys.getenv("VELA_AS_FBB") != null) return snabb.main(init);
+    if (sys.getenv("SEGEL_AS_FBB") != null) return snabb.main(init);
     snabb.embed = .{
         .init = initImage,
         .main = entry,

@@ -1,4 +1,4 @@
-//! vela.core: Zig natives exposed to the embedded snabb Clojure runtime.
+//! segel.core: Zig natives exposed to the embedded snabb Clojure runtime.
 //!
 //! Follows Tern's bridge discipline (editor/src/natives.zig):
 //!   - Every Wayland window, output, binding, or click target crosses the
@@ -31,20 +31,20 @@ fn fail(comptime fmt: []const u8, args: anytype) E {
 
 fn arity(args: []Value, n: usize, name: []const u8) E!void {
     if (args.len != n) {
-        return api.err.throwf(.ArityException, "Wrong number of args ({d}) passed to: vela.core/{s}", .{ args.len, name });
+        return api.err.throwf(.ArityException, "Wrong number of args ({d}) passed to: segel.core/{s}", .{ args.len, name });
     }
 }
 
 fn asInt(v: Value, name: []const u8) E!i64 {
     if (v.isFix()) return v.fix();
     if (v.is(.double)) return @intFromFloat(v.as(api.value.Double).v);
-    return fail("vela.core/{s}: expected integer", .{name});
+    return fail("segel.core/{s}: expected integer", .{name});
 }
 
 fn asFloat(v: Value, name: []const u8) E!f32 {
     if (v.isFix()) return @floatFromInt(v.fix());
     if (v.is(.double)) return @floatCast(v.as(api.value.Double).v);
-    return fail("vela.core/{s}: expected number", .{name});
+    return fail("segel.core/{s}: expected number", .{name});
 }
 
 fn asBool(v: Value) bool {
@@ -58,7 +58,7 @@ fn kwBytes(v: Value) []const u8 {
 fn asBytes(v: Value, name: []const u8) E![]const u8 {
     if (v.is(.string)) return api.str.bytesOf(v);
     if (v.is(.keyword)) return kwBytes(v);
-    return fail("vela.core/{s}: expected string or keyword", .{name});
+    return fail("segel.core/{s}: expected string or keyword", .{name});
 }
 
 fn mapGet(m: Value, key_name: []const u8) E!Value {
@@ -237,9 +237,9 @@ fn addHeadlessOutputF(args: []Value) E!Value {
 fn gestureF(args: []Value) E!Value {
     try arity(args, 7, "gesture!");
     const kind = std.meta.stringToEnum(comp_mod.Compositor.GestureKind, try asBytes(args[0], "gesture!")) orelse
-        return fail("vela.core/gesture!: kind is :swipe, :pinch or :hold", .{});
+        return fail("segel.core/gesture!: kind is :swipe, :pinch or :hold", .{});
     const phase = std.meta.stringToEnum(comp_mod.Compositor.GesturePhase, try asBytes(args[1], "gesture!")) orelse
-        return fail("vela.core/gesture!: phase is :begin, :update, :end or :cancel", .{});
+        return fail("segel.core/gesture!: phase is :begin, :update, :end or :cancel", .{});
     const fingers: u32 = @intCast(std.math.clamp(try asInt(args[2], "gesture!"), 1, 5));
     const ok = comp.injectGesture(kind, phase, fingers, try asFloat(args[3], "gesture!"), try asFloat(args[4], "gesture!"), try asFloat(args[5], "gesture!"), try asFloat(args[6], "gesture!"));
     return if (ok) .true else .false;
@@ -439,7 +439,7 @@ fn addBindingF(args: []Value) E!Value {
         .kind = kind,
         .locked = locked,
         .repeating = repeating,
-    }) catch return fail("vela.core/add-binding!: binding table full", .{});
+    }) catch return fail("segel.core/add-binding!: binding table full", .{});
     return .nil;
 }
 
@@ -467,7 +467,7 @@ fn addLeaderNodeF(args: []Value) E!Value {
         .allow_alt_held = allow_alt,
         .kind = kind,
         .action_id = action_id,
-    }) catch return fail("vela.core/add-leader-node!: leader table full", .{});
+    }) catch return fail("segel.core/add-leader-node!: leader table full", .{});
     return .nil;
 }
 
@@ -491,7 +491,7 @@ fn addAppRouteF(args: []Value) E!Value {
     const action_id: u32 = @intCast(@max(0, try asInt(args[7], "add-app-route!")));
 
     comp.router.addAppRoute(cls, mods, keycode, kind, out_mods, out_keycode, leader_root, action_id) catch
-        return fail("vela.core/add-app-route!: app route table full", .{});
+        return fail("segel.core/add-app-route!: app route table full", .{});
     return .nil;
 }
 
@@ -608,7 +608,7 @@ fn spawnDetachedF(args: []Value) E!Value {
     var seq = try api.seq.seq(args[0]);
     while (!seq.isNil() and argc < 32) {
         const s = try asBytes(try api.seq.first(seq), "spawn-detached!");
-        if (off + s.len + 1 > arg_buf.len) return fail("vela.core/spawn-detached!: command too long", .{});
+        if (off + s.len + 1 > arg_buf.len) return fail("segel.core/spawn-detached!: command too long", .{});
         @memcpy(arg_buf[off .. off + s.len], s);
         arg_buf[off + s.len] = 0;
         argv[argc] = @ptrCast(&arg_buf[off]);
@@ -933,12 +933,12 @@ fn frameTimesF(args: []Value) E!Value {
 
 fn defN(n: *api.value.Namespace, name: []const u8, f: *const fn ([]Value) E!Value) !void {
     var full: [64]u8 = undefined;
-    const s = std.fmt.bufPrint(&full, "vela.core/{s}", .{name}) catch name;
+    const s = std.fmt.bufPrint(&full, "segel.core/{s}", .{name}) catch name;
     _ = try api.ns.defNative(n, name, try api.builtins.makeNative(s, f));
 }
 
 pub fn define() !void {
-    const n = try api.ns.findOrCreateNs(try api.ns.intern(null, "vela.core"));
+    const n = try api.ns.findOrCreateNs(try api.ns.intern(null, "segel.core"));
     try defN(n, "step!", stepF);
     try defN(n, "running?", runningF);
     try defN(n, "quit!", quitF);

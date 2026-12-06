@@ -1,15 +1,15 @@
-(ns vela.main
+(ns segel.main
   "Main compositor event loop, Zig error boundary, IPC Clojure/EDN evaluator,
-  live ~/.config/vela/init.clj hot-reload, and public scripting API."
+  live ~/.config/segel/init.clj hot-reload, and public scripting API."
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
-            [vela.clipboard :as clip]
-            [vela.compat :as compat]
-            [vela.core :as core]
-            [vela.default :as defaults]
-            [vela.keys :as keys]
-            [vela.state :as state]
-            [vela.ui :as ui]))
+            [segel.clipboard :as clip]
+            [segel.compat :as compat]
+            [segel.core :as core]
+            [segel.default :as defaults]
+            [segel.keys :as keys]
+            [segel.state :as state]
+            [segel.ui :as ui]))
 
 (defonce wm (atom (state/initial-state)))
 (defonce keyreg (atom (keys/make-registry)))
@@ -28,14 +28,29 @@
 (defn config-path []
   (let [xdg (or (System/getenv "XDG_CONFIG_HOME")
                 (str (System/getenv "HOME") "/.config"))]
-    (str xdg "/vela/init.clj")))
+    (str xdg "/segel/init.clj")))
 
-(defn state-db-path []
+(defn state-db-path
+  "segel.db in the state folder. A vela.db left by vela, segel's old name, is
+  renamed with its -wal and -shm."
+  []
   (let [xdg (or (System/getenv "XDG_STATE_HOME")
                 (str (System/getenv "HOME") "/.local/state"))
-        dir (str xdg "/vela")]
+        dir (str xdg "/segel")
+        db (str dir "/segel.db")
+        old (str xdg "/vela")]
+    ;; vela's state folder moves to segel's, leaving a vela link.
+    (when (and (not (fs/exists? dir)) (fs/directory? old) (not (fs/sym-link? old)))
+      (try (fs/move old dir)
+           (fs/create-sym-link old "segel")
+           (catch Exception _ nil)))
     (try (fs/create-dirs dir) (catch Exception _ nil))
-    (str dir "/vela.db")))
+    (when (and (not (fs/exists? db)) (fs/exists? (str dir "/vela.db")))
+      (doseq [suffix ["" "-wal" "-shm"]]
+        (try (when (fs/exists? (str dir "/vela.db" suffix))
+               (fs/move (str dir "/vela.db" suffix) (str db suffix)))
+             (catch Exception _ nil))))
+    db))
 
 ;; ---------------------------- scene & UI commit ----------------------------
 
@@ -148,7 +163,7 @@
     (core/close! id)))
 
 (defn reconcile-rex!
-  "Declarative Rex tab-group reconciliation callable directly over vela.sock."
+  "Declarative Rex tab-group reconciliation callable directly over segel.sock."
   [spec]
   (let [prev (:focused @wm)]
     (swap! wm state/reconcile-rex-tabs spec)
@@ -214,7 +229,7 @@
    (for [b (:bindings @keyreg)]
      {:label (:label b)
       :keys (:chord b)
-      :source "vela"
+      :source "segel"
       :on-select (fn []
                    (when-let [f (get-in @keyreg [:actions (:id b) :on-press])]
                      (f)))})))
@@ -364,7 +379,7 @@
 ;; ---------------------------- config loading & hot reload ----------------------------
 
 (defn reload-config!
-  "Load defaults + optional ~/.config/vela/init.clj inside an error boundary.
+  "Load defaults + optional ~/.config/segel/init.clj inside an error boundary.
   If user config throws, retains the last valid keymap/state and displays an error banner."
   []
   (let [prev-reg @keyreg]
@@ -416,7 +431,7 @@
         (compat/hyprctl-json @wm (core/output-size) (second form))
 
         :else
-        (binding [*ns* (find-ns 'vela.main)]
+        (binding [*ns* (find-ns 'segel.main)]
           (pr-str (eval form)))))
     (catch Exception e
       (pr-str {:error (or (ex-message e) (str e))}))))

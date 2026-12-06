@@ -1,4 +1,4 @@
-// Drives vela's real pointer path through zwlr_virtual_pointer_v1, the same
+// Drives segel's real pointer path through zwlr_virtual_pointer_v1, the same
 // wlr_cursor motion/button/axis handlers a trackpad reaches.
 //
 // usage: vptr_client CMD...   where CMD is one of

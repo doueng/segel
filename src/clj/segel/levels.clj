@@ -3,7 +3,7 @@
 ;; so the pill always says what `wpctl get-volume @DEFAULT_AUDIO_SINK@` or
 ;; the backlight says, clamped to 0-100%. Both calls run synchronously,
 ;; about 10 ms each, so the reading is never older than the change.
-(ns vela.levels
+(ns segel.levels
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]))
@@ -38,8 +38,8 @@
 
 (defn backlight-percent
   "Percent of the first backlight under DIR (default /sys/class/backlight,
-  or $VELA_BACKLIGHT_DIR), from brightness / max_brightness, or nil."
-  ([] (backlight-percent (or (System/getenv "VELA_BACKLIGHT_DIR") "/sys/class/backlight")))
+  or $SEGEL_BACKLIGHT_DIR), from brightness / max_brightness, or nil."
+  ([] (backlight-percent (or (System/getenv "SEGEL_BACKLIGHT_DIR") "/sys/class/backlight")))
   ([dir]
    (some (fn [d]
            (let [read-n #(try (parse-long (str/trim (slurp (str d "/" %)))) (catch Exception _ nil))

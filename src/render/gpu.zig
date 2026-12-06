@@ -187,7 +187,7 @@ pub const GpuRenderer = struct {
             var log: [512]u8 = undefined;
             var len: c.GLsizei = 0;
             c.glGetShaderInfoLog(s, log.len, &len, &log);
-            std.debug.print("vela shader compile error: {s}\n", .{log[0..@intCast(@max(0, len))]});
+            std.debug.print("segel shader compile error: {s}\n", .{log[0..@intCast(@max(0, len))]});
             c.glDeleteShader(s);
             return 0;
         }

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# vela verification gates:
+# segel verification gates:
 #   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI)
 #   2. ReleaseSafe build with appended pre-booted snabb core image
 #   3. Clojure unit & integration tests (layout, Rex tabs, rules, SQLite FTS5, hyprctl compat)
 #   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
 #   5. Headless real-Wayland E2E (3 real xdg-shell SHM clients, 2560x1600@1.6, screenshots,
-#      Command Palette < 2 ms, hold-to-talk, leader trie, vela ctl IPC, perf & RSS)
+#      Command Palette < 2 ms, hold-to-talk, leader trie, segel ctl IPC, perf & RSS)
 #   6. Session regressions on a private D-Bus (test/session_repro.sh): Chrome-style early
 #      decoration/maximize, late pointer, spawn child exit, late and lost session bus
 #   7. Day-in-the-life smoothness (test/smooth_e2e.clj): opening windows, workspace and
@@ -17,7 +17,7 @@
 #   9. Touchpad gestures (test/gesture_e2e.bb): a real client under the pointer gets
 #      zwp_pointer_gestures_v1 pinch, swipe and hold, as Chrome takes pinch to zoom
 #  10. Layout properties (test/layout_props.clj): xmonad-style generative invariants and
-#      laws over the pure model (vela.state, vela.layout), shrunk to minimal command lists
+#      laws over the pure model (segel.state, segel.layout), shrunk to minimal command lists
 #  11. Tiling latency (test/tiling_e2e.clj): map-to-tiled and close-to-retiled budgets with
 #      fast, Ghostty-, Chrome-speed and stuck clients, the screen checked against the model,
 #      no redundant configures, workspace, float and fullscreen requests over the IPC socket
@@ -30,8 +30,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # Never touch the user's live Wayland session or live keyway daemon!
-unset WAYLAND_DISPLAY VELA_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
-export KEYWAY_SOCKET="/tmp/vela-test-keyway-$$.sock"
+unset WAYLAND_DISPLAY SEGEL_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
+export KEYWAY_SOCKET="/tmp/segel-test-keyway-$$.sock"
 
 if [ ! -e deps/snabb ] && [ -d ../snabb ]; then
   mkdir -p deps
@@ -55,11 +55,11 @@ echo "== 2. ReleaseSafe build + pre-booted core image"
 run_in_env zig build -p build --release -Dstrip=true
 
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
-run_in_env ./build/vela --eval '(load-file "test/clj_tests.clj")'
+run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
 
 echo "== 4. Quint formal verification (2,000 traces x 40 steps)"
 if command -v quint >/dev/null; then
-  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/vela.qnt | tail -n 6
+  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/segel.qnt | tail -n 6
 else
   echo "SKIPPED: quint not on PATH"
 fi
@@ -75,14 +75,14 @@ run_in_env sh -c '
   WL=$(pkg-config --cflags --libs wayland-client)
   zig cc -O2 -Ibuild test/wl_client.c build/xdg-shell-client-protocol.c build/xdg-decoration-unstable-v1-client-protocol.c $WL -o build/wl_client
   zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
-  VELA_TEST_CLIENT=build/wl_client VELA_BIN=build/vela ./build/vela --headless-eval "(load-file \"test/headless_e2e.clj\")"
+  SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval "(load-file \"test/headless_e2e.clj\")"
 '
 
 echo "== 6. Session regressions (private D-Bus, headless)"
 run_in_env test/session_repro.sh
 
 echo "== 7. Day-in-the-life smoothness scenarios"
-SMOOTH_DIR=$(mktemp -d /tmp/vela-smooth-XXXXXX)
+SMOOTH_DIR=$(mktemp -d /tmp/segel-smooth-XXXXXX)
 run_in_env sh -c '
   WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
   gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
@@ -93,7 +93,7 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c $WL -o build/scene_client
   zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
   set -o pipefail  # a failed gate must fail the check, not tail
-  XDG_STATE_HOME="$1/state" SMOOTH_OUT="$1" SMOOTH_GATE=1 VELA_SCENE_CLIENT=build/scene_client ./build/vela --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20
+  XDG_STATE_HOME="$1/state" SMOOTH_OUT="$1" SMOOTH_GATE=1 SEGEL_SCENE_CLIENT=build/scene_client ./build/segel --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20
 ' sh "$SMOOTH_DIR"
 
 echo "== 8. Proportions at the panel's scale (wallpaper covers, circles stay circles)"
@@ -104,7 +104,7 @@ run_in_env sh -c '
   gen "$WP/stable/viewporter/viewporter.xml" viewporter
   gen "$WP/staging/fractional-scale/fractional-scale-v1.xml" fractional-scale-v1
   zig cc -O2 -Ibuild test/pattern_client.c build/xdg-shell-client-protocol.c build/viewporter-client-protocol.c build/fractional-scale-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pattern_client
-  VELA_BIN=build/vela PATTERN_CLIENT=build/pattern_client bb test/aspect_e2e.bb
+  SEGEL_BIN=build/segel PATTERN_CLIENT=build/pattern_client bb test/aspect_e2e.bb
 '
 
 echo "== 9. Touchpad gestures reach the client (pinch to zoom, swipe, hold)"
@@ -118,23 +118,23 @@ run_in_env sh -c '
   WL=$(pkg-config --cflags --libs wayland-client)
   zig cc -O2 -Ibuild test/gesture_client.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c $WL -o build/gesture_client
   zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
-  VELA_BIN=build/vela GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client bb test/gesture_e2e.bb
+  SEGEL_BIN=build/segel GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client bb test/gesture_e2e.bb
 '
 
-echo "== 10. Layout properties (generative, in vela's runtime)"
-run_in_env ./build/vela --eval '(load-file "test/layout_props.clj")'
+echo "== 10. Layout properties (generative, in segel's runtime)"
+run_in_env ./build/segel --eval '(load-file "test/layout_props.clj")'
 
 echo "== 11. Tiling latency and screen-vs-model (headless, real clients, IPC)"
-TILING_DIR=$(mktemp -d /tmp/vela-tiling-XXXXXX)
+TILING_DIR=$(mktemp -d /tmp/segel-tiling-XXXXXX)
 mkdir -p "$TILING_DIR/config"
 run_in_env sh -c '
-  XDG_CONFIG_HOME="$1/config" XDG_STATE_HOME="$1/state" TILING_OUT="$1" TILING_GATE=1 VELA_SCENE_CLIENT=build/scene_client VELA_BIN=build/vela ./build/vela --headless-eval "(load-file \"test/tiling_e2e.clj\")"
+  XDG_CONFIG_HOME="$1/config" XDG_STATE_HOME="$1/state" TILING_OUT="$1" TILING_GATE=1 SEGEL_SCENE_CLIENT=build/scene_client SEGEL_BIN=build/segel ./build/segel --headless-eval "(load-file \"test/tiling_e2e.clj\")"
 ' sh "$TILING_DIR"
 
 echo "== 12. OSD shows the real volume and brightness (private PipeWire, dummy sink)"
-run_in_env env VELA_BIN=build/vela bb test/osd_e2e.bb
+run_in_env env SEGEL_BIN=build/segel bb test/osd_e2e.bb
 
 echo "== 13. Colour emoji, ZWJ sequences and keycaps in notifications (headless)"
-run_in_env env VELA_BIN=build/vela bb test/emoji_e2e.bb
+run_in_env env SEGEL_BIN=build/segel bb test/emoji_e2e.bb
 
-echo "== all vela checks pass"
+echo "== all segel checks pass"

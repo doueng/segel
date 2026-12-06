@@ -1,8 +1,8 @@
-;; Day-in-the-life smoothness scenarios for vela.
+;; Day-in-the-life smoothness scenarios for segel.
 ;;
-;; Runs inside `vela --headless-eval` with real Wayland clients (test/scene_client.c)
+;; Runs inside `segel --headless-eval` with real Wayland clients (test/scene_client.c)
 ;; that take as long to redraw at a new size as Ghostty (25 ms) and Chrome (60 ms).
-;; Each scenario drives vela through its real key router or its IPC entry points,
+;; Each scenario drives segel through its real key router or its IPC entry points,
 ;; the way the person does on the laptop, and measures what they would feel:
 ;;
 ;;   - input-to-frame: key press to the first frame that shows the result
@@ -13,28 +13,28 @@
 ;;     need makes it redraw for nothing, and a size it then loses again is a flap
 ;;   - intermediate layouts: layouts committed between the start and the end state
 ;;     of one action (each can show for a frame: the flicker through tab 1, T301)
-;;   - focus: vela's focus, the Zig seat's and the client's keyboard focus agree
+;;   - focus: segel's focus, the Zig seat's and the client's keyboard focus agree
 ;;   - frame pacing while a client animates, and hidden clients' frame callbacks
 ;;
-;; SMOOTH_OUT (default /tmp/vela-smooth) gets metrics.edn and screenshots.
+;; SMOOTH_OUT (default /tmp/segel-smooth) gets metrics.edn and screenshots.
 ;; SMOOTH_GATE=1 also asserts the regression gates at the end.
 (ns smooth-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
-            [vela.core :as core]
-            [vela.default :as defaults]
-            [vela.main :as vm]
-            [vela.state :as state]))
+            [segel.core :as core]
+            [segel.default :as defaults]
+            [segel.main :as vm]
+            [segel.state :as state]))
 
-(def out-dir (or (System/getenv "SMOOTH_OUT") "/tmp/vela-smooth"))
+(def out-dir (or (System/getenv "SMOOTH_OUT") "/tmp/segel-smooth"))
 (def gate? (= "1" (System/getenv "SMOOTH_GATE")))
-(def client-bin (or (System/getenv "VELA_SCENE_CLIENT") "build/scene_client"))
+(def client-bin (or (System/getenv "SEGEL_SCENE_CLIENT") "build/scene_client"))
 (fs/create-dirs out-dir)
 
-;; Natives older vela builds lack (resolved late so they can still be measured).
-(def set-lid! (some-> (resolve 'vela.core/set-lid!) deref))
-(def outputs-of (some-> (resolve 'vela.core/outputs) deref))
+;; Natives older segel builds lack (resolved late so they can still be measured).
+(def set-lid! (some-> (resolve 'segel.core/set-lid!) deref))
+(def outputs-of (some-> (resolve 'segel.core/outputs) deref))
 
 (def metrics (atom {}))
 (def failures (atom []))
@@ -46,7 +46,7 @@
 (def spawned (atom []))
 (alter-var-root #'defaults/spawn! (constantly (fn [& cmd] (swap! spawned conj (vec cmd)) nil)))
 
-;; Every layout vela commits, with the ids it shows, for intermediate-layout counts.
+;; Every layout segel commits, with the ids it shows, for intermediate-layout counts.
 (def layouts (atom []))
 (let [orig core/commit-layout!]
   (alter-var-root #'core/commit-layout!
@@ -69,11 +69,11 @@
 
 ;; ------------------------------------------------------------------ clients
 
-(def env {"WAYLAND_DISPLAY" (core/socket-name) "VELA_SOCKET" (core/ipc-path)})
+(def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path)})
 
 (defn- read-log
   "The client's stdout file as [[time-us line] ...]: read on demand, since a
-  reader thread would only run when vela's loop lets it."
+  reader thread would only run when segel's loop lets it."
   [file]
   (let [cache (atom [0 []])]
     (reify clojure.lang.IDeref
@@ -146,7 +146,7 @@
   (first (filter #(>= % t) (core/frame-times))))
 
 (defn focus-agrees?
-  "vela's focus, the Zig seat focus and the client keyboard focus agree."
+  "segel's focus, the Zig seat focus and the client keyboard focus agree."
   [clients]
   (let [f (vm/focused)
         zig (let [z (:seat-focus (core/perf))] (when (pos? z) z))
@@ -154,13 +154,13 @@
                        (let [kb (keep (fn [[_ l]] (#{"kbd enter" "kbd leave"} l)) @(:log c))]
                          (when (= "kbd enter" (last kb)) (window-of c))))
                      clients)]
-    {:vela f :zig zig :client holder :ok (boolean (and f (= f holder zig)))}))
+    {:segel f :zig zig :client holder :ok (boolean (and f (= f holder zig)))}))
 
 (defn configures-since [clients t0]
   (reduce + (map #(count (lines-since % t0 "configure")) clients)))
 
 (defn press!
-  "Press and release MODS+KEY through vela's real key router."
+  "Press and release MODS+KEY through segel's real key router."
   [mods key]
   (core/inject-key! mods key true)
   (core/inject-key! mods key false))
@@ -265,7 +265,7 @@
     (check! (<= (get-in m [:hidden-anim :frame-callbacks-per-s]) 2) "a hidden window still gets frame callbacks (runs at 60 fps unseen)")
     (check! (get-in m [:fullscreen-requests :fullscreen-after-two-requests]) "asking for fullscreen twice toggled it off")
     (check! (get-in m [:fullscreen-requests :windowed-after-leave]) "a client could not leave fullscreen")
-    (check! (get-in m [:hotplug :running]) "vela died on output hotplug")
+    (check! (get-in m [:hotplug :running]) "segel died on output hotplug")
     (let [hp (:hotplug m)]
       (check! (= [1600 1000] (get-in hp [:mirror :output])) "plugging a monitor changed the panel's layout")
       (check! (get-in hp [:mirror :monitor-on]) "a plugged monitor stayed dark")
@@ -277,7 +277,7 @@
       (check! (ok? (:docked hp)) (str "lid closed: focus lost: " (get-in hp [:docked :focus])))
       (check! (and (get-in hp [:undocked :panel-on]) (= [1600 1000] (get-in hp [:undocked :output])) (get-in hp [:undocked :fits]))
               "opening the lid did not bring the panel's layout back")
-      (check! (get-in hp [:lid-alone :running]) "closing the lid with no monitor stopped vela")
+      (check! (get-in hp [:lid-alone :running]) "closing the lid with no monitor stopped segel")
       (check! (and (get-in hp [:reopened :panel-on]) (get-in hp [:reopened :frames])) "the panel stayed dark after reopening the lid"))
     (check! (ok? (:hotplug m)) (str "focus lost on hotplug: " (get-in m [:hotplug :focus])))
     (check! (ok? (:close m)) (str "focus after closing a window: " (get-in m [:close :focus])))
@@ -296,7 +296,7 @@
     (println "smooth: all gates pass")))
 
 (defn run! []
-  (println "smooth: vela" (core/output-size))
+  (println "smooth: segel" (core/output-size))
   (def kbd (attach-keyboard!))
   ;; 1. Morning: a terminal, Chrome, a second terminal (open time, first frame size).
   (let [[t1 o1] (open-window! [] "dev.engstrand.RexPane" "tab-1" "89b4fa" 25)
@@ -439,46 +439,46 @@
     ;; 9. A monitor (USB-C, 27\" 1440p) comes, the lid closes and opens on it,
     ;;    it goes, and the lid closes with no monitor.
     (if-not (and set-lid! outputs-of)
-      (record! :hotplug {:skipped "this vela has no set-lid! or outputs"})
-    (let [fits? (fn [[w h]] (every? (fn [r] (and (<= (+ (:x r) (:w r)) w) (<= (+ (:y r) (:h r)) h)))
-                                    (vals (visible-rects))))
-          on? (fn [pred] (boolean (some #(and (pred %) (:enabled %)) (outputs-of))))
-          frames-run? (fn [] (let [f0 (:frames (core/perf))] (press! 4 2) (pump! 120) (> (:frames (core/perf)) f0)))
-          before (visible-rects)
-          added (core/add-headless-output! 2560 1440)
-          _ (pump! 200)
-          mirror {:output (vec (take 2 (core/output-size)))
-                  :monitor-on (on? (complement :internal))
-                  :layout-kept (= (set (keys before)) (set (keys (visible-rects))))
-                  :outputs (outputs-of)}
-          _ (set-lid! true)
-          _ (pump-until! #(settled? all) 1000)
-          docked {:output (vec (take 2 (core/output-size)))
-                  :panel-off (not (on? :internal))
-                  :monitor-on (on? (complement :internal))
-                  :fits (fits? (take 2 (core/output-size)))
-                  :frames (frames-run?)
-                  :focus (focus-agrees? all)}
-          _ (shot! "07-docked-lid-closed")
-          _ (set-lid! false)
-          _ (pump-until! #(settled? all) 1000)
-          undocked {:output (vec (take 2 (core/output-size)))
-                    :panel-on (on? :internal)
-                    :fits (fits? (take 2 (core/output-size)))}
-          removed (core/remove-output! -1)
-          _ (pump! 200)
-          _ (set-lid! true)
-          _ (pump! 200)
-          lid-alone {:running (core/running?) :panel-off (not (on? :internal))}
-          _ (set-lid! false)
-          _ (pump! 200)
-          reopened {:panel-on (on? :internal) :frames (frames-run?) :output (vec (take 2 (core/output-size)))}]
-      (record! :hotplug {:added added :removed removed
-                         :mirror (dissoc mirror :outputs) :mirror-outputs (:outputs mirror)
-                         :docked docked :undocked undocked
-                         :lid-alone lid-alone :reopened reopened
-                         :running (core/running?)
-                         :focus (focus-agrees? all)})))
+      (record! :hotplug {:skipped "this segel has no set-lid! or outputs"})
+     (let [fits? (fn [[w h]] (every? (fn [r] (and (<= (+ (:x r) (:w r)) w) (<= (+ (:y r) (:h r)) h)))
+                                     (vals (visible-rects))))
+           on? (fn [pred] (boolean (some #(and (pred %) (:enabled %)) (outputs-of))))
+           frames-run? (fn [] (let [f0 (:frames (core/perf))] (press! 4 2) (pump! 120) (> (:frames (core/perf)) f0)))
+           before (visible-rects)
+           added (core/add-headless-output! 2560 1440)
+           _ (pump! 200)
+           mirror {:output (vec (take 2 (core/output-size)))
+                   :monitor-on (on? (complement :internal))
+                   :layout-kept (= (set (keys before)) (set (keys (visible-rects))))
+                   :outputs (outputs-of)}
+           _ (set-lid! true)
+           _ (pump-until! #(settled? all) 1000)
+           docked {:output (vec (take 2 (core/output-size)))
+                   :panel-off (not (on? :internal))
+                   :monitor-on (on? (complement :internal))
+                   :fits (fits? (take 2 (core/output-size)))
+                   :frames (frames-run?)
+                   :focus (focus-agrees? all)}
+           _ (shot! "07-docked-lid-closed")
+           _ (set-lid! false)
+           _ (pump-until! #(settled? all) 1000)
+           undocked {:output (vec (take 2 (core/output-size)))
+                     :panel-on (on? :internal)
+                     :fits (fits? (take 2 (core/output-size)))}
+           removed (core/remove-output! -1)
+           _ (pump! 200)
+           _ (set-lid! true)
+           _ (pump! 200)
+           lid-alone {:running (core/running?) :panel-off (not (on? :internal))}
+           _ (set-lid! false)
+           _ (pump! 200)
+           reopened {:panel-on (on? :internal) :frames (frames-run?) :output (vec (take 2 (core/output-size)))}]
+       (record! :hotplug {:added added :removed removed
+                          :mirror (dissoc mirror :outputs) :mirror-outputs (:outputs mirror)
+                          :docked docked :undocked undocked
+                          :lid-alone lid-alone :reopened reopened
+                          :running (core/running?)
+                          :focus (focus-agrees? all)})))
 
     ;; 10. Close windows: focus goes to the previous one, no window is left blank.
     (vm/focus! (window-of t2))
@@ -523,7 +523,7 @@
                                      :mismatch-frames (:mismatch-frames r)
                                      :focus (focus-agrees? [t1 ch])}}))
 
-    ;; 11. Launching: how long vela's loop stops per launch (it forks itself).
+    ;; 11. Launching: how long segel's loop stops per launch (it forks itself).
     (let [ts (vec (for [_ (range 20)]
                     (let [t0 (core/clock-us)]
                       (core/spawn-detached! ["true"])

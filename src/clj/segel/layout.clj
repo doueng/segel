@@ -1,5 +1,5 @@
-(ns vela.layout
-  "Pure declarative window layout solver for vela.
+(ns segel.layout
+  "Pure declarative window layout solver for segel.
 
   A workspace layout is Clojure data (Hiccup for windows):
     [:win id]

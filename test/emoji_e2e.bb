@@ -1,19 +1,19 @@
 #!/usr/bin/env bb
 ;; Do notifications draw emoji in colour, ZWJ sequences as one glyph?
-;; Boots headless vela (GLES, 2560x1600 @ 1.6) and shows one notification at
+;; Boots headless segel (GLES, 2560x1600 @ 1.6) and shows one notification at
 ;; a time, saving each frame, then measures the toast's colourful pixels:
 ;; plain text has none, emoji have many, and the family emoji written with
 ;; ZWJs (one glyph) is far narrower than the same three people without them.
 ;; Saves sample.ppm, a notification with several emoji, ZWJ sequences and λ,
 ;; in $EMOJI_OUT when set.
 ;;
-;; Usage: VELA_BIN=build/vela bb test/emoji_e2e.bb
+;; Usage: SEGEL_BIN=build/segel bb test/emoji_e2e.bb
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[clojure.string :as str])
 
-(def vela-bin (str (fs/absolutize (or (System/getenv "VELA_BIN") "build/vela"))))
-(def dir (str (fs/create-temp-dir {:prefix "vela-emoji-"})))
+(def segel-bin (str (fs/absolutize (or (System/getenv "SEGEL_BIN") "build/segel"))))
+(def dir (str (fs/create-temp-dir {:prefix "segel-emoji-"})))
 (def out-dir (or (System/getenv "EMOJI_OUT") dir))
 (fs/create-dirs out-dir)
 
@@ -32,12 +32,12 @@
 
 (defn shot-path [k] (str out-dir "/" (name k) ".ppm"))
 
-(defn vela-expr []
+(defn segel-expr []
   (str "(doseq [[k [s b]] '" (pr-str (into [] (map (fn [[k v]] [(shot-path k) v]) cases))) "]"
-       "  (swap! vela.main/ui-state assoc :notifications [])"
-       "  (vela.main/notify! s b :timeout-ms 0 :id 1)"
-       "  (vela.core/screenshot! k)"
-       "  (vela.core/render-now!))"
+       "  (swap! segel.main/ui-state assoc :notifications [])"
+       "  (segel.main/notify! s b :timeout-ms 0 :id 1)"
+       "  (segel.core/screenshot! k)"
+       "  (segel.core/render-now!))"
        ":done"))
 
 (defn read-ppm
@@ -58,8 +58,7 @@
       (cond (>= y y1) {:n n :width (if (neg? hi) 0 (inc (- hi lo)))}
             (>= x w) (recur (inc y) x0 n lo hi)
             :else (let [i (+ off (* 3 (+ x (* y w))))
-                        r (bit-and 0xff (aget bs i)) g (bit-and 0xff (aget bs (inc i))) b (bit-and 0xff (aget bs (+ 2 i)))
-]
+                        r (bit-and 0xff (aget bs i)) g (bit-and 0xff (aget bs (inc i))) b (bit-and 0xff (aget bs (+ 2 i)))]
                     (if (pred r g b)
                       (recur y (inc x) (inc n) (min lo x) (max hi x))
                       (recur y (inc x) n lo hi)))))))
@@ -79,20 +78,20 @@
 
 (def env
   (-> (into {} (System/getenv))
-      (dissoc "VELA_SOCKET")
+      (dissoc "SEGEL_SOCKET")
       (merge {"XDG_CONFIG_HOME" (str dir "/config") "XDG_STATE_HOME" (str dir "/state")
               "HOME" (str dir "/home")
               "DBUS_SESSION_BUS_ADDRESS" (str "unix:path=" dir "/no-bus")
-              "WAYLAND_DISPLAY" "" "VELA_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
-              "VELA_NO_AUTOSTART" "1" "VELA_MODE" "test"
+              "WAYLAND_DISPLAY" "" "SEGEL_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
+              "SEGEL_NO_AUTOSTART" "1" "SEGEL_MODE" "test"
               "KEYWAY_SOCKET" (str dir "/keyway.sock")})))
 
 (try
   (fs/create-dirs (str dir "/home"))
-  (fs/create-dirs (str dir "/config/vela"))
-  (let [r (p/shell {:out :string :err :string :continue true :env env} vela-bin "--headless-eval" (vela-expr))]
+  (fs/create-dirs (str dir "/config/segel"))
+  (let [r (p/shell {:out :string :err :string :continue true :env env} segel-bin "--headless-eval" (segel-expr))]
     (when-not (zero? (:exit r)) (println (:out r) (:err r)))
-    (gate! (zero? (:exit r)) "headless vela showed the notifications")
+    (gate! (zero? (:exit r)) "headless segel showed the notifications")
     (gate! (every? #(fs/exists? (shot-path %)) (keys cases)) "every frame saved")
     (when (every? #(fs/exists? (shot-path %)) (keys cases))
       (let [m (into {} (map (fn [k] [k (colourful (shot-path k))]) (keys cases)))

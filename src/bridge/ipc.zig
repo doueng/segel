@@ -1,12 +1,12 @@
-//! Unix domain control socket ($XDG_RUNTIME_DIR/vela.sock) for `vela ctl`,
+//! Unix domain control socket ($XDG_RUNTIME_DIR/segel.sock) for `segel ctl`,
 //! live EDN/Clojure evaluation, and streaming event subscriptions.
 //!
 //! Wire framing: newline-delimited UTF-8 EDN/Clojure forms.
-//!   - Request:  `(vela/windows)\n`  or  `:subscribe\n`
+//!   - Request:  `(segel/windows)\n`  or  `:subscribe\n`
 //!   - Response: `<printed EDN result>\n`
 //!   - Events, to subscribers: `{:event ...}\n`. A subscriber that reads too
 //!     slowly loses events, and once its queue has room again it gets
-//!     `{:event :overflow :dropped N}\n`: re-read the state, e.g. (vela.main/windows).
+//!     `{:event :overflow :dropped N}\n`: re-read the state, e.g. (segel.main/windows).
 //!
 //! Nothing is lost silently. Each client has an output queue that is written
 //! as the socket takes it, so a reply arrives whole however late its reader
@@ -321,7 +321,7 @@ pub const IpcServer = struct {
                     consume(cl, nl + 1);
                 }
                 if (cl.eof) {
-                    // A last request without a newline (`vela ctl` half-closes).
+                    // A last request without a newline (`segel ctl` half-closes).
                     const line = std.mem.trim(u8, cl.buf[0..cl.len], " \r\n\t");
                     if (!self.takeLine(cl, idx, line, ctx, handler)) {
                         self.busy = true;
@@ -373,7 +373,7 @@ pub const IpcServer = struct {
         const cap = limits.ipc_reply_out_bytes_max;
         if (payload.len + nl.len > cap) {
             var eb: [96]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{:error \"reply of {d} bytes is over vela's IPC limit\"}}\n", .{payload.len}) catch unreachable;
+            const msg = std.fmt.bufPrint(&eb, "{{:error \"reply of {d} bytes is over segel's IPC limit\"}}\n", .{payload.len}) catch unreachable;
             cl.out.append(msg, cap) catch {
                 return self.closeClient(cl);
             };
@@ -392,7 +392,7 @@ pub const IpcServer = struct {
     }
 };
 
-/// Synchronous `vela ctl` client: sends `expr` to `sock_path` and writes reply to stdout.
+/// Synchronous `segel ctl` client: sends `expr` to `sock_path` and writes reply to stdout.
 pub fn runCtlClient(sock_path: []const u8, expr: []const u8) !void {
     const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
     defer sys.close(fd);

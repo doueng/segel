@@ -1,4 +1,4 @@
-# vela
+# segel
 
 A bespoke Wayland compositor for the Apple MacBook Air (M1, J313, Asahi Linux),
 written in **Zig 0.17** on **wlroots 0.20** with **[snabb](../snabb)** embedded
@@ -24,29 +24,29 @@ Or build the Guix package directly:
 
 ## Use
 
-    vela                  # bare-metal DRM/KMS (card1 AGX + card2 DCP)
-    vela --nested         # nested Wayland window (safe live dogfooding)
-    vela --headless       # 2560x1600 @ 1.6x headless session
-    vela ctl '(vela.main/windows)'
-    vela ctl '(vela.main/perf)'
+    segel                  # bare-metal DRM/KMS (card1 AGX + card2 DCP)
+    segel --nested         # nested Wayland window (safe live dogfooding)
+    segel --headless       # 2560x1600 @ 1.6x headless session
+    segel ctl '(segel.main/windows)'
+    segel ctl '(segel.main/perf)'
 
-In a login session vela appends its stderr (wlroots errors, aborts, and one-line
+In a login session segel appends its stderr (wlroots errors, aborts, and one-line
 notes on inputs, outputs, the first pointer motion and click, and the D-Bus
-notification name) to `~/.local/state/vela/vela.log`; `VELA_LOG=1` does the same
-for `--nested` and `--headless`. `(vela.core/perf)` reports the notification
+notification name) to `~/.local/state/segel/segel.log`; `SEGEL_LOG=1` does the same
+for `--nested` and `--headless`. `(segel.core/perf)` reports the notification
 bus as `:dbus` (`owner`, `queued`, `down` or `off`).
 
-The control socket (`$VELA_SOCKET`) takes newline-terminated forms and answers
+The control socket (`$SEGEL_SOCKET`) takes newline-terminated forms and answers
 each with one line, written whole however slowly the reader reads. A client
 that sends `:subscribe` gets `{:event ...}` lines; if it falls more than
-256 KB behind, vela drops its events and, once it catches up, sends
+256 KB behind, segel drops its events and, once it catches up, sends
 `{:event :overflow :dropped N}`, the cue to re-read state such as
-`(vela.main/windows)`. With all 32 client slots taken, a new connection
+`(segel.main/windows)`. With all 32 client slots taken, a new connection
 evicts the longest-idle client (no request in flight, not subscribed), or
 waits in the listen backlog. Requests beyond what the event queue takes
 wait in their client's buffer, unread, rather than being dropped.
 
-Your config lives at `~/.config/vela/init.clj` and hot-reloads on save inside
+Your config lives at `~/.config/segel/init.clj` and hot-reloads on save inside
 an error boundary (a broken config keeps the previous working keymap and flashes
 an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 [docs/index.html](docs/index.html).
@@ -71,7 +71,7 @@ an error banner). See [docs/init.example.clj](docs/init.example.clj) and
 
 Runs all 13 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
 core image, Clojure unit/FTS5/compat tests, Quint formal model check
-(`specs/quint/vela.qnt`), and headless real-Wayland E2E with 3 real `xdg-shell`
+(`specs/quint/segel.qnt`), and headless real-Wayland E2E with 3 real `xdg-shell`
 SHM clients at `2560x1600 @ 1.6x`, and `test/session_repro.sh`, which checks on a
 private D-Bus that Chrome-style early decoration and maximize requests, a late
 pointer, spawned children, a late or lost session bus, and the session log behave;
@@ -81,18 +81,18 @@ checks that the wallpaper covers the panel without changing shape (as Dusk's
 circle, shown 1:1; and `test/gesture_e2e.bb`, which checks that a client under the
 pointer gets touchpad pinch, swipe and hold through `zwp_pointer_gestures_v1`
 (pinch is how Chrome on Ozone Wayland, Tern and viewers zoom), fed through
-`(vela.core/gesture! kind phase fingers dx dy scale rotation)`; `test/layout_props.clj`,
+`(segel.core/gesture! kind phase fingers dx dy scale rotation)`; `test/layout_props.clj`,
 xmonad-style generative properties of the pure window model (every window tiled once, no
 overlaps or holes, focus always on a window that shows, open-then-close and switch-and-back
 change nothing, unrelated events leave the layout alone); and `test/tiling_e2e.clj`, which
 holds map-to-tiled and close-to-retiled latency to budgets with fast, Ghostty-, Chrome-speed
-and stuck clients and checks the screen (`vela.core/scene-windows`) against the model after
+and stuck clients and checks the screen (`segel.core/scene-windows`) against the model after
 every step, including requests sent over the IPC socket; `test/osd_e2e.bb`, which presses
 the volume and brightness keys on a private PipeWire with a dummy sink and a fake backlight
 and checks that the OSD pill shows the level `wpctl get-volume` reports, clamped, Off when
 muted; and `test/emoji_e2e.bb`, which shows notifications with emoji, ZWJ sequences, keycaps
 and λ and checks from the frame that they draw in colour as single glyphs. `test/nested_ghostty.bb` (not a gate;
-it needs test-display) checks real Ghostty windows in a nested vela. [docs/testing.html](docs/testing.html)
+it needs test-display) checks real Ghostty windows in a nested segel. [docs/testing.html](docs/testing.html)
 explains the approach.
 
 ## License

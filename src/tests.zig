@@ -20,7 +20,7 @@ test "hold-to-talk releases exactly once on key or modifier up" {
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("chrome", Mod.super, 50, true, false));
     try std.testing.expectEqual(router_mod.Decision{ .hold_end = 1 }, r.process("chrome", Mod.shift, Key.lmeta, false, false));
     try std.testing.expectEqual(@as(usize, 0), r.activeHoldCount());
-    // The held key's own release is vela's: the window never saw its press.
+    // The held key's own release is segel's: the window never saw its press.
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("chrome", 0, 50, false, false));
 }
 
@@ -31,7 +31,7 @@ test "a bound key's release never reaches the window that gains focus" {
     // must not arrive as a stray key 2 release in the newly focused window.
     try std.testing.expectEqual(router_mod.Decision{ .bind_fire = 7 }, r.process("a", Mod.alt, 3, true, false));
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("b", 0, 3, false, false));
-    // A second release (or one vela never saw pressed) still goes through.
+    // A second release (or one segel never saw pressed) still goes through.
     try std.testing.expectEqual(router_mod.Decision.forward, r.process("b", 0, 3, false, false));
     // Plain typing is untouched.
     try std.testing.expectEqual(router_mod.Decision.forward, r.process("b", 0, 30, true, false));

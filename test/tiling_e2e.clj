@@ -1,11 +1,11 @@
 ;; Tiling latency and correctness on real Wayland clients, headless.
 ;;
-;; Runs inside `vela --headless-eval` with test/scene_client.c clients that take
+;; Runs inside `segel --headless-eval` with test/scene_client.c clients that take
 ;; 0 ms (fast), 25 ms (Ghostty), 60 ms (Chrome) or 1 s (stuck) to draw a new size.
-;; In the spirit of sway's and Hyprland's suites, it drives vela the way the
+;; In the spirit of sway's and Hyprland's suites, it drives segel the way the
 ;; person does (clients opening and closing, and requests over the IPC socket as
-;; `vela ctl` sends them) and reads back what is on screen (core/scene-windows),
-;; then checks it against the pure model (vela.state/solve-active):
+;; `segel ctl` sends them) and reads back what is on screen (core/scene-windows),
+;; then checks it against the pure model (segel.state/solve-active):
 ;;
 ;;   - map-to-tiled: a window's map to the first frame that shows it in its tile
 ;;   - close-to-retiled: a close to the first frame that shows the others retiled
@@ -15,21 +15,21 @@
 ;;   - the screen matches the model: every tiled window once, no overlaps, all
 ;;     inside the work area, focus on a window that shows
 ;;
-;; TILING_OUT (default /tmp/vela-tiling) gets metrics.edn. TILING_GATE=1 asserts
+;; TILING_OUT (default /tmp/segel-tiling) gets metrics.edn. TILING_GATE=1 asserts
 ;; the budgets at the end and exits 1 on a failure.
 (ns tiling-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
-            [vela.core :as core]
-            [vela.default :as defaults]
-            [vela.main :as vm]
-            [vela.state :as state]))
+            [segel.core :as core]
+            [segel.default :as defaults]
+            [segel.main :as vm]
+            [segel.state :as state]))
 
-(def out-dir (or (System/getenv "TILING_OUT") "/tmp/vela-tiling"))
+(def out-dir (or (System/getenv "TILING_OUT") "/tmp/segel-tiling"))
 (def gate? (= "1" (System/getenv "TILING_GATE")))
-(def client-bin (or (System/getenv "VELA_SCENE_CLIENT") "build/scene_client"))
-(def vela-bin (or (System/getenv "VELA_BIN") "build/vela"))
+(def client-bin (or (System/getenv "SEGEL_SCENE_CLIENT") "build/scene_client"))
+(def segel-bin (or (System/getenv "SEGEL_BIN") "build/segel"))
 (fs/create-dirs out-dir)
 
 ;; Budgets (ms). A frame at 60 Hz is 16.7 ms; the layout may also wait for the
@@ -60,7 +60,7 @@
 
 ;; ------------------------------------------------------------------ clients
 
-(def env {"WAYLAND_DISPLAY" (core/socket-name) "VELA_SOCKET" (core/ipc-path)})
+(def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path)})
 (def client-n (atom 0))
 
 (defn log-lines [file]
@@ -193,9 +193,9 @@
      :problems (screen-problems)}))
 
 (defn ctl!
-  "Send FORM over vela's IPC socket as `vela ctl` does, pumping vela meanwhile."
+  "Send FORM over segel's IPC socket as `segel ctl` does, pumping segel meanwhile."
   [form]
-  (let [proc (p/process [vela-bin "ctl" (pr-str form)] {:extra-env env :out :string :err :string})]
+  (let [proc (p/process [segel-bin "ctl" (pr-str form)] {:extra-env env :out :string :err :string})]
     (pump-until! #(not (.isAlive (:proc proc))) 3000)
     (str/trim (:out @proc))))
 
@@ -224,13 +224,13 @@
   []
   (let [cs (reduce (fn [cs _] (conj cs (first (open! cs 0)))) [] (range 3))
         id (window-of (second cs))
-        steps [[:move `(vela.main/move-window-to-workspace! ~id 2)]
-               [:switch-2 '(vela.main/switch-workspace! 2)]
-               [:switch-1 '(vela.main/switch-workspace! 1)]
-               [:float '(vela.main/toggle-float!)]
-               [:unfloat '(vela.main/toggle-float!)]
-               [:fullscreen '(vela.main/toggle-fullscreen!)]
-               [:windowed '(vela.main/toggle-fullscreen!)]]
+        steps [[:move `(segel.main/move-window-to-workspace! ~id 2)]
+               [:switch-2 '(segel.main/switch-workspace! 2)]
+               [:switch-1 '(segel.main/switch-workspace! 1)]
+               [:float '(segel.main/toggle-float!)]
+               [:unfloat '(segel.main/toggle-float!)]
+               [:fullscreen '(segel.main/toggle-fullscreen!)]
+               [:windowed '(segel.main/toggle-fullscreen!)]]
         res (vec (for [[k form] steps]
                    (let [reply (ctl! form)]
                      (pump-until! #(settled? cs) 1500)
@@ -238,7 +238,7 @@
                      {:step k :reply reply :problems (screen-problems)})))]
     (doseq [c cs] (core/close! (window-of c)))
     (pump-until! #(empty? (vm/windows)) 2000)
-    {:steps res :windows-reply (ctl! '(count (vela.main/windows)))}))
+    {:steps res :windows-reply (ctl! '(count (segel.main/windows)))}))
 
 (defn gate! [m]
   (doseq [[k {:keys [open close]}] (:scenarios m)

@@ -1,11 +1,11 @@
 const std = @import("std");
 
-// vela: a bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux),
+// segel: a bespoke Wayland compositor for the M1 MacBook Air (Asahi Linux),
 // written in Zig 0.17 with snabb embedded in-process so policy, layouts,
 // tabs, Dusk-style UI overlays, launcher, notifications, and clipboard share
 // one heap and one epoll loop.
 //
-//   zig build -p build --release      build/vela (ReleaseSafe, with core image)
+//   zig build -p build --release      build/segel (ReleaseSafe, with core image)
 //   zig build test                    Zig unit + invariant tests
 //
 // Dynamic glibc linkage is required for Mesa (asahi_dri.so) and wlroots-0.20.
@@ -67,7 +67,7 @@ pub fn build(b: *std.Build) void {
     });
     tc.addIncludePath(gen_headers.getDirectory());
     for (system_libs) |lib| tc.linkSystemLibrary(lib, .{});
-    mod.addImport("vela_c", tc.createModule());
+    mod.addImport("segel_c", tc.createModule());
 
     linkSystemLibs(mod);
     // A non-native target gets no RUNPATH from the library paths (Guix's own
@@ -79,7 +79,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const exe = b.addExecutable(.{
-        .name = "vela",
+        .name = "segel",
         .root_module = mod,
     });
     // Fix executable load address so snabb's --dump-image native pointers
@@ -89,7 +89,7 @@ pub fn build(b: *std.Build) void {
     if (with_image) {
         const dump = b.addRunArtifact(exe);
         dump.addArg("--dump-image");
-        const img = dump.addOutputFileArg("vela.img");
+        const img = dump.addOutputFileArg("segel.img");
         const join = b.addSystemCommand(&.{
             "sh",
             "-c",
@@ -98,8 +98,8 @@ pub fn build(b: *std.Build) void {
         });
         join.addArtifactArg(exe);
         join.addFileArg(img);
-        const out = join.addOutputFileArg("vela");
-        b.getInstallStep().dependOn(&b.addInstallFileWithDir(out, .prefix, "vela").step);
+        const out = join.addOutputFileArg("segel");
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(out, .prefix, "segel").step);
     } else {
         b.getInstallStep().dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .prefix } }).step);
     }
