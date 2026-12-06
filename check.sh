@@ -14,8 +14,9 @@
 #   8. Proportions at 2560x1600 @ 1.6 (test/aspect_e2e.bb): the wallpaper covers the panel
 #      as Dusk's :fit :cover does under Hyprland, and a fractional-scale client's circle
 #      stays a circle, shown 1:1
-#   9. Touchpad gestures (test/gesture_e2e.bb): a real client under the pointer gets
-#      zwp_pointer_gestures_v1 pinch, swipe and hold, as Chrome takes pinch to zoom
+#   9. Touchpad gestures and taps (test/gesture_e2e.bb): a real client under the pointer
+#      gets zwp_pointer_gestures_v1 pinch, swipe and hold, as Chrome takes pinch to zoom,
+#      and tap clicks (two fingers right by default, :lrm; :lmr; tap off)
 #  10. Layout properties (test/layout_props.clj): xmonad-style generative invariants and
 #      laws over the pure model (segel.state, segel.layout), shrunk to minimal command lists
 #  11. Tiling latency (test/tiling_e2e.clj): map-to-tiled and close-to-retiled budgets with
@@ -107,7 +108,7 @@ run_in_env sh -c '
   SEGEL_BIN=build/segel PATTERN_CLIENT=build/pattern_client bb test/aspect_e2e.bb
 '
 
-echo "== 9. Touchpad gestures reach the client (pinch to zoom, swipe, hold)"
+echo "== 9. Touchpad gestures and taps reach the client (pinch to zoom, swipe, hold, two-finger tap right click)"
 run_in_env sh -c '
   WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
   WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)

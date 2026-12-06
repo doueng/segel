@@ -21,6 +21,7 @@ const roder_mod = @import("roder.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
 const ring_mod = @import("../ring.zig");
+const touchpad_mod = @import("../input/touchpad.zig");
 
 pub const BackendMode = enum {
     auto,
@@ -221,6 +222,13 @@ pub const KeyboardSlot = struct {
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
 
+/// A libinput touchpad, kept so a new (set-touchpad! ...) reaches it.
+pub const TouchpadSlot = struct {
+    used: bool = false,
+    dev: ?*c.wlr_input_device = null,
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
 pub const SwitchSlot = struct {
     used: bool = false,
     comp: *Compositor = undefined,
@@ -314,6 +322,9 @@ pub const Compositor = struct {
     outputs: [limits.outputs_max]OutputSlot = @splat(.{}),
     keyboards: [16]KeyboardSlot = @splat(.{}),
     switches: [8]SwitchSlot = @splat(.{}),
+    touchpads: [8]TouchpadSlot = @splat(.{}),
+    /// Tap to click, drag and disable-while-typing, from init.clj.
+    touchpad: touchpad_mod.Config = .{},
 
     router: router_mod.Router = .{},
     scene: scene_mod.Scene = .{},
@@ -361,6 +372,7 @@ pub const Compositor = struct {
 
     pub fn init(self: *Compositor, mode: BackendMode, head_w: i32, head_h: i32, scale: f32) !void {
         self.next_win_id = 1;
+        self.touchpad = .{};
         self.scene.full_damage = true;
         self.scene.blur_enabled = true;
         self.scene.blur_passes = 2;
@@ -606,6 +618,13 @@ pub const Compositor = struct {
                 removeListener(&slot.l_toggle);
                 removeListener(&slot.l_destroy);
                 slot.used = false;
+            }
+        }
+        for (&self.touchpads) |*slot| {
+            if (slot.used) {
+                removeListener(&slot.l_destroy);
+                slot.used = false;
+                slot.dev = null;
             }
         }
         if (self.display) |d| {
@@ -1308,22 +1327,91 @@ pub const Compositor = struct {
         c.wlr_seat_set_capabilities(seat, caps);
     }
 
-    /// Exact Apple SPI Trackpad tuning matching desktop/configs/hypr/hyprland.lua.
-    fn configureAppleTrackpad(_: *Compositor, dev: *c.wlr_input_device) void {
+    /// Apple SPI Trackpad tuning as under Hyprland (natural two-finger scroll,
+    /// clickfinger, adaptive accel 0.3), with tap to click, drag and
+    /// disable-while-typing from `touchpad` (init.clj's set-touchpad!).
+    fn configureAppleTrackpad(self: *Compositor, dev: *c.wlr_input_device) void {
         if (!c.wlr_input_device_is_libinput(dev)) return;
         const li = c.wlr_libinput_get_device_handle(dev) orelse return;
         if (c.libinput_device_config_tap_get_finger_count(li) > 0) {
-            _ = c.libinput_device_config_tap_set_enabled(li, c.LIBINPUT_CONFIG_TAP_DISABLED);
+            self.trackTouchpad(dev);
+            applyTouchpad(li, self.touchpad);
             _ = c.libinput_device_config_scroll_set_natural_scroll_enabled(li, 1);
             _ = c.libinput_device_config_scroll_set_method(li, c.LIBINPUT_CONFIG_SCROLL_2FG);
             _ = c.libinput_device_config_click_set_method(li, c.LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER);
-            _ = c.libinput_device_config_dwt_set_enabled(li, c.LIBINPUT_CONFIG_DWT_ENABLED);
             _ = c.libinput_device_config_middle_emulation_set_enabled(li, c.LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED);
         }
         if (c.libinput_device_config_accel_is_available(li) != 0) {
             _ = c.libinput_device_config_accel_set_profile(li, c.LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE);
             _ = c.libinput_device_config_accel_set_speed(li, 0.3);
         }
+    }
+
+    fn applyTouchpad(li: *c.libinput_device, t: touchpad_mod.Config) void {
+        _ = c.libinput_device_config_tap_set_enabled(li, if (t.tap) c.LIBINPUT_CONFIG_TAP_ENABLED else c.LIBINPUT_CONFIG_TAP_DISABLED);
+        _ = c.libinput_device_config_tap_set_button_map(li, switch (t.tap_button_map) {
+            .lrm => c.LIBINPUT_CONFIG_TAP_MAP_LRM,
+            .lmr => c.LIBINPUT_CONFIG_TAP_MAP_LMR,
+        });
+        _ = c.libinput_device_config_tap_set_drag_enabled(li, if (t.tap_drag) c.LIBINPUT_CONFIG_DRAG_ENABLED else c.LIBINPUT_CONFIG_DRAG_DISABLED);
+        _ = c.libinput_device_config_tap_set_drag_lock_enabled(li, switch (t.drag_lock) {
+            .off => c.LIBINPUT_CONFIG_DRAG_LOCK_DISABLED,
+            .timeout => c.LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_TIMEOUT,
+            .sticky => c.LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY,
+        });
+        if (c.libinput_device_config_dwt_is_available(li) != 0) {
+            _ = c.libinput_device_config_dwt_set_enabled(li, if (t.dwt) c.LIBINPUT_CONFIG_DWT_ENABLED else c.LIBINPUT_CONFIG_DWT_DISABLED);
+        }
+    }
+
+    fn trackTouchpad(self: *Compositor, dev: *c.wlr_input_device) void {
+        for (&self.touchpads) |*slot| {
+            if (slot.used and slot.dev == dev) return;
+        }
+        for (&self.touchpads) |*slot| {
+            if (!slot.used) {
+                slot.* = .{ .used = true, .dev = dev };
+                addListener(&dev.events.destroy, &slot.l_destroy, onTouchpadDestroy);
+                return;
+            }
+        }
+    }
+
+    fn onTouchpadDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *TouchpadSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&slot.l_destroy);
+        slot.used = false;
+        slot.dev = null;
+    }
+
+    /// Take new touchpad settings and apply them to every touchpad now attached
+    /// (and to any that attaches later). Returns how many were updated.
+    pub fn setTouchpad(self: *Compositor, t: touchpad_mod.Config) u32 {
+        self.touchpad = t;
+        var n: u32 = 0;
+        for (&self.touchpads) |*slot| {
+            const dev = slot.dev orelse continue;
+            if (!slot.used) continue;
+            const li = c.wlr_libinput_get_device_handle(dev) orelse continue;
+            applyTouchpad(li, t);
+            n += 1;
+        }
+        return n;
+    }
+
+    /// A FINGERS-finger tap as libinput reports it under the current settings: a
+    /// press and release of the mapped button on the cursor's button signal, the
+    /// path a real tap takes from wlroots' libinput backend (for tests and
+    /// scripts). Returns the button, or null when such a tap does not click.
+    pub fn injectTap(self: *Compositor, fingers: u32) ?u32 {
+        const cur = self.cursor orelse return null;
+        const button = self.touchpad.tapButton(fingers) orelse return null;
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        var down: c.wlr_pointer_button_event = .{ .pointer = null, .time_msec = t, .button = button, .state = c.WL_POINTER_BUTTON_STATE_PRESSED };
+        c.wl_signal_emit_mutable(&cur.*.events.button, &down);
+        var up: c.wlr_pointer_button_event = .{ .pointer = null, .time_msec = t +% 1, .button = button, .state = c.WL_POINTER_BUTTON_STATE_RELEASED };
+        c.wl_signal_emit_mutable(&cur.*.events.button, &up);
+        return button;
     }
 
     fn attachKeyboard(self: *Compositor, kbd: *c.wlr_keyboard) void {

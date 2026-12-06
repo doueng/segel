@@ -81,7 +81,9 @@ checks that the wallpaper covers the panel without changing shape (as Dusk's
 circle, shown 1:1; and `test/gesture_e2e.bb`, which checks that a client under the
 pointer gets touchpad pinch, swipe and hold through `zwp_pointer_gestures_v1`
 (pinch is how Chrome on Ozone Wayland, Tern and viewers zoom), fed through
-`(segel.core/gesture! kind phase fingers dx dy scale rotation)`; `test/layout_props.clj`,
+`(segel.core/gesture! kind phase fingers dx dy scale rotation)`, and that taps click
+as `(segel.core/set-touchpad! {...})` maps them (by default a two-finger tap is a right
+click), fed through `(segel.core/tap! fingers)`; `test/layout_props.clj`,
 xmonad-style generative properties of the pure window model (every window tiled once, no
 overlaps or holes, focus always on a window that shows, open-then-close and switch-and-back
 change nothing, unrelated events leave the layout alone); and `test/tiling_e2e.clj`, which

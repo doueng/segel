@@ -17,6 +17,7 @@ const E = api.err.Error;
 const limits = @import("../limits.zig");
 const c = @import("../c.zig").c;
 const comp_mod = @import("../hal/compositor.zig");
+const touchpad_mod = @import("../input/touchpad.zig");
 const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
@@ -243,6 +244,42 @@ fn gestureF(args: []Value) E!Value {
     const fingers: u32 = @intCast(std.math.clamp(try asInt(args[2], "gesture!"), 1, 5));
     const ok = comp.injectGesture(kind, phase, fingers, try asFloat(args[3], "gesture!"), try asFloat(args[4], "gesture!"), try asFloat(args[5], "gesture!"), try asFloat(args[6], "gesture!"));
     return if (ok) .true else .false;
+}
+
+/// (set-touchpad! {:tap true :tap-button-map :lrm :tap-drag true :drag-lock :off
+/// :dwt true}): touchpad settings, each key falling back to that default (so a
+/// key removed from init.clj reverts on reload). :tap-button-map :lrm taps one
+/// finger left, two right, three middle; :lmr swaps right and middle.
+/// :drag-lock is :off, :timeout or :sticky. Applies to every touchpad now and
+/// later; returns how many attached touchpads it updated.
+fn setTouchpadF(args: []Value) E!Value {
+    try arity(args, 1, "set-touchpad!");
+    const m = args[0];
+    var t: touchpad_mod.Config = .{};
+    const tap_v = try mapGet(m, "tap");
+    if (!tap_v.isNil()) t.tap = asBool(tap_v);
+    const map_v = try mapGet(m, "tap-button-map");
+    if (!map_v.isNil()) t.tap_button_map = std.meta.stringToEnum(touchpad_mod.TapButtonMap, try asBytes(map_v, "set-touchpad!")) orelse
+        return fail("segel.core/set-touchpad!: :tap-button-map is :lrm or :lmr", .{});
+    const drag_v = try mapGet(m, "tap-drag");
+    if (!drag_v.isNil()) t.tap_drag = asBool(drag_v);
+    const lock_v = try mapGet(m, "drag-lock");
+    if (!lock_v.isNil()) t.drag_lock = std.meta.stringToEnum(touchpad_mod.DragLock, try asBytes(lock_v, "set-touchpad!")) orelse
+        return fail("segel.core/set-touchpad!: :drag-lock is :off, :timeout or :sticky", .{});
+    const dwt_v = try mapGet(m, "dwt");
+    if (!dwt_v.isNil()) t.dwt = asBool(dwt_v);
+    return Value.makeFix(@intCast(comp.setTouchpad(t)));
+}
+
+/// (tap! fingers): a FINGERS-finger touchpad tap as libinput sends it under the
+/// current settings, a press and release of the mapped button on the cursor's
+/// signals (for tests and scripts). Returns the button code (272 left, 273
+/// right, 274 middle), or nil when such a tap does not click.
+fn tapF(args: []Value) E!Value {
+    try arity(args, 1, "tap!");
+    const fingers: u32 = @intCast(std.math.clamp(try asInt(args[0], "tap!"), 1, 5));
+    const b = comp.injectTap(fingers) orelse return .nil;
+    return Value.makeFix(@intCast(b));
 }
 
 /// Unplug output slot I (negative counts from the last one in use), as a
@@ -952,6 +989,8 @@ pub fn define() !void {
     try defN(n, "add-headless-output!", addHeadlessOutputF);
     try defN(n, "remove-output!", removeOutputF);
     try defN(n, "gesture!", gestureF);
+    try defN(n, "set-touchpad!", setTouchpadF);
+    try defN(n, "tap!", tapF);
     try defN(n, "close!", closeF);
     try defN(n, "windows-raw", windowsRawF);
     try defN(n, "scene-windows", sceneWindowsF);

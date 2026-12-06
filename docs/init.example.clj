@@ -11,6 +11,15 @@
                     :blur-offset 2.0
                     :radius 11.0})
 
+;; Touchpad. Tap to click with libinput's :lrm map: one finger left, two right,
+;; three middle (:lmr swaps right and middle). Keys left out take these
+;; defaults; :drag-lock is :off, :timeout or :sticky.
+(core/set-touchpad! {:tap true
+                     :tap-button-map :lrm
+                     :tap-drag true
+                     :drag-lock :off
+                     :dwt true})
+
 ;; Optional custom wallpaper (JPEG decoded once into GPU texture)
 ;; (core/load-wallpaper! (str (System/getenv "HOME") "/.config/dusk/wallpaper.jpg"))
 

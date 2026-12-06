@@ -5,6 +5,7 @@ const router_mod = @import("input/router.zig");
 const ui_mod = @import("render/ui.zig");
 const scene_mod = @import("render/scene.zig");
 const emoji_mod = @import("render/emoji.zig");
+const touchpad = @import("input/touchpad.zig");
 
 const Router = router_mod.Router;
 const Mod = router_mod.Mod;
@@ -425,4 +426,19 @@ test "adjacent emoji share a segment; text after them does not" {
     const n = segments("🎉🚀done", &out);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqualStrings("🎉🚀", out[0]);
+}
+
+test "touchpad tap: one finger left, two right, three middle (lrm); lmr swaps; off sends none" {
+    const d: touchpad.Config = .{};
+    try std.testing.expect(d.tap and d.tap_drag and d.dwt and d.drag_lock == .off);
+    try std.testing.expectEqual(@as(?u32, touchpad.BTN_LEFT), d.tapButton(1));
+    try std.testing.expectEqual(@as(?u32, touchpad.BTN_RIGHT), d.tapButton(2));
+    try std.testing.expectEqual(@as(?u32, touchpad.BTN_MIDDLE), d.tapButton(3));
+    try std.testing.expectEqual(@as(?u32, null), d.tapButton(4));
+    const lmr: touchpad.Config = .{ .tap_button_map = .lmr };
+    try std.testing.expectEqual(@as(?u32, touchpad.BTN_MIDDLE), lmr.tapButton(2));
+    try std.testing.expectEqual(@as(?u32, touchpad.BTN_RIGHT), lmr.tapButton(3));
+    const off: touchpad.Config = .{ .tap = false };
+    try std.testing.expectEqual(@as(?u32, null), off.tapButton(1));
+    try std.testing.expectEqual(@as(?u32, null), off.tapButton(2));
 }
