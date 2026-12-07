@@ -236,6 +236,36 @@ pub const PopupSlot = struct {
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
 
+/// A wlr-layer-shell surface: slurp's region picker, a bar, a launcher
+/// (T353). segel puts it on the primary output from its anchors and margins
+/// (exclusive zones are not honoured: the layout keeps the whole output),
+/// configures it on its first commit and when its size changes, sends it
+/// frame callbacks, draws the top and overlay layers over windows and segel's
+/// own panels (render/gpu.zig), lets them take the pointer first, and gives
+/// one that asks for exclusive keyboard interactivity the keyboard while it is
+/// mapped. Background and bottom layers are configured but not drawn.
+pub const LayerSlot = struct {
+    used: bool = false,
+    mapped: bool = false,
+    comp: *Compositor = undefined,
+    ls: ?*c.wlr_layer_surface_v1 = null,
+    /// Layout position and configured size, logical px.
+    x: i32 = 0,
+    y: i32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+    l_commit: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_map: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_unmap: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+
+    /// Drawn and hit-tested above windows: the top and overlay layers.
+    fn above(self: *const LayerSlot) bool {
+        const ls = self.ls orelse return false;
+        return self.used and self.mapped and ls.*.current.layer >= c.ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+    }
+};
+
 /// A libinput touchpad, kept so a new (set-touchpad! ...) reaches it.
 pub const TouchpadSlot = struct {
     used: bool = false,
@@ -337,6 +367,7 @@ pub const Compositor = struct {
 
     windows: [limits.windows_max]Window = @splat(.{}),
     popups: [limits.popups_max]PopupSlot = @splat(.{}),
+    layers: [limits.layers_max]LayerSlot = @splat(.{}),
     /// Buttons whose press went to segel's own UI (tab bar, palette): their
     /// release goes there too, never to a client that saw no press.
     ui_buttons: u8 = 0,
@@ -370,6 +401,7 @@ pub const Compositor = struct {
     l_new_input: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_toplevel: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_popup: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_layer: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_set_tag: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_deco: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_req_activate: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -481,7 +513,9 @@ pub const Compositor = struct {
             self.xdg_activation = act;
             addListener(&act.*.events.request_activate, &self.l_req_activate, onRequestActivate);
         }
-        self.layer_shell = c.wlr_layer_shell_v1_create(display, 4);
+        const lsh = c.wlr_layer_shell_v1_create(display, 4) orelse return error.LayerShellFailed;
+        self.layer_shell = lsh;
+        addListener(&lsh.*.events.new_surface, &self.l_new_layer, onNewLayer);
         self.session_lock_mgr = c.wlr_session_lock_manager_v1_create(display);
 
         // Seat + Hardware Cursor + Adwaita XCursor + cursor-shape-v1
@@ -604,6 +638,7 @@ pub const Compositor = struct {
         removeListener(&self.l_new_input);
         removeListener(&self.l_new_toplevel);
         removeListener(&self.l_new_popup);
+        removeListener(&self.l_new_layer);
         removeListener(&self.l_set_tag);
         removeListener(&self.l_new_deco);
         removeListener(&self.l_req_activate);
@@ -732,6 +767,7 @@ pub const Compositor = struct {
             if (self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
                 .ctx = @ptrCast(self),
                 .get_surface = lookupWindowSurface,
+                .each_layer = eachLayer,
             })) {
                 self.sendFrameDoneAll();
                 rendered = true;
@@ -769,6 +805,18 @@ pub const Compositor = struct {
         }
         self.focused_win_id = win_id;
         const seat = self.seat orelse return;
+        // A layer surface that asked for the keyboard (slurp, for its Escape)
+        // keeps it while it is up; the window gets it when it goes.
+        if (self.exclusiveLayer()) |ls_surf| {
+            if (seat.keyboard_state.focused_surface != ls_surf) {
+                const k = c.wlr_seat_get_keyboard(seat);
+                if (k != null)
+                    c.wlr_seat_keyboard_notify_enter(seat, ls_surf, &k.*.keycodes[0], k.*.num_keycodes, &k.*.modifiers)
+                else
+                    c.wlr_seat_keyboard_notify_enter(seat, ls_surf, null, 0, null);
+            }
+            return;
+        }
         if (win_id == 0) {
             c.wlr_seat_keyboard_notify_clear_focus(seat);
             self.roder.pushFocus("");
@@ -999,6 +1047,24 @@ pub const Compositor = struct {
                 // The whole surface tree: its subsurfaces and popups (menus)
                 // wait for frame callbacks too.
                 if (w.toplevel) |tl| c.wlr_xdg_surface_for_each_surface(tl.*.base, sendFrameDone, &ts);
+            }
+        }
+        for (&self.layers) |*l| {
+            if (!l.used or !l.mapped) continue;
+            if (l.ls) |ls| c.wlr_layer_surface_v1_for_each_surface(ls, sendFrameDone, &ts);
+        }
+    }
+
+    /// Visit the mapped top and overlay layer surfaces, bottom first, with
+    /// their layout position: render/gpu.zig draws them over the windows.
+    fn eachLayer(ctx: *anyopaque, visit: gpu_mod.LayerVisit, data: ?*anyopaque) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        for ([_]u32{ c.ZWLR_LAYER_SHELL_V1_LAYER_TOP, c.ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY }) |layer| {
+            for (&self.layers) |*l| {
+                if (!l.above()) continue;
+                const ls = l.ls orelse continue;
+                if (ls.*.current.layer != layer) continue;
+                visit(data, ls, l.x, l.y);
             }
         }
     }
@@ -1307,6 +1373,7 @@ pub const Compositor = struct {
         _ = self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
             .ctx = @ptrCast(self),
             .get_surface = lookupWindowSurface,
+            .each_layer = eachLayer,
         });
         self.sendFrameDoneAll();
     }
@@ -1643,6 +1710,16 @@ pub const Compositor = struct {
         const lx: f32 = @floatCast(cur.x);
         const ly: f32 = @floatCast(cur.y);
 
+        // Layer surfaces (slurp's picker) sit over everything, segel's UI too.
+        var lsx: f64 = 0;
+        var lsy: f64 = 0;
+        if (self.layerSurfaceAt(cur.x, cur.y, &lsx, &lsy)) |s| {
+            if (seat.pointer_state.focused_surface != s and !self.cursor_hidden) self.setDefaultCursor();
+            c.wlr_seat_pointer_notify_enter(seat, s, lsx, lsy);
+            c.wlr_seat_pointer_notify_motion(seat, time_msec, lsx, lsy);
+            return;
+        }
+
         // Clickable compositor UI overlays (tab bar, palette, notifications, hints) sit above windows.
         if (self.scene.ui_tree.hitTest(lx, ly) != null) {
             if (seat.pointer_state.focused_surface != null) {
@@ -1740,7 +1817,10 @@ pub const Compositor = struct {
             self.ui_buttons &= ~bit;
             return;
         }
-        if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
+        var on_layer_x: f64 = 0;
+        var on_layer_y: f64 = 0;
+        const on_layer = self.layerSurfaceAt(cur.x, cur.y, &on_layer_x, &on_layer_y) != null;
+        if (state == c.WL_POINTER_BUTTON_STATE_PRESSED and !on_layer) {
             if (self.scene.ui_tree.hitTest(lx, ly)) |click_id| {
                 self.ui_buttons |= bit;
                 self.events.push(.{ .kind = .ui_click, .id = click_id, .a = button });
@@ -2003,6 +2083,131 @@ pub const Compositor = struct {
         // and its app would hang, so fail its client loudly instead.
         std.debug.print("segel: {d} windows open; refusing a new toplevel (no_memory)\n", .{limits.windows_max});
         c.wl_resource_post_no_memory(tl.resource);
+    }
+
+    // Layer shell (T353).
+
+    fn onNewLayer(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_layer", @as(*c.wl_listener, @ptrCast(listener)));
+        const ls: *c.wlr_layer_surface_v1 = @ptrCast(@alignCast(data orelse return));
+        if (ls.output == null) {
+            const slot = self.primarySlot() orelse {
+                c.wlr_layer_surface_v1_destroy(ls);
+                return;
+            };
+            ls.output = slot.wlr_output;
+        }
+        for (&self.layers) |*slot| {
+            if (slot.used) continue;
+            slot.* = .{ .used = true, .comp = self, .ls = ls };
+            addListener(&ls.surface.*.events.commit, &slot.l_commit, onLayerCommit);
+            addListener(&ls.surface.*.events.map, &slot.l_map, onLayerMap);
+            addListener(&ls.surface.*.events.unmap, &slot.l_unmap, onLayerUnmap);
+            addListener(&ls.events.destroy, &slot.l_destroy, onLayerDestroy);
+            return;
+        }
+        std.debug.print("segel: {d} layer surfaces open; refusing a new one\n", .{limits.layers_max});
+        c.wlr_layer_surface_v1_destroy(ls);
+    }
+
+    /// Place SLOT's surface on the primary output from its anchors and
+    /// margins, and configure it when its size changed or it never was.
+    fn arrangeLayer(self: *Compositor, slot: *LayerSlot, initial: bool) void {
+        const ls = slot.ls orelse return;
+        const st = &ls.*.current;
+        const ow, const oh = self.outputSize();
+        const top = (st.anchor & c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) != 0;
+        const bottom = (st.anchor & c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) != 0;
+        const left = (st.anchor & c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) != 0;
+        const right = (st.anchor & c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT) != 0;
+        const ml: i32 = st.margin.left;
+        const mr: i32 = st.margin.right;
+        const mt: i32 = st.margin.top;
+        const mb: i32 = st.margin.bottom;
+        const w: i32 = if (st.desired_width == 0) @max(0, ow - ml - mr) else @intCast(st.desired_width);
+        const h: i32 = if (st.desired_height == 0) @max(0, oh - mt - mb) else @intCast(st.desired_height);
+        slot.x = if (left and !right) ml else if (right and !left) ow - w - mr else @divTrunc(ow - w, 2);
+        slot.y = if (top and !bottom) mt else if (bottom and !top) oh - h - mb else @divTrunc(oh - h, 2);
+        const uw: u32 = @intCast(w);
+        const uh: u32 = @intCast(h);
+        if (initial or uw != slot.w or uh != slot.h) {
+            slot.w = uw;
+            slot.h = uh;
+            _ = c.wlr_layer_surface_v1_configure(ls, uw, uh);
+        }
+    }
+
+    fn onLayerCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *LayerSlot = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
+        const ls = slot.ls orelse return;
+        const comp = slot.comp;
+        comp.arrangeLayer(slot, ls.*.initial_commit);
+        comp.scene.markFullDamage();
+        comp.scheduleAllOutputs();
+    }
+
+    /// Keyboard and pointer after a layer surface came or went.
+    fn layersChanged(self: *Compositor) void {
+        if (!self.running) return;
+        self.focusWindow(self.focused_win_id);
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        self.updatePointerFocus(t);
+        self.scene.markFullDamage();
+        self.scheduleAllOutputs();
+    }
+
+    fn onLayerMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *LayerSlot = @fieldParentPtr("l_map", @as(*c.wl_listener, @ptrCast(listener)));
+        slot.mapped = true;
+        slot.comp.layersChanged();
+    }
+
+    fn onLayerUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *LayerSlot = @fieldParentPtr("l_unmap", @as(*c.wl_listener, @ptrCast(listener)));
+        slot.mapped = false;
+        slot.comp.layersChanged();
+    }
+
+    fn onLayerDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *LayerSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        const comp = slot.comp;
+        removeListener(&slot.l_commit);
+        removeListener(&slot.l_map);
+        removeListener(&slot.l_unmap);
+        removeListener(&slot.l_destroy);
+        slot.* = .{};
+        comp.layersChanged();
+    }
+
+    /// The surface of the topmost mapped layer surface that asked for the
+    /// keyboard exclusively, or null.
+    fn exclusiveLayer(self: *Compositor) ?*c.wlr_surface {
+        var found: ?*c.wlr_surface = null;
+        for (&self.layers) |*l| {
+            if (!l.above()) continue;
+            const ls = l.ls orelse continue;
+            if (ls.*.current.keyboard_interactive == c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) found = ls.*.surface;
+        }
+        return found;
+    }
+
+    /// The layer surface (top or overlay) under layout point LX, LY, overlay
+    /// first, with the point in its coordinates; null when there is none.
+    fn layerSurfaceAt(self: *Compositor, lx: f64, ly: f64, sx_out: *f64, sy_out: *f64) ?*c.wlr_surface {
+        for ([_]u32{ c.ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, c.ZWLR_LAYER_SHELL_V1_LAYER_TOP }) |layer| {
+            var i: usize = self.layers.len;
+            while (i > 0) {
+                i -= 1;
+                const l = &self.layers[i];
+                if (!l.above()) continue;
+                const ls = l.ls orelse continue;
+                if (ls.*.current.layer != layer) continue;
+                const sx = lx - @as(f64, @floatFromInt(l.x));
+                const sy = ly - @as(f64, @floatFromInt(l.y));
+                if (c.wlr_layer_surface_v1_surface_at(ls, sx, sy, sx_out, sy_out)) |s| return s;
+            }
+        }
+        return null;
     }
 
     /// The window a popup belongs to: up its parents to the toplevel. Null for

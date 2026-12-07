@@ -35,6 +35,9 @@
 #      xdg_popup menu, which segel configures, draws and sends frames; a click on it
 #      picks, a click elsewhere or a focus change dismisses it; every press has its
 #      release and no popup grab outlives its menu
+#  16. Layer-shell surfaces (test/layer_e2e.bb): slurp's full-screen overlay is
+#      configured, drawn over the screen and gone after, and a drag reaches it,
+#      so it prints the region (SKIPPED without slurp)
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -173,5 +176,8 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/popup_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/popup_client
   SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client bb test/popup_e2e.bb
 '
+
+echo "== 16. Layer-shell surfaces: slurp's region picker (test/layer_e2e.bb)"
+SEGEL_BIN=build/segel bb test/layer_e2e.bb
 
 echo "== all segel checks pass"

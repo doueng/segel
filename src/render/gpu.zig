@@ -43,7 +43,7 @@ const PopupDraw = struct { surf: *c.wlr_surface, rect: scene_mod.FRect, opacity:
 /// Every placed window's mapped popups, in draw order: drawn after all the
 /// windows, so a menu that hangs over a neighbour shows on top of it.
 const PopupList = struct {
-    items: [limits.popups_max]PopupDraw = undefined,
+    items: [limits.popups_max + limits.layers_max * 4]PopupDraw = undefined,
     len: usize = 0,
     /// The window being walked: its buffer origin (physical), scale, opacity.
     ox: f32 = 0,
@@ -80,8 +80,32 @@ const PopupList = struct {
             self.opacity = pw.opacity;
             c.wlr_xdg_surface_for_each_popup_surface(xs, add, self);
         }
+        // Layer surfaces (slurp's picker, T353) over the menus, unfaded.
+        self.scale = scale;
+        if (lookup.each_layer) |each| each(lookup.ctx, addLayer, self);
+    }
+
+    fn addLayer(data: ?*anyopaque, ls: *c.wlr_layer_surface_v1, lx: i32, ly: i32) void {
+        const self: *PopupList = @ptrCast(@alignCast(data orelse return));
+        self.ox = @floatFromInt(scene_mod.toPhysical(@floatFromInt(lx), self.scale));
+        self.oy = @floatFromInt(scene_mod.toPhysical(@floatFromInt(ly), self.scale));
+        self.opacity = 1;
+        c.wlr_layer_surface_v1_for_each_surface(ls, add, self);
     }
 };
+
+/// True when a layer surface is up, which direct scanout of a window would hide.
+fn layerUp(lookup: WindowTexLookup) bool {
+    const each = lookup.each_layer orelse return false;
+    var up = false;
+    each(lookup.ctx, markUp, &up);
+    return up;
+}
+
+fn markUp(data: ?*anyopaque, _: *c.wlr_layer_surface_v1, _: i32, _: i32) void {
+    const up: *bool = @ptrCast(@alignCast(data orelse return));
+    up.* = true;
+}
 
 /// True when the window surface SURF has a popup up, which direct scanout of
 /// its own buffer would hide.
@@ -126,9 +150,14 @@ const unit_quad = [_]f32{
     1.0, 1.0, 1.0, 1.0,
 };
 
+/// Called for each layer surface to draw, with its layout position (logical).
+pub const LayerVisit = *const fn (data: ?*anyopaque, ls: *c.wlr_layer_surface_v1, lx: i32, ly: i32) void;
+
 pub const WindowTexLookup = struct {
     ctx: *anyopaque,
     get_surface: *const fn (ctx: *anyopaque, win_id: u64) ?*c.wlr_surface,
+    /// Visits the layer surfaces drawn over the windows, bottom first.
+    each_layer: ?*const fn (ctx: *anyopaque, visit: LayerVisit, data: ?*anyopaque) void = null,
 };
 
 pub const GpuRenderer = struct {
@@ -386,7 +415,7 @@ pub const GpuRenderer = struct {
         // 1. Direct scanout fast path: 0 GPU work when a single opaque fullscreen
         //    window covers the entire panel with no overlays active and no software
         //    cursors requiring compositing.
-        if (c.wlr_output_is_direct_scanout_allowed(output)) {
+        if (c.wlr_output_is_direct_scanout_allowed(output) and !layerUp(lookup)) {
             if (scene.directScanoutCandidate(logical_w, logical_h)) |win_id| {
                 if (lookup.get_surface(lookup.ctx, win_id)) |surf| {
                     if (if (hasMappedPopup(surf)) null else surf.buffer) |client_buf| {
