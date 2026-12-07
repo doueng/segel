@@ -1,102 +1,92 @@
 # segel
 
-A bespoke Wayland compositor for the Apple MacBook Air (M1, J313, Asahi Linux),
-written in **Zig 0.17** on **wlroots 0.20** with **[snabb](../snabb)** embedded
-in-process.
+A tiling Wayland compositor you configure and script in Clojure.
 
-One binary replaces Hyprland, Dusk (GPUI + `dusk-bb`), `hyprkan`, `keyleader`,
-`palette`, `cliphist`, and `brygga.hypr`'s Lua hacks — sharing one heap, one
-single-threaded `epoll` loop, and one Apple AGX TBDR OpenGL ES render pass.
+![Three terminals tiled by segel](docs/segel.webp)
+
+segel is one program: the compositor, its tab bars, notifications, launcher,
+window hints and clipboard history. It is written in Zig on wlroots, with
+[snabb](https://github.com/doueng/snabb), a small Clojure runtime, running
+inside it. Window layouts are Clojure data, your config is a Clojure file
+that reloads when you save it, and a socket takes Clojure forms, so you can
+ask the running compositor anything:
+
+    $ segel ctl '(mapv :title (segel.main/windows))'
+    ["notes.txt" "Docs" "shell"]
+
+What makes it different:
+
+- **Layouts are data.** A workspace is a tree such as
+  `[:hsplit {:ratio 0.55} [:tabs {:active 1} [1 2]] [:dwindle [3 4]]]`, and
+  tabs are a node in it, not a mode.
+- **Clojure in the loop, not in the frame.** Zig draws every frame without
+  allocating; Clojure runs only on events such as a key, a new window or a
+  socket request. Both share one thread, so there are no locks.
+- **Fast overlays.** The Command Palette opens in about 0.1 ms, because the
+  window list, keymap and clipboard history are already in memory.
+- **Tested against real clients.** `./check.sh` runs 13 gates: unit tests, a
+  Quint model, property tests of the window model, and headless sessions with
+  real Wayland clients checked frame by frame.
+
+segel is young and built for one laptop: an Apple M1 MacBook Air under
+[Asahi Linux](https://asahilinux.org). It needs Linux on 64-bit ARM, as
+snabb does. It runs nested inside another Wayland session or headless, but
+its bare-metal mode has only been used on that one machine.
 
 ## Install
 
-Requires Zig 0.17.1, [snabb](../snabb), and `wlroots 0.20` (plus Wayland,
-libinput, xkbcommon, pixman, Mesa GLES2/EGL, FreeType 2, libjpeg-turbo, libdrm,
-and D-Bus).
+You need [Zig 0.17.1](https://ziglang.org/download/), snabb's source and
+wlroots 0.20 with its usual companions (Wayland, libinput, xkbcommon,
+pixman, Mesa, FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libdrm,
+D-Bus).
 
-    guix shell -e '(load "deps/snabb/zig.scm")' wlroots wayland wayland-protocols libinput libxkbcommon \
-      pixman mesa freetype libjpeg-turbo libdrm dbus pkg-config \
-      -- zig build -p build --release
+    git clone https://github.com/doueng/snabb
+    (cd snabb && ./deps.sh)      # PCRE2, SQLite and zlib sources, checksummed
+    git clone https://github.com/doueng/segel && cd segel
+    mkdir -p deps && ln -s ../../snabb deps/snabb
+    zig build -p build --release
 
-Or build the Guix package directly:
-
-    guix build -f guix.scm
+On Guix, `guix build -f guix.scm` builds the package, and `./check.sh` sets
+up its own build shell.
 
 ## Use
 
-    segel                  # bare-metal DRM/KMS (card1 AGX + card2 DCP)
-    segel --nested         # nested Wayland window (safe live dogfooding)
-    segel --headless       # 2560x1600 @ 1.6x headless session
-    segel ctl '(segel.main/windows)'
-    segel ctl '(segel.main/perf)'
+    build/segel --nested       # in a window inside your current session
+    build/segel --headless     # off screen, for tests and scripts
+    build/segel                # on a TTY, as your session
 
-In a login session segel appends its stderr (wlroots errors, aborts, and one-line
-notes on inputs, outputs, the first pointer motion and click, and the D-Bus
-notification name) to `~/.local/state/segel/segel.log`; `SEGEL_LOG=1` does the same
-for `--nested` and `--headless`. `(segel.core/perf)` reports the notification
-bus as `:dbus` (`owner`, `queued`, `down` or `off`).
+Super+Return opens a terminal (`$TERMINAL`, else foot), Super+Space the
+Command Palette, Ctrl+Alt+H/J/K/L moves the focus and Alt+1 to Alt+0 switch
+workspaces.
 
-The control socket (`$SEGEL_SOCKET`) takes newline-terminated forms and answers
-each with one line, written whole however slowly the reader reads. A client
-that sends `:subscribe` gets `{:event ...}` lines; if it falls more than
-256 KB behind, segel drops its events and, once it catches up, sends
-`{:event :overflow :dropped N}`, the cue to re-read state such as
-`(segel.main/windows)`. With all 32 client slots taken, a new connection
-evicts the longest-idle client (no request in flight, not subscribed), or
-waits in the listen backlog. Requests beyond what the event queue takes
-wait in their client's buffer, unread, rather than being dropped.
+## Configure
 
-Your config lives at `~/.config/segel/init.clj` and hot-reloads on save inside
-an error boundary (a broken config keeps the previous working keymap and flashes
-an error banner). See [docs/init.example.clj](docs/init.example.clj) and
-[docs/index.html](docs/index.html).
+segel reads `~/.config/segel/init.clj` at start and again whenever you save
+it. A file that throws keeps the last working config and shows the error.
 
-## Architecture
+```clojure
+(ns user.config
+  (:require [segel.core :as core]
+            [segel.default :as defaults]
+            [segel.keys :as keys]
+            [segel.main :as vm]))
 
-- **Zero-Lisp-per-frame hot path (Zig):** `wl_event_loop`, Apple SPI Trackpad &
-  lid switch, key routing, `/run/roder.sock` focus push (< 10 us), atomic
-  configure-serial barrier, direct scanout gate, single-pass SDF rounded corners
-  (11 px), damage-gated 2-pass Dual-Kawase blur, and FreeType 2 glyph atlases
-  (text, and colour emoji found through fontconfig and shaped by HarfBuzz).
-- **Declarative Clojure brain (`snabb`):** Workspace layout trees (`:hsplit`,
-  `:vsplit`, `:tabs`, `:dwindle`), first-class Rex tab-group reconciliation,
-  Doom-style leader trees, press/release hold-to-talk, built-in Dusk UI
-  (tab bars, D-Bus notifications, OSD, Command Palette, Which-Key, Window Hints),
-  in-process SQLite 3.53 FTS5 clipboard history & keylog, and `hyprctl` JSON
-  compatibility.
+(core/set-visuals! {:blur true :radius 11.0})
 
-## Verify
+(swap! vm/keyreg keys/register-bind "SUPER+B"
+       {:label "Browser" :on-press #(defaults/spawn! "firefox")})
 
-    ./check.sh
+(vm/set-rule! {:name "calc" :class "^org.gnome.Calculator$" :float true})
+```
 
-Runs all 13 gates: Zig unit & invariant tests, ReleaseSafe build + pre-booted
-core image, Clojure unit/FTS5/compat tests, Quint formal model check
-(`specs/quint/segel.qnt`), and headless real-Wayland E2E with 3 real `xdg-shell`
-SHM clients at `2560x1600 @ 1.6x`, and `test/session_repro.sh`, which checks on a
-private D-Bus that Chrome-style early decoration and maximize requests, a late
-pointer, spawned children, a late or lost session bus, and the session log behave;
-`test/smooth_e2e.clj`'s day-in-the-life scenarios; and `test/aspect_e2e.bb`, which
-checks that the wallpaper covers the panel without changing shape (as Dusk's
-`:fit :cover` under Hyprland) and that a fractional-scale client's circle stays a
-circle, shown 1:1; and `test/gesture_e2e.bb`, which checks that a client under the
-pointer gets touchpad pinch, swipe and hold through `zwp_pointer_gestures_v1`
-(pinch is how Chrome on Ozone Wayland, Tern and viewers zoom), fed through
-`(segel.core/gesture! kind phase fingers dx dy scale rotation)`, and that taps click
-as `(segel.core/set-touchpad! {...})` maps them (by default a two-finger tap is a right
-click), fed through `(segel.core/tap! fingers)`; `test/layout_props.clj`,
-xmonad-style generative properties of the pure window model (every window tiled once, no
-overlaps or holes, focus always on a window that shows, open-then-close and switch-and-back
-change nothing, unrelated events leave the layout alone); and `test/tiling_e2e.clj`, which
-holds map-to-tiled and close-to-retiled latency to budgets with fast, Ghostty-, Chrome-speed
-and stuck clients and checks the screen (`segel.core/scene-windows`) against the model after
-every step, including requests sent over the IPC socket; `test/osd_e2e.bb`, which presses
-the volume and brightness keys on a private PipeWire with a dummy sink and a fake backlight
-and checks that the OSD pill shows the level `wpctl get-volume` reports, clamped, Off when
-muted; and `test/emoji_e2e.bb`, which shows notifications with emoji, ZWJ sequences, keycaps
-and λ and checks from the frame that they draw in colour as single glyphs. `test/nested_ghostty.bb` (not a gate;
-it needs test-display) checks real Ghostty windows in a nested segel. [docs/testing.html](docs/testing.html)
-explains the approach.
+[docs/init.example.clj](docs/init.example.clj) has more.
 
-## License
+## Learn more
+
+The guide, with how it works and how it is tested: https://doueng.github.io/segel/
+
+`./check.sh` runs every test.
+
+## Licence
 
 MIT, see [LICENSE](LICENSE).
