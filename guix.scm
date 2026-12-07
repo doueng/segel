@@ -54,7 +54,9 @@
     (native-inputs
      (list pkg-config wayland wayland-protocols))
     (inputs
+     ;; wlroots-0.20.pc requires libliftoff, so pkg-config needs it here too.
      (list wlroots-with-liftoff
+           libliftoff
            wayland
            libinput
            libxkbcommon
