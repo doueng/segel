@@ -55,7 +55,7 @@ pub const RoderClient = struct {
 
         var msg: [96]u8 = undefined;
         const line = std.fmt.bufPrint(&msg, "focus {s}\n", .{cls[0..clen]}) catch return;
-        _ = sys.write(fd, line) catch {
+        _ = sys.send(fd, line) catch {
             self.pushes_err += 1;
             return;
         };

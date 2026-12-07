@@ -64,7 +64,7 @@ pub const OutBuf = struct {
     pub fn flush(self: *OutBuf, fd: posix.fd_t) !usize {
         var wrote: usize = 0;
         while (self.head < self.tail) {
-            const n = sys.write(fd, self.data[self.head..self.tail]) catch |e| switch (e) {
+            const n = sys.send(fd, self.data[self.head..self.tail]) catch |e| switch (e) {
                 error.WouldBlock => return wrote,
                 else => return e,
             };

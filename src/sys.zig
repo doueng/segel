@@ -168,6 +168,14 @@ pub fn write(fd: fd_t, bytes: []const u8) Error!usize {
     return checkRetry(system.write, .{ fd, bytes.ptr, @min(bytes.len, 0x7ffff000) });
 }
 
+/// write(2) for a socket whose peer may have gone: MSG_NOSIGNAL makes a
+/// hung-up peer error.BrokenPipe instead of a SIGPIPE, which segel does not
+/// ignore and which would kill it.
+pub fn send(fd: fd_t, bytes: []const u8) Error!usize {
+    if (bytes.len == 0) return 0;
+    return checkRetry(system.sendto, .{ fd, bytes.ptr, @min(bytes.len, 0x7ffff000), posix.MSG.NOSIGNAL, null, 0 });
+}
+
 /// Writes every byte of iov, gathering, as 0.15's File.writevAll did.
 pub fn writevAll(fd: fd_t, iov: []posix.iovec_const) Error!void {
     var i: usize = 0;

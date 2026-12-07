@@ -360,6 +360,23 @@ test "ipc server writes a large reply whole to a late reader" {
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), srv.clients[3].fd);
 }
 
+test "a reply to a client that hung up closes it, without a SIGPIPE" {
+    // segel does not ignore SIGPIPE, so a plain write here would kill this
+    // test process, as it killed segel when `segel ctl` left early.
+    // The test runner ignores SIGPIPE; segel does not, so restore the default.
+    const dfl = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, &dfl, &old);
+    defer std.posix.sigaction(std.posix.SIG.PIPE, &old, null);
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+    sys.close(fds[1]);
+    var srv = ipc_mod.IpcServer{};
+    srv.clients[3] = .{ .fd = fds[0], .gen = 5, .pending_replies = 1 };
+    srv.reply(ipc_mod.ticket(3, 5), "(+ 1 2) is 3");
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), srv.clients[3].fd);
+}
+
 test "the wallpaper covers the panel at one scale, as Dusk's :fit :cover does" {
     // The person's 1672x941 (16:9) wallpaper on the 2560x1600 (16:10) panel.
     const r = scene_mod.coverRect(1672, 941, 2560, 1600);
