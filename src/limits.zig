@@ -7,6 +7,11 @@
 /// this gets a no_memory error rather than a configure that never comes.
 pub const windows_max: usize = 1024;
 
+/// Maximum xdg_popups (menus, dropdowns, tooltips) tracked at once, across all
+/// windows, and drawn per frame. One past this is dismissed at once (popup_done)
+/// rather than left unconfigured holding a grab.
+pub const popups_max: usize = 64;
+
 /// Maximum layer-shell surfaces (e.g., slurp or third-party overlays).
 pub const layers_max: usize = 32;
 

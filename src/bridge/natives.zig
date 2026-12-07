@@ -282,6 +282,26 @@ fn tapF(args: []Value) E!Value {
     return Value.makeFix(@intCast(b));
 }
 
+/// (scroll! dy): one step of a two-finger scroll as libinput sends it, a
+/// vertical finger-source axis event and a frame on the cursor's signals (0 is
+/// the stop that ends a scroll). For tests and scripts.
+fn scrollF(args: []Value) E!Value {
+    try arity(args, 1, "scroll!");
+    return if (comp.injectScroll(try asFloat(args[0], "scroll!"))) .true else .false;
+}
+
+/// (popup-state): {:popups n :grab bool}, the popups (menus) mapped now and
+/// whether a popup grab holds the pointer. For tests: no grab outlives its
+/// popup.
+fn popupStateF(args: []Value) E!Value {
+    try arity(args, 0, "popup-state");
+    const st = comp.popupState();
+    return api.coll.mapFromKvs(&.{
+        try kwV("popups"), Value.makeFix(@intCast(st.mapped)),
+        try kwV("grab"),   if (st.grab) Value.true else Value.false,
+    }, false);
+}
+
 /// Unplug output slot I (negative counts from the last one in use), as a
 /// monitor that goes away. False outside --headless or when no such output.
 fn removeOutputF(args: []Value) E!Value {
@@ -991,6 +1011,8 @@ pub fn define() !void {
     try defN(n, "gesture!", gestureF);
     try defN(n, "set-touchpad!", setTouchpadF);
     try defN(n, "tap!", tapF);
+    try defN(n, "scroll!", scrollF);
+    try defN(n, "popup-state", popupStateF);
     try defN(n, "close!", closeF);
     try defN(n, "windows-raw", windowsRawF);
     try defN(n, "scene-windows", sceneWindowsF);

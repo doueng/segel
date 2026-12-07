@@ -30,6 +30,11 @@
 #  14. segel under netem (test/netem): Hegel properties drive a headless segel through an
 #      impaired link to its Wayland and control sockets, 2 cases each, plus every repro.
 #      SEGEL_NETEM_CASES=N runs N cases per property instead (a long run)
+#  15. Right-click menus from the touchpad (test/popup_e2e.bb): a two-finger tap, a
+#      two-finger press (clickfinger) and a scroll then tap open a real client's
+#      xdg_popup menu, which segel configures, draws and sends frames; a click on it
+#      picks, a click elsewhere or a focus change dismisses it; every press has its
+#      release and no popup grab outlives its menu
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -159,5 +164,14 @@ elif [ -n "${SEGEL_NETEM_CASES:-}" ]; then
 else
   SEGEL_BIN=build/segel bb test/netem/run.bb self-test
 fi
+
+echo "== 15. Right-click menus from the touchpad (xdg_popup, grabs, press and release)"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  zig cc -O2 -Ibuild test/popup_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/popup_client
+  SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client bb test/popup_e2e.bb
+'
 
 echo "== all segel checks pass"

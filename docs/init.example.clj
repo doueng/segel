@@ -11,9 +11,11 @@
                     :blur-offset 2.0
                     :radius 11.0})
 
-;; Touchpad. Tap to click with libinput's :lrm map: one finger left, two right,
-;; three middle (:lmr swaps right and middle). Keys left out take these
-;; defaults; :drag-lock is :off, :timeout or :sticky.
+;; Touchpad. Clicking is clickfinger, as under Hyprland: a press with two
+;; fingers is a right click, three a middle click. Tap to click with libinput's
+;; :lrm map: one finger left, two right, three middle (:lmr swaps right and
+;; middle). Keys left out take these defaults; :drag-lock is :off, :timeout or
+;; :sticky. docs/touchpad.html compares this with Hyprland's settings.
 (core/set-touchpad! {:tap true
                      :tap-button-map :lrm
                      :tap-drag true

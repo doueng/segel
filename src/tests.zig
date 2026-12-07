@@ -163,6 +163,21 @@ test "a buffer is placed by its window geometry, clipped to its slot, never stre
     try std.testing.expectEqual(@as(f32, 640), c2.w);
 }
 
+test "a popup (menu) is placed from its window's buffer origin, at its own size, unclipped" {
+    // A GTK window with a 20 px shadow (buffer origin 32 px physical above and
+    // left of its slot at 16,16): its menu at 300,200 in buffer coords.
+    const b = scene_mod.placeBuffer(840, 640, 20, 20, 800, 600, 800, 600, 16, 16, 1280, 960, 1.6);
+    const m = scene_mod.popupRect(b.x, b.y, 300, 200, 200, 120, 1.6);
+    try std.testing.expectEqual(@as(f32, -16 + 480), m.x);
+    try std.testing.expectEqual(@as(f32, -16 + 320), m.y);
+    try std.testing.expectEqual(@as(f32, 320), m.w);
+    try std.testing.expectEqual(@as(f32, 192), m.h);
+    // A menu hanging past the window's right edge keeps its full size.
+    const e = scene_mod.popupRect(16, 16, 750, 10, 200, 120, 1.6);
+    try std.testing.expect(e.x + e.w > 16 + 1280);
+    try std.testing.expectEqual(@as(f32, 320), e.w);
+}
+
 test "a client's viewport source box picks its texture coordinates" {
     // Chrome at 1582x982 logical, 1.6: buffer 2532x1572, source 2531x1571.
     const uv = scene_mod.sourceUv(0, 0, 2531, 1571, 2532, 1572);

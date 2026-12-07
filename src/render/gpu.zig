@@ -36,6 +36,60 @@ fn surfacePlacement(surf: *c.wlr_surface, pw: scene_mod.PlacedWindow, px: f32, p
     return scene_mod.placeBuffer(surf.*.current.width, surf.*.current.height, gx, gy, gw, gh, pw.w, pw.h, px, py, pwidth, pheight, scale);
 }
 
+/// A mapped popup surface (a right-click menu, a dropdown) to draw over the
+/// windows, at physical RECT.
+const PopupDraw = struct { surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32 };
+
+/// Every placed window's mapped popups, in draw order: drawn after all the
+/// windows, so a menu that hangs over a neighbour shows on top of it.
+const PopupList = struct {
+    items: [limits.popups_max]PopupDraw = undefined,
+    len: usize = 0,
+    /// The window being walked: its buffer origin (physical), scale, opacity.
+    ox: f32 = 0,
+    oy: f32 = 0,
+    scale: f32 = 1,
+    opacity: f32 = 1,
+
+    fn add(surf: [*c]c.wlr_surface, sx: c_int, sy: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self: *PopupList = @ptrCast(@alignCast(data orelse return));
+        const s: *c.wlr_surface = surf orelse return;
+        if (self.len >= self.items.len) return;
+        self.items[self.len] = .{
+            .surf = s,
+            .rect = scene_mod.popupRect(self.ox, self.oy, sx, sy, s.current.width, s.current.height, self.scale),
+            .opacity = self.opacity,
+        };
+        self.len += 1;
+    }
+
+    fn collect(self: *PopupList, scene: *scene_mod.Scene, scale: f32, lookup: WindowTexLookup) void {
+        self.len = 0;
+        for (scene.active_wins[0..scene.active_len]) |pw| {
+            const surf = lookup.get_surface(lookup.ctx, pw.win_id) orelse continue;
+            const xs = c.wlr_xdg_surface_try_from_wlr_surface(surf) orelse continue;
+            if (c.wl_list_empty(&xs.*.popups) != 0) continue;
+            const px: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.x), scale));
+            const py: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.y), scale));
+            const pwidth: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.w), scale));
+            const pheight: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.h), scale));
+            const pl = surfacePlacement(surf, pw, px, py, pwidth, pheight, scale);
+            self.ox = pl.x;
+            self.oy = pl.y;
+            self.scale = scale;
+            self.opacity = pw.opacity;
+            c.wlr_xdg_surface_for_each_popup_surface(xs, add, self);
+        }
+    }
+};
+
+/// True when the window surface SURF has a popup up, which direct scanout of
+/// its own buffer would hide.
+fn hasMappedPopup(surf: *c.wlr_surface) bool {
+    const xs = c.wlr_xdg_surface_try_from_wlr_surface(surf) orelse return false;
+    return c.wl_list_empty(&xs.*.popups) == 0;
+}
+
 const QuadProg = struct {
     prog: c.GLuint = 0,
     a_pos: c.GLint = -1,
@@ -335,7 +389,7 @@ pub const GpuRenderer = struct {
         if (c.wlr_output_is_direct_scanout_allowed(output)) {
             if (scene.directScanoutCandidate(logical_w, logical_h)) |win_id| {
                 if (lookup.get_surface(lookup.ctx, win_id)) |surf| {
-                    if (surf.buffer) |client_buf| {
+                    if (if (hasMappedPopup(surf)) null else surf.buffer) |client_buf| {
                         c.wlr_output_state_set_buffer(&state, &client_buf.*.base);
                         if (c.wlr_output_test_state(output, &state)) {
                             if (c.wlr_output_commit_state(output, &state)) {
@@ -510,6 +564,24 @@ pub const GpuRenderer = struct {
                 uv,
             );
             if (pl.clip) c.glDisable(c.GL_SCISSOR_TEST);
+        }
+
+        // Popups (menus, dropdowns) over every window, square and unclipped.
+        var popups: PopupList = .{};
+        popups.collect(scene, scale, lookup);
+        for (popups.items[0..popups.len]) |pd| {
+            const tex = c.wlr_surface_get_texture(pd.surf) orelse continue;
+            if (!c.wlr_texture_is_gles2(tex)) continue;
+            var attribs: c.wlr_gles2_texture_attribs = undefined;
+            c.wlr_gles2_texture_get_attribs(tex, &attribs);
+            const prog = if (attribs.target == c.GL_TEXTURE_EXTERNAL_OES and self.p_winext.prog != 0)
+                &self.p_winext
+            else
+                &self.p_win2d;
+            var src: c.wlr_fbox = undefined;
+            c.wlr_surface_get_buffer_source_box(pd.surf, &src);
+            const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, pd.surf.*.current.buffer_width, pd.surf.*.current.buffer_height);
+            self.drawTexturedQuadUv(prog, attribs.target, attribs.tex, proj, pd.rect.x, pd.rect.y, pd.rect.w, pd.rect.h, 0, 0, .{}, pd.opacity, attribs.has_alpha, uv);
         }
 
         // Check if any UI quad requests translucent backdrop blur.
@@ -932,6 +1004,38 @@ pub const GpuRenderer = struct {
                 .texture = tex,
                 .src_box = src,
                 .dst_box = .{ .x = dx, .y = dy, .width = dw, .height = dh },
+                .alpha = &alpha,
+                .clip = null,
+                .transform = c.WL_OUTPUT_TRANSFORM_NORMAL,
+                .filter_mode = c.WLR_SCALE_FILTER_BILINEAR,
+                .blend_mode = c.WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+                .transfer_function = c.WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+                .primaries = null,
+                .color_encoding = c.WLR_COLOR_ENCODING_NONE,
+                .color_range = c.WLR_COLOR_RANGE_NONE,
+                .luminance_multiplier = null,
+                .wait_timeline = null,
+                .wait_point = 0,
+            });
+        }
+
+        var popups: PopupList = .{};
+        popups.collect(scene, scale, lookup);
+        for (popups.items[0..popups.len]) |pd| {
+            const tex = c.wlr_surface_get_texture(pd.surf) orelse continue;
+            var alpha = pd.opacity;
+            var src: c.wlr_fbox = undefined;
+            c.wlr_surface_get_buffer_source_box(pd.surf, &src);
+            if (src.width <= 0 or src.height <= 0) src = .{ .x = 0, .y = 0, .width = @floatFromInt(tex.*.width), .height = @floatFromInt(tex.*.height) };
+            c.wlr_render_pass_add_texture(pass, &c.wlr_render_texture_options{
+                .texture = tex,
+                .src_box = src,
+                .dst_box = .{
+                    .x = @intFromFloat(@round(pd.rect.x)),
+                    .y = @intFromFloat(@round(pd.rect.y)),
+                    .width = @intFromFloat(@round(pd.rect.w)),
+                    .height = @intFromFloat(@round(pd.rect.h)),
+                },
                 .alpha = &alpha,
                 .clip = null,
                 .transform = c.WL_OUTPUT_TRANSFORM_NORMAL,

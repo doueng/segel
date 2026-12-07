@@ -222,6 +222,20 @@ pub const KeyboardSlot = struct {
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
 
+/// An xdg_popup: a right-click menu, a dropdown, a tooltip. segel configures
+/// it (kept on the output, as sway does), draws it over its window
+/// (render/gpu.zig) and sends it frame callbacks; when its window loses focus
+/// it is dismissed with popup_done, as on sway, so a popup grab never outlives
+/// a menu the person can see (T343).
+pub const PopupSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    popup: ?*c.wlr_xdg_popup = null,
+    l_commit: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_reposition: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
 /// A libinput touchpad, kept so a new (set-touchpad! ...) reaches it.
 pub const TouchpadSlot = struct {
     used: bool = false,
@@ -236,6 +250,9 @@ pub const SwitchSlot = struct {
     l_toggle: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
+
+/// linux/input-event-codes.h: the first mouse button (BTN_LEFT).
+const BTN_MOUSE: u32 = 0x110;
 
 fn addListener(sig: *c.wl_signal, listener: *c.wl_listener, notify: c.wl_notify_func_t) void {
     listener.notify = notify;
@@ -319,6 +336,14 @@ pub const Compositor = struct {
     dbus_wanted: bool = false,
 
     windows: [limits.windows_max]Window = @splat(.{}),
+    popups: [limits.popups_max]PopupSlot = @splat(.{}),
+    /// Buttons whose press went to segel's own UI (tab bar, palette): their
+    /// release goes there too, never to a client that saw no press.
+    ui_buttons: u8 = 0,
+    /// Layout position of the surface that took the first held button's
+    /// press (its surface-local origin), for motion during the implicit grab.
+    down_ox: f64 = 0,
+    down_oy: f64 = 0,
     outputs: [limits.outputs_max]OutputSlot = @splat(.{}),
     keyboards: [16]KeyboardSlot = @splat(.{}),
     switches: [8]SwitchSlot = @splat(.{}),
@@ -344,6 +369,7 @@ pub const Compositor = struct {
     l_new_output: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_input: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_toplevel: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_popup: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_set_tag: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_deco: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_req_activate: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -441,6 +467,7 @@ pub const Compositor = struct {
         const xdg = c.wlr_xdg_shell_create(display, 7) orelse return error.XdgShellFailed;
         self.xdg_shell = xdg;
         addListener(&xdg.*.events.new_toplevel, &self.l_new_toplevel, onNewToplevel);
+        addListener(&xdg.*.events.new_popup, &self.l_new_popup, onNewPopup);
 
         if (c.wlr_xdg_toplevel_tag_manager_v1_create(display, 1)) |tm| {
             self.xdg_tag_mgr = tm;
@@ -576,6 +603,7 @@ pub const Compositor = struct {
         removeListener(&self.l_new_output);
         removeListener(&self.l_new_input);
         removeListener(&self.l_new_toplevel);
+        removeListener(&self.l_new_popup);
         removeListener(&self.l_set_tag);
         removeListener(&self.l_new_deco);
         removeListener(&self.l_req_activate);
@@ -626,6 +654,9 @@ pub const Compositor = struct {
                 slot.used = false;
                 slot.dev = null;
             }
+        }
+        for (&self.popups) |*slot| {
+            if (slot.used) releasePopup(slot);
         }
         if (self.display) |d| {
             c.wl_display_destroy_clients(d);
@@ -729,6 +760,10 @@ pub const Compositor = struct {
     pub fn focusWindow(self: *Compositor, win_id: u64) void {
         if (self.focused_win_id != 0 and self.focused_win_id != win_id) {
             if (self.getWindowById(self.focused_win_id)) |prev| {
+                // As sway does on unfocus: its menus go (popup_done), and with
+                // them their grab, which would otherwise keep the keyboard on
+                // the old window and the pointer on a menu that may not show.
+                closePopups(prev);
                 if (prev.toplevel) |tl| _ = c.wlr_xdg_toplevel_set_activated(tl, false);
             }
         }
@@ -961,11 +996,16 @@ pub const Compositor = struct {
                 // redraw the screen. One sized while hidden still gets
                 // them until it has drawn that size.
                 if (!self.scene.isPlaced(w.id) and !w.configureInFlight()) continue;
-                if (w.toplevel) |tl| {
-                    c.wlr_surface_send_frame_done(tl.*.base.*.surface, &ts);
-                }
+                // The whole surface tree: its subsurfaces and popups (menus)
+                // wait for frame callbacks too.
+                if (w.toplevel) |tl| c.wlr_xdg_surface_for_each_surface(tl.*.base, sendFrameDone, &ts);
             }
         }
+    }
+
+    fn sendFrameDone(surf: [*c]c.wlr_surface, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
+        const ts: *c.timespec = @ptrCast(@alignCast(data orelse return));
+        c.wlr_surface_send_frame_done(surf, ts);
     }
 
     fn lookupWindowSurface(ctx: *anyopaque, win_id: u64) ?*c.wlr_surface {
@@ -995,6 +1035,16 @@ pub const Compositor = struct {
         }
         self.events.push(.{ .kind = .lid_toggle, .a = if (closed) 1 else 0 });
         self.applyOutputRoles();
+    }
+
+    /// The primary output's logical size, which the layout fills.
+    pub fn outputSize(self: *Compositor) struct { i32, i32 } {
+        const slot = self.primarySlot() orelse return .{ limits.m1_logical_width, limits.m1_logical_height };
+        const out = slot.wlr_output orelse return .{ limits.m1_logical_width, limits.m1_logical_height };
+        return .{
+            @intFromFloat(@round(@as(f32, @floatFromInt(out.width)) / slot.scale)),
+            @intFromFloat(@round(@as(f32, @floatFromInt(out.height)) / slot.scale)),
+        };
     }
 
     /// The output the layout is sized for: the panel while it is on, else
@@ -1407,11 +1457,48 @@ pub const Compositor = struct {
         const cur = self.cursor orelse return null;
         const button = self.touchpad.tapButton(fingers) orelse return null;
         const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        // Each event ends its frame, as wlroots' libinput backend sends them.
         var down: c.wlr_pointer_button_event = .{ .pointer = null, .time_msec = t, .button = button, .state = c.WL_POINTER_BUTTON_STATE_PRESSED };
         c.wl_signal_emit_mutable(&cur.*.events.button, &down);
+        c.wl_signal_emit_mutable(&cur.*.events.frame, null);
         var up: c.wlr_pointer_button_event = .{ .pointer = null, .time_msec = t +% 1, .button = button, .state = c.WL_POINTER_BUTTON_STATE_RELEASED };
         c.wl_signal_emit_mutable(&cur.*.events.button, &up);
+        c.wl_signal_emit_mutable(&cur.*.events.frame, null);
         return button;
+    }
+
+    /// One step of a two-finger scroll as libinput reports it: a vertical
+    /// finger-source axis event of DY (0 is the stop that ends a scroll) and a
+    /// frame, on the cursor's signals (for tests and scripts).
+    pub fn injectScroll(self: *Compositor, dy: f64) bool {
+        const cur = self.cursor orelse return false;
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        var ev: c.wlr_pointer_axis_event = .{
+            .pointer = null,
+            .time_msec = t,
+            .source = c.WL_POINTER_AXIS_SOURCE_FINGER,
+            .orientation = c.WL_POINTER_AXIS_VERTICAL_SCROLL,
+            .relative_direction = c.WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL,
+            .delta = dy,
+            .delta_discrete = 0,
+        };
+        c.wl_signal_emit_mutable(&cur.*.events.axis, &ev);
+        c.wl_signal_emit_mutable(&cur.*.events.frame, null);
+        return true;
+    }
+
+    /// How many popups are mapped, and whether the seat's pointer is held by
+    /// a grab (a popup's): for tests of the rule that no grab outlives its
+    /// popup.
+    pub fn popupState(self: *const Compositor) struct { mapped: u32, grab: bool } {
+        var n: u32 = 0;
+        for (&self.popups) |*slot| {
+            if (!slot.used) continue;
+            const p = slot.popup orelse continue;
+            if (p.*.base.*.surface.*.mapped) n += 1;
+        }
+        const grab = if (self.seat) |seat| seat.*.pointer_state.grab != seat.*.pointer_state.default_grab else false;
+        return .{ .mapped = n, .grab = grab };
     }
 
     fn attachKeyboard(self: *Compositor, kbd: *c.wlr_keyboard) void {
@@ -1521,9 +1608,38 @@ pub const Compositor = struct {
         }
     }
 
+    /// The popup surface (a menu) under layout point LX, LY, topmost window
+    /// first, with the point in its coordinates; null when there is none.
+    fn popupSurfaceAt(self: *Compositor, lx: f64, ly: f64, sx_out: *f64, sy_out: *f64) ?*c.wlr_surface {
+        var i: usize = self.scene.active_len;
+        while (i > 0) {
+            i -= 1;
+            const pw = self.scene.active_wins[i];
+            const w = self.getWindowById(pw.win_id) orelse continue;
+            if (!w.mapped) continue;
+            const tl = w.toplevel orelse continue;
+            if (c.wl_list_empty(&tl.*.base.*.popups) != 0) continue;
+            const sx = lx - @as(f64, @floatFromInt(pw.x)) + @as(f64, @floatFromInt(tl.*.base.*.geometry.x));
+            const sy = ly - @as(f64, @floatFromInt(pw.y)) + @as(f64, @floatFromInt(tl.*.base.*.geometry.y));
+            if (c.wlr_xdg_surface_popup_surface_at(tl.*.base, sx, sy, sx_out, sy_out)) |s| return s;
+        }
+        return null;
+    }
+
     fn updatePointerFocus(self: *Compositor, time_msec: u32) void {
         const cur = self.cursor orelse return;
         const seat = self.seat orelse return;
+
+        // Implicit grab, as sway's seatop_down: while a button is held, the
+        // surface that got the press keeps the pointer, so its release
+        // reaches it. wlroots forgets the held buttons when pointer focus
+        // moves and drops their release: a menu opening under the pointer
+        // on a right press, or a drag over a neighbour, left the client with
+        // a button that never came up (T343).
+        if (seat.pointer_state.button_count > 0 and seat.pointer_state.focused_surface != null) {
+            c.wlr_seat_pointer_notify_motion(seat, time_msec, cur.x - self.down_ox, cur.y - self.down_oy);
+            return;
+        }
         const lx: f32 = @floatCast(cur.x);
         const ly: f32 = @floatCast(cur.y);
 
@@ -1533,6 +1649,16 @@ pub const Compositor = struct {
                 c.wlr_seat_pointer_notify_clear_focus(seat);
                 if (!self.cursor_hidden) self.setDefaultCursor();
             }
+            return;
+        }
+
+        // Menus first: they sit over every window and may hang past their own.
+        var psx: f64 = 0;
+        var psy: f64 = 0;
+        if (self.popupSurfaceAt(cur.x, cur.y, &psx, &psy)) |ps| {
+            if (seat.pointer_state.focused_surface != ps and !self.cursor_hidden) self.setDefaultCursor();
+            c.wlr_seat_pointer_notify_enter(seat, ps, psx, psy);
+            c.wlr_seat_pointer_notify_motion(seat, time_msec, psx, psy);
             return;
         }
 
@@ -1607,22 +1733,48 @@ pub const Compositor = struct {
         const lx: f32 = @floatCast(cur.x);
         const ly: f32 = @floatCast(cur.y);
 
+        // A press segel's UI takes keeps its release: no client gets a
+        // release it never saw the press of.
+        const bit: u8 = if (button >= BTN_MOUSE and button < BTN_MOUSE + 8) @as(u8, 1) << @intCast(button - BTN_MOUSE) else 0;
+        if (state != c.WL_POINTER_BUTTON_STATE_PRESSED and (self.ui_buttons & bit) != 0) {
+            self.ui_buttons &= ~bit;
+            return;
+        }
         if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
             if (self.scene.ui_tree.hitTest(lx, ly)) |click_id| {
+                self.ui_buttons |= bit;
                 self.events.push(.{ .kind = .ui_click, .id = click_id, .a = button });
                 return;
             }
-            if (self.scene.windowAt(lx, ly)) |pw| {
-                if (pw.win_id != self.focused_win_id) {
-                    self.focusWindow(pw.win_id);
-                    self.events.push(.{ .kind = .window_focus, .id = pw.win_id });
+            // A click on a menu is the menu's, even where it hangs over
+            // another window: focus stays, so the menu is not dismissed.
+            var psx: f64 = 0;
+            var psy: f64 = 0;
+            const on_popup = self.popupSurfaceAt(cur.x, cur.y, &psx, &psy) != null;
+            if (!on_popup) {
+                if (self.scene.windowAt(lx, ly)) |pw| {
+                    if (pw.win_id != self.focused_win_id) {
+                        self.focusWindow(pw.win_id);
+                        self.events.push(.{ .kind = .window_focus, .id = pw.win_id });
+                    }
                 }
             }
         }
-        self.updatePointerFocus(time_msec);
         self.logPointerOnce("button", &self.logged_first_button);
         if (self.seat) |seat| {
-            _ = c.wlr_seat_pointer_notify_button(seat, time_msec, button, state);
+            if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
+                self.updatePointerFocus(time_msec);
+                if (seat.pointer_state.button_count == 0) {
+                    self.down_ox = cur.x - seat.pointer_state.sx;
+                    self.down_oy = cur.y - seat.pointer_state.sy;
+                }
+                _ = c.wlr_seat_pointer_notify_button(seat, time_msec, button, state);
+            } else {
+                // The release goes where the press went; then the pointer
+                // may move on (into a menu that opened under it).
+                _ = c.wlr_seat_pointer_notify_button(seat, time_msec, button, state);
+                self.updatePointerFocus(time_msec);
+            }
         }
         self.scheduleAllOutputs();
     }
@@ -1851,6 +2003,103 @@ pub const Compositor = struct {
         // and its app would hang, so fail its client loudly instead.
         std.debug.print("segel: {d} windows open; refusing a new toplevel (no_memory)\n", .{limits.windows_max});
         c.wl_resource_post_no_memory(tl.resource);
+    }
+
+    /// The window a popup belongs to: up its parents to the toplevel. Null for
+    /// a popup of something else (a layer surface).
+    fn popupWindow(popup: *c.wlr_xdg_popup) ?*Window {
+        var parent: ?*c.wlr_surface = popup.parent;
+        while (parent) |ps| {
+            if (c.wlr_xdg_toplevel_try_from_wlr_surface(ps)) |tl| return @ptrCast(@alignCast(tl.*.base.*.data orelse return null));
+            const pp = c.wlr_xdg_popup_try_from_wlr_surface(ps) orelse return null;
+            parent = pp.*.parent;
+        }
+        return null;
+    }
+
+    fn onNewPopup(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_popup", @as(*c.wl_listener, @ptrCast(listener)));
+        const popup: *c.wlr_xdg_popup = @ptrCast(@alignCast(data orelse return));
+        for (&self.popups) |*slot| {
+            if (slot.used) continue;
+            slot.* = .{ .used = true, .comp = self, .popup = popup };
+            addListener(&popup.base.*.surface.*.events.commit, &slot.l_commit, onPopupCommit);
+            addListener(&popup.events.reposition, &slot.l_reposition, onPopupReposition);
+            addListener(&popup.events.destroy, &slot.l_destroy, onPopupDestroy);
+            return;
+        }
+        // Every slot taken: an untracked popup would never be configured and
+        // its grab would hold the pointer with nothing on screen.
+        std.debug.print("segel: {d} popups open; refusing a new one (no_memory)\n", .{limits.popups_max});
+        c.wl_resource_post_no_memory(popup.resource);
+    }
+
+    /// Keep a popup on the output its window is on, flipping or sliding it as
+    /// its positioner allows (sway's popup_unconstrain), and schedule its
+    /// configure. wlroots sends a popup no configure by itself: without this
+    /// it never maps, while its grab holds the pointer and keyboard (T343).
+    fn configurePopup(self: *Compositor, popup: *c.wlr_xdg_popup) void {
+        const w = popupWindow(popup) orelse {
+            _ = c.wlr_xdg_surface_schedule_configure(popup.base);
+            return;
+        };
+        const tl = w.toplevel orelse return;
+        const pw = self.scene.placed(w.id) orelse {
+            _ = c.wlr_xdg_surface_schedule_configure(popup.base);
+            return;
+        };
+        const ow, const oh = self.outputSize();
+        const box = c.wlr_box{
+            .x = -pw.x + tl.*.base.*.geometry.x,
+            .y = -pw.y + tl.*.base.*.geometry.y,
+            .width = ow,
+            .height = oh,
+        };
+        c.wlr_xdg_popup_unconstrain_from_box(popup, &box);
+    }
+
+    fn onPopupCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *PopupSlot = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
+        const popup = slot.popup orelse return;
+        if (popup.base.*.initial_commit) slot.comp.configurePopup(popup);
+        slot.comp.scene.markFullDamage();
+        slot.comp.scheduleAllOutputs();
+    }
+
+    fn onPopupReposition(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *PopupSlot = @fieldParentPtr("l_reposition", @as(*c.wl_listener, @ptrCast(listener)));
+        const popup = slot.popup orelse return;
+        slot.comp.configurePopup(popup);
+    }
+
+    fn releasePopup(slot: *PopupSlot) void {
+        removeListener(&slot.l_commit);
+        removeListener(&slot.l_reposition);
+        removeListener(&slot.l_destroy);
+        slot.used = false;
+        slot.popup = null;
+    }
+
+    fn onPopupDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *PopupSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        const comp = slot.comp;
+        releasePopup(slot);
+        comp.scene.markFullDamage();
+        comp.scheduleAllOutputs();
+        // The pointer may now be over the window under where the menu was.
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        comp.updatePointerFocus(t);
+    }
+
+    /// Dismiss every popup of W (popup_done to each, children first), which
+    /// also ends their grab.
+    fn closePopups(w: *Window) void {
+        const tl = w.toplevel orelse return;
+        const head: *c.wl_list = &tl.*.base.*.popups;
+        while (c.wl_list_empty(head) == 0) {
+            const popup: *c.wlr_xdg_popup = @fieldParentPtr("link", @as(*c.wl_list, head.next));
+            c.wlr_xdg_popup_destroy(popup);
+        }
     }
 
     fn onWinMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {

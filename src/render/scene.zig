@@ -67,6 +67,19 @@ pub fn placeBuffer(sw: i32, sh: i32, gx: i32, gy: i32, gw: i32, gh: i32, slot_w:
     };
 }
 
+/// Where a popup surface (a right-click menu, a dropdown) goes, in physical
+/// px: SX,SY is its offset from its window's buffer origin and SW x SH its
+/// size, both logical, as wlr_xdg_surface_for_each_popup_surface gives them;
+/// OX,OY is the buffer origin placeBuffer chose. Popups are never clipped to
+/// the window's slot: a menu may hang over its edge, as on Hyprland and sway.
+pub fn popupRect(ox: f32, oy: f32, sx: i32, sy: i32, sw: i32, sh: i32, scale: f32) FRect {
+    return .{
+        .x = ox + @as(f32, @floatFromInt(toPhysical(@floatFromInt(sx), scale))),
+        .y = oy + @as(f32, @floatFromInt(toPhysical(@floatFromInt(sy), scale))),
+        .w = @floatFromInt(toPhysical(@floatFromInt(@max(sw, 0)), scale)),
+        .h = @floatFromInt(toPhysical(@floatFromInt(@max(sh, 0)), scale)),
+    };
+}
 
 /// The texture coordinates (u0, v0, du, dv) that sample a client's
 /// wp_viewport source box SX,SY,SW,SH out of its BW x BH buffer. A client
@@ -370,6 +383,14 @@ pub const Scene = struct {
             }
         }
         return false;
+    }
+
+    /// Where WIN_ID shows now, or null when it does not.
+    pub fn placed(self: *const Scene, win_id: u64) ?PlacedWindow {
+        for (self.active_wins[0..self.active_len]) |w| {
+            if (w.win_id == win_id) return w;
+        }
+        return null;
     }
 
     /// Hit-test placed windows top-to-bottom at logical (lx, ly).

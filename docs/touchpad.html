@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<meta name="description" content="Why two-finger right click opened an invisible menu under segel, Hyprland&#39;s touchpad settings and tests, and what segel adopted (T343).">
+<meta name="varv-doc" content="T343">
+<title>Touchpad clicks and right-click menus in segel</title>
+<style>
+:root{--fg:#1c2230;--mut:#5d6678;--bg:#f7f6f2;--card:#fff;--line:#dedad0;--lap:#2f6f8f;--lapbg:#e6f0f5;--bld:#7a4fa0;--bldbg:#f0e9f6;--net:#2e7d4f;--netbg:#e4f3ea;--ext:#8a6a1f;--extbg:#f7efdc;--bad:#b3382c;--badbg:#f8e3e0;--hi:#f2b705}
+*{box-sizing:border-box}html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--fg);background:var(--bg)}
+main{max-width:920px;margin:0 auto;padding:22px 16px 64px}
+h1{font-size:25px;line-height:1.25;margin:0 0 4px}h2{font-size:20px;margin:36px 0 8px;padding-bottom:4px;border-bottom:2px solid var(--line)}h3{font-size:16.5px;margin:22px 0 6px}
+.sub{color:var(--mut);margin:0 0 12px;font-size:14px}
+nav{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+nav a{color:var(--lap);text-decoration:none;margin-right:14px;font-weight:600}
+nav summary{cursor:pointer;color:var(--lap);font-weight:600}nav ol{margin:6px 0}nav li a{margin:0;font-weight:500}
+ul,ol{padding-left:22px}li{margin:3px 0}
+a{color:var(--lap);overflow-wrap:break-word}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:#ece9e1;padding:1px 4px;border-radius:3px;overflow-wrap:break-word}
+pre{background:#ece9e1;border-radius:6px;padding:10px 12px;overflow-x:auto}pre code{background:none;padding:0}
+.cite{font:11.5px ui-monospace,Menlo,monospace;color:var(--mut);overflow-wrap:anywhere}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0}
+.card.good{border-left:6px solid var(--net)}.card.warn{border-left:6px solid var(--ext)}.card.bad{border-left:6px solid var(--bad)}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:9px;border:1px solid var(--line);background:#faf9f5;vertical-align:1px}
+.tag.measured{background:var(--netbg);color:var(--net)}.tag.inferred{background:var(--lapbg);color:var(--lap)}.tag.guess{background:var(--extbg);color:var(--ext)}
+.table{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{background:#efece4}
+svg{width:100%;height:auto;display:block}svg text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:700px){.split{grid-template-columns:1fr}}
+@media(max-width:480px){body{font-size:14.5px}main{padding:14px 12px 48px}h1{font-size:22px}}
+</style></head>
+<body><main>
+<h1>Touchpad clicks and right-click menus in segel</h1>
+
+<p>T343. A two-finger tap or press under segel did nothing visible, and then scrolling stuck until Escape. This note says why, what Hyprland, sway and wlroots do, and what segel adopted.</p>
+
+<h2>What was broken</h2>
+<p>The click was fine: libinput turned the tap (and the clickfinger press) into BTN_RIGHT, and the app got it. The app then opened its context menu as an <code>xdg_popup</code> and took a <em>popup grab</em>. segel never handled new popups: it sent the menu no configure, never drew it and never sent it frame callbacks. wlroots took the grab anyway. So the app had a menu open that nobody could see. It ate scrolling, a click on another window was swallowed, and Escape (which goes to the app) closed the menu.</p>
+<p>A second fault showed up once menus drew. segel moved pointer focus while a button was held. When a menu opens under the pointer on a right <em>press</em>, the pointer moved into the menu before the release, and wlroots dropped that release because it forgets held buttons when focus moves. The app kept the right button down.</p>
+
+<h2>Touchpad settings</h2>
+<p>Hyprland sets these per device in <code>CInputManager::setPointerConfigs</code> (src/managers/input/InputManager.cpp) with <code>libinput_device_config_*</code> calls. It treats a pointer that has a size as a touchpad.</p>
+<table>
+<tr><th>Setting</th><th>Hyprland default</th><th>Your hyprland.lua</th><th>segel now</th></tr>
+<tr><td>Click method</td><td>button areas</td><td>clickfinger</td><td>clickfinger</td></tr>
+<tr><td>Tap to click</td><td>on</td><td><b>off</b></td><td>on (W482; <code>:tap false</code> turns it off)</td></tr>
+<tr><td>Tap button map</td><td>lrm</td><td>lrm</td><td>lrm</td></tr>
+<tr><td>Tap and drag</td><td>on</td><td>on</td><td>on</td></tr>
+<tr><td>Drag lock</td><td>off</td><td>off</td><td>off</td></tr>
+<tr><td>Disable while typing</td><td>on</td><td>on</td><td>on</td></tr>
+<tr><td>Natural scroll</td><td>off</td><td>on</td><td>on</td></tr>
+<tr><td>Scroll method</td><td>libinput's</td><td>2fg</td><td>2fg</td></tr>
+<tr><td>Middle button emulation</td><td>off</td><td>off</td><td>off</td></tr>
+<tr><td>Scroll factor</td><td>1.0</td><td>0.5</td><td>0.5</td></tr>
+<tr><td>Accel</td><td>adaptive, 0</td><td>adaptive, 0.3</td><td>adaptive, 0.3</td></tr>
+</table>
+<p>So under Hyprland you right-clicked with a two-finger <em>press</em>, because tap to click was off. segel keeps clickfinger, so a two-finger press is a right click as before, and tap to click is on, so a two-finger tap is one too. To match Hyprland exactly, put <code>(core/set-touchpad! {:tap false})</code> in init.clj.</p>
+<p>Gestures and pointer events are separated by libinput, not by the compositor. Two fingers moving give scroll (axis) events. A tap or a clickfinger press gives a button. Pinch, swipe and hold give gesture events. Hyprland routes gestures to its own bindings (workspace swipe) or on to the app. segel sends every gesture to the app under the pointer through <code>zwp_pointer_gestures_v1</code>.</p>
+
+<h2>Menus and grabs</h2>
+<ul>
+<li><b>wlroots</b> handles the popup grab itself (<code>xdg_popup.grab</code> starts a pointer and keyboard grab, and a click on another client ends it with <code>popup_done</code>). It does not configure a popup for you. It drops a button release when pointer focus has moved since the press.</li>
+<li><b>sway</b> keeps the menu on the output on its first commit and on reposition (<code>popup_unconstrain</code>), draws popups in its scene tree, closes a window's popups when the window loses focus (<code>close_popups</code>), and keeps the pointer on the pressed surface until every button is up (<code>seatop_down</code>).</li>
+<li><b>Hyprland</b> has its own xdg-shell. A popup grab is a seat grab over the popup and its parent. When the grab is broken it sends <code>popup_done</code> to every grabbed popup, and it drops the grab when its owner popup goes.</li>
+</ul>
+<p><b>segel adopted:</b> configure each popup on its first commit and on reposition, kept on the output as sway does; draw popups after all windows, so a menu that hangs over a neighbour shows; send frame callbacks to the whole surface tree; hit-test menus before windows; close a window's menus when it loses focus, as sway does; keep the pointer on the pressed surface until the buttons are up, as sway does; and when segel's own UI takes a press, keep its release away from apps. The code is in src/hal/compositor.zig and src/render/gpu.zig.</p>
+
+<h2>Tests</h2>
+<p>Hyprland's <b>hyprtester</b> runs a headless Hyprland with a test plugin and real Wayland test clients (popup-render, pointer-scroll and others). It drives them over the socket (<code>/eval hl.plugin.test.*</code>), for example to inject pinch deltas or probe popup opacity, and asserts on what comes back.</p>
+<p>segel does the same in <b>check.sh gate 15</b>, <code>test/popup_e2e.bb</code>. It runs a headless segel with two real <code>test/popup_client.c</code> windows that open a red menu with a grab on a right press. It runs three sequences: a two-finger tap, then picking an item; a held two-finger press, then a click on the other window; and a scroll, then a tap, then a scroll beside the menu, then focus moving away. It checks screenshots (the menu is drawn), the client logs and <code>(segel.core/popup-state)</code>. These invariants hold over the whole run: every press has its release on the same surface, every drawn menu gets frame callbacks, every menu is closed by the end, and no popup grab is held without a menu. Gate 9 (<code>test/gesture_e2e.bb</code>) covers gestures and the tap map.</p>
+<p>The limit: libinput itself is not exercised. A fake uinput touchpad would reach your live session. Taps, presses and scrolls go in on the cursor's signals (<code>tap!</code>, <code>inject-button!</code>, <code>scroll!</code>), the path wlroots' libinput backend feeds.</p>
+
+</main></body></html>
