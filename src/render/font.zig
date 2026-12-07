@@ -53,8 +53,9 @@ const font_candidates = [_][:0]const u8{
     "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-Regular.ttf",
     "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono.ttf",
     "/run/current-system/profile/share/fonts/truetype/DejaVuSans.ttf",
-    "/home/engstrand/.guix-home/profile/share/fonts/truetype/JetBrainsMono-Regular.ttf",
-    "/home/engstrand/.guix-home/profile/share/fonts/truetype/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
 };
 
 const bold_candidates = [_][:0]const u8{
@@ -62,12 +63,14 @@ const bold_candidates = [_][:0]const u8{
     "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-Bold.ttf",
     "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono-Bold.ttf",
     "/run/current-system/profile/share/fonts/truetype/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
 };
 
 /// Tried when fontconfig names no colour emoji face.
 const emoji_candidates = [_][:0]const u8{
     "/run/current-system/profile/share/fonts/truetype/NotoColorEmoji.ttf",
-    "/home/engstrand/.guix-home/profile/share/fonts/truetype/NotoColorEmoji.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
 };

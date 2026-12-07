@@ -1,3 +1,5 @@
+(load-file "test/fixtures.clj")
+
 (ns headless-e2e
   "Real Wayland headless end-to-end verification and performance benchmark suite.
   Runs inside `segel --headless-eval` on a real wlroots 0.20 2560x1600@1.6 output
@@ -14,7 +16,8 @@
             [clojure.string :as str]
             [segel.core :as core]
             [segel.keys :as keys]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.test-fixtures :as fx]))
 
 (defn assert! [cond msg]
   (when-not cond
@@ -127,6 +130,7 @@
                 (assert! (= [:take-42] @releases) (str "hold release mismatch: " @releases)))
 
               ;; 5. Leader trie + bare modifier safety (Shift_L never cancels!)
+              (fx/install-term-leader! vm/keyreg)
               (vm/focus! w1) ;; dev.engstrand.RexPane
               (core/inject-key! 4 57 true)   ;; Alt+Space -> enter :local-rex
               (pump-until! #(some? (:leader-panel @vm/ui-state)) 200)

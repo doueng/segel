@@ -1,3 +1,5 @@
+(load-file "test/fixtures.clj")
+
 (ns clj-tests
   "Unit and property tests for segel's pure Clojure policy, layout solver,
   declarative Rex tab groups, key chord parser, Dusk UI ranking, SQLite FTS5
@@ -10,6 +12,7 @@
             [segel.layout :as layout]
             [segel.levels :as levels]
             [segel.state :as state]
+            [segel.test-fixtures :as fx]
             [segel.ui :as ui]))
 
 (deftest layout-dwindle-and-gaps-test
@@ -33,7 +36,7 @@
 
 (deftest declarative-rex-tabs-test
   (testing "Rex tab group renders 18px tab bar and shows only active tab + tiled panes beside it"
-    (let [st (-> (state/initial-state [1600 1000])
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "tab-1"})
                  (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "tab-2"})
                  (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "tab-3"})
@@ -62,7 +65,7 @@
 
 (deftest window-rules-and-focus-invariants-test
   (testing "IntelliJ goes to workspace 4, varv-popup floats centered with 1px #4c4f69 border"
-    (let [st (-> (state/initial-state [1600 1000])
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 10 :class "jetbrains-idea" :title "IDEA"})
                  (state/map-window {:id 11 :class "dev.engstrand.VarvPopup" :title "Router"}))
           solved (state/solve-active st)
@@ -72,14 +75,14 @@
       (is (= {:id 11 :w 760 :h 300 :x 420 :y 350 :border-w 1 :border-color "#4c4f69" :floating true}
              (select-keys popup [:id :w :h :x :y :border-w :border-color :floating])))))
   (testing "Unmapping focused window restores focus to remaining window on active workspace"
-    (let [st (-> (state/initial-state [1600 1000])
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "a" :title "A"})
                  (state/map-window {:id 2 :class "b" :title "B"})
                  (state/unmap-window 2))]
       (is (= 1 (:focused st)))
       (is (nil? (:focused (state/unmap-window st 1))))))
-  (testing "Closing a popup returns focus and the active tab to the window it opened over, not the last one mapped (T336)"
-    (let [st (-> (state/initial-state [1600 1000])
+  (testing "Closing a popup returns focus and the active tab to the window it opened over, not the last one mapped"
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "com.mitchellh.ghostty" :title "A"})
                  (state/map-window {:id 2 :class "com.mitchellh.ghostty" :title "B"})
                  (state/map-window {:id 3 :class "com.mitchellh.ghostty" :title "C"})
@@ -97,7 +100,7 @@
                      (state/unmap-window 9))]
           (is (= 2 (:focused st)))))))
   (testing "set-rule with :no-focus maps windows without stealing focus, and reconcile-rex-tabs respects :ours? and :hidden"
-    (let [st (-> (state/initial-state [1600 1000])
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "google-chrome" :title "Chrome"})
                  (state/set-rule {:name "brygga-home" :class #"^dev\.engstrand\.RexPane$" :workspace 1 :no-focus true})
                  (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "tab-1"})
@@ -123,7 +126,19 @@
               :keys [["w" {:title "Window" :keys [["h" {:label "Left" :fn identity}]]}]
                      ["," {:label "Buffer" :fn identity}]]})]
     (is (= 1 (get-in reg [:leader-roots :local-rex])))
-    (is (= 4 (count (:leader-nodes reg))))))
+    (is (= 4 (count (:leader-nodes reg)))))
+  (testing "init.clj can rebind a default: a chord bound again replaces the first"
+    (let [reg (-> (keys/make-registry)
+                  (keys/register-bind "SUPER+RETURN" {:label "Terminal" :on-press identity})
+                  (keys/register-bind "SUPER+RETURN" {:label "Mine" :on-press identity}))]
+      (is (= ["Mine"] (map :label (:bindings reg))))))
+  (testing "An app's own Alt+Space route wins over the catch-all, whatever order they came in"
+    (let [reg (-> (keys/make-registry)
+                  (keys/register-app-route {:class "" :chord "ALT+SPACE" :fn identity})
+                  (keys/register-app-route {:class "org.example.Term" :chord "ALT+SPACE" :pass true})
+                  (keys/register-app-route {:class "org.example.Term" :chord "ALT+SPACE" :remap "CTRL+SPACE"}))]
+      (is (= [["org.example.Term" :remap] ["" :action]]
+             (map (juxt :class :kind) (keys/routes-in-order reg)))))))
 
 (deftest palette-ranking-and-ui-tree-test
   (let [items [{:label "Switch workspace" :keys "ALT+1" :shortcut "ws"}
@@ -164,7 +179,7 @@
         (.delete (java.io.File. tmp-db))))))
 
 (deftest hyprctl-compat-json-test
-  (let [st (-> (state/initial-state [1600 1000])
+  (let [st (-> (fx/rules-state)
                (state/map-window {:id 5 :class "google-chrome" :title "GitHub"}))
         clients (json/parse-string (compat/hyprctl-json st [1600 1000 1.6] "clients") true)
         active (json/parse-string (compat/hyprctl-json st [1600 1000 1.6] "activewindow") true)]
@@ -172,10 +187,10 @@
     (is (= "0x5" (:address (first clients))))
     (is (= "google-chrome" (:class active)))))
 
-;; Found by the Bombadil harness, desktop/build/segel/bombadil in ~/guix (T317).
+;; Found by the Bombadil harness (see docs/index.html, Testing).
 (deftest bombadil-regressions-test
   (testing "A fullscreen window moved away no longer covers its old workspace"
-    (let [st (-> (state/initial-state [1600 1000])
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "a"})
                  (state/map-window {:id 2 :class "b"})
                  (state/toggle-fullscreen 2)
@@ -183,14 +198,14 @@
       (is (= #{1} (set (map :id (:windows (state/solve-active st))))))
       (is (nil? (get-in st [:ws-fullscreen 1])))))
   (testing "A layout tree naming a missing or nil window gives it no rect"
-    (let [st (-> (state/initial-state [1600 1000])
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "a"})
                  (assoc-in [:ws-trees 1] [:vsplit {:ratio 0.3} [:win 1] [:win 999]]))
           st2 (assoc-in st [:ws-trees 1] [:hsplit {:ratio 0.7} [:win nil] [:dwindle [1]]])]
       (is (= [1] (map :id (:windows (state/solve-active st)))))
       (is (= [1] (map :id (:windows (state/solve-active st2)))))))
   (testing "A Rex tab made to float shows once, floating"
-    (let [st (-> (state/initial-state [1600 1000])
+    (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "a"})
                  (state/map-window {:id 2 :class "b"})
                  (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2] :active 2 :tiled [] :focus 2})
@@ -201,7 +216,7 @@
 
 (deftest smoothness-regressions-test
   ;; Found by test/smooth_e2e.clj (day-in-the-life scenarios).
-  (let [st (-> (state/initial-state [1600 1000])
+  (let [st (-> (fx/rules-state)
                (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "tab-1"})
                (state/map-window {:id 2 :class "google-chrome" :title "Inbox"}))]
     (testing "A client's fullscreen request sets the state it names; asking twice does not toggle"
@@ -246,7 +261,7 @@
 
 (deftest focus-and-stacking-regressions-test
   ;; Minimal cases test/layout_props.clj shrinks these bugs to.
-  (let [st (-> (state/initial-state [1600 1000])
+  (let [st (-> (fx/rules-state)
                (state/map-window {:id 1 :class "com.mitchellh.ghostty"})
                (state/map-window {:id 2 :class "com.mitchellh.ghostty"}))
         shows? (fn [st id] (some #(= id (:id %)) (:windows (state/solve-active st))))]
@@ -261,7 +276,7 @@
       (let [st (state/toggle-fullscreen st 1)]
         (is (= 1 (:focused st)))))
     (testing "A window moved onto the shown workspace with nothing focused takes the focus"
-      (let [st (-> (state/initial-state [1600 1000])
+      (let [st (-> (fx/rules-state)
                    (state/map-window {:id 6 :class "foot"})
                    (state/reconcile-rex-tabs {:workspace 2 :tabs [6] :active 6 :focus 6 :ours? false})
                    (state/move-to-workspace 6 1))]

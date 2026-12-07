@@ -21,7 +21,7 @@
                      :dwt true})
 
 ;; Optional custom wallpaper (JPEG decoded once into GPU texture)
-;; (core/load-wallpaper! (str (System/getenv "HOME") "/.config/dusk/wallpaper.jpg"))
+;; (core/load-wallpaper! (str (System/getenv "HOME") "/.config/segel/wallpaper.jpg"))
 
 ;; Example: add a custom keybinding
 (swap! vm/keyreg keys/register-bind "SUPER+SHIFT+P"

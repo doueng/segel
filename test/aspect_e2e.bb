@@ -19,7 +19,7 @@
 ;;    (pattern_client stripes: a 2532 px buffer for a 2531 px window, cropped
 ;;    with wp_viewport.set_source), draws 1-px black and white stripes; they
 ;;    must stay black and white across the whole window, not melt into grey
-;;    where a squeezed buffer samples between pixels (docs/fonts.html, T337).
+;;    where a squeezed buffer samples between pixels.
 ;;
 ;; Usage: bb test/aspect_e2e.bb  (SEGEL_BIN, default build/segel; PATTERN_CLIENT,
 ;; default build/pattern_client; needs cjpeg)

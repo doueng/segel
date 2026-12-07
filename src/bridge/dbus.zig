@@ -174,7 +174,7 @@ pub const DbusNotifications = struct {
             const reply = c.dbus_message_new_method_return(msg) orelse return;
             defer c.dbus_message_unref(reply);
             var n1: [*c]const u8 = "segel";
-            var n2: [*c]const u8 = "engstrand";
+            var n2: [*c]const u8 = "segel";
             var n3: [*c]const u8 = "0.1.0";
             var n4: [*c]const u8 = "1.2";
             _ = c.dbus_message_append_args(

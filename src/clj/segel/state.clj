@@ -8,16 +8,11 @@
   (:require [segel.layout :as layout]))
 
 (def default-rules
-  [{:name "intellij-workspace"
-    :class #"^jetbrains-idea$"
-    :workspace 4}
-   {:name "chrome-extension-popup"
+  "Rules every session starts with; init.clj adds its own with
+  segel.main/set-rule!."
+  [{:name "chrome-extension-popup"
     :title #"^_crx_.*"
-    :float true :w 900 :h 520 :center true}
-   {:name "varv-popup"
-    :class #"^dev\.engstrand\.VarvPopup$"
-    :float true :w 760 :h 300 :center true
-    :border-w 1 :border-color "#4c4f69"}])
+    :float true :w 900 :h 520 :center true}])
 
 (defn initial-state
   ([] (initial-state [1600 1000]))
@@ -73,7 +68,7 @@
   (let [tree (get-in st [:ws-trees ws])
         ;; A tree may name windows that are gone, elsewhere or floating (a
         ;; stale Rex reconcile, a nil id, a tab made to float): they get no
-        ;; tiled rect (T317).
+        ;; tiled rect.
         tree (when tree
                (reduce prune-tree tree (remove #(let [w (get-in st [:windows %])]
                                                    (and (= ws (:ws w)) (not (:floating w))))
@@ -166,7 +161,7 @@
 
 (defn- pick-focus
   "Select a valid focus target on workspace WS after a window closes or moves:
-  the last focused window that shows, else the one focused before it (T336:
+  the last focused window that shows, else the one focused before it (so
   closing a popup returns to the window it was opened over, not to the last one
   mapped), else the newest. Only a
   window that shows can have the focus, else keys go to one the person can't see."
@@ -352,7 +347,7 @@
                        (update-in [:ws-order old-ws] #(vec (remove #{id} %)))
                        (update-in [:ws-trees old-ws] #(prune-tree % id))
                        (update-in [:ws-hidden old-ws] #(disj (or % #{}) id))
-                       ;; Its fullscreen stays behind, else it covers the old workspace (T317).
+                       ;; Its fullscreen stays behind, else it covers the old workspace.
                        (update :ws-fullscreen #(if (= (get % old-ws) id) (dissoc % old-ws) %))
                        (forget-focus old-ws id)
                        (update-in [:ws-order ws] (fnil conj []) id))

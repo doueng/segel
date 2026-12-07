@@ -220,7 +220,7 @@ fn renderNowF(args: []Value) E!Value {
     return if (comp.renderNow()) .true else .false;
 }
 
-/// Plug in a headless output of W x H pixels, as a monitor that appears (T317's
+/// Plug in a headless output of W x H pixels, as a monitor that appears (the
 /// Bombadil harness tests hotplug with it). False outside --headless.
 fn addHeadlessOutputF(args: []Value) E!Value {
     try arity(args, 2, "add-headless-output!");

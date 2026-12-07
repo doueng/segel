@@ -33,6 +33,8 @@ cd "$(dirname "$0")"
 # Never touch the user's live Wayland session or live roder daemon!
 unset WAYLAND_DISPLAY SEGEL_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 export RODER_SOCKET="/tmp/segel-test-roder-$$.sock"
+# Nor your ~/.config/segel/init.clj: the gates run on segel's defaults.
+export XDG_CONFIG_HOME="/tmp/segel-check-config-$$"
 
 if [ ! -e deps/snabb ] && [ -d ../snabb ]; then
   mkdir -p deps

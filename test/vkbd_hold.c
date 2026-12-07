@@ -1,6 +1,6 @@
 /* Attach one virtual keyboard to segel's seat and hold it until stdin closes,
  * so a headless run has a keyboard: clients get wl_keyboard focus and the keys
- * segel.core/inject-key! forwards (after T317's Bombadil vkbd.c).
+ * segel.core/inject-key! forwards (after the Bombadil harness's vkbd.c).
  * Prints "ready" once segel has the keymap. */
 #define _GNU_SOURCE
 #include <stdio.h>

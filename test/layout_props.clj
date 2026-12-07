@@ -9,12 +9,15 @@
 ;;   segel --eval '(load-file "test/layout_props.clj")'   (or bb -cp src/clj ...)
 ;;
 ;; PROPS_N (default 300) cases per property, PROPS_SEED (default 335) the seed.
+(load-file "test/fixtures.clj")
+
 (ns layout-props
   (:require [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [segel.layout :as layout]
-            [segel.state :as state]))
+            [segel.state :as state]
+            [segel.test-fixtures :as fx]))
 
 (def n-tests (parse-long (or (System/getenv "PROPS_N") "300")))
 (def seed (parse-long (or (System/getenv "PROPS_SEED") "335")))
@@ -61,7 +64,7 @@
     :title (state/update-title st a b)))
 
 (defn run-cmds [output cmds]
-  (reductions apply-cmd (state/initial-state output) cmds))
+  (reductions apply-cmd (fx/rules-state output) cmds))
 
 ;; ------------------------------------------------------------------ invariants
 

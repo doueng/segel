@@ -102,7 +102,13 @@
    :leader-roots {}      ;; keyword name -> root node-id
    :app-routes []})
 
+(defn- same-chord? [mods keycode x]
+  (and (= mods (:mods x)) (= keycode (:keycode x))))
+
 (defn register-bind
+  "Bind CHORD to OPTS (:on-press, :on-release for a hold, :label, :locked,
+  :repeating). A chord bound earlier is replaced, so init.clj can rebind a
+  default."
   [reg chord opts]
   (let [{:keys [mods keycode]} (parse-chord chord)
         id (:next-id reg)
@@ -117,7 +123,7 @@
                :label (or (:label opts) chord)}]
     (-> reg
         (update :next-id inc)
-        (update :bindings conj entry)
+        (update :bindings #(conj (filterv (complement (partial same-chord? mods keycode)) %) entry))
         (assoc-in [:actions id] {:on-press (:on-press opts)
                                  :on-release (:on-release opts)
                                  :chord chord
@@ -181,9 +187,15 @@
     {:class \"google-chrome\" :chord \"CTRL+L\" :remap \"CTRL+SHIFT+H\"}
     {:class \"dev.engstrand.RexPane\" :chord \"ALT+SPACE\" :leader :local-rex}
     {:class \"dev.engstrand.Rex\" :chord \"ALT+SPACE\" :pass true}
-    {:class \"\" :chord \"ALT+SPACE\" :fn open-palette!}"
+    {:class \"\" :chord \"ALT+SPACE\" :fn open-palette!}
+  A route for the same class and chord registered earlier is replaced, and a
+  route for one class wins over a class \"\" route for every class."
   [reg {:keys [class chord remap leader pass fn label]}]
-  (let [{:keys [mods keycode]} (parse-chord chord)]
+  (let [{:keys [mods keycode]} (parse-chord chord)
+        cls (or class "")
+        reg (update reg :app-routes
+                    (partial filterv #(not (and (= cls (:class %))
+                                                (same-chord? mods keycode %)))))]
     (cond
       pass
       (update reg :app-routes conj
@@ -215,6 +227,12 @@
   (loop [x (long n) c 0]
     (if (zero? x) c (recur (bit-and x (dec x)) (inc c)))))
 
+(defn routes-in-order
+  "REG's app routes in the order the router tries them: routes for one class
+  before class \"\" routes, else in registration order."
+  [reg]
+  (sort-by #(if (= "" (:class %)) 1 0) (:app-routes reg)))
+
 (defn sync-to-zig!
   "Push the compiled binding, leader trie, and app-route tables into Zig."
   [reg]
@@ -224,6 +242,6 @@
     (core/add-binding! (:id b) (:mods b) (:keycode b) (:kind b) (:locked b) (:repeating b)))
   (doseq [n (sort-by :id (vals (:leader-nodes reg)))]
     (core/add-leader-node! (:id n) (:parent n) (:mods n) (:keycode n) true (:kind n) (:action-id n 0)))
-  (doseq [r (:app-routes reg)]
+  (doseq [r (routes-in-order reg)]
     (core/add-app-route! (:class r) (:mods r) (:keycode r) (:kind r)
                          (:out-mods r) (:out-keycode r) (:leader-root r) (:action-id r))))

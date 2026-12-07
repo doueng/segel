@@ -12,12 +12,14 @@
 ;;   - configures: xdg configures sent to clients per action; one a window did not
 ;;     need makes it redraw for nothing, and a size it then loses again is a flap
 ;;   - intermediate layouts: layouts committed between the start and the end state
-;;     of one action (each can show for a frame: the flicker through tab 1, T301)
+;;     of one action (each can show for a frame: the flicker through tab 1)
 ;;   - focus: segel's focus, the Zig seat's and the client's keyboard focus agree
 ;;   - frame pacing while a client animates, and hidden clients' frame callbacks
 ;;
 ;; SMOOTH_OUT (default /tmp/segel-smooth) gets metrics.edn and screenshots.
 ;; SMOOTH_GATE=1 also asserts the regression gates at the end.
+(load-file "test/fixtures.clj")
+
 (ns smooth-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
@@ -25,7 +27,8 @@
             [segel.core :as core]
             [segel.default :as defaults]
             [segel.main :as vm]
-            [segel.state :as state]))
+            [segel.state :as state]
+            [segel.test-fixtures :as fx]))
 
 (def out-dir (or (System/getenv "SMOOTH_OUT") "/tmp/segel-smooth"))
 (def gate? (= "1" (System/getenv "SMOOTH_GATE")))
@@ -245,14 +248,14 @@
     (let [ws (:ws-switch m)]
       (check! (zero? (get-in ws [:mismatch-frames :sum])) "workspace switch showed stretched windows")
       (check! (zero? (:stray-key-events ws)) (str "Alt+N leaked key releases into windows: " (:stray-key-events ws)))
-      (check! (zero? (:size-flaps ws)) "a window's size flapped on workspace switches (T277)")
+      (check! (zero? (:size-flaps ws)) "a window's size flapped on workspace switches")
       (check! (<= (get-in ws [:layouts :max]) 1) "a workspace switch committed more than one layout")
       (check! (ok? ws) (str "focus disagrees after switching: " (:focus ws))))
     (let [rt (:rex-tab-switch m) se (:super-enter m)]
       (check! (zero? (get-in rt [:mismatch-frames :sum])) "Rex tab switch showed a stretched tab")
       (check! (<= (get-in rt [:layouts :max]) 1) "a Rex tab switch committed more than one layout")
-      (check! (<= (get-in se [:layouts :max]) 1) "Super+Enter's focus then reconcile showed an intermediate layout (T301)")
-      (check! (zero? (:flicker-through-other-tab se)) "Super+Enter flickered through another tab (T301)")
+      (check! (<= (get-in se [:layouts :max]) 1) "Super+Enter's focus then reconcile showed an intermediate layout")
+      (check! (zero? (:flicker-through-other-tab se)) "Super+Enter flickered through another tab")
       (check! (ok? rt) (str "focus disagrees after tab switches: " (:focus rt))))
     (let [ov (:overlays m)]
       (check! (and (:leader-open ov) (:palette-open ov) (:hints-open ov)) "an overlay did not open")
@@ -307,7 +310,7 @@
     (shot! "01-three-windows")
 
     ;; 2. Move Chrome to workspace 2 (Alt+Shift+2), then hop between 1 and 2 with
-    ;;    Alt+1 / Alt+2 twenty times (T277: windows flapping on a switch).
+    ;;    Alt+1 / Alt+2 twenty times (windows used to flap on a switch).
     (vm/focus! (window-of ch))
     (pump! 30)
     (record! :move-chrome (measure! all #(press! 5 3)))
@@ -331,7 +334,7 @@
 
     ;; 3. Rex tabs: put both terminals in one tab group, then switch tabs the way
     ;;    brygga does (one reconcile per switch), and with Super+Enter's
-    ;;    focus-then-reconcile (T301).
+    ;;    focus-then-reconcile.
     (let [a (window-of t1) b (window-of t2)]
       (vm/reconcile-rex! {:workspace 1 :tabs [a b] :active a :tiled [] :focus a})
       (pump-until! #(settled? all) 1000)
@@ -357,6 +360,7 @@
                                               via-focus))})))
 
     ;; 4. Leader, palette and hints: overlays must not touch windows.
+    (fx/install-term-leader! vm/keyreg)
     (vm/focus! (window-of t1))
     (pump! 30)
     (let [leader (measure! all #(core/inject-key! 4 57 true))

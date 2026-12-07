@@ -176,7 +176,8 @@
 0.20 with snabb embedded in-process. It combines an Apple AGX TBDR GLES
 renderer (single-pass SDF rounded corners, damage-gated Kawase blur, direct
 scanout), declarative Clojure window trees and first-class tab groups, a
-Quint-verified input router, and built-in Dusk-style UI overlays.")
+Quint-verified input router, and built-in overlays: tab bars, notifications,
+a launcher and window hints.")
     (license license:expat)))
 
 segel
