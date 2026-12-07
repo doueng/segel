@@ -43,6 +43,15 @@
 #  18. Real KMS on vkms (test/vkms_e2e.bb): a fullscreen dma-buf client gets scanout
 #      dmabuf feedback in the card's modifiers, is scanned out directly, and its cursor
 #      goes on the overlay plane; skipped, saying how to load vkms, without a vkms card
+#  19. Popup properties (test/popup_props.clj): random xdg_popup trees from
+#      test/positioner_client.c on random positioners and parents are configured and
+#      mapped, placed as the positioner and its constraint adjustments allow, drawn above
+#      their parents and other windows, and dismissed by closing, a focus change or their
+#      window unmapping, leaving no popup or grab
+#  20. Real Chrome menus (test/chrome_popup_e2e.bb): the Google Chrome flatpak's three-dot
+#      menu, a submenu, right-click menus and a <select> list are configured, mapped, on
+#      the output and drawn, and Escape, an outside click or a pick closes them; skipped
+#      without the flatpak
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -197,5 +206,21 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/dmabuf_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm) -o build/dmabuf_client
   SEGEL_BIN=build/segel DMABUF_CLIENT=build/dmabuf_client bb test/vkms_e2e.bb
 '
+
+echo "== 19. Popup properties (random positioners and parents, headless)"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  zig cc -O2 -Ibuild test/positioner_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/positioner_client
+  POSITIONER_CLIENT=build/positioner_client ./build/segel --headless-eval "(load-file \"test/popup_props.clj\")"
+'
+
+echo "== 20. Real Chrome menus under headless segel (Google Chrome flatpak)"
+set +e
+run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold bb test/chrome_popup_e2e.bb
+chrome_rc=$?
+set -e
+if [ "$chrome_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_rc" -ne 0 ]; then exit "$chrome_rc"; fi
 
 echo "== all segel checks pass"
