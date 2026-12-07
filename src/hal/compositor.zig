@@ -201,6 +201,7 @@ pub const OutputSlot = struct {
     used: bool = false,
     comp: *Compositor = undefined,
     wlr_output: ?*c.wlr_output = null,
+    overlay_layer: ?*c.wlr_output_layer = null,
     scale: f32 = limits.m1_scale,
     /// The laptop's own panel (eDP), which the lid turns off; in --nested and
     /// --headless the first output plays it.
@@ -331,6 +332,10 @@ pub const Compositor = struct {
     session: ?*c.wlr_session = null,
     renderer: ?*c.wlr_renderer = null,
     allocator: ?*c.wlr_allocator = null,
+    linux_dmabuf: ?*c.wlr_linux_dmabuf_v1 = null,
+    scanout_feedback_surf: ?*c.wlr_surface = null,
+    cursor_surface: ?*c.wlr_surface = null,
+    l_cursor_surf_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
 
     compositor: ?*c.wlr_compositor = null,
     output_layout: ?*c.wlr_output_layout = null,
@@ -463,7 +468,12 @@ pub const Compositor = struct {
 
         const renderer = c.wlr_renderer_autocreate(backend) orelse return error.RendererFailed;
         self.renderer = renderer;
-        _ = c.wlr_renderer_init_wl_display(renderer, display);
+        _ = c.wlr_renderer_init_wl_shm(renderer, display);
+        if (c.wlr_renderer_get_texture_formats(renderer, c.WLR_BUFFER_CAP_DMABUF) != null and
+            c.wlr_renderer_get_drm_fd(renderer) >= 0)
+        {
+            self.linux_dmabuf = c.wlr_linux_dmabuf_v1_create_with_renderer(display, 4, renderer);
+        }
 
         const alloc = c.wlr_allocator_autocreate(backend, renderer) orelse return error.AllocatorFailed;
         self.allocator = alloc;
@@ -665,9 +675,16 @@ pub const Compositor = struct {
                 removeListener(&slot.l_frame);
                 removeListener(&slot.l_request_state);
                 removeListener(&slot.l_destroy);
+                if (slot.overlay_layer) |layer| {
+                    c.wlr_output_layer_destroy(layer);
+                    slot.overlay_layer = null;
+                }
                 slot.used = false;
             }
         }
+        removeListener(&self.l_cursor_surf_destroy);
+        self.cursor_surface = null;
+        self.scanout_feedback_surf = null;
         for (&self.keyboards) |*slot| {
             if (slot.used) {
                 removeListener(&slot.l_modifiers);
@@ -731,6 +748,7 @@ pub const Compositor = struct {
         // Check atomic configure-serial barrier timeout (scene.barrier_timeout_ms)
         if (self.scene.checkBarrierTimeout(now)) {
             self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
+            self.syncSuspendedStates();
             self.scheduleAllOutputs();
         }
 
@@ -738,6 +756,7 @@ pub const Compositor = struct {
         if (!self.cursor_hidden and now - self.cursor_last_move_ms >= limits.cursor_hide_ms) {
             if (self.cursor) |cur| {
                 c.wlr_cursor_unset_image(cur);
+                self.setCursorSurface(null);
                 self.cursor_hidden = true;
                 self.scheduleAllOutputs();
             }
@@ -768,6 +787,10 @@ pub const Compositor = struct {
                 .ctx = @ptrCast(self),
                 .get_surface = lookupWindowSurface,
                 .each_layer = eachLayer,
+                .linux_dmabuf = self.linux_dmabuf,
+                .scanout_surf = &self.scanout_feedback_surf,
+                .overlay_layer = slot.overlay_layer,
+                .cursor_surface = self.cursor_surface,
             })) {
                 self.sendFrameDoneAll();
                 rendered = true;
@@ -889,8 +912,31 @@ pub const Compositor = struct {
             b_len = 0;
         }
         self.scene.stageLayout(placed, barriers[0..b_len], nowMs());
-        if (!self.scene.has_pending) self.scene.perf.last_flip_wait_us = 0;
+        if (!self.scene.has_pending) {
+            self.scene.perf.last_flip_wait_us = 0;
+            self.syncSuspendedStates();
+        }
         self.scheduleAllOutputs();
+    }
+
+    /// Tell mapped windows whether they are hidden (xdg-shell v6 SUSPENDED) so
+    /// brygga-panes drops idle buffers and Chrome throttles hidden windows.
+    /// Only configures windows whose suspended state actually changed.
+    fn syncSuspendedStates(self: *Compositor) void {
+        var sent = false;
+        for (&self.windows) |*w| {
+            if (!w.used or !w.mapped) continue;
+            const tl = w.toplevel orelse continue;
+            if (!tl.*.base.*.initialized) continue;
+            const want_suspended = !self.scene.isPlaced(w.id);
+            if (tl.*.scheduled.suspended != want_suspended) {
+                _ = c.wlr_xdg_toplevel_set_suspended(tl, want_suspended);
+                sent = true;
+            }
+        }
+        if (sent) {
+            if (self.display) |d| c.wl_display_flush_clients(d);
+        }
     }
 
     /// Size windows that do not show now (other workspaces, inactive Rex tabs)
@@ -1333,7 +1379,8 @@ pub const Compositor = struct {
 
         for (&self.outputs) |*slot| {
             if (!slot.used) {
-                slot.* = .{ .used = true, .comp = self, .wlr_output = out, .scale = natural, .internal = internal, .natural_scale = natural };
+                const layer = c.wlr_output_layer_create(out);
+                slot.* = .{ .used = true, .comp = self, .wlr_output = out, .overlay_layer = layer, .scale = natural, .internal = internal, .natural_scale = natural };
                 addListener(&out.events.frame, &slot.l_frame, onOutputFrame);
                 addListener(&out.events.request_state, &slot.l_request_state, onOutputRequestState);
                 addListener(&out.events.destroy, &slot.l_destroy, onOutputDestroy);
@@ -1374,6 +1421,10 @@ pub const Compositor = struct {
             .ctx = @ptrCast(self),
             .get_surface = lookupWindowSurface,
             .each_layer = eachLayer,
+            .linux_dmabuf = self.linux_dmabuf,
+            .scanout_surf = &self.scanout_feedback_surf,
+            .overlay_layer = slot.overlay_layer,
+            .cursor_surface = self.cursor_surface,
         });
         self.sendFrameDoneAll();
     }
@@ -1392,6 +1443,10 @@ pub const Compositor = struct {
         removeListener(&slot.l_frame);
         removeListener(&slot.l_request_state);
         removeListener(&slot.l_destroy);
+        if (slot.overlay_layer) |layer| {
+            c.wlr_output_layer_destroy(layer);
+            slot.overlay_layer = null;
+        }
         slot.used = false;
         slot.wlr_output = null;
         slot.comp.applyOutputRoles();
@@ -1658,7 +1713,23 @@ pub const Compositor = struct {
         slot.wlr_switch = null;
     }
 
+    fn setCursorSurface(self: *Compositor, surf: ?*c.wlr_surface) void {
+        if (self.cursor_surface == surf) return;
+        removeListener(&self.l_cursor_surf_destroy);
+        self.cursor_surface = surf;
+        if (surf) |s| {
+            addListener(&s.events.destroy, &self.l_cursor_surf_destroy, onCursorSurfaceDestroy);
+        }
+    }
+
+    fn onCursorSurfaceDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_cursor_surf_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&self.l_cursor_surf_destroy);
+        self.cursor_surface = null;
+    }
+
     fn setDefaultCursor(self: *Compositor) void {
+        self.setCursorSurface(null);
         if (self.cursor) |cur| {
             if (self.xcursor_mgr) |mgr| {
                 c.wlr_cursor_set_xcursor(cur, mgr, "default");
@@ -2025,6 +2096,7 @@ pub const Compositor = struct {
         }
         if (self.cursor_hidden) return;
         if (self.cursor) |cur| {
+            self.setCursorSurface(ev.surface);
             c.wlr_cursor_set_surface(cur, ev.surface, ev.hotspot_x, ev.hotspot_y);
             self.scheduleAllOutputs();
         }
@@ -2040,6 +2112,7 @@ pub const Compositor = struct {
         if (self.cursor_hidden) return;
         if (self.cursor) |cur| {
             if (self.xcursor_mgr) |mgr| {
+                self.setCursorSurface(null);
                 c.wlr_cursor_set_xcursor(cur, mgr, c.wlr_cursor_shape_v1_name(ev.shape));
                 self.scheduleAllOutputs();
             }
@@ -2327,6 +2400,12 @@ pub const Compositor = struct {
     fn onWinUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const w: *Window = @fieldParentPtr("l_unmap", @as(*c.wl_listener, @ptrCast(listener)));
         w.mapped = false;
+        if (w.toplevel) |tl| {
+            if (w.comp.scanout_feedback_surf == tl.*.base.*.surface) {
+                if (w.comp.linux_dmabuf) |dmabuf| _ = c.wlr_linux_dmabuf_v1_set_surface_feedback(dmabuf, tl.*.base.*.surface, null);
+                w.comp.scanout_feedback_surf = null;
+            }
+        }
         w.comp.events.push(.{ .kind = .window_unmap, .id = w.id });
         w.comp.scene.markFullDamage();
         w.comp.scheduleAllOutputs();
@@ -2335,6 +2414,12 @@ pub const Compositor = struct {
     fn onWinCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const w: *Window = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
         const tl = w.toplevel orelse return;
+        const surf = tl.base.*.surface;
+        if (surf.*.buffer) |cbuf| {
+            if (c.wlr_linux_drm_syncobj_v1_get_surface_state(surf)) |sync_st| {
+                _ = c.wlr_linux_drm_syncobj_v1_state_signal_release_with_buffer(sync_st, &cbuf.*.base);
+            }
+        }
         if (tl.base.*.initial_commit) {
             // The first configure goes out here, once the surface is initialized;
             // wlroots aborts if anything schedules one earlier.
@@ -2353,11 +2438,46 @@ pub const Compositor = struct {
         }
         if (w.comp.scene.onClientCommit(w.id, tl.base.*.current.configure_serial)) {
             w.comp.scene.perf.last_flip_wait_us = nowUs() - w.comp.scene.perf.staged_at_us;
+            w.comp.syncSuspendedStates();
             w.comp.scheduleAllOutputs();
         }
         // A hidden window's frames change nothing on screen: no redraw.
         if (!w.comp.scene.isPlaced(w.id)) return;
-        w.comp.scene.markFullDamage();
+        // Accumulate surface-local damage into physical output damage instead
+        // of forcing full-screen damage on every cursor blink or small repaint.
+        if (w.comp.scene.placed(w.id)) |pw| {
+            const scale: f32 = if (w.comp.client_scale > 0) w.comp.client_scale else limits.m1_scale;
+            const ox = scene_mod.toPhysical(@floatFromInt(pw.x - tl.base.*.geometry.x), scale);
+            const oy = scene_mod.toPhysical(@floatFromInt(pw.y - tl.base.*.geometry.y), scale);
+            var dmg: c.pixman_region32_t = undefined;
+            c.pixman_region32_init(&dmg);
+            defer c.pixman_region32_fini(&dmg);
+            c.wlr_surface_get_effective_damage(surf, &dmg);
+            if (c.pixman_region32_not_empty(&dmg) != 0) {
+                var nrects: c_int = 0;
+                const rects = c.pixman_region32_rectangles(&dmg, &nrects);
+                const count: usize = @intCast(@max(0, nrects));
+                for (0..count) |i| {
+                    const r = rects[i];
+                    const rx = ox + scene_mod.toPhysical(@floatFromInt(r.x1), scale);
+                    const ry = oy + scene_mod.toPhysical(@floatFromInt(r.y1), scale);
+                    const rw = scene_mod.toPhysical(@floatFromInt(r.x2 - r.x1), scale);
+                    const rh = scene_mod.toPhysical(@floatFromInt(r.y2 - r.y1), scale);
+                    if (rw > 0 and rh > 0) {
+                        w.comp.scene.addDamage(.{ .x = rx, .y = ry, .w = rw, .h = rh });
+                    }
+                }
+            } else {
+                w.comp.scene.addDamage(.{
+                    .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale),
+                    .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale),
+                    .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale),
+                    .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale),
+                });
+            }
+        } else {
+            w.comp.scene.markFullDamage();
+        }
         w.comp.scheduleAllOutputs();
     }
 
@@ -2365,6 +2485,11 @@ pub const Compositor = struct {
         const w: *Window = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
         const wid = w.id;
         const comp = w.comp;
+        if (w.toplevel) |tl| {
+            if (comp.scanout_feedback_surf == tl.*.base.*.surface) {
+                comp.scanout_feedback_surf = null;
+            }
+        }
         removeListener(&w.l_map);
         removeListener(&w.l_unmap);
         removeListener(&w.l_commit);

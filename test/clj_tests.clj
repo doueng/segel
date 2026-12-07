@@ -326,6 +326,22 @@
       (is (= 0.0 (bar {:label "Vol" :percent 55 :muted? true})))
       (is (= 1.0 (bar {:label "Vol" :percent 150 :muted? false}))))))
 
+(deftest smart-gaps-direct-scanout-test
+  (testing "smart-gaps removes gaps and corner radius only for a solo tiled window with no tab bar or floats"
+    (let [solo (layout/solve-workspace [:win 1] [] nil [1600 1000] {:smart-gaps true})
+          split (layout/solve-workspace [:dwindle [1 2]] [] nil [1600 1000] {:smart-gaps true})
+          tabbed (layout/solve-workspace [:tabs {:id :rex :active 1} [1]] [] nil [1600 1000] {:smart-gaps true})
+          with-float (layout/solve-workspace [:win 1] [{:id 2 :w 400 :h 300}] nil [1600 1000] {:smart-gaps true})]
+      (is (= [{:id 1 :x 0 :y 0 :w 1600 :h 1000 :radius 0 :border-w 0 :opacity 1.0 :floating false :fullscreen false}]
+             (:windows solo)))
+      (is (= 2 (count (:windows split))))
+      (is (= 9 (:x (first (:windows split)))))
+      (is (= 11 (:radius (first (:windows split)))))
+      (is (= 1 (count (:tab-bars tabbed))))
+      (is (= 9 (:x (first (:windows tabbed)))))
+      (is (= 2 (count (:windows with-float))))
+      (is (= 9 (:x (first (:windows with-float))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))
     (System/exit 1)))

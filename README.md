@@ -24,7 +24,7 @@ What makes it different:
   socket request. Both share one thread, so there are no locks.
 - **Fast overlays.** The Command Palette opens in about 0.1 ms, because the
   window list, keymap and clipboard history are already in memory.
-- **Tested against real clients.** `./check.sh` runs 16 gates: unit tests, a
+- **Tested against real clients.** `./check.sh` runs 17 gates: unit tests, a
   Quint model, property tests of the window model, headless sessions with
   real Wayland clients checked frame by frame, and Hegel properties over a
   deliberately bad network (test/netem).

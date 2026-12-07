@@ -945,6 +945,11 @@ fn perfF(args: []Value) E!Value {
     return api.coll.mapFromKvs(&.{
         try kwV("frames"),          Value.makeFix(@intCast(p.frames_total)),
         try kwV("direct-scanout"),  Value.makeFix(@intCast(p.direct_scanout_frames)),
+        try kwV("dmabuf-feedback"), Value.makeFix(@intCast(p.dmabuf_feedback_sent)),
+        try kwV("overlay-frames"),  Value.makeFix(@intCast(p.overlay_frames)),
+        try kwV("partial-damage"),  Value.makeFix(@intCast(p.partial_damage_frames)),
+        try kwV("full-damage"),     Value.makeFix(@intCast(p.full_damage_frames)),
+        try kwV("wp-cpu-bytes"),    Value.makeFix(@intCast(comp.gpu.wallpaperCpuBytes())),
         try kwV("p50-us"),          Value.makeFix(@intCast(p.percentileUs(50))),
         try kwV("p99-us"),          Value.makeFix(@intCast(p.percentileUs(99))),
         try kwV("last-us"),         Value.makeFix(@intCast(p.last_render_us)),

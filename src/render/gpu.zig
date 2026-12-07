@@ -158,6 +158,10 @@ pub const WindowTexLookup = struct {
     get_surface: *const fn (ctx: *anyopaque, win_id: u64) ?*c.wlr_surface,
     /// Visits the layer surfaces drawn over the windows, bottom first.
     each_layer: ?*const fn (ctx: *anyopaque, visit: LayerVisit, data: ?*anyopaque) void = null,
+    linux_dmabuf: ?*c.wlr_linux_dmabuf_v1 = null,
+    scanout_surf: ?*?*c.wlr_surface = null,
+    overlay_layer: ?*c.wlr_output_layer = null,
+    cursor_surface: ?*c.wlr_surface = null,
 };
 
 pub const GpuRenderer = struct {
@@ -388,7 +392,79 @@ pub const GpuRenderer = struct {
         c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
         c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
         c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGB, self.wp_w, self.wp_h, 0, c.GL_RGB, c.GL_UNSIGNED_BYTE, rgb.ptr);
+        // Free the CPU-side decoded RGB copy now that AGX holds the texture.
+        std.heap.page_allocator.free(rgb);
+        self.wp_rgb = null;
         self.wp_needs_upload = false;
+    }
+
+    pub fn wallpaperCpuBytes(self: *const GpuRenderer) usize {
+        return if (self.wp_rgb) |buf| buf.len else 0;
+    }
+
+    /// Update per-surface zwp_linux_dmabuf_v1 scanout tranche feedback so
+    /// fullscreen clients reallocate in a modifier DCP can scan out (LINEAR).
+    fn updateScanoutFeedback(
+        wlr_renderer: *c.wlr_renderer,
+        output: *c.wlr_output,
+        scene: *scene_mod.Scene,
+        lookup: WindowTexLookup,
+        target: ?*c.wlr_surface,
+    ) void {
+        const dmabuf = lookup.linux_dmabuf orelse return;
+        const slot = lookup.scanout_surf orelse return;
+        if (!c.wlr_output_is_drm(output)) return;
+        if (slot.* == target) return;
+        if (slot.*) |prev| {
+            _ = c.wlr_linux_dmabuf_v1_set_surface_feedback(dmabuf, prev, null);
+            slot.* = null;
+        }
+        if (target) |surf| {
+            var fb: c.wlr_linux_dmabuf_feedback_v1 = std.mem.zeroes(c.wlr_linux_dmabuf_feedback_v1);
+            const opts = c.wlr_linux_dmabuf_feedback_v1_init_options{
+                .main_renderer = wlr_renderer,
+                .scanout_primary_output = output,
+                .output_layer_feedback_event = null,
+            };
+            if (c.wlr_linux_dmabuf_feedback_v1_init_with_options(&fb, &opts)) {
+                defer c.wlr_linux_dmabuf_feedback_v1_finish(&fb);
+                if (c.wlr_linux_dmabuf_v1_set_surface_feedback(dmabuf, surf, &fb)) {
+                    slot.* = surf;
+                    scene.perf.dmabuf_feedback_sent += 1;
+                }
+            }
+        }
+    }
+
+    /// Find the active software cursor on OUTPUT, if any (e.g. Apple DCP has no
+    /// Cursor-typed DRM plane, only Primary + Overlay Plane 1).
+    fn findSoftwareCursor(output: *c.wlr_output) ?*c.wlr_output_cursor {
+        var link: ?*c.wl_list = output.cursors.next;
+        var guard: usize = 0;
+        while (link != null and link.? != &output.cursors and guard < 16) : (guard += 1) {
+            const oc: *c.wlr_output_cursor = @fieldParentPtr("link", link.?);
+            link = link.?.next;
+            if (!oc.enabled or !oc.visible or oc == output.hardware_cursor) continue;
+            return oc;
+        }
+        return null;
+    }
+
+    fn applyDamageToOutputState(state: *c.wlr_output_state, scene: *scene_mod.Scene, phys_w: i32, phys_h: i32) void {
+        const partial = scene.isPartialDamage();
+        scene.perf.recordDamageKind(partial);
+        var reg: c.pixman_region32_t = undefined;
+        if (partial) {
+            const x0 = std.math.clamp(scene.damage.x, 0, phys_w);
+            const y0 = std.math.clamp(scene.damage.y, 0, phys_h);
+            const x1 = std.math.clamp(scene.damage.x + scene.damage.w, x0, phys_w);
+            const y1 = std.math.clamp(scene.damage.y + scene.damage.h, y0, phys_h);
+            c.pixman_region32_init_rect(&reg, x0, y0, @intCast(@max(0, x1 - x0)), @intCast(@max(0, y1 - y0)));
+        } else {
+            c.pixman_region32_init_rect(&reg, 0, 0, @intCast(@max(0, phys_w)), @intCast(@max(0, phys_h)));
+        }
+        defer c.pixman_region32_fini(&reg);
+        c.wlr_output_state_set_damage(state, &reg);
     }
 
     /// Render the full scene into `output` using custom AGX GLES shaders when
@@ -412,15 +488,48 @@ pub const GpuRenderer = struct {
         c.wlr_output_state_init(&state);
         defer c.wlr_output_state_finish(&state);
 
-        // 1. Direct scanout fast path: 0 GPU work when a single opaque fullscreen
-        //    window covers the entire panel with no overlays active and no software
-        //    cursors requiring compositing.
-        if (c.wlr_output_is_direct_scanout_allowed(output) and !layerUp(lookup)) {
-            if (scene.directScanoutCandidate(logical_w, logical_h)) |win_id| {
-                if (lookup.get_surface(lookup.ctx, win_id)) |surf| {
-                    if (if (hasMappedPopup(surf)) null else surf.buffer) |client_buf| {
-                        c.wlr_output_state_set_buffer(&state, &client_buf.*.base);
+        // 1. Direct scanout fast path (+ hardware Overlay Plane 1 cursor offload
+        //    via wlr_output_layer when libliftoff is present on Apple DCP).
+        const scanout_surf: ?*c.wlr_surface = blk: {
+            const win_id = scene.directScanoutCandidate(logical_w, logical_h) orelse break :blk null;
+            const surf = lookup.get_surface(lookup.ctx, win_id) orelse break :blk null;
+            if (hasMappedPopup(surf)) break :blk null;
+            if (layerUp(lookup)) break :blk null;
+            break :blk surf;
+        };
+        updateScanoutFeedback(wlr_renderer, output, scene, lookup, scanout_surf);
+
+        if (scanout_surf) |surf| {
+            if (output.attach_render_locks == 0) {
+                if (surf.buffer) |client_buf| {
+                    // Unwrap client_buffer->source as wlroots' wlr_scene does,
+                    // so DRM/KMS imports the underlying dma-buf directly.
+                    const base_buf: *c.wlr_buffer = if (client_buf.*.source != null and client_buf.*.source.*.n_locks > 0)
+                        client_buf.*.source.?
+                    else
+                        &client_buf.*.base;
+
+                    c.wlr_output_state_set_buffer(&state, base_buf);
+                    var src_box: c.wlr_fbox = undefined;
+                    c.wlr_surface_get_buffer_source_box(surf, &src_box);
+                    if (src_box.width > 0 and src_box.height > 0 and
+                        (@as(i32, @intFromFloat(@round(src_box.width))) != base_buf.width or
+                        @as(i32, @intFromFloat(@round(src_box.height))) != base_buf.height))
+                    {
+                        state.buffer_src_box = src_box;
+                    }
+                    state.buffer_dst_box = .{ .x = 0, .y = 0, .width = phys_w, .height = phys_h };
+
+                    if (c.wlr_linux_drm_syncobj_v1_get_surface_state(surf)) |sync_st| {
+                        if (sync_st.*.acquire_timeline != null) {
+                            c.wlr_output_state_set_wait_timeline(&state, sync_st.*.acquire_timeline, sync_st.*.acquire_point);
+                        }
+                    }
+
+                    const sw_cursor = findSoftwareCursor(output);
+                    if (sw_cursor == null and c.wlr_output_is_direct_scanout_allowed(output)) {
                         if (c.wlr_output_test_state(output, &state)) {
+                            applyDamageToOutputState(&state, scene, phys_w, phys_h);
                             if (c.wlr_output_commit_state(output, &state)) {
                                 const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                 scene.perf.recordFrame(dt_us, true);
@@ -428,10 +537,48 @@ pub const GpuRenderer = struct {
                                 return true;
                             }
                         }
-                        // Direct scanout rejected by DCP/KMS; reset state and compose normally.
-                        c.wlr_output_state_finish(&state);
-                        c.wlr_output_state_init(&state);
+                    } else if (sw_cursor) |oc| {
+                        // Try offloading the cursor buffer onto DRM Overlay Plane 1
+                        // (wlr_output_layer + libliftoff), allowing direct scanout
+                        // even while moving the pointer on Apple DCP.
+                        if (lookup.overlay_layer) |layer| {
+                            if (lookup.cursor_surface) |csurf| {
+                                if (csurf.buffer) |cbuf| {
+                                    const c_base: *c.wlr_buffer = if (cbuf.*.source != null and cbuf.*.source.*.n_locks > 0)
+                                        cbuf.*.source.?
+                                    else
+                                        &cbuf.*.base;
+                                    var layer_state = c.wlr_output_layer_state{
+                                        .layer = layer,
+                                        .buffer = c_base,
+                                        .src_box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+                                        .dst_box = .{
+                                            .x = @intFromFloat(@round(oc.x - @as(f64, @floatFromInt(oc.hotspot_x)))),
+                                            .y = @intFromFloat(@round(oc.y - @as(f64, @floatFromInt(oc.hotspot_y)))),
+                                            .width = @intCast(oc.width),
+                                            .height = @intCast(oc.height),
+                                        },
+                                        .damage = null,
+                                        .accepted = false,
+                                    };
+                                    c.wlr_output_state_set_layers(&state, &layer_state, 1);
+                                    if (c.wlr_output_test_state(output, &state) and layer_state.accepted) {
+                                        applyDamageToOutputState(&state, scene, phys_w, phys_h);
+                                        if (c.wlr_output_commit_state(output, &state)) {
+                                            const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
+                                            scene.perf.overlay_frames += 1;
+                                            scene.perf.recordFrame(dt_us, true);
+                                            scene.clearDamage();
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    // Direct scanout rejected by DCP/KMS; reset state and compose normally.
+                    c.wlr_output_state_finish(&state);
+                    c.wlr_output_state_init(&state);
                 }
             }
         }
@@ -624,7 +771,7 @@ pub const GpuRenderer = struct {
             }
         }
         if (any_blur) {
-            if (scene.full_damage or !self.blur_valid) {
+            if (scene.blurDamageNeeded(scale) or !self.blur_valid) {
                 self.runKawaseBlur(target_fbo, phys_w, phys_h, scene.blur_offset);
                 scene.perf.blur_passes_run += 1;
                 self.blur_valid = true;
@@ -683,6 +830,7 @@ pub const GpuRenderer = struct {
 
         c.glFlush();
         c.wlr_output_state_set_buffer(state, buf);
+        applyDamageToOutputState(state, scene, phys_w, phys_h);
         return c.wlr_output_commit_state(output, state);
     }
 
@@ -1101,6 +1249,7 @@ pub const GpuRenderer = struct {
 
         c.wlr_output_add_software_cursors_to_render_pass(output, pass, null);
         if (!c.wlr_render_pass_submit(pass)) return false;
+        applyDamageToOutputState(state, scene, phys_w, phys_h);
         return c.wlr_output_commit_state(output, state);
     }
 };

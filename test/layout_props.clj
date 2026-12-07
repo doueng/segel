@@ -222,7 +222,25 @@
                            (let [ws (get-in st [:windows id :ws])
                                  r (some #(when (= id (:id %)) %) (:windows (state/solve-ws st ws)))]
                              (or (nil? r) (= [w h] [(:w r) (:h r)]))))
-                         (state/hidden-placements st))))})
+                         (state/hidden-placements st))))
+   ;; Under :smart-gaps true, a single tiled window with no floats or tab-bars
+   ;; fills the output with radius 0 (direct-scanout eligible) and never breaks bounds.
+   :smart-gaps-solo-is-direct-scanout
+   (law (fn [st]
+          (let [st' (assoc-in st [:opts :smart-gaps] true)
+                ws (:active-ws st')
+                [vw vh] (:output st')
+                floats (state/floats-of st' ws)
+                fs (get-in st' [:ws-fullscreen ws])
+                {:keys [windows tab-bars]} (state/solve-active st')]
+            (and (every? (fn [{:keys [x y w h]}]
+                           (and (pos? w) (pos? h) (>= x 0) (>= y 0)
+                                (<= (+ x w) vw) (<= (+ y h) vh)))
+                         windows)
+                 (if (and (nil? fs) (empty? floats) (empty? tab-bars) (= 1 (count windows)))
+                   (let [r (first windows)]
+                     (and (= 0 (:x r)) (= 0 (:y r)) (= vw (:w r)) (= vh (:h r)) (= 0 (:radius r))))
+                   true)))))})
 
 (defn check [k p]
   (let [r (tc/quick-check n-tests p :seed seed :max-size 40)]

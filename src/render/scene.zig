@@ -141,6 +141,10 @@ pub const PerfStats = struct {
     ring_count: usize = 0,
     frames_total: u64 = 0,
     direct_scanout_frames: u64 = 0,
+    dmabuf_feedback_sent: u64 = 0,
+    overlay_frames: u64 = 0,
+    partial_damage_frames: u64 = 0,
+    full_damage_frames: u64 = 0,
     blur_passes_run: u64 = 0,
     blur_passes_skipped: u64 = 0,
     barriers_committed: u64 = 0,
@@ -174,6 +178,14 @@ pub const PerfStats = struct {
         self.frames_total += 1;
         self.last_render_us = us;
         if (direct_scanout) self.direct_scanout_frames += 1;
+    }
+
+    pub fn recordDamageKind(self: *PerfStats, partial: bool) void {
+        if (partial) {
+            self.partial_damage_frames += 1;
+        } else {
+            self.full_damage_frames += 1;
+        }
     }
 
     pub fn percentileUs(self: *const PerfStats, pct: usize) u32 {
@@ -242,6 +254,28 @@ pub const Scene = struct {
     pub fn clearDamage(self: *Scene) void {
         self.damage = .{};
         self.full_damage = false;
+    }
+
+    pub fn isPartialDamage(self: *const Scene) bool {
+        return !self.full_damage and self.damage.w > 0 and self.damage.h > 0;
+    }
+
+    /// True when backdrop blur needs recomputing: full damage, or partial damage
+    /// intersecting any blur-enabled UI quad.
+    pub fn blurDamageNeeded(self: *const Scene, scale: f32) bool {
+        if (self.full_damage) return true;
+        if (self.damage.w <= 0 or self.damage.h <= 0) return false;
+        for (self.ui_tree.quads[0..self.ui_tree.quads_len]) |q| {
+            if (!q.blur) continue;
+            const qr = Rect{
+                .x = toPhysical(q.x, scale),
+                .y = toPhysical(q.y, scale),
+                .w = toPhysical(q.w, scale),
+                .h = toPhysical(q.h, scale),
+            };
+            if (qr.intersects(self.damage)) return true;
+        }
+        return false;
     }
 
     /// Stage a new declarative layout. If no windows require configure-serial sync,

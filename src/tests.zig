@@ -474,3 +474,69 @@ test "touchpad tap: one finger left, two right, three middle (lrm); lmr swaps; o
     try std.testing.expectEqual(@as(?u32, null), off.tapButton(1));
     try std.testing.expectEqual(@as(?u32, null), off.tapButton(2));
 }
+
+test "scene partial damage tracking and blur damage gating" {
+    var sc = scene_mod.Scene{};
+    sc.full_damage = false;
+    sc.clearDamage();
+    try std.testing.expect(!sc.isPartialDamage());
+
+    // Place a blur-enabled UI quad at logical (100, 100) 200x100 -> physical (160, 160) 320x160 at 1.6x.
+    sc.ui_tree.quads[0] = .{
+        .x = 100,
+        .y = 100,
+        .w = 200,
+        .h = 100,
+        .radius = 0,
+        .border_w = 0,
+        .fill = .{},
+        .border = .{},
+        .shadow_sigma = 0,
+        .blur = true,
+    };
+    sc.ui_tree.quads_len = 1;
+
+    // Damage outside the blur quad does NOT require re-blurring.
+    sc.addDamage(.{ .x = 0, .y = 0, .w = 50, .h = 50 });
+    try std.testing.expect(sc.isPartialDamage());
+    try std.testing.expect(!sc.blurDamageNeeded(1.6));
+
+    // Damage overlapping the blur quad DOES require re-blurring.
+    sc.addDamage(.{ .x = 200, .y = 200, .w = 20, .h = 20 });
+    try std.testing.expect(sc.isPartialDamage());
+    try std.testing.expect(sc.blurDamageNeeded(1.6));
+
+    // Full damage overrides partial damage.
+    sc.markFullDamage();
+    try std.testing.expect(!sc.isPartialDamage());
+    try std.testing.expect(sc.blurDamageNeeded(1.6));
+
+    sc.perf.recordDamageKind(true);
+    sc.perf.recordDamageKind(true);
+    sc.perf.recordDamageKind(false);
+    try std.testing.expectEqual(@as(u64, 2), sc.perf.partial_damage_frames);
+    try std.testing.expectEqual(@as(u64, 1), sc.perf.full_damage_frames);
+}
+
+test "directScanoutCandidate accepts smart-gaps solo window (radius 0) and rejects gapped/rounded or UI overlay" {
+    var sc = scene_mod.Scene{};
+    // Gapped/rounded solo window (normal default): rejected.
+    const gapped = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .x = 9, .y = 9, .w = 1582, .h = 982, .radius = 11.0, .opaque_surface = true, .opacity = 1.0 }};
+    sc.stageLayout(&gapped, &.{}, 0);
+    try std.testing.expectEqual(@as(?u64, null), sc.directScanoutCandidate(1600, 1000));
+
+    // Smart-gaps solo window (full bounds, radius 0, opaque): accepted even without fullscreen flag.
+    const solo = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .x = 0, .y = 0, .w = 1600, .h = 1000, .radius = 0.0, .fullscreen = false, .opaque_surface = true, .opacity = 1.0 }};
+    sc.stageLayout(&solo, &.{}, 0);
+    try std.testing.expectEqual(@as(?u64, 1), sc.directScanoutCandidate(1600, 1000));
+
+    // Active UI quad on top blocks direct scanout.
+    sc.ui_tree.quads_len = 1;
+    try std.testing.expectEqual(@as(?u64, null), sc.directScanoutCandidate(1600, 1000));
+    sc.ui_tree.quads_len = 0;
+
+    // Translucent window blocks direct scanout.
+    const trans = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .x = 0, .y = 0, .w = 1600, .h = 1000, .radius = 0.0, .opaque_surface = true, .opacity = 0.9 }};
+    sc.stageLayout(&trans, &.{}, 0);
+    try std.testing.expectEqual(@as(?u64, null), sc.directScanoutCandidate(1600, 1000));
+}

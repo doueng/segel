@@ -16,6 +16,7 @@
   {:gaps-in 5
    :gaps-out 9
    :radius 11
+   :smart-gaps false
    :tab-bar-height 18
    :tab-bar-gap 2
    :scale 1.6})
@@ -150,6 +151,16 @@
       (let [out (:gaps-out opts 9)
             inner {:x out :y out :w (- vw (* 2 out)) :h (- vh (* 2 out))}
             tiled (solve-node tree inner opts)
+            solo-scanout? (and (:smart-gaps opts false)
+                               (empty? floats)
+                               (empty? (:tab-bars tiled))
+                               (= 1 (count (:windows tiled))))
+            tiled (if solo-scanout?
+                    {:windows [(assoc (first (:windows tiled))
+                                      :x 0 :y 0 :w (snap-coord vw) :h (snap-coord vh)
+                                      :radius 0 :border-w 0)]
+                     :tab-bars []}
+                    tiled)
             float-rects
             (mapv (fn [{:keys [id x y w h center border-w border-color]}]
                     (let [fw (min (or w 800) (- vw 20))

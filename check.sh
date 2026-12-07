@@ -38,6 +38,8 @@
 #  16. Layer-shell surfaces (test/layer_e2e.bb): slurp's full-screen overlay is
 #      configured, drawn over the screen and gone after, and a drag reaches it,
 #      so it prints the region (SKIPPED without slurp)
+#  17. Unified memory (test/unified_mem_e2e.clj): smart-gaps direct scanout, partial
+#      damage tracking, suspended hidden windows and wallpaper CPU buffer cleanup
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -179,5 +181,8 @@ run_in_env sh -c '
 
 echo "== 16. Layer-shell surfaces: slurp's region picker (test/layer_e2e.bb)"
 SEGEL_BIN=build/segel bb test/layer_e2e.bb
+
+echo "== 17. Unified memory: smart-gaps scanout, partial damage, suspend & wallpaper cleanup"
+run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/unified_mem_e2e.clj")'
 
 echo "== all segel checks pass"

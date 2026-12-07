@@ -37,6 +37,14 @@
 (define (source-file? file stat)
   (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".git" "local.env"))))
 
+;; wlroots 0.20 built with libliftoff so wlr_output_layer can offload the
+;; cursor and video subsurfaces onto Apple DCP's hardware Overlay Plane 1.
+(define wlroots-with-liftoff
+  (package/inherit wlroots
+    (name "wlroots-liftoff")
+    (inputs (modify-inputs (package-inputs wlroots)
+              (prepend libliftoff)))))
+
 (define-public segel
   (package
     (name "segel")
@@ -46,7 +54,7 @@
     (native-inputs
      (list pkg-config wayland wayland-protocols))
     (inputs
-     (list wlroots
+     (list wlroots-with-liftoff
            wayland
            libinput
            libxkbcommon
