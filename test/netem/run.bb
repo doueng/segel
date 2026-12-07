@@ -26,11 +26,11 @@
 (defn segel-bin []
   (if-let [b (System/getenv "SEGEL_BIN")]
     (str (fs/absolutize b))
-      (let [bin (str repo "/build/segel")]
-        (when-not (fs/executable? bin)
-          (binding [*out* *err*] (println "segel-netem: building" bin))
-          (p/shell {:dir repo} "./check.sh" "build"))
-        bin)))
+    (let [bin (str repo "/build/segel")]
+      (when-not (fs/executable? bin)
+        (binding [*out* *err*] (println "segel-netem: building" bin))
+        (p/shell {:dir repo} "./check.sh" "build"))
+      bin)))
 
 (defn kernel-netem? []
   (zero? (:exit (p/sh "unshare" "-rn" "sh" "-c"
