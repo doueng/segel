@@ -7,6 +7,8 @@
 //!   segel --headless          2560x1600@1.6 headless session (CI & screenshot tests)
 //!   segel --eval EXPR         evaluate Clojure inside segel (with all namespaces pre-loaded)
 //!   segel --headless-eval EX  boot headless compositor, evaluate EXPR, and exit cleanly
+//!   segel --drm-eval EXPR     the same on the DRM backend wlroots picks from the environment
+//!                             (test/vkms_e2e.bb drives a vkms card with it)
 //!   segel ctl EXPR            send EDN/Clojure expression to running $SEGEL_SOCKET
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -101,8 +103,11 @@ fn entry(args: []const [:0]const u8) anyerror!void {
 
     // Headless E2E evaluation mode: boots real wlroots 0.20 headless compositor,
     // initializes segel.main, evaluates the test script, and tears down cleanly.
-    if (args.len >= 2 and std.mem.eql(u8, args[0], "--headless-eval")) {
-        try natives.comp.init(.headless, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
+    // --drm-eval does the same on the DRM backend (WLR_BACKENDS=drm, WLR_DRM_DEVICES),
+    // so a test can assert direct scanout, dmabuf feedback and overlay planes.
+    const headless_eval = args.len >= 1 and std.mem.eql(u8, args[0], "--headless-eval");
+    if (args.len >= 2 and (headless_eval or std.mem.eql(u8, args[0], "--drm-eval"))) {
+        try natives.comp.init(if (headless_eval) .headless else .auto, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
         defer {
             db.closeDb();
             natives.comp.deinit();

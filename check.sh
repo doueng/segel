@@ -40,6 +40,9 @@
 #      so it prints the region (SKIPPED without slurp)
 #  17. Unified memory (test/unified_mem_e2e.clj): smart-gaps direct scanout, partial
 #      damage tracking, suspended hidden windows and wallpaper CPU buffer cleanup
+#  18. Real KMS on vkms (test/vkms_e2e.bb): a fullscreen dma-buf client gets scanout
+#      dmabuf feedback in the card's modifiers, is scanned out directly, and its cursor
+#      goes on the overlay plane; skipped, saying how to load vkms, without a vkms card
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -184,5 +187,15 @@ SEGEL_BIN=build/segel bb test/layer_e2e.bb
 
 echo "== 17. Unified memory: smart-gaps scanout, partial damage, suspend & wallpaper cleanup"
 run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/unified_mem_e2e.clj")'
+
+echo "== 18. Real KMS on vkms: dmabuf feedback, direct scanout, overlay plane"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen "$WP/stable/linux-dmabuf/linux-dmabuf-v1.xml" linux-dmabuf-v1
+  zig cc -O2 -Ibuild test/dmabuf_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm) -o build/dmabuf_client
+  SEGEL_BIN=build/segel DMABUF_CLIENT=build/dmabuf_client bb test/vkms_e2e.bb
+'
 
 echo "== all segel checks pass"
