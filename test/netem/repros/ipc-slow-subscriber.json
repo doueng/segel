@@ -1,0 +1,3 @@
+{"profile": {"delay_ms": 0, "jitter_ms": 0, "loss_pct": 0.0, "reorder_pct": 0.0, "dup_pct": 0.0, "corrupt_pct": 0.0, "rate_kbit": 0, "fragment": false},
+ "actions": [["subscriber_overflow",20000,500]],
+ "error": "a subscriber that sleeps through 20000 events loses some without notice"}

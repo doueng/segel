@@ -27,6 +27,10 @@
 #      clamped to 0-100%, Off when muted, in one pill
 #  13. Colour emoji in notifications (test/emoji_e2e.bb): emoji fall back to the colour
 #      emoji face, ZWJ sequences and keycaps shape to one glyph, plain text stays plain
+#  14. segel under netem (test/netem): Hegel properties drive a headless segel through an
+#      impaired link to its Wayland and control sockets, 2 cases each, plus every repro.
+#      SEGEL_NETEM_CASES=N runs N cases per property instead (a long run)
+# ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -50,6 +54,11 @@ run_in_env() {
     "$@"
   fi
 }
+
+if [ "${1:-}" = build ]; then
+  run_in_env zig build -p build --release -Dstrip=true
+  exit
+fi
 
 echo "== 1. Zig unit & invariant tests"
 run_in_env zig build test
@@ -139,5 +148,16 @@ run_in_env env SEGEL_BIN=build/segel bb test/osd_e2e.bb
 
 echo "== 13. Colour emoji, ZWJ sequences and keycaps in notifications (headless)"
 run_in_env env SEGEL_BIN=build/segel bb test/emoji_e2e.bb
+
+echo "== 14. segel under netem (Hegel properties, every repro; SEGEL_NETEM_CASES=N for a long run)"
+if ! command -v uv >/dev/null || ! command -v python3 >/dev/null; then
+  echo "SKIPPED: test/netem needs uv and python3"
+elif ! unshare -rn true 2>/dev/null; then
+  echo "SKIPPED: test/netem needs unprivileged user namespaces (unshare -rn)"
+elif [ -n "${SEGEL_NETEM_CASES:-}" ]; then
+  SEGEL_BIN=build/segel bb test/netem/run.bb --cases "$SEGEL_NETEM_CASES"
+else
+  SEGEL_BIN=build/segel bb test/netem/run.bb self-test
+fi
 
 echo "== all segel checks pass"
