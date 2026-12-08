@@ -823,7 +823,11 @@ pub const Compositor = struct {
                 // them their grab, which would otherwise keep the keyboard on
                 // the old window and the pointer on a menu that may not show.
                 closePopups(prev);
-                if (prev.toplevel) |tl| _ = c.wlr_xdg_toplevel_set_activated(tl, false);
+                // An unmapped window's xdg surface is reset (not initialized):
+                // wlroots asserts on a configure to it, so it gets none.
+                if (prev.toplevel) |tl| {
+                    if (tl.*.base.*.initialized) _ = c.wlr_xdg_toplevel_set_activated(tl, false);
+                }
             }
         }
         self.focused_win_id = win_id;
