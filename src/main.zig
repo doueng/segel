@@ -13,7 +13,7 @@
 //!   segel --greeter CONFIG    the login screen greetd runs (segel.greeter); with
 //!                             --headless or --nested for tests
 const std = @import("std");
-const sys = @import("sys.zig");
+const sys = @import("sys");
 const snabb = @import("snabb");
 const api = snabb.api;
 const limits = @import("limits.zig");

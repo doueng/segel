@@ -15,7 +15,7 @@
 //! the line waits in its buffer. A full client table evicts its longest-idle
 //! client, else leaves the connection in the listen backlog.
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("sys");
 const posix = std.posix;
 const limits = @import("../limits.zig");
 

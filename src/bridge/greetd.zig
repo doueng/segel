@@ -11,7 +11,7 @@
 //! a description) or auth_message (visible, secret, info or error, with its
 //! text). A closed or broken socket is `lost`.
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("sys");
 const posix = std.posix;
 
 pub const Reply = struct {

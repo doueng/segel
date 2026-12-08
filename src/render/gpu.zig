@@ -11,7 +11,7 @@
 //!      - Draw analytical Gaussian SDF drop shadows + rounded borders in one pass.
 //!   5. Sync dirty FreeType glyph atlas rows and render all UI text runs.
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("sys");
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const shaders = @import("shaders.zig");

@@ -36,6 +36,9 @@ pub fn build(b: *std.Build) void {
         .zlib = zlib_dir,
     });
     const snabb = snabb_dep.module("snabb");
+    // sys, the posix wrappers, is virke's (github.com/doueng/virke), shared
+    // with snabb, Tern and skal; build.zig.zon pins it.
+    const sys = b.dependency("virke", .{ .target = target, .optimize = optimize }).module("sys");
 
     // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
     // xdg-shell-enum.h and other staging enums itself, but still includes this header).
@@ -55,6 +58,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     mod.addImport("snabb", snabb);
+    mod.addImport("sys", sys);
     mod.addIncludePath(gen_headers.getDirectory());
     mod.addCMacro("WLR_USE_UNSTABLE", "1");
 
@@ -112,6 +116,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    tmod.addImport("sys", sys);
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
     b.step("test", "Zig unit and invariant tests").dependOn(&run_tests.step);

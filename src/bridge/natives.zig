@@ -8,7 +8,7 @@
 //!   - Zero Clojure callbacks execute inside C wlroots handlers; step! returns
 //!     queued events as a Clojure vector of maps cleanly on the main fiber.
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("sys");
 const snabb = @import("snabb");
 const api = snabb.api;
 const Value = api.value.Value;

@@ -4,6 +4,7 @@
 ;; pre-booted core image appended for ~1 ms Clojure startup.
 (use-modules (guix packages)
              (guix gexp)
+             (guix git-download)
              (guix build-system zig)
              (guix utils)
              ((guix licenses) #:prefix license:)
@@ -34,8 +35,29 @@
 ;; Zig 0.17.1, which Guix does not package yet: snabb's zig.scm.
 (define zig-0.17 (primitive-load (string-append %snabb-dir "/zig.scm")))
 
+;; virke (github.com/doueng/virke), the Zig modules segel shares with snabb, Tern and skal,
+;; at the commit build.zig.zon pins: its source under src/zig, where
+;; zig-build-system's unpack-dependencies finds it and points build.zig.zon
+;; at the store copy. virke's own guix.scm runs its tests.
+(define virke
+  (let ((commit "7c9a24f8f5977133376979e26a4f59c7bf9d696a"))
+    (package
+      (name "virke")
+      (version "0.1.0")
+      (source (origin
+                (method git-fetch)
+                (uri (git-reference (url "https://github.com/doueng/virke") (commit commit)))
+                (file-name (git-file-name name version))
+                (sha256 (base32 "1plpir3wfrxrv5p2k7fvym0dmmq1ib7ds5slmp5kcziqqfarq23w"))))
+      (build-system zig-build-system)
+      (arguments (list #:zig zig-0.17 #:skip-build? #t #:tests? #f))
+      (home-page "https://github.com/doueng/virke")
+      (synopsis "Zig modules shared by snabb, Tern, segel and skal")
+      (description "virke's source, for zig-build-system.")
+      (license license:expat))))
+
 (define (source-file? file stat)
-  (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".jj-workspaces" ".git" "local.env"))))
+  (not (member (basename file) '(".zig-cache" "zig-out" "zig-pkg" "build" "rel" "deps" "results" ".jj" ".jj-workspaces" ".git" "local.env"))))
 
 ;; wlroots 0.20 built with libliftoff so wlr_output_layer can offload the
 ;; cursor and video subsurfaces onto Apple DCP's hardware Overlay Plane 1.
@@ -52,7 +74,7 @@
     (source (local-file %source-dir "segel-checkout" #:recursive? #t #:select? source-file?))
     (build-system zig-build-system)
     (native-inputs
-     (list pkg-config wayland wayland-protocols))
+     (list pkg-config wayland wayland-protocols virke))
     (inputs
      ;; wlroots-0.20.pc requires libliftoff, so pkg-config needs it here too.
      (list wlroots-with-liftoff

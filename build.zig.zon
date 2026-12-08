@@ -5,6 +5,10 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .snabb = .{ .path = "deps/snabb" },
+        .virke = .{
+            .url = "git+https://github.com/doueng/virke#7c9a24f8f5977133376979e26a4f59c7bf9d696a",
+            .hash = "virke-0.1.0-b-SBEspSAABSbWXRI1yimAME9wU9R1oxDhPFIc1wmGkF",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "specs", "test", "docs" },
 }

@@ -2,7 +2,7 @@
 //! Replaces the hyprkan daemon completely: on every window focus change, segel
 //! pushes `focus <class>\n` directly from Zig in < 10 us.
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("sys");
 const posix = std.posix;
 
 pub const RoderClient = struct {

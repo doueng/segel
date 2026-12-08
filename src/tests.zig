@@ -1,5 +1,5 @@
 const std = @import("std");
-const sys = @import("sys.zig");
+const sys = @import("sys");
 const limits = @import("limits.zig");
 const router_mod = @import("input/router.zig");
 const ui_mod = @import("render/ui.zig");

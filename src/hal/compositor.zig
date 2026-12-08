@@ -10,7 +10,7 @@
 //! cleanly on the Clojure main fiber after wl_event_loop_dispatch returns.
 //! The 60 Hz output frame callback stays 100% inside pure Zig.
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("sys");
 const posix = std.posix;
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");

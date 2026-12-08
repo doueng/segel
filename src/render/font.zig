@@ -10,7 +10,7 @@
 //! keycaps become the one glyph the font has for them. Bitmap colour fonts
 //! (CBDT) come in one strike and are box-filtered down to the text's size.
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("sys");
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const emoji = @import("emoji.zig");
