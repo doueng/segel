@@ -31,6 +31,7 @@ pub const Key = struct {
     pub const lshift: u32 = 42;
     pub const rshift: u32 = 54;
     pub const lalt: u32 = 56;
+    pub const capslock: u32 = 58;
     pub const f1: u32 = 59;
     pub const f6: u32 = 64;
     pub const rctrl: u32 = 97;

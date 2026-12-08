@@ -20,6 +20,7 @@ const gpu_mod = @import("../render/gpu.zig");
 const roder_mod = @import("roder.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
+const greetd_mod = @import("../bridge/greetd.zig");
 const ring_mod = @import("../ring.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
 
@@ -56,6 +57,9 @@ pub const EventKind = enum(u8) {
     window_new,
     /// Outputs, the lid or the primary output's size changed.
     output_change,
+    /// A greetd reply (`segel --greeter`): a = greetd_mod.Reply.Kind,
+    /// extra = its error or auth message type, text = its description or message.
+    greetd,
 };
 
 pub const Event = struct {
@@ -397,6 +401,11 @@ pub const Compositor = struct {
     ipc: ipc_mod.IpcServer = .{},
     ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = @splat(.{}),
     dbus: dbus_mod.DbusNotifications = .{},
+    /// `segel --greeter`: set before init. No control socket and no D-Bus
+    /// (nothing may read the keys typed into it), and greetd's socket instead.
+    greeter: bool = false,
+    greetd: greetd_mod.Client = .{},
+    greetd_src: ?*c.wl_event_source = null,
     events: EventQueue = .{},
     /// ipc_eval events queued and not yet handed to Clojure.
     ipc_queued: usize = 0,
@@ -444,6 +453,8 @@ pub const Compositor = struct {
         self.scene.barrier_timeout_ms = limits.barrier_timeout_ms;
         self.ipc.listen_fd = -1;
         for (&self.ipc.clients) |*cl| cl.fd = -1;
+        self.greetd = .{};
+        self.greetd_src = null;
         self.dbus.next_id = 1;
         self.mode = mode;
         c.wlr_log_init(c.WLR_ERROR, null);
@@ -614,7 +625,7 @@ pub const Compositor = struct {
             const rt_dir = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
             break :blk std.fmt.bufPrint(&ipc_buf, "{s}/segel-{s}.sock", .{ rt_dir, self.socketName() }) catch "/tmp/segel.sock";
         };
-        self.ipc.start(ipc_path) catch {};
+        if (!self.greeter) self.ipc.start(ipc_path) catch {};
 
         // Export session environment so spawned apps and scripts connect to segel
         // rather than inheriting an outer Hyprland/Sway session (or none at all).
@@ -634,7 +645,7 @@ pub const Compositor = struct {
         _ = c.unsetenv("SWAYSOCK");
 
         // Start D-Bus notification daemon unless headless test disables it (SEGEL_DBUS=1 enables in headless).
-        self.dbus_wanted = (mode != .headless or sys.getenv("SEGEL_DBUS") != null);
+        self.dbus_wanted = !self.greeter and (mode != .headless or sys.getenv("SEGEL_DBUS") != null);
 
         self.cursor_last_move_ms = nowMs();
         self.running = true;
@@ -644,6 +655,7 @@ pub const Compositor = struct {
         self.running = false;
         self.dbus.close();
         self.ipc.stop();
+        self.greetdClose();
         removeListener(&self.l_new_output);
         removeListener(&self.l_new_input);
         removeListener(&self.l_new_toplevel);
@@ -737,6 +749,7 @@ pub const Compositor = struct {
         const now = nowMs();
         self.ipc.acceptPending(now);
         self.ipc.drainClients(self, onIpcLine, now);
+        self.drainGreetd();
 
         // D-Bus notifications: (re)connects while the bus is down, serves it while owned.
         if (self.dbus_wanted) {
@@ -759,6 +772,44 @@ pub const Compositor = struct {
                 self.setCursorSurface(null);
                 self.cursor_hidden = true;
                 self.scheduleAllOutputs();
+            }
+        }
+    }
+
+    /// Connect to greetd at PATH, its fd on the event loop so a reply wakes
+    /// the next step.
+    pub fn greetdConnect(self: *Compositor, path: []const u8) !void {
+        self.greetdClose();
+        try self.greetd.connect(path);
+        if (self.event_loop) |loop| {
+            self.greetd_src = c.wl_event_loop_add_fd(loop, self.greetd.fd, c.WL_EVENT_READABLE, onGreetdReadable, self);
+        }
+    }
+
+    pub fn greetdClose(self: *Compositor) void {
+        if (self.greetd_src) |src| _ = c.wl_event_source_remove(src);
+        self.greetd_src = null;
+        self.greetd.close();
+    }
+
+    /// The dispatch woke; step drains the replies after it.
+    fn onGreetdReadable(_: c_int, _: u32, _: ?*anyopaque) callconv(.c) c_int {
+        return 0;
+    }
+
+    fn drainGreetd(self: *Compositor) void {
+        if (!self.greetd.connected()) return;
+        var scratch: [greetd_mod.frame_max * 2]u8 = undefined;
+        while (self.greetd.next(&scratch)) |r| {
+            var ev: Event = .{ .kind = .greetd, .a = @intFromEnum(r.kind) };
+            ev.setText(r.text);
+            ev.setExtra(r.subtype);
+            self.events.push(ev);
+            if (r.kind == .lost) {
+                // close() ran inside next(); drop the dead source with it.
+                if (self.greetd_src) |src| _ = c.wl_event_source_remove(src);
+                self.greetd_src = null;
+                break;
             }
         }
     }
@@ -1236,6 +1287,28 @@ pub const Compositor = struct {
         if (!self.cursor_hidden) self.setDefaultCursor();
     }
 
+    /// What the keyboard's xkb state makes of an overlay key, for typed
+    /// text such as the greeter's password: id = its keysym, text = its UTF-8
+    /// (layout, Shift and Caps Lock applied), extra = the active layout's name, and bit 16
+    /// of b = Caps Lock. wlroots updates the state after the key signal, so
+    /// a Caps Lock press flips the bit it reports now.
+    fn overlayKeyText(ev: *Event, kbd: *c.wlr_keyboard, keycode: u32, pressed: bool) void {
+        const st = kbd.xkb_state orelse return;
+        var caps = c.xkb_state_mod_name_is_active(st, c.XKB_MOD_NAME_CAPS, c.XKB_STATE_MODS_EFFECTIVE) > 0;
+        if (keycode == router_mod.Key.capslock and pressed) caps = !caps;
+        if (caps) ev.b |= 1 << 16;
+        ev.id = c.xkb_state_key_get_one_sym(st, keycode + 8);
+        if (pressed) {
+            var buf: [16]u8 = undefined;
+            const n = c.xkb_state_key_get_utf8(st, keycode + 8, &buf, buf.len);
+            if (n > 0 and n < buf.len) ev.setText(buf[0..@intCast(n)]);
+        }
+        if (kbd.keymap) |km| {
+            const idx = c.xkb_state_serialize_layout(st, c.XKB_STATE_LAYOUT_EFFECTIVE);
+            if (c.xkb_keymap_layout_get_name(km, idx)) |name| ev.setExtra(std.mem.span(name));
+        }
+    }
+
     fn dispatchKeyDecision(
         self: *Compositor,
         mods: u8,
@@ -1273,11 +1346,13 @@ pub const Compositor = struct {
                 self.events.push(.{ .kind = .emergency_reload });
             },
             .overlay_key => |ok| {
-                self.events.push(.{
+                var ev: Event = .{
                     .kind = .overlay_key,
                     .a = ok.keycode,
                     .b = (@as(u32, ok.mods) << 1) | (if (ok.pressed) @as(u32, 1) else 0),
-                });
+                };
+                if (wlr_kbd) |k| overlayKeyText(&ev, k, ok.keycode, ok.pressed);
+                self.events.push(ev);
             },
             .bind_fire => |id| {
                 self.events.push(.{ .kind = .bind_fire, .id = id });

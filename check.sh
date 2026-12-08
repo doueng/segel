@@ -55,6 +55,15 @@
 #      menu, a submenu, right-click menus and a <select> list are configured, mapped, on
 #      the output and drawn, and Escape, an outside click or a pick closes them; skipped
 #      without the flatpak
+#  21. Greeter properties (test/greeter_props.clj): segel.greeter's reducer against a
+#      pure model of greetd and PAM over random typing, Enter, Escape, Caps Lock, late
+#      replies and greetd restarts: one request in flight, greetd never refuses one, the
+#      password is never kept once sent, the right password always logs in, a wrong one never
+#  22. Greeter end to end (test/greeter_e2e.bb): segel --greeter --headless against
+#      test/fake_greetd.bb, typed into with wtype and seen with grim: wrong then right
+#      password, Caps Lock, 256-character cap, UTF-8, a 44-key burst, a session that cannot
+#      start, the fallback after segel exits at once, greetd restarting, and keypress-to-frame
+#      time; skipped without wtype or grim
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -243,5 +252,15 @@ run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold bb test/chrome_popup_e
 chrome_rc=$?
 set -e
 if [ "$chrome_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_rc" -ne 0 ]; then exit "$chrome_rc"; fi
+
+echo "== 21. Greeter properties (reducer vs a greetd and PAM model)"
+run_in_env ./build/segel --eval '(load-file "test/greeter_props.clj")'
+
+echo "== 22. Greeter end to end (headless segel --greeter, fake greetd, wtype, grim)"
+set +e
+SEGEL_BIN=build/segel bb test/greeter_e2e.bb build/segel
+greeter_rc=$?
+set -e
+if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$greeter_rc" -ne 0 ]; then exit "$greeter_rc"; fi
 
 echo "== all segel checks pass"

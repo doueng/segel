@@ -22,6 +22,7 @@ const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
 const db_mod = @import("db.zig");
+const greetd_mod = @import("greetd.zig");
 
 var comp_bytes: [@sizeOf(comp_mod.Compositor)]u8 align(@alignOf(comp_mod.Compositor)) = @splat(0);
 pub const comp: *comp_mod.Compositor = @ptrCast(&comp_bytes);
@@ -108,6 +109,7 @@ fn eventToMap(ev: *const comp_mod.Event) E!Value {
         .emergency_reload => "emergency-reload",
         .window_new => "window-new",
         .output_change => "output-change",
+        .greetd => "greetd",
     };
     if (ev.kind == .ipc_eval and comp.ipc_queued > 0) comp.ipc_queued -= 1;
     const text_slice: []const u8 = if (ev.kind == .ipc_eval and ev.a > 0 and ev.a <= comp_mod.ipc_payload_slots) blk: {
@@ -655,6 +657,64 @@ fn lockSoftwareCursorsF(args: []Value) E!Value {
     return .nil;
 }
 
+/// Strings of a Clojure seq into SLOTS, for greetd's cmd and env lists.
+fn stringList(v: Value, slots: [][]const u8, name: []const u8) E![]const []const u8 {
+    var n: usize = 0;
+    var seq = try api.seq.seq(v);
+    while (seq != .nil) : (seq = try api.seq.next(seq)) {
+        if (n == slots.len) return fail("segel.core/{s}: list too long", .{name});
+        slots[n] = try asBytes(try api.seq.first(seq), name);
+        n += 1;
+    }
+    return slots[0..n];
+}
+
+/// (greetd-connect!) connects to $GREETD_SOCK; true, or false when greetd
+/// is not there (yet).
+fn greetdConnectF(args: []Value) E!Value {
+    try arity(args, 0, "greetd-connect!");
+    const path = sys.getenv("GREETD_SOCK") orelse return .false;
+    comp.greetdConnect(path) catch return .false;
+    return .true;
+}
+
+fn greetdConnectedF(args: []Value) E!Value {
+    try arity(args, 0, "greetd-connected?");
+    return if (comp.greetd.connected()) .true else .false;
+}
+
+/// (greetd-send! :create-session user), (greetd-send! :post-auth-message-response
+/// text-or-nil), (greetd-send! :start-session cmd env), (greetd-send! :cancel-session).
+/// False when greetd is gone; its `:greetd` lost event follows.
+fn greetdSendF(args: []Value) E!Value {
+    if (args.len < 1) return fail("segel.core/greetd-send!: needs a request", .{});
+    const kind = try asBytes(args[0], "greetd-send!");
+    var cmd_slots: [32][]const u8 = undefined;
+    var env_slots: [32][]const u8 = undefined;
+    const req: greetd_mod.Request = if (std.mem.eql(u8, kind, "create-session")) blk: {
+        try arity(args, 2, "greetd-send!");
+        break :blk .{ .create_session = try asBytes(args[1], "greetd-send!") };
+    } else if (std.mem.eql(u8, kind, "post-auth-message-response")) blk: {
+        try arity(args, 2, "greetd-send!");
+        break :blk .{ .post_auth_message_response = if (args[1] == .nil) null else try asBytes(args[1], "greetd-send!") };
+    } else if (std.mem.eql(u8, kind, "start-session")) blk: {
+        try arity(args, 3, "greetd-send!");
+        break :blk .{ .start_session = .{
+            .cmd = try stringList(args[1], &cmd_slots, "greetd-send!"),
+            .env = try stringList(args[2], &env_slots, "greetd-send!"),
+        } };
+    } else if (std.mem.eql(u8, kind, "cancel-session")) blk: {
+        try arity(args, 1, "greetd-send!");
+        break :blk .cancel_session;
+    } else return fail("segel.core/greetd-send!: unknown request {s}", .{kind});
+    comp.greetd.send(req) catch {
+        comp.greetdClose();
+        comp.events.push(.{ .kind = .greetd, .a = @intFromEnum(greetd_mod.Reply.Kind.lost) });
+        return .false;
+    };
+    return .true;
+}
+
 fn spawnDetachedF(args: []Value) E!Value {
     try arity(args, 1, "spawn-detached!");
     var arg_buf: [4096]u8 = undefined;
@@ -862,6 +922,18 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
     }
 }
 
+var measure_scale: f32 = 1.0;
+
+/// ui.zig's text measure: the run as gpu.zig will lay it out at the output's scale.
+fn measureText(ctx: *anyopaque, text: []const u8, font_size: f32, bold: bool) f32 {
+    const atlas: *@TypeOf(comp.gpu.atlas) = @ptrCast(@alignCast(ctx));
+    const px: u16 = @intFromFloat(@max(8.0, @round(font_size * measure_scale)));
+    var it = atlas.layout(text, px, bold);
+    var w: f32 = 0;
+    while (it.next()) |p| w = p.pen_x + p.g.advance_x;
+    return w / measure_scale;
+}
+
 fn commitUiF(args: []Value) E!Value {
     try arity(args, 1, "commit-ui!");
     comp.scene.ui_tree.reset();
@@ -874,10 +946,12 @@ fn commitUiF(args: []Value) E!Value {
                 if (slot.wlr_output) |out| {
                     lw = @as(f32, @floatFromInt(out.width)) / slot.scale;
                     lh = @as(f32, @floatFromInt(out.height)) / slot.scale;
+                    measure_scale = slot.scale;
                     break;
                 }
             }
         }
+        if (comp.gpu.atlas.ft_lib != null) comp.scene.ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
         comp.scene.ui_tree.solve(lw, lh);
     }
     comp.scene.markFullDamage();
@@ -1039,6 +1113,9 @@ pub fn define() !void {
     try defN(n, "cursor-info", cursorInfoF);
     try defN(n, "lock-software-cursors!", lockSoftwareCursorsF);
     try defN(n, "spawn-detached!", spawnDetachedF);
+    try defN(n, "greetd-connect!", greetdConnectF);
+    try defN(n, "greetd-send!", greetdSendF);
+    try defN(n, "greetd-connected?", greetdConnectedF);
     try defN(n, "commit-ui!", commitUiF);
     try defN(n, "set-visuals!", setVisualsF);
     try defN(n, "load-wallpaper!", loadWallpaperF);

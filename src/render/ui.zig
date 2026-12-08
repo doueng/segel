@@ -158,9 +158,17 @@ pub const HitBox = struct {
 
 pub const text_arena_max: usize = 64 * 1024;
 
+/// Measures a run of text with the real font, so text centres and rows space
+/// as drawn (Alegreya, UTF-8). Without one, layout estimates 0.6 em a byte.
+pub const Measure = struct {
+    ctx: *anyopaque,
+    width: *const fn (ctx: *anyopaque, text: []const u8, font_size: f32, bold: bool) f32,
+};
+
 pub const UiTree = struct {
     nodes: [limits.ui_nodes_max]Node = undefined,
     nodes_len: usize = 0,
+    measure: ?Measure = null,
 
     text_arena: [text_arena_max]u8 = undefined,
     text_len: usize = 0,
@@ -269,7 +277,7 @@ pub const UiTree = struct {
         const content_w: f32 = switch (n.kind) {
             .row => child_w_sum + gaps,
             .column, .box => child_w_max,
-            .text, .input => approxTextWidth(n.text_len, n.font_size),
+            .text, .input => if (self.measure) |m| m.width(m.ctx, self.textSlice(n.text_off, n.text_len), n.font_size, n.bold) else approxTextWidth(n.text_len, n.font_size),
             .progress => 100.0,
         };
         const content_h: f32 = switch (n.kind) {

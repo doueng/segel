@@ -540,3 +540,7 @@ test "directScanoutCandidate accepts smart-gaps solo window (radius 0) and rejec
     sc.stageLayout(&trans, &.{}, 0);
     try std.testing.expectEqual(@as(?u64, null), sc.directScanoutCandidate(1600, 1000));
 }
+
+test {
+    _ = @import("bridge/greetd.zig");
+}

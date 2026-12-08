@@ -10,6 +10,8 @@
 //!   segel --drm-eval EXPR     the same on the DRM backend wlroots picks from the environment
 //!                             (test/vkms_e2e.bb drives a vkms card with it)
 //!   segel ctl EXPR            send EDN/Clojure expression to running $SEGEL_SOCKET
+//!   segel --greeter CONFIG    the login screen greetd runs (segel.greeter); with
+//!                             --headless or --nested for tests
 const std = @import("std");
 const sys = @import("sys.zig");
 const snabb = @import("snabb");
@@ -30,6 +32,7 @@ const libs = [_]snabb.Lib{
     .{ .name = "segel.levels", .src = @embedFile("clj/segel/levels.clj") },
     .{ .name = "segel.default", .src = @embedFile("clj/segel/default.clj") },
     .{ .name = "segel.main", .src = @embedFile("clj/segel/main.clj") },
+    .{ .name = "segel.greeter", .src = @embedFile("clj/segel/greeter.clj") },
 };
 
 /// vela is segel's old name. When DIR (.../segel) is missing and its sibling
@@ -84,7 +87,8 @@ fn initImage() anyerror!void {
     try natives.define();
     _ = try evalStr(
         \\(require 'segel.layout 'segel.state 'segel.clipboard 'segel.keys
-        \\         'segel.ui 'segel.compat 'segel.levels 'segel.default 'segel.main)
+        \\         'segel.ui 'segel.compat 'segel.levels 'segel.default 'segel.main
+        \\         'segel.greeter)
     );
 }
 
@@ -119,6 +123,7 @@ fn entry(args: []const [:0]const u8) anyerror!void {
 
     var mode: comp_mod.BackendMode = .auto;
     var startup_cmd: ?[]const u8 = null;
+    var greeter_config: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -129,10 +134,14 @@ fn entry(args: []const [:0]const u8) anyerror!void {
         } else if (std.mem.eql(u8, a, "--cmd") and i + 1 < args.len) {
             i += 1;
             startup_cmd = args[i];
+        } else if (std.mem.eql(u8, a, "--greeter") and i + 1 < args.len) {
+            i += 1;
+            greeter_config = args[i];
         }
     }
 
     const login_session = mode == .auto and sys.getenv("WAYLAND_DISPLAY") == null;
+    if (greeter_config) |cfg| return runGreeter(mode, cfg);
     if (login_session or sys.getenv("SEGEL_LOG") != null) openSessionLog();
 
     try natives.comp.init(mode, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
@@ -153,6 +162,21 @@ fn entry(args: []const [:0]const u8) anyerror!void {
     }
 
     _ = try evalStr("(segel.main/main)");
+}
+
+/// The greeter: no control socket, D-Bus, user config or database; its
+/// launcher keeps its stderr. segel.greeter/main returns when the session is
+/// started (exit 0, greetd runs it next) or segel is told to quit.
+fn runGreeter(mode: comp_mod.BackendMode, config: []const u8) anyerror!void {
+    natives.comp.greeter = true;
+    try natives.comp.init(mode, limits.m1_phys_width, limits.m1_phys_height, limits.m1_scale);
+    defer natives.comp.deinit();
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("(segel.greeter/main ");
+    try std.json.Stringify.encodeJsonString(config, .{}, &w);
+    try w.writeAll(")");
+    _ = try evalStr(w.buffered());
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {

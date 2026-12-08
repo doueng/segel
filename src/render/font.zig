@@ -223,8 +223,10 @@ pub const FontAtlas = struct {
             self.ft_lib = null;
             return;
         }
-        self.faces[face_regular] = openFirstFont(self.ft_lib, &font_candidates);
-        self.faces[face_bold] = openFirstFont(self.ft_lib, &bold_candidates) orelse self.faces[face_regular];
+        // SEGEL_FONT and SEGEL_FONT_BOLD (font file paths) come first: the
+        // greeter draws in its own face (Alegreya), from the store.
+        self.faces[face_regular] = openEnvFont(self.ft_lib, "SEGEL_FONT") orelse openFirstFont(self.ft_lib, &font_candidates);
+        self.faces[face_bold] = openEnvFont(self.ft_lib, "SEGEL_FONT_BOLD") orelse openFirstFont(self.ft_lib, &bold_candidates) orelse self.faces[face_regular];
     }
 
     pub fn deinit(self: *FontAtlas) void {
@@ -242,6 +244,13 @@ pub const FontAtlas = struct {
         self.ft_lib = null;
         self.alpha.free();
         self.rgba.free();
+    }
+
+    fn openEnvFont(lib: c.FT_Library, name: []const u8) c.FT_Face {
+        const path = sys.getenv(name) orelse return null;
+        var face: c.FT_Face = null;
+        if (c.FT_New_Face(lib, path.ptr, 0, &face) == 0) return face;
+        return null;
     }
 
     fn openFirstFont(lib: c.FT_Library, candidates: []const [:0]const u8) c.FT_Face {
