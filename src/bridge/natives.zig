@@ -63,7 +63,7 @@ fn asBytes(v: Value, name: []const u8) E![]const u8 {
 }
 
 fn mapGet(m: Value, key_name: []const u8) E!Value {
-    if (m.isNil() or !api.coll.isMap(m)) return .nil;
+    if (m == .nil or !api.coll.isMap(m)) return .nil;
     const k = try api.ns.kw(key_name);
     return api.coll.mapGet(m, k, .nil);
 }
@@ -257,17 +257,17 @@ fn setTouchpadF(args: []Value) E!Value {
     const m = args[0];
     var t: touchpad_mod.Config = .{};
     const tap_v = try mapGet(m, "tap");
-    if (!tap_v.isNil()) t.tap = asBool(tap_v);
+    if (tap_v != .nil) t.tap = asBool(tap_v);
     const map_v = try mapGet(m, "tap-button-map");
-    if (!map_v.isNil()) t.tap_button_map = std.meta.stringToEnum(touchpad_mod.TapButtonMap, try asBytes(map_v, "set-touchpad!")) orelse
+    if (map_v != .nil) t.tap_button_map = std.meta.stringToEnum(touchpad_mod.TapButtonMap, try asBytes(map_v, "set-touchpad!")) orelse
         return fail("segel.core/set-touchpad!: :tap-button-map is :lrm or :lmr", .{});
     const drag_v = try mapGet(m, "tap-drag");
-    if (!drag_v.isNil()) t.tap_drag = asBool(drag_v);
+    if (drag_v != .nil) t.tap_drag = asBool(drag_v);
     const lock_v = try mapGet(m, "drag-lock");
-    if (!lock_v.isNil()) t.drag_lock = std.meta.stringToEnum(touchpad_mod.DragLock, try asBytes(lock_v, "set-touchpad!")) orelse
+    if (lock_v != .nil) t.drag_lock = std.meta.stringToEnum(touchpad_mod.DragLock, try asBytes(lock_v, "set-touchpad!")) orelse
         return fail("segel.core/set-touchpad!: :drag-lock is :off, :timeout or :sticky", .{});
     const dwt_v = try mapGet(m, "dwt");
-    if (!dwt_v.isNil()) t.dwt = asBool(dwt_v);
+    if (dwt_v != .nil) t.dwt = asBool(dwt_v);
     return Value.makeFix(@intCast(comp.setTouchpad(t)));
 }
 
@@ -397,7 +397,7 @@ fn commitLayoutF(args: []Value) E!Value {
     var n: usize = 0;
 
     var seq = try api.seq.seq(args[0]);
-    while (!seq.isNil() and n < limits.layout_rects_max) {
+    while (seq != .nil and n < limits.layout_rects_max) {
         const item = try api.seq.first(seq);
         const wid_v = try mapGet(item, "id");
         const x_v = try mapGet(item, "x");
@@ -422,10 +422,10 @@ fn commitLayoutF(args: []Value) E!Value {
             .y = @intCast(try asInt(y_v, "commit-layout!")),
             .w = @intCast(try asInt(w_v, "commit-layout!")),
             .h = @intCast(try asInt(h_v, "commit-layout!")),
-            .radius = if (rad_v.isNil()) comp.scene.corner_radius else try asFloat(rad_v, "commit-layout!"),
-            .border_w = if (bw_v.isNil()) 0.0 else try asFloat(bw_v, "commit-layout!"),
+            .radius = if (rad_v == .nil) comp.scene.corner_radius else try asFloat(rad_v, "commit-layout!"),
+            .border_w = if (bw_v == .nil) 0.0 else try asFloat(bw_v, "commit-layout!"),
             .border_col = bcol,
-            .opacity = if (op_v.isNil()) 1.0 else try asFloat(op_v, "commit-layout!"),
+            .opacity = if (op_v == .nil) 1.0 else try asFloat(op_v, "commit-layout!"),
             .floating = asBool(fl_v),
             .fullscreen = asBool(fs_v),
             .opaque_surface = true,
@@ -454,7 +454,7 @@ fn preconfigureF(args: []Value) E!Value {
     try arity(args, 1, "preconfigure!");
     var n: i64 = 0;
     var seq = try api.seq.seq(args[0]);
-    while (!seq.isNil()) {
+    while (seq != .nil) {
         const item = try api.seq.first(seq);
         const id: u64 = @intCast(@max(0, try asInt(try mapGet(item, "id"), "preconfigure!")));
         const w: i32 = @intCast(std.math.clamp(try asInt(try mapGet(item, "w"), "preconfigure!"), 0, 16384));
@@ -560,7 +560,7 @@ fn setOverlayGrabF(args: []Value) E!Value {
 
 fn setLeaderActiveF(args: []Value) E!Value {
     try arity(args, 1, "set-leader-active!");
-    comp.router.active_leader = if (args[0].isNil()) null else @intCast(@max(0, try asInt(args[0], "set-leader-active!")));
+    comp.router.active_leader = if (args[0] == .nil) null else @intCast(@max(0, try asInt(args[0], "set-leader-active!")));
     return .nil;
 }
 
@@ -663,7 +663,7 @@ fn spawnDetachedF(args: []Value) E!Value {
     var argc: usize = 0;
 
     var seq = try api.seq.seq(args[0]);
-    while (!seq.isNil() and argc < 32) {
+    while (seq != .nil and argc < 32) {
         const s = try asBytes(try api.seq.first(seq), "spawn-detached!");
         if (off + s.len + 1 > arg_buf.len) return fail("segel.core/spawn-detached!: command too long", .{});
         @memcpy(arg_buf[off .. off + s.len], s);
@@ -731,36 +731,36 @@ fn parseAlign(v: Value) ui_mod.Align {
 }
 
 fn parseColorField(v: Value, default_col: ui_mod.Color) ui_mod.Color {
-    if (v.isNil()) return default_col;
+    if (v == .nil) return default_col;
     if (v.is(.string)) return ui_mod.Color.parseHex(api.str.bytesOf(v), 1.0);
     return default_col;
 }
 
 fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void {
-    if (m.isNil() or depth > 24) return;
+    if (m == .nil or depth > 24) return;
     var node = ui_mod.Node{};
 
     const kind_v = try mapGet(m, "kind");
-    if (!kind_v.isNil()) {
+    if (kind_v != .nil) {
         const ks = try asBytes(kind_v, "commit-ui!");
         if (std.mem.eql(u8, ks, "column")) node.kind = .column else if (std.mem.eql(u8, ks, "row")) node.kind = .row else if (std.mem.eql(u8, ks, "text")) node.kind = .text else if (std.mem.eql(u8, ks, "progress")) node.kind = .progress else if (std.mem.eql(u8, ks, "input")) node.kind = .input else node.kind = .box;
     }
 
     const pos_v = try mapGet(m, "position");
-    if (!pos_v.isNil()) {
+    if (pos_v != .nil) {
         const ps = try asBytes(pos_v, "commit-ui!");
         if (std.mem.eql(u8, ps, "absolute")) node.absolute = true;
     }
     const left_v = try mapGet(m, "left");
-    if (!left_v.isNil()) node.left = try asFloat(left_v, "commit-ui!");
+    if (left_v != .nil) node.left = try asFloat(left_v, "commit-ui!");
     const top_v = try mapGet(m, "top");
-    if (!top_v.isNil()) node.top = try asFloat(top_v, "commit-ui!");
+    if (top_v != .nil) node.top = try asFloat(top_v, "commit-ui!");
 
     const w_v = try mapGet(m, "width");
     if (w_v.is(.keyword)) {
         const ws = kwBytes(w_v);
         node.w_spec = if (std.mem.eql(u8, ws, "full")) .full else .auto;
-    } else if (!w_v.isNil()) {
+    } else if (w_v != .nil) {
         node.w_spec = .fixed;
         node.w_val = try asFloat(w_v, "commit-ui!");
     }
@@ -769,7 +769,7 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
     if (h_v.is(.keyword)) {
         const hs = kwBytes(h_v);
         node.h_spec = if (std.mem.eql(u8, hs, "full")) .full else .auto;
-    } else if (!h_v.isNil()) {
+    } else if (h_v != .nil) {
         node.h_spec = .fixed;
         node.h_val = try asFloat(h_v, "commit-ui!");
     }
@@ -777,7 +777,7 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
     node.grow = asBool(try mapGet(m, "grow"));
 
     const pad_v = try mapGet(m, "padding");
-    if (!pad_v.isNil()) {
+    if (pad_v != .nil) {
         if (pad_v.isFix() or pad_v.is(.double)) {
             const p = try asFloat(pad_v, "commit-ui!");
             node.pad_top = p;
@@ -788,7 +788,7 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
             var ps = try api.seq.seq(pad_v);
             var vals = [_]f32{ 0, 0, 0, 0 };
             var pn: usize = 0;
-            while (!ps.isNil() and pn < 4) {
+            while (ps != .nil and pn < 4) {
                 vals[pn] = try asFloat(try api.seq.first(ps), "commit-ui!");
                 pn += 1;
                 ps = try api.seq.next(ps);
@@ -808,18 +808,18 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
     }
 
     const gap_v = try mapGet(m, "gap");
-    if (!gap_v.isNil()) node.gap = try asFloat(gap_v, "commit-ui!");
+    if (gap_v != .nil) node.gap = try asFloat(gap_v, "commit-ui!");
 
     node.align_items = parseAlign(try mapGet(m, "align"));
     node.justify = parseAlign(try mapGet(m, "justify"));
     node.bg = parseColorField(try mapGet(m, "bg"), .{});
     const bw_v = try mapGet(m, "border");
-    if (!bw_v.isNil()) node.border_w = try asFloat(bw_v, "commit-ui!");
+    if (bw_v != .nil) node.border_w = try asFloat(bw_v, "commit-ui!");
     node.border_col = parseColorField(try mapGet(m, "border-color"), .{});
     const rad_v = try mapGet(m, "radius");
-    if (!rad_v.isNil()) node.radius = try asFloat(rad_v, "commit-ui!");
+    if (rad_v != .nil) node.radius = try asFloat(rad_v, "commit-ui!");
     const sh_v = try mapGet(m, "shadow");
-    if (!sh_v.isNil()) {
+    if (sh_v != .nil) {
         if (sh_v.is(.keyword)) {
             const ss = kwBytes(sh_v);
             node.shadow_sigma = if (std.mem.eql(u8, ss, "lg")) 14.0 else if (std.mem.eql(u8, ss, "md")) 8.0 else 4.0;
@@ -836,25 +836,25 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
         node.text_len = ref.len;
     }
     const fs_v = try mapGet(m, "font-size");
-    if (!fs_v.isNil()) node.font_size = try asFloat(fs_v, "commit-ui!");
+    if (fs_v != .nil) node.font_size = try asFloat(fs_v, "commit-ui!");
     node.text_col = parseColorField(try mapGet(m, "color"), node.text_col);
     node.text_align = parseAlign(try mapGet(m, "text-align"));
     node.bold = asBool(try mapGet(m, "bold"));
 
     const pval_v = try mapGet(m, "value");
-    if (!pval_v.isNil() and node.kind == .progress) node.progress_val = try asFloat(pval_v, "commit-ui!");
+    if (pval_v != .nil and node.kind == .progress) node.progress_val = try asFloat(pval_v, "commit-ui!");
     node.progress_fill = parseColorField(try mapGet(m, "fill"), .{ .r = 0.796, .g = 0.651, .b = 0.969, .a = 1.0 });
     node.progress_track = parseColorField(try mapGet(m, "track"), .{ .r = 0.192, .g = 0.196, .b = 0.267, .a = 1.0 });
 
     const click_v = try mapGet(m, "click-id");
-    if (!click_v.isNil()) node.click_id = @intCast(@max(0, try asInt(click_v, "commit-ui!")));
+    if (click_v != .nil) node.click_id = @intCast(@max(0, try asInt(click_v, "commit-ui!")));
 
     const idx = tree.addNode(parent, node) catch return;
 
     const children_v = try mapGet(m, "children");
-    if (!children_v.isNil()) {
+    if (children_v != .nil) {
         var cs = try api.seq.seq(children_v);
-        while (!cs.isNil()) {
+        while (cs != .nil) {
             const ch = try api.seq.first(cs);
             try buildUiNode(tree, idx, ch, depth + 1);
             cs = try api.seq.next(cs);
@@ -865,7 +865,7 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
 fn commitUiF(args: []Value) E!Value {
     try arity(args, 1, "commit-ui!");
     comp.scene.ui_tree.reset();
-    if (!args[0].isNil()) {
+    if (args[0] != .nil) {
         try buildUiNode(&comp.scene.ui_tree, -1, args[0], 0);
         var lw: f32 = @floatFromInt(limits.m1_logical_width);
         var lh: f32 = @floatFromInt(limits.m1_logical_height);
@@ -889,13 +889,13 @@ fn setVisualsF(args: []Value) E!Value {
     try arity(args, 1, "set-visuals!");
     const m = args[0];
     const blur_v = try mapGet(m, "blur");
-    if (!blur_v.isNil()) comp.scene.blur_enabled = asBool(blur_v);
+    if (blur_v != .nil) comp.scene.blur_enabled = asBool(blur_v);
     const passes_v = try mapGet(m, "blur-passes");
-    if (!passes_v.isNil()) comp.scene.blur_passes = @intCast(std.math.clamp(try asInt(passes_v, "set-visuals!"), 1, 4));
+    if (passes_v != .nil) comp.scene.blur_passes = @intCast(std.math.clamp(try asInt(passes_v, "set-visuals!"), 1, 4));
     const off_v = try mapGet(m, "blur-offset");
-    if (!off_v.isNil()) comp.scene.blur_offset = try asFloat(off_v, "set-visuals!");
+    if (off_v != .nil) comp.scene.blur_offset = try asFloat(off_v, "set-visuals!");
     const rad_v = try mapGet(m, "radius");
-    if (!rad_v.isNil()) comp.scene.corner_radius = try asFloat(rad_v, "set-visuals!");
+    if (rad_v != .nil) comp.scene.corner_radius = try asFloat(rad_v, "set-visuals!");
     comp.scene.markFullDamage();
     comp.scheduleAllOutputs();
     return .nil;

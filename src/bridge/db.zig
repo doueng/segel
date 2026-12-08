@@ -69,10 +69,10 @@ pub fn dbOpenF(args: []Value) E!Value {
 }
 
 fn bindParams(stmt: *sqlite3_stmt, params: Value) E!void {
-    if (params.isNil()) return;
+    if (params == .nil) return;
     var seq = try api.seq.seq(params);
     var idx: c_int = 1;
-    while (!seq.isNil() and idx <= 32) {
+    while (seq != .nil and idx <= 32) {
         const v = try api.seq.first(seq);
         if (v.isFix()) {
             _ = sqlite3_bind_int64(stmt, idx, v.fix());
