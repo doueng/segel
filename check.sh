@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # segel verification gates:
 #   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI)
-#   2. ReleaseSafe build with appended pre-booted snabb core image
+#   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
+#      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
+#      SQLite and zlib, wlroots with libliftoff, sources as guix.scm selects them, the
+#      deps/snabb checkout), so green means make switch can build segel
 #   3. Clojure unit & integration tests (layout, Rex tabs, rules, SQLite FTS5, hyprctl compat)
 #   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
 #   5. Headless real-Wayland E2E (3 real xdg-shell SHM clients, 2560x1600@1.6, screenshots,
@@ -53,6 +56,7 @@
 #      the output and drawn, and Escape, an outside click or a pick closes them; skipped
 #      without the flatpak
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
+# ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -82,11 +86,28 @@ if [ "${1:-}" = build ]; then
   exit
 fi
 
+# The package make switch installs, built as Guix builds it (offloaded when the
+# daemon offloads). Unchanged sources hit the store, so a rerun costs seconds.
+guix_recipe_build() {
+  if command -v guix >/dev/null; then
+    guix build -f guix.scm
+  else
+    echo "SKIPPED: guix not on PATH"
+  fi
+}
+
+if [ "${1:-}" = guix ]; then
+  guix_recipe_build
+  exit
+fi
+
 echo "== 1. Zig unit & invariant tests"
 run_in_env zig build test
 
 echo "== 2. ReleaseSafe build + pre-booted core image"
 run_in_env zig build -p build --release -Dstrip=true
+echo "== 2b. Guix recipe build (guix build -f guix.scm)"
+guix_recipe_build
 
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
 run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'

@@ -35,7 +35,7 @@
 (define zig-0.17 (primitive-load (string-append %snabb-dir "/zig.scm")))
 
 (define (source-file? file stat)
-  (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".git" "local.env"))))
+  (not (member (basename file) '(".zig-cache" "zig-out" "build" "rel" "deps" "results" ".jj" ".jj-workspaces" ".git" "local.env"))))
 
 ;; wlroots 0.20 built with libliftoff so wlr_output_layer can offload the
 ;; cursor and video subsurfaces onto Apple DCP's hardware Overlay Plane 1.
