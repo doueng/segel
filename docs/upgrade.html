@@ -48,6 +48,7 @@ segel reload src/clj         # a checkout's, without building anything</code></p
 
 <h2>segel restart</h2>
 <p>segel exits with status 75. Its login wrapper, <code>segel-session</code> (~/guix <code>desktop/build/segel/segel-session.scm</code>), takes 75 as <em>start segel again</em>. It starts the newest segel (<code>/run/current-system/profile/bin/segel</code>, or <code>$SEGEL_RESTART_BIN</code>) with the same arguments, in the same login, seat and VT. The new segel shows a notification saying it took over. Clients lose their connection and close. Terminals inside Rex keep their shells, Chrome offers to restore its tabs, and the login is never ended.</p>
+<p><b>Rollback.</b> The wrapper remembers the last segel that ran 10 seconds (<code>SEGEL_SESSION_HEALTH_S</code>) or served a <code>segel restart</code>, by its store path. If a new build crashes or exits with an error before its 10 seconds are up, that last good segel starts again instead, so a broken build never logs you out. You get the old segel back, and session.log says <q>rolling back to</q>.</p>
 <p>A segel killed by a signal the wrapper did not send (a crash) is restarted the same way, with a notification that names the log. The third crash within a minute ends the session as before, so a segel that cannot start never loops. Logging out or shutting down (SIGTERM, SIGHUP) never restarts it. <code>SEGEL_SESSION_RESTARTS=0</code> turns restarts off.</p>
 
 <h2>Why the windows cannot stay across a Zig change</h2>
@@ -57,13 +58,13 @@ segel reload src/clj         # a checkout's, without building anything</code></p
 <ol>
 <li>Build and install it as usual (<code>make switch</code> in ~/guix). This first switch installs the new segel-session, which only a new login picks up, so log out and in once.</li>
 <li>Try a Clojure change: <code>segel reload</code>. Nothing on screen moves; <code>segel ctl '(segel.main/windows)'</code> lists the same windows.</li>
-<li>Save your work, then try <code>segel restart</code>. The screen goes dark for about a second and segel comes back with a notification; you are still logged in. If it does not come back, switch to another VT (Ctrl+Alt+F2) and read <code>~/.local/state/segel/session.log</code>.</li>
+<li>Save your work, then try <code>segel restart</code> (a build that fails at start falls back to the one you were running). The screen goes dark for about a second and segel comes back with a notification; you are still logged in. If it does not come back, switch to another VT (Ctrl+Alt+F2) and read <code>~/.local/state/segel/session.log</code>.</li>
 </ol>
 
 <h2>Tests</h2>
 <ul>
 <li><code>test/reload_e2e.bb</code> (check.sh gate 23), headless with real clients: reload from a checkout with a new function, which then runs on the live state, with the same windows, workspace and connected clients; a checkout whose <code>segel.ui</code> fails to compile is named, and segel runs on; <code>segel restart</code> ends segel with status 75.</li>
-<li>~/guix <code>desktop/build/segel/session-test.bb</code>: status 75 starts the newest segel with <code>SEGEL_RESTARTED=upgrade</code>; crashes restart until the third in a minute; SIGTERM still ends the session at once.</li>
+<li>~/guix <code>desktop/build/segel/session-test.bb</code>: status 75 starts the newest segel with <code>SEGEL_RESTARTED=upgrade</code>; crashes restart until the third in a minute; a new build that crashes or exits 1 within the health window falls back to the last good one, with the login kept; SIGTERM still ends the session at once.</li>
 </ul>
 <p class=cite>src/main.zig (segel reload, segel restart), src/clj/segel/main.clj (reload-ns!, after-reload!, restart!), test/reload_e2e.bb</p>
 </main></body></html>
