@@ -94,6 +94,27 @@ const PopupList = struct {
     }
 };
 
+/// Mark every surface this frame draws (the placed windows with their
+/// subsurfaces, their popups and the layer surfaces) as textured on OUTPUT,
+/// before the commit that shows it, so wlroots answers its wp_presentation
+/// feedback with presented rather than discarded. Chrome starts the timer that
+/// hides its fullscreen 'press Esc' bubble only once the bubble has been
+/// presented, so without this the bubble stays up for good (T396).
+fn markTextured(output: *c.wlr_output, scene: *scene_mod.Scene, scale: f32, lookup: WindowTexLookup) void {
+    for (scene.active_wins[0..scene.active_len]) |pw| {
+        const surf = lookup.get_surface(lookup.ctx, pw.win_id) orelse continue;
+        c.wlr_surface_for_each_surface(surf, markTexturedOne, output);
+    }
+    var popups: PopupList = .{};
+    popups.collect(scene, scale, lookup);
+    for (popups.items[0..popups.len]) |pd| c.wlr_presentation_surface_textured_on_output(pd.surf, output);
+}
+
+fn markTexturedOne(surf: [*c]c.wlr_surface, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
+    const output: *c.wlr_output = @ptrCast(@alignCast(data orelse return));
+    c.wlr_presentation_surface_textured_on_output(surf orelse return, output);
+}
+
 /// True when a layer surface is up, which direct scanout of a window would hide.
 fn layerUp(lookup: WindowTexLookup) bool {
     const each = lookup.each_layer orelse return false;
@@ -607,6 +628,7 @@ pub const GpuRenderer = struct {
                     if (sw_cursor == null and c.wlr_output_is_direct_scanout_allowed(output)) {
                         if (c.wlr_output_test_state(output, &state)) {
                             applyDamageToOutputState(&state, scene, phys_w, phys_h);
+                            c.wlr_presentation_surface_scanned_out_on_output(surf, output);
                             if (c.wlr_output_commit_state(output, &state)) {
                                 const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                 scene.perf.recordFrame(dt_us, true);
@@ -641,6 +663,7 @@ pub const GpuRenderer = struct {
                                     c.wlr_output_state_set_layers(&state, &layer_state, 1);
                                     if (c.wlr_output_test_state(output, &state) and layer_state.accepted) {
                                         applyDamageToOutputState(&state, scene, phys_w, phys_h);
+                                        c.wlr_presentation_surface_scanned_out_on_output(surf, output);
                                         if (c.wlr_output_commit_state(output, &state)) {
                                             const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                             scene.perf.overlay_frames += 1;
@@ -898,6 +921,7 @@ pub const GpuRenderer = struct {
         c.glFlush();
         c.wlr_output_state_set_buffer(state, buf);
         applyDamageToOutputState(state, scene, phys_w, phys_h);
+        markTextured(output, scene, scale, lookup);
         return c.wlr_output_commit_state(output, state);
     }
 
@@ -1325,6 +1349,7 @@ pub const GpuRenderer = struct {
         c.wlr_output_add_software_cursors_to_render_pass(output, pass, null);
         if (!c.wlr_render_pass_submit(pass)) return false;
         applyDamageToOutputState(state, scene, phys_w, phys_h);
+        markTextured(output, scene, scale, lookup);
         return c.wlr_output_commit_state(output, state);
     }
 };

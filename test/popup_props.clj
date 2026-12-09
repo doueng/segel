@@ -22,7 +22,11 @@
 ;;   on top       each popup shows its own colour where no other popup covers
 ;;                it, over its parent and over window B; each subsurface shows
 ;;                its own, or its parent's where it is below its parent
-;;   frames       a subsurface's own commit gets its frame callback
+;;   frames       every visible surface's own redraw (the window's, each
+;;                popup's, each subsurface's) gets its frame callback, and
+;;                its wp_presentation feedback ends presented, not discarded:
+;;                Chrome hides its fullscreen bubble only once it was
+;;                presented (T396)
 ;;   dismissed    the case ends by closing the popups (children first), by
 ;;                focusing B or by clicking B, which dismisses every popup of A
 ;;                (popup_done to each); either way segel holds no popup and no
@@ -358,14 +362,22 @@
                           (zero? parent) grey
                           (inside? parent-abs pt) (colour-of parent)
                           :else (colour-of id))))))
-      ;; a subsurface's own commit (desync) gets its frame callback, so a
-      ;; bubble that animates keeps drawing (segel renders each output frame,
-      ;; so this guards the frame-done walk, not the commit listener)
-      (doseq [id (keys @sub-specs)
-              :let [from (count @(:lines c))]]
-        (send! (str "subframe " id))
-        (when-not (wait-line c (re-pattern (str "frame " id)) from 1000)
-          (bad! :subsurface-no-frame id)))
+      ;; frames: each visible surface's own commit (a desync subsurface's
+      ;; too) gets its frame callback, so a bubble that animates keeps
+      ;; drawing (segel renders each output frame, so this guards the
+      ;; frame-done walk, not the commit listener), and its presentation
+      ;; feedback says presented (T396)
+      (doseq [[cmd prefix id what] (concat [["topframe" "top" nil :window]]
+                                           (for [id (keys @placed)] ["popframe" "pop" id :popup])
+                                           (for [id (keys @sub-specs)] ["subframe" "" id :subsurface]))
+              :let [from (count @(:lines c))
+                    tag (fn [w] (re-pattern (str prefix w (when id (str " " id)))))]]
+        (send! (if id (str cmd " " id) cmd))
+        (when-not (wait-line c (tag "frame") from 1000)
+          (bad! :no-frame what id))
+        (let [fb (wait-line c (re-pattern (str prefix "(presented|discarded)" (when id (str " " id)))) from 1000)]
+          (when-not (= "presented" (second fb))
+            (bad! :not-presented what id (or (second fb) :no-feedback)))))
       ;; dismissed
       (let [from (count @(:lines c))
             ids (keys @placed)

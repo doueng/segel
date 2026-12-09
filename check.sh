@@ -55,12 +55,17 @@
 #      allow (reactive ones again when their window moves), drawn above their parents and
 #      other windows, with random subsurfaces drawn above or below their parent, and
 #      dismissed by closing, a focus change, a click outside or their window unmapping,
-#      leaving no popup or grab
+#      leaving no popup or grab; every visible surface's own redraw gets its frame
+#      callback and a presented (not discarded) wp_presentation feedback
 #  20. Real Chrome menus and bubbles (test/chrome_popup_e2e.bb): the Google Chrome
 #      flatpak's three-dot menu, a submenu, right-click menus and a <select> list are
 #      configured, mapped, on the output and drawn, and Escape, an outside click or a pick
 #      closes them; its bubbles (subsurfaces: bookmark star, site info, profile menu,
 #      omnibox dropdown, download bubble) are drawn and Escape closes them; skipped
+#      without the flatpak
+#  20b. Chrome's fullscreen notice (test/chrome_fullscreen_e2e.bb): a page fullscreened
+#      by a click shows 'To exit full screen, press Esc', which segel draws and presents,
+#      and Chrome hides it within 7 s while the window stays fullscreen (T396); skipped
 #      without the flatpak
 #  21. Greeter properties (test/greeter_props.clj): segel.greeter's reducer against a
 #      pure model of greetd and PAM over random typing, Enter, Escape, Caps Lock, late
@@ -257,13 +262,21 @@ run_in_env sh -c '
   WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
   gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
   gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  zig cc -O2 -Ibuild test/positioner_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/positioner_client
+  gen "$WP/stable/presentation-time/presentation-time.xml" presentation-time
+  zig cc -O2 -Ibuild test/positioner_client.c build/xdg-shell-client-protocol.c build/presentation-time-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/positioner_client
   POSITIONER_CLIENT=build/positioner_client ./build/segel --headless-eval "(load-file \"test/popup_props.clj\")"
 '
 
 echo "== 20. Real Chrome menus and bubbles under headless segel (Google Chrome flatpak)"
 set +e
 run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold bb test/chrome_popup_e2e.bb
+chrome_rc=$?
+set -e
+if [ "$chrome_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_rc" -ne 0 ]; then exit "$chrome_rc"; fi
+
+echo "== 20b. Chrome's fullscreen notice hides (presentation feedback, Google Chrome flatpak)"
+set +e
+run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold bb test/chrome_fullscreen_e2e.bb
 chrome_rc=$?
 set -e
 if [ "$chrome_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_rc" -ne 0 ]; then exit "$chrome_rc"; fi

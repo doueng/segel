@@ -20,7 +20,10 @@
  *       popup id) at X,Y in its parent's surface, solid colour of ID, stacked
  *       below its parent when BELOW is 1 (as Chrome's bubbles are, above)
  *   subframe ID   redraw subsurface ID alone (its own commit, as a desync
- *                 subsurface does) and ask for a frame callback
+ *                 subsurface does) and ask for a frame callback and
+ *                 wp_presentation feedback
+ *   popframe ID   the same for popup ID
+ *   topframe      the same for the toplevel
  *   unsub ID      destroy subsurface ID
  *   unmap         unmap the toplevel (attach no buffer), popups still open
  *   quit
@@ -31,6 +34,9 @@
  *   repositioned ID TOKEN        segel took popup ID's reposition
  *   sub ID                       subsurface ID drew (its parent committed)
  *   frame ID                     subsurface ID's frame callback came
+ *   presented ID | discarded ID  how its presentation feedback ended (T396)
+ *   popframe ID, poppresented ID, popdiscarded ID   the same for popup ID
+ *   topframe, toppresented, topdiscarded            the same for the toplevel
  *   unsubbed ID
  *   button SERIAL                the toplevel got a pointer button
  *   done ID                      segel dismissed popup ID (popup_done); the
@@ -50,6 +56,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "presentation-time-client-protocol.h"
 
 #define MAXP 64
 
@@ -80,6 +87,7 @@ static struct wl_pointer *pointer;
 static uint32_t button_serial;
 static uint32_t reposition_token;
 static struct wl_shm *shm;
+static struct wp_presentation *presentation;
 static struct xdg_wm_base *wm_base;
 static struct wl_surface *top_surface;
 static struct xdg_surface *top_xdg;
@@ -264,19 +272,74 @@ static void open_sub(int id, int parent, int x, int y, int w, int h, bool below)
     out("sub %d", id);
 }
 
-static void sub_frame_done(void *d, struct wl_callback *cb, uint32_t t) {
+/* A redraw that asks for a frame callback and presentation feedback, and
+ * reports both as PREFIX frame / PREFIX presented | discarded, then ID. */
+struct probe { const char *prefix; int id; };
+static void probe_out(struct probe *pr, const char *what) {
+    if (pr->id) out("%s%s %d", pr->prefix, what, pr->id);
+    else out("%s%s", pr->prefix, what);
+}
+static void probe_frame_done(void *d, struct wl_callback *cb, uint32_t t) {
     (void)t;
     wl_callback_destroy(cb);
-    out("frame %d", (int)(intptr_t)d);
+    struct probe *pr = d;
+    probe_out(pr, "frame");
+    free(pr);
 }
-static const struct wl_callback_listener sub_frame_listener = { .done = sub_frame_done };
+static const struct wl_callback_listener probe_frame_listener = { .done = probe_frame_done };
+static void fb_sync_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)d; (void)f; (void)o; }
+static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t a, uint32_t b, uint32_t c, uint32_t r,
+                         uint32_t e, uint32_t g, uint32_t flags) {
+    (void)a; (void)b; (void)c; (void)r; (void)e; (void)g; (void)flags;
+    wp_presentation_feedback_destroy(f);
+    probe_out(d, "presented");
+    free(d);
+}
+static void fb_discarded(void *d, struct wp_presentation_feedback *f) {
+    wp_presentation_feedback_destroy(f);
+    probe_out(d, "discarded");
+    free(d);
+}
+static const struct wp_presentation_feedback_listener fb_listener = {
+    .sync_output = fb_sync_output, .presented = fb_presented, .discarded = fb_discarded };
+
+static struct probe *probe_new(const char *prefix, int id) {
+    struct probe *pr = malloc(sizeof *pr);
+    pr->prefix = prefix;
+    pr->id = id;
+    return pr;
+}
+
+/* Ask for SURFACE's next frame callback and presentation feedback; the
+ * caller's commit follows. */
+static void probe(struct wl_surface *surface, const char *prefix, int id) {
+    struct wl_callback *cb = wl_surface_frame(surface);
+    wl_callback_add_listener(cb, &probe_frame_listener, probe_new(prefix, id));
+    if (presentation) {
+        struct wp_presentation_feedback *f = wp_presentation_feedback(presentation, surface);
+        wp_presentation_feedback_add_listener(f, &fb_listener, probe_new(prefix, id));
+    } else {
+        out("error no wp_presentation");
+    }
+}
 
 static void sub_frame(int id) {
     struct sub *s = find_sub(id);
     if (!s) { out("error no sub %d", id); return; }
-    struct wl_callback *cb = wl_surface_frame(s->surface);
-    wl_callback_add_listener(cb, &sub_frame_listener, (void *)(intptr_t)id);
+    probe(s->surface, "", id);
     draw(s->surface, s->w, s->h, colour_of(id));
+}
+
+static void pop_frame(int id) {
+    struct popup *p = find(id);
+    if (!p) { out("error no popup %d", id); return; }
+    probe(p->surface, "pop", id);
+    draw(p->surface, p->w, p->h, colour_of(id));
+}
+
+static void top_frame(void) {
+    probe(top_surface, "top", 0);
+    draw(top_surface, top_w, top_h, 0xff606060);
 }
 
 /* --- seat: the last button's serial, for a popup grab --- */
@@ -337,6 +400,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
         wl_seat_add_listener(seat, &seat_listener, NULL);
     }
     else if (!strcmp(iface, wl_shm_interface.name)) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
+    else if (!strcmp(iface, wp_presentation_interface.name)) presentation = wl_registry_bind(r, name, &wp_presentation_interface, 1);
     else if (!strcmp(iface, xdg_wm_base_interface.name)) {
         wm_base = wl_registry_bind(r, name, &xdg_wm_base_interface, ver < 5 ? ver : 5);
         xdg_wm_base_add_listener(wm_base, &wm_listener, NULL);
@@ -358,6 +422,10 @@ static void command(char *line) {
         open_sub(id, parent, ax, ay, w, h, below);
     } else if (sscanf(line, "subframe %d", &id) == 1) {
         sub_frame(id);
+    } else if (sscanf(line, "popframe %d", &id) == 1) {
+        pop_frame(id);
+    } else if (!strncmp(line, "topframe", 8)) {
+        top_frame();
     } else if (sscanf(line, "unsub %d", &id) == 1) {
         struct sub *s = find_sub(id);
         if (s) destroy_sub(s); else out("unsubbed %d", id);
