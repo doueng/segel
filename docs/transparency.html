@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<meta name="description" content="Should segel implement wp_alpha_modifier_v1 and honour opaque regions? What each gains on the M1, measured (T401).">
+<meta name="varv-doc" content="T401">
+<title>Transparency in segel: alpha-modifier and opaque regions</title>
+<style>
+:root{--fg:#1c2230;--mut:#5d6678;--bg:#f7f6f2;--card:#fff;--line:#dedad0;--lap:#2f6f8f;--lapbg:#e6f0f5;--bld:#7a4fa0;--bldbg:#f0e9f6;--net:#2e7d4f;--netbg:#e4f3ea;--ext:#8a6a1f;--extbg:#f7efdc;--bad:#b3382c;--badbg:#f8e3e0;--hi:#f2b705}
+*{box-sizing:border-box}html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--fg);background:var(--bg)}
+main{max-width:920px;margin:0 auto;padding:22px 16px 64px}
+h1{font-size:25px;line-height:1.25;margin:0 0 4px}h2{font-size:20px;margin:36px 0 8px;padding-bottom:4px;border-bottom:2px solid var(--line)}h3{font-size:16.5px;margin:22px 0 6px}
+.sub{color:var(--mut);margin:0 0 12px;font-size:14px}
+nav{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+nav a{color:var(--lap);text-decoration:none;margin-right:14px;font-weight:600}
+nav summary{cursor:pointer;color:var(--lap);font-weight:600}nav ol{margin:6px 0}nav li a{margin:0;font-weight:500}
+ul,ol{padding-left:22px}li{margin:3px 0}
+a{color:var(--lap);overflow-wrap:break-word}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:#ece9e1;padding:1px 4px;border-radius:3px;overflow-wrap:break-word}
+pre{background:#ece9e1;border-radius:6px;padding:10px 12px;overflow-x:auto}pre code{background:none;padding:0}
+.cite{font:11.5px ui-monospace,Menlo,monospace;color:var(--mut);overflow-wrap:anywhere}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0}
+.card.good{border-left:6px solid var(--net)}.card.warn{border-left:6px solid var(--ext)}.card.bad{border-left:6px solid var(--bad)}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:9px;border:1px solid var(--line);background:#faf9f5;vertical-align:1px}
+.tag.measured{background:var(--netbg);color:var(--net)}.tag.inferred{background:var(--lapbg);color:var(--lap)}.tag.guess{background:var(--extbg);color:var(--ext)}
+.table{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{background:#efece4}
+svg{width:100%;height:auto;display:block}svg text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:700px){.split{grid-template-columns:1fr}}
+@media(max-width:480px){body{font-size:14.5px}main{padding:14px 12px 48px}h1{font-size:22px}}
+td,td code{overflow-wrap:anywhere}th{white-space:nowrap}</style></head>
+<body><main>
+
+<h1>Transparency in segel: alpha-modifier, opaque regions and what each would buy</h1>
+<p class=sub>T401, Worker W556, 2026-12-09. You asked whether segel should implement the transparency hint that sway supports, <code>wp_alpha_modifier_v1</code>, which W553's T399 protocol audit deferred because it &ldquo;needs changes to both drawing paths&rdquo;. You also asked what it would gain over how segel handles transparency today. Each claim below is labelled <span class='tag measured'>measured</span>, <span class='tag inferred'>inferred</span> (read from code or docs) or <span class='tag guess'>guess</span>.</p>
+
+<div class='card good'><b>Answer.</b> Do the opaque-region work first. It is mostly a fix, and it costs about 50 lines. Add alpha-modifier as a small extra, about 40 lines, only when a client you run asks for it. Today alpha-modifier would gain nothing measurable on this machine:
+<ul>
+<li>No installed client uses it <span class='tag measured'>measured</span>.</li>
+<li>The Apple display controller (DCP) has no per-plane alpha, so a multiplier below 1 always means GPU composition <span class='tag measured'>measured</span>.</li>
+<li>On the GPU, a multiplier costs the same as none <span class='tag measured'>measured</span>.</li>
+</ul>
+The opaque-region work matters because segel currently treats every window as opaque, and your Ghostty and Rex windows are not. Their config sets <code>background-opacity = 0.9</code>. A full-screen translucent window is sent straight to the display with nothing blended behind it. When segel does compose that screen, it skips the clear and the wallpaper, so old frames show through. In headless segel at 50% opacity, an earlier red window stayed visible as a ghost of +15 in the red channel <span class='tag measured'>measured</span>. The fix is also slightly faster on the M1 GPU: a clear before drawing saves about 0.18&nbsp;ms per composed frame <span class='tag measured'>measured</span>.</div>
+
+<nav><details><summary>Contents</summary><ol>
+<li><a href='#mech'>Four ways a window can be see-through</a></li>
+<li><a href='#sway'>How sway and wlroots do it</a></li>
+<li><a href='#segel'>segel's drawing paths today</a></li>
+<li><a href='#measure'>Measurements on the M1</a></li>
+<li><a href='#rec'>Recommendation, effort and design</a></li>
+<li><a href='#tests'>Tests</a></li>
+<li><a href='#open'>Not measured, and coordination</a></li>
+</ol></details></nav>
+
+<h2 id=mech>1. Four ways a window can be see-through</h2>
+<div class=table><table>
+<tr><th>Mechanism</th><th>Who decides</th><th>What it does</th><th>Who uses it here</th></tr>
+<tr><td><b>ARGB buffer</b> (per-pixel alpha)</td><td>Client</td><td>The client draws premultiplied colour with an alpha per pixel. This is how Ghostty's <code>background-opacity</code> works: the background is 90% opaque and the text stays 100%.</td><td>Ghostty (GTK 4) and Rex panes. <code>brygga-panes.c</code> reads the same Ghostty key and picks <code>ARGB8888</code> when the opacity is below 1 (/home/engstrand/guix/desktop/build/brygga/csrc/brygga-panes.c lines 128 and 1128) <span class='tag measured'>measured</span></td></tr>
+<tr><td><b>wl_surface.set_opaque_region</b></td><td>Client hint</td><td>&ldquo;These pixels are opaque even though my buffer has alpha.&rdquo; It changes no pixels. It lets the compositor skip blending and skip whatever lies underneath. wlroots combines it with the buffer format into <code>wlr_surface.opaque_region</code>: an XRGB buffer is wholly opaque (wlroots types/wlr_compositor.c, surface_update_opaque_region).</td><td>Rex panes set it only when they are opaque (brygga-panes.c line 1276). Chrome and GTK set it for their opaque parts <span class='tag inferred'>inferred</span></td></tr>
+<tr><td><b>wp_alpha_modifier_v1</b> (staging since wayland-protocols 1.36)</td><td>Client</td><td>One factor from 0 to UINT32_MAX for the whole surface. The compositor multiplies it in after per-pixel alpha, and it applies even to XRGB buffers. The protocol says it exists so that fades can be <em>offloaded to the compositor and on to KMS</em>, meaning the display hardware's planes (alpha-modifier-v1.xml in wayland-protocols 1.47).</td><td>None installed: Chrome 159, GTK 4.22.1 (Ghostty) and Mesa 26.0.2's Asahi Vulkan driver contain no <code>wp_alpha_modifier</code> string, while the control strings are present <span class='tag measured'>measured</span></td></tr>
+<tr><td><b>Compositor opacity rule</b></td><td>Compositor</td><td>sway's <code>opacity</code> command, Hyprland's inactive dimming. segel has the plumbing: <code>:opacity</code> on each layout rect, which becomes the <code>u_opacity</code> uniform. But every layout in <code>segel/layout.clj</code> writes <code>1.0</code>, and your <code>init.clj</code> sets none.</td><td>Unused (/home/engstrand/projects/segel/src/clj/segel/layout.clj lines 62, 121, 148 and 178) <span class='tag measured'>measured</span></td></tr>
+</table></div>
+<p>The four can stack. Rendered alpha = pixel alpha &times; alpha-modifier &times; compositor opacity. A pixel counts as opaque only if the opaque region covers it <em>and</em> both multipliers are 1. Alpha-modifier cannot replace Ghostty's background opacity, because it would fade the text as well <span class='tag inferred'>inferred</span>.</p>
+
+<h2 id=sway>2. How sway and wlroots do it</h2>
+<ul>
+<li>sway 1.12 calls <code>wlr_alpha_modifier_v1_create</code> (sway/server.c line 431). In <code>output_configure_scene</code>, it multiplies the container's <code>opacity</code> by the surface's multiplier and passes the product to <code>wlr_scene_buffer_set_opacity</code> (sway/desktop/output.c lines 213 to 243) <span class='tag inferred'>inferred</span>.</li>
+<li>wlroots 0.20.2's scene graph treats any buffer with opacity below 1 as having no opaque region (types/scene/wlr_scene.c line 276). Such a buffer therefore never hides what lies under it. Direct scanout needs a render list with a single entry, so a translucent window never scans out. The scene graph never puts client buffers on overlay planes. The DRM backend has no plane-alpha support, and <code>wlr_output_layer_state</code> has no alpha field <span class='tag inferred'>inferred</span>.</li>
+<li>In short, sway's alpha-modifier is a uniform in the GPU composition, which is exactly what segel's <code>u_opacity</code> already is.</li>
+</ul>
+
+<h2 id=segel>3. segel's drawing paths today</h2>
+<p>Every frame goes through <code>renderOutput</code> (/home/engstrand/projects/segel/src/render/gpu.zig line 570), which tries three paths in order:</p>
+<svg viewBox='0 0 900 150' role=img aria-label='scanout, then GLES, then pixman'>
+<rect x=10 y=30 width=260 height=90 rx=10 fill='#e4f3ea' stroke='#2e7d4f'/><text x=140 y=58 text-anchor=middle font-weight=700>1. Direct scanout</text><text x=140 y=80 text-anchor=middle font-size=13>client buffer to DCP primary plane</text><text x=140 y=100 text-anchor=middle font-size=13>(+ cursor on overlay plane 1, libliftoff)</text>
+<rect x=330 y=30 width=250 height=90 rx=10 fill='#e6f0f5' stroke='#2f6f8f'/><text x=455 y=58 text-anchor=middle font-weight=700>2. AGX GLES composition</text><text x=455 y=80 text-anchor=middle font-size=13>wallpaper, windows (SDF corners),</text><text x=455 y=100 text-anchor=middle font-size=13>popups, UI, blur, text, cursor</text>
+<rect x=640 y=30 width=250 height=90 rx=10 fill='#f7efdc' stroke='#8a6a1f'/><text x=765 y=58 text-anchor=middle font-weight=700>3. pixman fallback</text><text x=765 y=80 text-anchor=middle font-size=13>wlr_render_pass, for CI</text><text x=765 y=100 text-anchor=middle font-size=13>without a GPU</text>
+<path d='M270 80 L328 80' stroke='#5d6678' stroke-width=2 marker-end='url(#a)'/><path d='M580 80 L638 80' stroke='#5d6678' stroke-width=2 marker-end='url(#a)'/>
+<text x=295 y=66 text-anchor=middle font-size=12 fill='#5d6678'>not eligible</text><text x=605 y=66 text-anchor=middle font-size=12 fill='#5d6678'>not GLES</text>
+<defs><marker id=a viewBox='0 0 10 10' refX=9 refY=5 markerWidth=7 markerHeight=7 orient=auto><path d='M0 0L10 5L0 10z' fill='#5d6678'/></marker></defs>
+</svg>
+<div class=table><table>
+<tr><th>Path</th><th>Alpha today</th><th>Opaque regions today</th></tr>
+<tr><td>1. Scanout (gpu.zig lines 592 to 688; gate in scene.zig line 399)</td><td>Allowed only when the top window's <code>opacity &ge; 0.999</code> and <code>opaque_surface</code> is true. The DCP primary plane accepts ARGB8888 with blend mode &ldquo;Pre-multiplied&rdquo; and has nothing beneath it, so a translucent buffer shows over black <span class='tag inferred'>inferred</span>. Planes have no <code>alpha</code> property (section 4a).</td><td><code>opaque_surface</code> is hard-coded <code>true</code> for every window (/home/engstrand/projects/segel/src/bridge/natives.zig line 433). A translucent full-screen window therefore passes the gate <span class='tag measured'>measured</span>.</td></tr>
+<tr><td>2. GLES (gpu.zig lines 708 to 930; shader in shaders.zig lines 57 to 115)</td><td><code>GL_BLEND</code> is always on, with premultiplied <code>ONE, ONE_MINUS_SRC_ALPHA</code>. The window shader computes <code>col &times; coverage &times; u_opacity</code> and forces alpha to 1 for XRGB textures (<code>u_has_alpha</code>). One uniform per window, also applied to subsurfaces and popups (gpu.zig lines 831, 844, 848 and 855).</td><td>The opaque region is never read. <code>isBackgroundOccluded</code> (scene.zig line 412) skips both the <code>glClear</code> and the wallpaper when one square-cornered window with <code>opaque_surface</code> covers the screen. Because of the hard-coded flag, that includes translucent windows: the bug in section 4e.</td></tr>
+<tr><td>3. pixman (gpu.zig line 1240 onward)</td><td><code>wlr_render_pass_add_texture</code> with <code>.alpha = opacity</code>, premultiplied.</td><td>Always clears first, so it has no bug. No wallpaper.</td></tr>
+</table></div>
+<p>Two more gates turn scanout off: a subsurface (Chrome video, mpv) or any popup, layer surface or UI quad (gpu.zig lines 597 to 599, scene.zig line 400). The libliftoff overlay plane carries only the cursor (gpu.zig lines 643 to 682) <span class='tag inferred'>inferred</span>.</p>
+
+<h2 id=measure>4. Measurements on the M1</h2>
+<p>Everything ran headless or off-screen. Nothing touched your session. Scripts and raw output: /home/engstrand/.local/state/varv/workflows/20261209-223239-070-investigation/evidence (blend-bench.txt, clear-bench.txt, drm_info.txt). Sources are in its src directory.</p>
+
+<h3>4a. Can the display hardware fade a plane? No <span class='tag measured'>measured</span></h3>
+<p><code>drm_info</code> on <code>apple-drm</code> shows two planes. The Primary plane (zpos 0) takes XRGB, ARGB, XRGB2101010 and ARGB2101010. Overlay plane 1 (zpos 1) takes only ARGB8888 and ARGB2101010. Each has a <code>pixel blend mode</code> enum of {None, Pre-multiplied}, and neither has an <code>alpha</code> property. KMS therefore has no way to apply a per-plane multiplier, so an alpha-modifier below 1 can never stay on scanout under segel, sway or anyone else. Per-pixel alpha <em>can</em> be blended by the DCP on the overlay plane.</p>
+
+<h3>4b. Does any client you run use alpha-modifier? No <span class='tag measured'>measured</span></h3>
+<p><code>rg -a -F wp_alpha_modifier</code> across 862 binaries and libraries (your Guix profiles, the Chrome and IntelliJ flatpaks, GTK 4.22.1 and Mesa 26.0.2) matched nothing. Controls matched: Chrome 159 contains <code>wp_viewporter</code>, <code>wp_content_type_manager_v1</code> and <code>wp_color_manager_v1</code>, and GTK contains <code>xdg_wm_base</code>. mpv and Firefox are not installed. Whether they use it elsewhere is a <span class='tag guess'>guess</span> I have not checked; their source would tell.</p>
+
+<h3>4c. What does blending cost on AGX?</h3>
+<p>Off-screen benchmark: surfaceless EGL on <code>renderD128</code> (&ldquo;Apple M1 (G13G B1)&rdquo;) with a 2560&times;1600 target. It draws N full-screen textured quads with segel's window-shader maths and times 200 frames with <code>glFinish</code>. Values are the median of 3 runs of per-run medians. They include a fixed submit-and-wait cost of about 0.5&nbsp;ms, so read the differences, not the totals <span class='tag measured'>measured</span>.</p>
+<div class=table><table>
+<tr><th>Layers drawn</th><th>blend off</th><th>blend on (segel today)</th></tr>
+<tr><td>1</td><td>0.63 ms</td><td>0.59 ms</td></tr>
+<tr><td>8 (7 hidden under the top one)</td><td>0.63 ms</td><td>1.07 ms</td></tr>
+<tr><td>1, multiplier 0.9</td><td>&mdash;</td><td>0.49 ms (same as 1.0 within noise)</td></tr>
+</table></div>
+<p>With blending off, the tile-based GPU removes hidden layers for free, so extra opaque overdraw costs nothing. With blending on, each extra full-screen layer costs about 0.063&nbsp;ms: (1.07 &minus; 0.63) / 7. A tiled layout puts about one screen of windows over the wallpaper, so turning blending off for opaque windows would save about 0.06&nbsp;ms of a 16.7&nbsp;ms frame, under 0.4% <span class='tag inferred'>inferred</span>. Rounded corners still need blending.</p>
+
+<h3>4d. Skipping the clear makes frames slower <span class='tag measured'>measured</span></h3>
+<p>Same benchmark with one full-screen blended layer, with and without <code>glClear</code> first (3 runs each):</p>
+<div class=table><table>
+<tr><th></th><th>median</th></tr>
+<tr><td>clear + 1 blended layer</td><td>0.66 ms (0.61, 0.73, 0.64)</td></tr>
+<tr><td>no clear + 1 blended layer (segel when the background is &ldquo;occluded&rdquo;)</td><td>0.84 ms (0.84, 0.85, 0.84)</td></tr>
+<tr><td>clear + 2 blended layers (like drawing the wallpaper too)</td><td>0.73 ms</td></tr>
+</table></div>
+<p>Without a clear, AGX must load the previous frame's contents into tile memory before it can blend. A clear lets the driver skip that load <span class='tag inferred'>inferred</span>. On this GPU, segel's occlusion shortcut, which skips the clear, costs about 0.18&nbsp;ms. That is more than drawing the whole wallpaper (+0.07&nbsp;ms).</p>
+
+<h3>4e. A translucent full-screen window today <span class='tag measured'>measured</span></h3>
+<p>Headless segel (the installed build, 2560&times;1600 at scale 1.6) ran /home/engstrand/.local/state/varv/workflows/20261209-223239-070-investigation/evidence/src/bleed.clj. It first shows a red window, then an ARGB client filling the screen with Catppuccin <code>#1e1e2e</code> at alpha A, then toggles full screen:</p>
+<ul>
+<li>Full screen alone: 5 of 5 frames went to <b>direct scanout</b>, at A = 0.9, 0.5 and 1.0 alike. On the real DCP that would show the window over black, not the wallpaper <span class='tag inferred'>inferred</span>.</li>
+<li>Full screen with the palette open, which forces GLES composition. Pixels from successive screenshots:</li>
+</ul>
+<div class=table><table>
+<tr><th>A</th><th>Correct (over crust #11111b)</th><th>Corner, frames 0&rarr;5</th><th>Where the red window was</th></tr>
+<tr><td>1.0</td><td>30,30,46</td><td>30,30,46 constant</td><td>30,30,46</td></tr>
+<tr><td>0.9</td><td>29,29,44</td><td>29,29,44 &rarr; 30,30,45</td><td>33,30,45</td></tr>
+<tr><td>0.5</td><td>23,23,36</td><td>23,23,36 &rarr; 29,29,45</td><td><b>44</b>,28,43</td></tr>
+</table></div>
+<p>Each frame blends the window over the previous frame instead of over a cleared background. The window therefore drifts towards opaque, and the earlier red window stays visible as a ghost. With your 0.9 the error is a few levels and hard to see. Anything below about 0.7 would show it clearly. The trigger is real: a Rex pane or Ghostty window in full screen while a toast, OSD, palette, popup or layer surface is up.</p>
+
+<h2 id=rec>5. Recommendation, effort and design</h2>
+<div class=table><table>
+<tr><th>Option</th><th>Gain</th><th>Effort (inferred)</th><th>Verdict</th></tr>
+<tr><td><b>A. Honour opaque regions</b> (correctness)</td><td>Fixes 4e: correct pixels whenever a translucent window fills the screen. Wallpaper behind a translucent full-screen Rex or Ghostty window, matching the composed look. 0.18&nbsp;ms faster composed frames from always clearing.</td><td>GLES: always <code>glClear</code>, skip only the wallpaper quad (3 lines). Read <code>wlr_surface.opaque_region</code> instead of the hard-coded flag. One helper plus the scanout gate and <code>isBackgroundOccluded</code>: about 40 lines. Scanout: one extra condition. pixman: none.</td><td><b>Do it</b></td></tr>
+<tr><td>A&prime;. Blending off for opaque interiors</td><td>About 0.06&nbsp;ms a frame (4c)</td><td>Split each window into a blended corner ring and an unblended interior: about 80 lines and more draw calls</td><td>Not worth it</td></tr>
+<tr><td><b>B. Alpha-modifier</b></td><td>None today (4b). Later: a client could fade without redrawing its buffers, which saves <em>client</em> CPU and GPU. segel's cost is unchanged, because the multiplier is the <code>u_opacity</code> uniform it already pays for.</td><td>Global: 1 line in compositor.zig plus an include in c.h. GLES and pixman: multiply <code>surfaceAlpha(surf)</code> in at 4 + 4 call sites. Scanout: reject a multiplier below 1, since the DCP cannot apply it. Occlusion: treat below 1 as not opaque. About 40 lines.</td><td>Cheap. Add it when a client asks, or alongside A (for sway parity)</td></tr>
+<tr><td>C. Translucent window on overlay plane 1 over a wallpaper primary</td><td>A translucent full-screen Rex pane could stay on scanout without GPU work. The DCP blends the per-pixel alpha.</td><td>Large: libliftoff layer for a client buffer and the wallpaper as the primary buffer. The cursor has to move off the plane (software cursor, so composition) whenever the pointer shows.</td><td><span class='tag guess'>guess</span>: worth a spike only if power traces show composition matters</td></tr>
+</table></div>
+
+<h3>Design sketch (A + B)</h3>
+<pre><code>// gpu.zig
+fn surfaceAlpha(s: *c.wlr_surface) f32 {           // B
+    const st = c.wlr_alpha_modifier_v1_get_surface_state(s) orelse return 1.0;
+    return @floatCast(st.*.multiplier);
+}
+fn surfaceOpaque(s: *c.wlr_surface) bool {         // A: wlroots folds XRGB + client region
+    var box = c.pixman_box32_t{ .x1 = 0, .y1 = 0, .x2 = s.*.current.width, .y2 = s.*.current.height };
+    return surfaceAlpha(s) &gt;= 1.0 and
+        c.pixman_region32_contains_rectangle(&amp;s.*.opaque_region, &amp;box) == c.PIXMAN_REGION_IN;
+}
+// before the scanout gate and renderGles: for each active window,
+//   pw.opaque_surface = surfaceOpaque(surf) and every subsurface is opaque or inside it
+//   pw.opacity        = layout opacity * surfaceAlpha(surf)
+// renderGles: glClear always; draw the wallpaper only if !isBackgroundOccluded
+// compositor.zig init: _ = c.wlr_alpha_modifier_v1_create(display);</code></pre>
+<p>Setting the two fields on the placed windows each frame keeps <code>scene.zig</code> pure and testable. Nothing else in scene.zig needs to know about wlroots. The multiplier changes on a surface commit, which already damages the frame.</p>
+
+<h2 id=tests>6. Tests</h2>
+<ul>
+<li><b>Zig unit (scene.zig):</b> <code>directScanoutCandidate</code> and <code>isBackgroundOccluded</code> return null or false whenever the top window has <code>opaque_surface = false</code> or <code>opacity &lt; 1</code>. These are pure tables.</li>
+<li><b>Property 1, multiplier 1.0 equals no modifier:</b> a headless <code>--headless-eval</code> property in the style of popup_props.clj. Draw random layouts of XRGB and ARGB test clients, with and without a <code>wp_alpha_modifier_surface_v1</code> set to UINT32_MAX, and require identical <code>last-pixel-hash</code> values, on GLES and on pixman. The shader multiplies by exactly 1.0f, so the hashes must match bit for bit.</li>
+<li><b>Property 2, occlusion skipping never changes pixels:</b> draw a random scene first (stale swapchain contents), then a random stack of opaque and translucent windows, with occlusion on and with a test switch that turns it off. The hashes must be equal. Today this property fails: it catches 4e.</li>
+<li><b>Property 3, scanout equals composition:</b> for any frame the gate accepts, the composed frame (scanout forced off) must equal the client buffer alone. This catches a translucent window being scanned out over black.</li>
+<li><b>Test client:</b> promote /home/engstrand/.local/state/varv/workflows/20261209-223239-070-investigation/evidence/src/argb_client.c to <code>test/argb_client.c</code> (wl_client.c plus <code>ARGB_ALPHA</code>, an optional opaque region and an optional alpha multiplier).</li>
+<li><b>Perf gate:</b> add a composed full-screen frame to bench/main.zig (T394) so the always-clear change shows up in <code>zig build perf</code>.</li>
+</ul>
+
+<h2 id=open>7. Not measured, and coordination</h2>
+<ul>
+<li>How a translucent buffer looks on the real DCP primary plane (over black?), and the power cost of composing instead of scanning out. Both need your live session, which this investigation never touched. <code>obs</code> power traces with a full-screen Rex pane, before and after A, would answer the second.</li>
+<li>Which clients outside your machine use alpha-modifier (mpv, Firefox, KDE apps): <span class='tag guess'>guess</span>, not checked.</li>
+<li>W553 (T399) listed alpha-modifier as deferred, &ldquo;two render paths + scanout&rdquo;, in its handoff notes (/home/engstrand/.local/state/varv/workflows/20261209-200725-511-change/evidence/worker-notes.txt). This doc gives T399 the design: B is about 40 lines and no scanout work is needed, because the DCP cannot help. A touches the same gpu.zig lines and should land before or with B. This doc changes no source, so it cannot conflict with T399's commits.</li>
+</ul>
+
+</main></body></html>
