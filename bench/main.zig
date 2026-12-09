@@ -42,7 +42,7 @@ const Frame = struct {
         const k: i32 = @intCast(f.i % 20);
         f.s.addDamage(.{ .x = k * 50, .y = 100, .w = 300, .h = 40 });
         f.s.addDamage(.{ .x = 900, .y = k * 30, .w = 20, .h = 20 });
-        bench.keep(f.s.blurDamageNeeded(1.6));
+        bench.keep(f.s.backdropChanged(.{ .x = 400, .y = 300, .w = 1216, .h = 480 }, 7));
         bench.keep(f.s.isBackgroundOccluded(1920, 1200));
         bench.keep(f.s.directScanoutCandidate(1920, 1200));
         f.s.clearDamage();

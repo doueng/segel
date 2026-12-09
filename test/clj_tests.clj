@@ -342,6 +342,17 @@
       (is (= 2 (count (:windows with-float))))
       (is (= 9 (:x (first (:windows with-float))))))))
 
+(deftest glass-rules-test
+  (testing "a catch-all :glass rule glasses every window but the Chrome opt-out after it, and never a fullscreen one"
+    (let [st (-> (fx/rules-state)
+                 (state/set-rule {:name "glass-all" :glass true})
+                 (state/set-rule {:name "chrome-opaque" :class #"^google-chrome" :glass false})
+                 (state/map-window {:id 1 :class "com.mitchellh.ghostty" :title "rex"})
+                 (state/map-window {:id 2 :class "google-chrome" :title "Chrome"}))
+          glass-of (fn [st] (into {} (map (juxt :id :glass)) (:windows (state/solve-active st))))]
+      (is (= {1 true 2 nil} (glass-of st)))
+      (is (= {1 nil} (glass-of (assoc-in st [:ws-fullscreen 1] 1)))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))
     (System/exit 1)))

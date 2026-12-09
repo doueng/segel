@@ -107,10 +107,20 @@
   [st]
   (let [ws (:active-ws st)
         floats (floats-of st ws)
-        fs (get-in st [:ws-fullscreen ws])]
-    (layout/solve-workspace
-     (effective-tree st ws)
-     floats fs (:output st) (:opts st))))
+        fs (get-in st [:ws-fullscreen ws])
+        solved (layout/solve-workspace
+                (effective-tree st ws)
+                floats fs (:output st) (:opts st))]
+    ;; Liquid Glass (a :glass rule) under each window that asked for it, never
+    ;; under a fullscreen one, which should stay eligible for direct scanout.
+    (update solved :windows
+            (fn [wins]
+              (mapv (fn [w]
+                      (let [g (get-in st [:windows (:id w) :glass])]
+                        (if (and g (not (:fullscreen w)))
+                          (assoc w :glass g)
+                          w)))
+                    wins)))))
 
 (declare map-window)
 
@@ -210,6 +220,8 @@
              :center (:center rule)
              :border-w (:border-w rule 0)
              :border-color (:border-color rule)
+             ;; true, false or a map of this window's own glass parameters.
+             :glass (:glass rule false)
              :urgent false}
         st (-> st
                (assoc-in [:windows id] win)

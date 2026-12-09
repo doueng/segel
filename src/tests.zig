@@ -533,47 +533,138 @@ test "touchpad tap: one finger left, two right, three middle (lrm); lmr swaps; o
     try std.testing.expectEqual(@as(?u32, null), off.tapButton(2));
 }
 
-test "scene partial damage tracking and blur damage gating" {
+test "scene partial damage tracking and the glass backdrop it changes" {
     var sc = scene_mod.Scene{};
     sc.full_damage = false;
     sc.clearDamage();
     try std.testing.expect(!sc.isPartialDamage());
 
-    // Place a blur-enabled UI quad at logical (100, 100) 200x100 -> physical (160, 160) 320x160 at 1.6x.
-    sc.ui_tree.quads[0] = .{
-        .x = 100,
-        .y = 100,
-        .w = 200,
-        .h = 100,
-        .radius = 0,
-        .border_w = 0,
-        .fill = .{},
-        .border = .{},
-        .shadow_sigma = 0,
-        .blur = true,
-    };
-    sc.ui_tree.quads_len = 1;
+    // A floating glass element's live-blur box, physical px.
+    const box = scene_mod.Rect{ .x = 160, .y = 160, .w = 320, .h = 160 };
+    try std.testing.expect(!sc.backdropChanged(box, 7));
 
-    // Damage outside the blur quad does NOT require re-blurring.
+    // Damage outside the box leaves its blur valid.
     sc.addDamage(.{ .x = 0, .y = 0, .w = 50, .h = 50 });
     try std.testing.expect(sc.isPartialDamage());
-    try std.testing.expect(!sc.blurDamageNeeded(1.6));
+    try std.testing.expect(!sc.backdropChanged(box, 7));
 
-    // Damage overlapping the blur quad DOES require re-blurring.
-    sc.addDamage(.{ .x = 200, .y = 200, .w = 20, .h = 20 });
-    try std.testing.expect(sc.isPartialDamage());
-    try std.testing.expect(sc.blurDamageNeeded(1.6));
+    // The cursor draws over everything: never a backdrop change.
+    sc.addTopDamage(.{ .x = 200, .y = 200, .w = 24, .h = 24 });
+    try std.testing.expect(!sc.backdropChanged(box, 7));
+
+    // A glass window's own commit changes everyone's backdrop but its own.
+    sc.addOwnDamage(7, .{ .x = 200, .y = 200, .w = 20, .h = 20 });
+    try std.testing.expect(!sc.backdropChanged(box, 7));
+    try std.testing.expect(sc.backdropChanged(box, 8));
+
+    // Damage overlapping the box from anything else does.
+    sc.addDamage(.{ .x = 300, .y = 300, .w = 20, .h = 20 });
+    try std.testing.expect(sc.backdropChanged(box, 7));
+
+    // Every own-damage slot taken: the rest counts as backdrop damage.
+    sc.clearDamage();
+    for (0..limits.own_damage_max) |i| sc.addOwnDamage(100 + i, .{ .x = 0, .y = 0, .w = 4, .h = 4 });
+    sc.addOwnDamage(7, .{ .x = 200, .y = 200, .w = 20, .h = 20 });
+    try std.testing.expect(sc.backdropChanged(box, 7));
 
     // Full damage overrides partial damage.
     sc.markFullDamage();
     try std.testing.expect(!sc.isPartialDamage());
-    try std.testing.expect(sc.blurDamageNeeded(1.6));
+    try std.testing.expect(sc.backdropChanged(box, 7));
 
     sc.perf.recordDamageKind(true);
     sc.perf.recordDamageKind(true);
     sc.perf.recordDamageKind(false);
     try std.testing.expectEqual(@as(u64, 2), sc.perf.partial_damage_frames);
     try std.testing.expectEqual(@as(u64, 1), sc.perf.full_damage_frames);
+}
+
+test "resetVisuals gives zeroed memory the look's defaults (the compositor lives in zeroed bytes)" {
+    var sc: scene_mod.Scene = std.mem.zeroes(scene_mod.Scene);
+    sc.resetVisuals();
+    const d = scene_mod.Scene{};
+    try std.testing.expectEqual(d.glass, sc.glass);
+    try std.testing.expectEqual(d.glass_enabled, sc.glass_enabled);
+    try std.testing.expectEqual(d.glass_layers, sc.glass_layers);
+    try std.testing.expectEqual(d.corner_radius, sc.corner_radius);
+    try std.testing.expect(sc.full_damage and sc.backdrop_full);
+    try std.testing.expect(sc.glass.bezel > 0 and sc.glass.levels > 0);
+}
+
+test "glass rule parameters override only what they name" {
+    const base = scene_mod.GlassParams{};
+    const none = scene_mod.GlassOverride{};
+    try std.testing.expectEqual(base, none.apply(base));
+    const some = scene_mod.GlassOverride{ .bezel = 30, .tint_a = 0.3 };
+    const p = some.apply(base);
+    try std.testing.expectEqual(@as(f32, 30), p.bezel);
+    try std.testing.expectEqual(@as(f32, 0.3), p.tint[3]);
+    try std.testing.expectEqual(base.refraction, p.refraction);
+    try std.testing.expectEqual(base.tint[0], p.tint[0]);
+}
+
+test "a glass window is composed: never scanned out, never hides the wallpaper, never glassed fullscreen" {
+    var sc = scene_mod.Scene{};
+    const solo = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .x = 0, .y = 0, .w = 1600, .h = 1000, .radius = 0.0, .opaque_surface = true, .opacity = 1.0, .glass = true }};
+    sc.stageLayout(&solo, &.{}, 0);
+    try std.testing.expectEqual(@as(?u64, null), sc.directScanoutCandidate(1600, 1000));
+    try std.testing.expect(!sc.isBackgroundOccluded(1600, 1000));
+    // set-visuals! :glass false: the same window scans out again.
+    sc.glass_enabled = false;
+    try std.testing.expectEqual(@as(?u64, 1), sc.directScanoutCandidate(1600, 1000));
+    sc.glass_enabled = true;
+    // Fullscreen keeps scanout even with a :glass rule.
+    const fs = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .x = 0, .y = 0, .w = 1600, .h = 1000, .radius = 11.0, .fullscreen = true, .opaque_surface = true, .opacity = 1.0, .glass = true }};
+    sc.stageLayout(&fs, &.{}, 0);
+    try std.testing.expect(!sc.glassy(fs[0]));
+    try std.testing.expectEqual(@as(?u64, 1), sc.directScanoutCandidate(1600, 1000));
+}
+
+test "repaint clip boxes intersect and contain" {
+    const clip = @import("render/clip.zig");
+    const out = clip.Box{ .w = 2560, .h = 1600 };
+    const a = clip.Box{ .x = -10, .y = 100, .w = 50, .h = 50 };
+    try std.testing.expectEqual(clip.Box{ .x = 0, .y = 100, .w = 40, .h = 50 }, a.intersect(out));
+    try std.testing.expect(clip.Box.around(10.2, 10.7, 5.0, 5.0).contains(.{ .x = 10, .y = 10, .w = 6, .h = 6 }));
+    try std.testing.expect(out.contains(.{ .x = 0, .y = 0, .w = 2560, .h = 1600 }));
+    try std.testing.expect((clip.Box{ .x = 3000, .y = 0, .w = 5, .h = 5 }).intersect(out).empty());
+    const whole = clip.Clip{ .region = out, .output = out };
+    try std.testing.expect(whole.whole());
+    const part = clip.Clip{ .region = a.intersect(out), .output = out };
+    try std.testing.expect(!part.whole() and part.meets(.{ .x = 30, .y = 120, .w = 100, .h = 4 }));
+    try std.testing.expect(!part.meets(.{ .x = 500, .y = 120, .w = 100, .h = 4 }));
+}
+
+test "Boxes.subtract leaves exactly the pixels no cut covers, as disjoint boxes" {
+    const clip = @import("render/clip.zig");
+    var prng = std.Random.DefaultPrng.init(403);
+    const rnd = prng.random();
+    const W = 64;
+    const H = 40;
+    for (0..300) |_| {
+        const base = clip.Box{ .x = rnd.intRangeAtMost(i32, 0, 20), .y = rnd.intRangeAtMost(i32, 0, 10), .w = rnd.intRangeAtMost(i32, 0, 44), .h = rnd.intRangeAtMost(i32, 0, 30) };
+        var bs = clip.Boxes.of(base);
+        var want: [H][W]bool = undefined;
+        for (0..H) |y| for (0..W) |x| {
+            want[y][x] = !(clip.Box{ .x = @intCast(x), .y = @intCast(y), .w = 1, .h = 1 }).intersect(base).empty();
+        };
+        const n = rnd.intRangeAtMost(usize, 0, 5);
+        for (0..n) |_| {
+            const cut = clip.Box{ .x = rnd.intRangeAtMost(i32, -5, 60), .y = rnd.intRangeAtMost(i32, -5, 36), .w = rnd.intRangeAtMost(i32, 0, 30), .h = rnd.intRangeAtMost(i32, 0, 20) };
+            bs.subtract(cut);
+            for (0..H) |y| for (0..W) |x| {
+                if (!(clip.Box{ .x = @intCast(x), .y = @intCast(y), .w = 1, .h = 1 }).intersect(cut).empty()) want[y][x] = false;
+            };
+        }
+        // Every remaining pixel is in exactly one box, and no cut pixel is.
+        for (0..H) |y| for (0..W) |x| {
+            var hits: usize = 0;
+            for (bs.slice()) |b| {
+                if (!(clip.Box{ .x = @intCast(x), .y = @intCast(y), .w = 1, .h = 1 }).intersect(b).empty()) hits += 1;
+            }
+            try std.testing.expectEqual(@as(usize, if (want[y][x]) 1 else 0), hits);
+        };
+    }
 }
 
 test "directScanoutCandidate accepts smart-gaps solo window (radius 0) and rejects gapped/rounded or UI overlay" {

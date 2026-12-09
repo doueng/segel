@@ -33,7 +33,8 @@
 (defn shot-path [k] (str out-dir "/" (name k) ".ppm"))
 
 (defn segel-expr []
-  (str "(doseq [[k [s b]] '" (pr-str (into [] (map (fn [[k v]] [(shot-path k) v]) cases))) "]"
+  ;; Plain cards: a glass card's bright rim would count as glyph ink.
+  (str "(segel.core/set-visuals! {:blur false}) (doseq [[k [s b]] '" (pr-str (into [] (map (fn [[k v]] [(shot-path k) v]) cases))) "]"
        "  (swap! segel.main/ui-state assoc :notifications [])"
        "  (segel.main/notify! s b :timeout-ms 0 :id 1)"
        "  (segel.core/screenshot! k)"

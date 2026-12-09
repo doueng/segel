@@ -3,13 +3,16 @@
 //!
 //! Pipeline per frame (when direct scanout is not active):
 //!   1. Bind wlroots swapchain buffer FBO via wlr_gles2_renderer_get_buffer_fbo.
-//!   2. Skip background/wallpaper if front-to-back opaque windows cover the screen.
-//!   3. Render visible client surfaces with single-pass SDF rounded corners + 1px AA.
-//!   4. Render UI quads (tabs, Dusk cards, toasts, OSD, launcher, hints):
-//!      - For blur-enabled translucent cards, run 2-pass Dual-Kawase blur ONLY
-//!        when damage underneath changed (damage-gated blur cache).
-//!      - Draw analytical Gaussian SDF drop shadows + rounded borders in one pass.
-//!   5. Sync dirty FreeType glyph atlas rows and render all UI text runs.
+//!   2. Work out what to repaint: the scene's damage, the cursor, live glass
+//!      blurs to rebuild, and what this buffer missed since it was last shown
+//!      (wlr_damage_ring). Everything below draws inside that one scissor, so
+//!      typing a character repaints a few lines, not the screen.
+//!   3. Skip background/wallpaper if front-to-back opaque windows cover the screen.
+//!   4. Render visible client surfaces with single-pass SDF rounded corners + 1px AA,
+//!      Liquid Glass under the :glass ones (render/glass.zig).
+//!   5. Popups and layer surfaces, then UI quads (tabs, cards, toasts, OSD,
+//!      launcher, hints): :blur cards on glass, SDF drop shadows and borders.
+//!   6. Sync dirty FreeType glyph atlas rows and render all UI text runs.
 const std = @import("std");
 const sys = @import("sys");
 const trace = @import("trace");
@@ -19,6 +22,202 @@ const shaders = @import("shaders.zig");
 const font = @import("font.zig");
 const ui = @import("ui.zig");
 const scene_mod = @import("scene.zig");
+const glass_mod = @import("glass.zig");
+const clip_mod = @import("clip.zig");
+const Box = clip_mod.Box;
+const Clip = clip_mod.Clip;
+
+/// Catppuccin Mocha crust #11111b, behind the wallpaper.
+const clear_rgb = [3]f32{ 0.067, 0.067, 0.106 };
+
+/// Glass element keys for segel's cards: the quad's index under this bit
+/// (window ids are small, surface addresses are user-space pointers).
+const card_key: u64 = 1 << 63;
+
+fn toRect(b: Box) scene_mod.Rect {
+    return .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+}
+
+/// What one composed frame draws with.
+const Frame = struct {
+    output: *c.wlr_output,
+    scene: *scene_mod.Scene,
+    lookup: WindowTexLookup,
+    target_fbo: c.GLuint,
+    phys_w: i32,
+    phys_h: i32,
+    logical_w: i32,
+    logical_h: i32,
+    scale: f32,
+};
+
+/// Something drawn on glass this frame (a window, popup, layer or card).
+const GlassEl = struct {
+    key: u64,
+    /// Where the glass goes, physical px.
+    rect: Box,
+    radius: f32,
+    prm: scene_mod.GlassParams,
+    opacity: f32,
+    /// Blurs the framebuffer under BOX (it may sit over other windows), or
+    /// reads the wallpaper blur (tiled windows, cards over the wallpaper).
+    live: bool,
+    card: bool = false,
+    box: Box = .{},
+    rebuild: bool = false,
+};
+
+/// The frame's glass elements in draw order.
+const GlassPlan = struct {
+    els: [limits.layout_rects_max + limits.popups_max + limits.layers_max * 4 + 16]GlassEl = undefined,
+    len: usize = 0,
+    lives: usize = 0,
+    needs_bg: bool = false,
+
+    fn find(self: *GlassPlan, key: u64) ?*GlassEl {
+        for (self.els[0..self.len]) |*e| {
+            if (e.key == key) return e;
+        }
+        return null;
+    }
+
+    fn coversAny(self: *const GlassPlan, r: Box) bool {
+        for (self.els[0..self.len]) |e| {
+            if (!e.rect.intersect(r).empty()) return true;
+        }
+        return false;
+    }
+
+    /// Add EL, deciding whether its live blur must be rebuilt: when it has
+    /// none for its box yet or something under the box changed. A rebuild
+    /// repaints the whole box (the blur reads it) and counts as backdrop
+    /// damage for whatever is drawn over EL.
+    fn add(self: *GlassPlan, r: *GpuRenderer, scene: *scene_mod.Scene, el_in: GlassEl, out_box: Box, scale: f32) void {
+        if (self.len == self.els.len) return;
+        var el = el_in;
+        if (el.rect.intersect(out_box).empty()) return;
+        if (el.live) {
+            const reach = glass_mod.Glass.reach(el.prm, scale);
+            const rx: f32 = @floatFromInt(el.rect.x);
+            const ry: f32 = @floatFromInt(el.rect.y);
+            const rw: f32 = @floatFromInt(el.rect.w);
+            const rh: f32 = @floatFromInt(el.rect.h);
+            el.box = Box.around(rx - reach, ry - reach, rw + 2 * reach, rh + 2 * reach).intersect(out_box);
+            if (el.box.w < 16 or el.box.h < 16) return;
+            el.rebuild = r.glass.liveFor(el.key, el.box) == null or scene.backdropChanged(toRect(el.box), el.key);
+            if (el.rebuild) {
+                scene.addTopDamage(toRect(el.box));
+                scene.addDamage(toRect(el.rect));
+            }
+            self.lives += 1;
+        } else {
+            self.needs_bg = true;
+        }
+        self.els[self.len] = el;
+        self.len += 1;
+    }
+
+    /// More live elements than cached blurs: rebuild them all, or one could
+    /// lose its blur to another's between planning and drawing.
+    fn spill(self: *GlassPlan, scene: *scene_mod.Scene) void {
+        if (self.lives <= limits.glass_live_max) return;
+        for (self.els[0..self.len]) |*e| {
+            if (!e.live or e.rebuild) continue;
+            e.rebuild = true;
+            scene.addTopDamage(toRect(e.box));
+            scene.addDamage(toRect(e.rect));
+        }
+    }
+};
+
+/// The software cursor as last drawn, to damage its old place when it moves.
+const CursorMark = struct { box: Box = .{}, tex: usize = 0 };
+const cursor_slots = 4;
+
+/// GL_EXT_disjoint_timer_query around each composed frame: the GPU time
+/// perf reports (:gpu-p50-us, :gpu-p99-us), read a frame or two later so the
+/// CPU never waits for the GPU.
+const GpuTimer = struct {
+    tried: bool = false,
+    ok: bool = false,
+    gen: c.PFNGLGENQUERIESEXTPROC = null,
+    begin_q: c.PFNGLBEGINQUERYEXTPROC = null,
+    end_q: c.PFNGLENDQUERYEXTPROC = null,
+    get_ui: c.PFNGLGETQUERYOBJECTUIVEXTPROC = null,
+    get_u64: c.PFNGLGETQUERYOBJECTUI64VEXTPROC = null,
+    q: [4]c.GLuint = @splat(0),
+    pending: [4]bool = @splat(false),
+    idx: usize = 0,
+    running: bool = false,
+
+    fn init(self: *GpuTimer) void {
+        if (self.tried) return;
+        self.tried = true;
+        const ext = c.glGetString(c.GL_EXTENSIONS) orelse return;
+        if (std.mem.indexOf(u8, std.mem.span(ext), "GL_EXT_disjoint_timer_query") == null) return;
+        self.gen = @ptrCast(c.eglGetProcAddress("glGenQueriesEXT"));
+        self.begin_q = @ptrCast(c.eglGetProcAddress("glBeginQueryEXT"));
+        self.end_q = @ptrCast(c.eglGetProcAddress("glEndQueryEXT"));
+        self.get_ui = @ptrCast(c.eglGetProcAddress("glGetQueryObjectuivEXT"));
+        self.get_u64 = @ptrCast(c.eglGetProcAddress("glGetQueryObjectui64vEXT"));
+        const gen = self.gen orelse return;
+        if (self.begin_q == null or self.end_q == null or self.get_ui == null or self.get_u64 == null) return;
+        gen(4, &self.q);
+        self.ok = true;
+    }
+
+    /// Record the finished queries' times.
+    fn poll(self: *GpuTimer, perf: *scene_mod.PerfStats) void {
+        self.init();
+        if (!self.ok) return;
+        var disjoint: c.GLint = 0;
+        c.glGetIntegerv(c.GL_GPU_DISJOINT_EXT, &disjoint);
+        for (0..self.q.len) |i| {
+            if (!self.pending[i]) continue;
+            var avail: c.GLuint = 0;
+            self.get_ui.?(self.q[i], c.GL_QUERY_RESULT_AVAILABLE_EXT, &avail);
+            if (avail == 0) continue;
+            var ns: c.GLuint64 = 0;
+            self.get_u64.?(self.q[i], c.GL_QUERY_RESULT_EXT, &ns);
+            self.pending[i] = false;
+            if (disjoint == 0) perf.recordGpu(@intCast(@min(ns / 1000, std.math.maxInt(u32))));
+        }
+    }
+
+    fn begin(self: *GpuTimer) void {
+        if (!self.ok or self.pending[self.idx]) return;
+        self.begin_q.?(c.GL_TIME_ELAPSED_EXT, self.q[self.idx]);
+        self.running = true;
+    }
+
+    fn end(self: *GpuTimer) void {
+        if (!self.running) return;
+        self.end_q.?(c.GL_TIME_ELAPSED_EXT);
+        self.pending[self.idx] = true;
+        self.idx = (self.idx + 1) % self.q.len;
+        self.running = false;
+    }
+};
+
+fn writePpm(path: []const u8, rgba: []const u8, w: i32, h: i32) void {
+    const uw: usize = @intCast(w);
+    const uh: usize = @intCast(h);
+    const file = std.Io.Dir.cwd().createFile(sys.io(), path, .{}) catch return;
+    defer file.close(sys.io());
+    var hdr_buf: [64]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "P6\n{d} {d}\n255\n", .{ uw, uh }) catch return;
+    file.writeStreamingAll(sys.io(), hdr) catch return;
+    var row: [8192 * 3]u8 = undefined;
+    if (uw > 8192) return;
+    for (0..uh) |y| {
+        for (0..uw) |x| {
+            row[x * 3 + 0] = rgba[(y * uw + x) * 4 + 0];
+            row[x * 3 + 1] = rgba[(y * uw + x) * 4 + 1];
+            row[x * 3 + 2] = rgba[(y * uw + x) * 4 + 2];
+        }
+        file.writeStreamingAll(sys.io(), row[0 .. uw * 3]) catch return;
+    }
+}
 
 /// Behind a window that has not drawn its new size yet (Catppuccin Mocha base).
 const lag_backdrop = ui.Color{ .r = 0.118, .g = 0.118, .b = 0.18, .a = 1.0 };
@@ -37,9 +236,10 @@ fn surfacePlacement(surf: *c.wlr_surface, pw: scene_mod.PlacedWindow, px: f32, p
     return scene_mod.placeBuffer(surf.*.current.width, surf.*.current.height, gx, gy, gw, gh, pw.w, pw.h, px, py, pwidth, pheight, scale);
 }
 
-/// A mapped popup surface (a right-click menu, a dropdown) to draw over the
-/// windows, at physical RECT.
-const PopupDraw = struct { surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32 };
+/// A mapped popup surface (a right-click menu, a dropdown) or layer surface
+/// to draw over the windows, at physical RECT, with glass under GLASS (its
+/// xdg geometry: a menu's own shadow stays outside) when it gets glass.
+const PopupDraw = struct { surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32, glass: ?Box = null };
 
 /// Every placed window's mapped popups, in draw order: drawn after all the
 /// windows, so a menu that hangs over a neighbour shows on top of it.
@@ -47,25 +247,42 @@ const PopupList = struct {
     items: [limits.popups_max + limits.layers_max * 4]PopupDraw = undefined,
     len: usize = 0,
     /// The window being walked: its buffer origin (physical), scale, opacity.
+    out_w: i32 = 0,
+    out_h: i32 = 0,
+    glass_layers: bool = false,
     ox: f32 = 0,
     oy: f32 = 0,
     scale: f32 = 1,
     opacity: f32 = 1,
+    /// The window being walked has glass, so its menus do.
+    glass: bool = false,
+    /// The layer surface being walked gets glass under this surface.
+    glass_surf: ?*c.wlr_surface = null,
 
     fn add(surf: [*c]c.wlr_surface, sx: c_int, sy: c_int, data: ?*anyopaque) callconv(.c) void {
         const self: *PopupList = @ptrCast(@alignCast(data orelse return));
         const s: *c.wlr_surface = surf orelse return;
         if (self.len >= self.items.len) return;
-        self.items[self.len] = .{
-            .surf = s,
-            .rect = scene_mod.popupRect(self.ox, self.oy, sx, sy, s.current.width, s.current.height, self.scale),
-            .opacity = self.opacity,
-        };
+        const rect = scene_mod.popupRect(self.ox, self.oy, sx, sy, s.current.width, s.current.height, self.scale);
+        var glass: ?Box = null;
+        if (self.glass_surf == s) {
+            glass = Box.around(rect.x, rect.y, rect.w, rect.h);
+        } else if (self.glass) {
+            if (c.wlr_xdg_popup_try_from_wlr_surface(s)) |pop| {
+                const g = pop.*.base.*.geometry;
+                const geo = scene_mod.popupRect(rect.x, rect.y, g.x, g.y, g.width, g.height, self.scale);
+                if (geo.w > 0 and geo.h > 0) glass = Box.around(geo.x, geo.y, geo.w, geo.h);
+            }
+        }
+        self.items[self.len] = .{ .surf = s, .rect = rect, .opacity = self.opacity, .glass = glass };
         self.len += 1;
     }
 
-    fn collect(self: *PopupList, scene: *scene_mod.Scene, scale: f32, lookup: WindowTexLookup) void {
+    fn collect(self: *PopupList, scene: *scene_mod.Scene, scale: f32, lookup: WindowTexLookup, phys_w: i32, phys_h: i32) void {
         self.len = 0;
+        self.out_w = phys_w;
+        self.out_h = phys_h;
+        self.glass_layers = scene.glass_layers and scene.glass_enabled;
         for (scene.active_wins[0..scene.active_len]) |pw| {
             const surf = lookup.get_surface(lookup.ctx, pw.win_id) orelse continue;
             const xs = c.wlr_xdg_surface_try_from_wlr_surface(surf) orelse continue;
@@ -79,11 +296,14 @@ const PopupList = struct {
             self.oy = pl.y;
             self.scale = scale;
             self.opacity = pw.opacity;
+            self.glass = scene.glassy(pw);
             c.wlr_xdg_surface_for_each_popup_surface(xs, add, self);
         }
+        self.glass = false;
         // Layer surfaces (slurp's picker, T353) over the menus, unfaded.
         self.scale = scale;
         if (lookup.each_layer) |each| each(lookup.ctx, addLayer, self);
+        self.glass_surf = null;
     }
 
     fn addLayer(data: ?*anyopaque, ls: *c.wlr_layer_surface_v1, lx: i32, ly: i32) void {
@@ -91,6 +311,12 @@ const PopupList = struct {
         self.ox = @floatFromInt(scene_mod.toPhysical(@floatFromInt(lx), self.scale));
         self.oy = @floatFromInt(scene_mod.toPhysical(@floatFromInt(ly), self.scale));
         self.opacity = 1;
+        // Glass under a bar or a panel, never under a full-screen overlay
+        // (slurp's picker dims the screen on purpose).
+        const w = scene_mod.toPhysical(@floatFromInt(ls.*.surface.*.current.width), self.scale);
+        const h = scene_mod.toPhysical(@floatFromInt(ls.*.surface.*.current.height), self.scale);
+        const covers = w >= self.out_w and h >= self.out_h;
+        self.glass_surf = if (self.glass_layers and !covers) ls.*.surface else null;
         c.wlr_layer_surface_v1_for_each_surface(ls, add, self);
     }
 };
@@ -107,7 +333,7 @@ fn markTextured(output: *c.wlr_output, scene: *scene_mod.Scene, scale: f32, look
         c.wlr_surface_for_each_surface(surf, markTexturedOne, output);
     }
     var popups: PopupList = .{};
-    popups.collect(scene, scale, lookup);
+    popups.collect(scene, scale, lookup, output.width, output.height);
     for (popups.items[0..popups.len]) |pd| c.wlr_presentation_surface_textured_on_output(pd.surf, output);
 }
 
@@ -232,9 +458,6 @@ const QuadProg = struct {
     u_fill_col: c.GLint = -1,
     u_shadow_sigma: c.GLint = -1,
     u_shadow_col: c.GLint = -1,
-    // Kawase uniforms
-    u_halfpixel: c.GLint = -1,
-    u_offset: c.GLint = -1,
     // Glyph uniforms
     u_atlas: c.GLint = -1,
     u_color: c.GLint = -1,
@@ -269,18 +492,10 @@ pub const GpuRenderer = struct {
 
     p_win2d: QuadProg = .{},
     p_winext: QuadProg = .{},
-    p_kawase_down: QuadProg = .{},
-    p_kawase_up: QuadProg = .{},
     p_ui_sdf: QuadProg = .{},
     p_glyph: QuadProg = .{},
     p_glyph_color: QuadProg = .{},
 
-    // Quarter-res ping-pong FBOs for 2-pass Dual-Kawase backdrop blur.
-    blur_fbo: [2]c.GLuint = .{ 0, 0 },
-    blur_tex: [2]c.GLuint = .{ 0, 0 },
-    blur_w: i32 = 0,
-    blur_h: i32 = 0,
-    blur_valid: bool = false,
 
     // Wallpaper texture (decoded once via libjpeg-turbo).
     wp_tex: c.GLuint = 0,
@@ -291,9 +506,30 @@ pub const GpuRenderer = struct {
 
     atlas: font.FontAtlas = .{},
 
+    /// Liquid Glass under :glass windows, their popups, layers and cards.
+    glass: glass_mod.Glass = .{},
+
+    /// What each swapchain buffer missed since it was last drawn into.
+    ring: c.wlr_damage_ring = undefined,
+    ring_ready: bool = false,
+    ring_output: ?*c.wlr_output = null,
+    ring_w: i32 = 0,
+    ring_h: i32 = 0,
+    /// A frame went out without drawing into the swapchain (direct scanout,
+    /// the fallback renderer): repaint everything next time.
+    ring_stale: bool = true,
+    cursor_marks: [cursor_slots]CursorMark = @splat(.{}),
+    cursor_n: usize = 0,
+    timer: GpuTimer = .{},
+    /// set-damage-check!: compare every composed frame with a full redraw.
+    damage_check: bool = false,
+    check_buf: []u8 = &.{},
+
     // Last captured screenshot buffer (RGBA8) when requested by headless E2E or user.
     pending_screenshot_path: [256]u8 = @splat(0),
     pending_screenshot_len: usize = 0,
+    /// Commit a frame even with no damage: a screencopy client waits for one.
+    force_frame: bool = false,
     last_pixel_hash: u64 = 0,
 
     pub fn init(self: *GpuRenderer) void {
@@ -417,8 +653,6 @@ pub const GpuRenderer = struct {
             .u_fill_col = c.glGetUniformLocation(p, "u_fill_col"),
             .u_shadow_sigma = c.glGetUniformLocation(p, "u_shadow_sigma"),
             .u_shadow_col = c.glGetUniformLocation(p, "u_shadow_col"),
-            .u_halfpixel = c.glGetUniformLocation(p, "u_halfpixel"),
-            .u_offset = c.glGetUniformLocation(p, "u_offset"),
             .u_atlas = c.glGetUniformLocation(p, "u_atlas"),
             .u_color = c.glGetUniformLocation(p, "u_color"),
         };
@@ -432,41 +666,12 @@ pub const GpuRenderer = struct {
 
         self.p_win2d = linkProgram(shaders.window_vert, shaders.window_2d_frag);
         self.p_winext = linkProgram(shaders.window_vert, shaders.window_ext_frag);
-        self.p_kawase_down = linkProgram(shaders.quad_vert, shaders.kawase_down_frag);
-        self.p_kawase_up = linkProgram(shaders.quad_vert, shaders.kawase_up_frag);
         self.p_ui_sdf = linkProgram(shaders.quad_vert, shaders.ui_sdf_frag);
         self.p_glyph = linkProgram(shaders.quad_vert, shaders.glyph_frag);
         self.p_glyph_color = linkProgram(shaders.quad_vert, shaders.color_glyph_frag);
 
         self.gles_ready = (self.p_win2d.prog != 0 and self.p_ui_sdf.prog != 0 and self.p_glyph.prog != 0);
         return self.gles_ready;
-    }
-
-    fn ensureBlurTargets(self: *GpuRenderer, phys_w: i32, phys_h: i32) void {
-        const bw = @max(16, @divTrunc(phys_w, 4));
-        const bh = @max(16, @divTrunc(phys_h, 4));
-        if (self.blur_w == bw and self.blur_h == bh and self.blur_fbo[0] != 0) return;
-
-        if (self.blur_fbo[0] != 0) {
-            c.glDeleteFramebuffers(2, &self.blur_fbo);
-            c.glDeleteTextures(2, &self.blur_tex);
-        }
-        c.glGenFramebuffers(2, &self.blur_fbo);
-        c.glGenTextures(2, &self.blur_tex);
-
-        for (0..2) |i| {
-            c.glBindTexture(c.GL_TEXTURE_2D, self.blur_tex[i]);
-            c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA, bw, bh, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, null);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.blur_fbo[i]);
-            c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, self.blur_tex[i], 0);
-        }
-        self.blur_w = bw;
-        self.blur_h = bh;
-        self.blur_valid = false;
     }
 
     fn bindQuadVbo(self: *GpuRenderer) void {
@@ -494,6 +699,7 @@ pub const GpuRenderer = struct {
         std.heap.page_allocator.free(rgb);
         self.wp_rgb = null;
         self.wp_needs_upload = false;
+        self.glass.invalidateBackground();
     }
 
     pub fn wallpaperCpuBytes(self: *const GpuRenderer) usize {
@@ -582,6 +788,15 @@ pub const GpuRenderer = struct {
 
         const phys_w: i32 = output.width;
         const phys_h: i32 = output.height;
+
+        // Nothing changed: no frame at all. The backend sends a frame event
+        // after every commit, so committing an unchanged frame would keep
+        // segel drawing at the refresh rate for ever; idle means no work.
+        self.trackCursor(output, scene);
+        const damaged = scene.full_damage or (scene.damage.w > 0 and scene.damage.h > 0);
+        const forced = self.force_frame;
+        self.force_frame = false;
+        if (!damaged and self.pending_screenshot_len == 0 and !forced) return true;
         const logical_w: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(phys_w)) / scale));
         const logical_h: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(phys_h)) / scale));
 
@@ -633,10 +848,10 @@ pub const GpuRenderer = struct {
                         if (c.wlr_output_test_state(output, &state)) {
                             applyDamageToOutputState(&state, scene, phys_w, phys_h);
                             c.wlr_presentation_surface_scanned_out_on_output(surf, output);
-                            if (c.wlr_output_commit_state(output, &state)) {
+                            if (commitConsumed(output, &state, scene)) {
+                                self.ring_stale = true;
                                 const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                 scene.perf.recordFrame(dt_us, true);
-                                scene.clearDamage();
                                 return true;
                             }
                         }
@@ -668,11 +883,11 @@ pub const GpuRenderer = struct {
                                     if (c.wlr_output_test_state(output, &state) and layer_state.accepted) {
                                         applyDamageToOutputState(&state, scene, phys_w, phys_h);
                                         c.wlr_presentation_surface_scanned_out_on_output(surf, output);
-                                        if (c.wlr_output_commit_state(output, &state)) {
+                                        if (commitConsumed(output, &state, scene)) {
+                                            self.ring_stale = true;
                                             const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                             scene.perf.overlay_frames += 1;
                                             scene.perf.recordFrame(dt_us, true);
-                                            scene.clearDamage();
                                             return true;
                                         }
                                     }
@@ -692,16 +907,15 @@ pub const GpuRenderer = struct {
             if (self.renderGles(wlr_renderer, output, &state, scene, phys_w, phys_h, logical_w, logical_h, scale, lookup)) {
                 const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                 scene.perf.recordFrame(dt_us, false);
-                scene.clearDamage();
                 return true;
             }
         }
 
         // 3. Pixman / software fallback path (guarantees headless tests run everywhere).
+        self.ring_stale = true;
         const ok = self.renderFallbackPass(output, &state, scene, phys_w, phys_h, scale, lookup);
         const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
         scene.perf.recordFrame(dt_us, false);
-        scene.clearDamage();
         return ok;
     }
 
@@ -745,51 +959,297 @@ pub const GpuRenderer = struct {
         const target_fbo = c.wlr_gles2_renderer_get_buffer_fbo(wlr_renderer, buf);
         if (target_fbo == 0) return false;
 
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
+        self.timer.poll(&scene.perf);
+        if (!self.glass.warmed) {
+            self.bindQuadVbo();
+            self.glass.warmUp(target_fbo, phys_w, phys_h, scene.glass);
+        }
+        const fr = Frame{
+            .output = output,
+            .scene = scene,
+            .lookup = lookup,
+            .target_fbo = target_fbo,
+            .phys_w = phys_w,
+            .phys_h = phys_h,
+            .logical_w = logical_w,
+            .logical_h = logical_h,
+            .scale = scale,
+        };
+
+        // What this frame must repaint: the scene's damage, the cursor's old
+        // and new places (renderOutput), every live glass blur that must be
+        // rebuilt, and what this buffer missed since it was last shown (the
+        // damage ring).
+        var plan: GlassPlan = .{};
+        self.planGlass(&plan, fr);
+        const clip = self.repaintClip(output, buf, scene, phys_w, phys_h);
+        scene.perf.repaint_px += @intCast(@as(i64, clip.region.intersect(clip.output).w) * clip.region.intersect(clip.output).h);
+
+        self.timer.begin();
+        self.drawFrame(fr, &plan, clip);
+        self.timer.end();
+
+        if (self.damage_check) self.checkDamage(fr, clip);
+
+        // Optional pixel hash & screenshot readback (for headless E2E & native Shift+Print).
+        if (self.pending_screenshot_len > 0) {
+            self.captureGlesPpm(phys_w, phys_h, self.pending_screenshot_path[0..self.pending_screenshot_len]);
+            self.pending_screenshot_len = 0;
+        }
+
+        c.glDisable(c.GL_SCISSOR_TEST);
+        c.glFlush();
+        c.wlr_output_state_set_buffer(state, buf);
+        applyDamageToOutputState(state, scene, phys_w, phys_h);
+        markTextured(output, scene, scale, lookup);
+        return commitConsumed(output, state, scene);
+    }
+
+    /// Commit STATE with the scene's damage consumed first. wlroots runs
+    /// listeners inside the commit, and damage they add (a layout flip, a
+    /// layer or popup commit) belongs to the next frame: cleared after the
+    /// commit, it was lost and that frame repainted too little. A failed
+    /// commit leaves the next attempt a full redraw.
+    fn commitConsumed(output: *c.wlr_output, state: *c.wlr_output_state, scene: *scene_mod.Scene) bool {
+        scene.clearDamage();
+        if (c.wlr_output_commit_state(output, state)) return true;
+        scene.markFullDamage();
+        return false;
+    }
+
+    /// Rotate the damage ring for BUF and return the region to repaint.
+    fn repaintClip(self: *GpuRenderer, output: *c.wlr_output, buf: *c.wlr_buffer, scene: *scene_mod.Scene, phys_w: i32, phys_h: i32) Clip {
+        const out_box = Box{ .w = phys_w, .h = phys_h };
+        if (!self.ring_ready) {
+            c.wlr_damage_ring_init(&self.ring);
+            self.ring_ready = true;
+        }
+        // Another output, a new size or a frame that did not draw into the
+        // swapchain (direct scanout): every buffer is stale.
+        if (self.ring_output != output or self.ring_w != phys_w or self.ring_h != phys_h or self.ring_stale) {
+            self.ring_output = output;
+            self.ring_w = phys_w;
+            self.ring_h = phys_h;
+            self.ring_stale = false;
+            scene.markFullDamage();
+        }
+        if (scene.full_damage) {
+            c.wlr_damage_ring_add_whole(&self.ring);
+        } else if (scene.damage.w > 0 and scene.damage.h > 0) {
+            const d = Box{ .x = scene.damage.x, .y = scene.damage.y, .w = scene.damage.w, .h = scene.damage.h };
+            const b = d.intersect(out_box);
+            if (!b.empty()) c.wlr_damage_ring_add_box(&self.ring, &c.wlr_box{ .x = b.x, .y = b.y, .width = b.w, .height = b.h });
+        }
+        var reg: c.pixman_region32_t = undefined;
+        c.pixman_region32_init(&reg);
+        defer c.pixman_region32_fini(&reg);
+        c.wlr_damage_ring_rotate_buffer(&self.ring, buf, &reg);
+        // One scissor around it all; add_whole's huge box clamps to the output.
+        const ext = c.pixman_region32_extents(&reg);
+        const region = if (c.pixman_region32_not_empty(&reg) != 0) clampBox(ext.*, out_box) else Box{};
+        return .{ .region = region, .output = out_box };
+    }
+
+    fn clampBox(ext: c.pixman_box32_t, out: Box) Box {
+        const x0 = std.math.clamp(ext.x1, out.x, out.x + out.w);
+        const y0 = std.math.clamp(ext.y1, out.y, out.y + out.h);
+        const x1 = std.math.clamp(ext.x2, x0, out.x + out.w);
+        const y1 = std.math.clamp(ext.y2, y0, out.y + out.h);
+        return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+    }
+
+    /// Damage the software cursor's old and new places when it moved or
+    /// changed: it draws over everything, so no glass blur cares.
+    fn trackCursor(self: *GpuRenderer, output: *c.wlr_output, scene: *scene_mod.Scene) void {
+        var now: [cursor_slots]CursorMark = @splat(.{});
+        var n: usize = 0;
+        var link: ?*c.wl_list = output.cursors.next;
+        var guard: usize = 0;
+        while (link != null and link.? != &output.cursors and guard < 16) : (guard += 1) {
+            const oc: *c.wlr_output_cursor = @fieldParentPtr("link", link.?);
+            link = link.?.next;
+            if (!oc.enabled or !oc.visible or oc == output.hardware_cursor) continue;
+            const tex = oc.texture orelse continue;
+            if (oc.width == 0 or oc.height == 0 or n == now.len) continue;
+            const cx: f32 = @floatCast(oc.x - @as(f64, @floatFromInt(oc.hotspot_x)));
+            const cy: f32 = @floatCast(oc.y - @as(f64, @floatFromInt(oc.hotspot_y)));
+            now[n] = .{ .box = Box.around(cx, cy, @floatFromInt(oc.width), @floatFromInt(oc.height)), .tex = @intFromPtr(tex) };
+            n += 1;
+        }
+        var same = n == self.cursor_n;
+        if (same) {
+            for (now[0..n], self.cursor_marks[0..n]) |a, b| {
+                if (!std.meta.eql(a, b)) same = false;
+            }
+        }
+        if (!same) {
+            for (self.cursor_marks[0..self.cursor_n]) |m| scene.addTopDamage(toRect(m.box));
+            for (now[0..n]) |m| scene.addTopDamage(toRect(m.box));
+        }
+        self.cursor_marks = now;
+        self.cursor_n = n;
+    }
+
+    /// Find every glass element of the frame, in draw order, and decide which
+    /// live blurs must be rebuilt; their boxes join the frame's damage.
+    fn planGlass(self: *GpuRenderer, plan: *GlassPlan, fr: Frame) void {
+        const scene = fr.scene;
+        plan.len = 0;
+        if (!scene.glass_enabled or !self.glass.ensure()) return;
+        self.glass.beginFrame();
+        const scale = fr.scale;
+        const out_box = Box{ .w = fr.phys_w, .h = fr.phys_h };
+        const radius = scene.corner_radius * scale;
+
+        for (scene.active_wins[0..scene.active_len]) |pw| {
+            if (!scene.glassy(pw)) continue;
+            const r = Box{
+                .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale),
+                .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale),
+                .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale),
+                .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale),
+            };
+            // Tiled windows only have the wallpaper behind them.
+            plan.add(self, scene, .{ .key = pw.win_id, .rect = r, .radius = pw.radius * scale, .prm = pw.glass_over.apply(scene.glass), .opacity = pw.opacity, .live = pw.floating }, out_box, scale);
+        }
+
+        var popups: PopupList = .{};
+        popups.collect(scene, scale, fr.lookup, fr.phys_w, fr.phys_h);
+        for (popups.items[0..popups.len]) |pd| {
+            const g = pd.glass orelse continue;
+            plan.add(self, scene, .{ .key = @intFromPtr(pd.surf), .rect = g, .radius = radius, .prm = scene.glass, .opacity = pd.opacity, .live = true }, out_box, scale);
+        }
+
+        if (scene.blur_enabled) {
+            for (scene.ui_tree.quads[0..scene.ui_tree.quads_len], 0..) |q, i| {
+                if (!q.blur) continue;
+                const r = Box.around(q.x * scale, q.y * scale, q.w * scale, q.h * scale);
+                // A card over nothing but the wallpaper (the greeter's) reads
+                // the wallpaper blur for free.
+                const over = plan.coversAny(r) or windowsMeet(scene, r, scale) or popupsMeet(&popups, r);
+                plan.add(self, scene, .{ .key = card_key | i, .rect = r, .radius = q.radius * scale, .prm = scene.glass, .opacity = 1.0, .live = over, .card = true }, out_box, scale);
+            }
+        }
+        plan.spill(scene);
+    }
+
+    /// Cut out of BARE the opaque interiors of the tiled glass windows this
+    /// frame draws: drawBackdrop paints them without blending. Only where no
+    /// live blur drawn before them reads the framebuffer there.
+    fn cutOpaqueGlass(self: *GpuRenderer, bare: *clip_mod.Boxes, fr: Frame, plan: *const GlassPlan) void {
+        _ = self;
+        for (plan.els[0..plan.len], 0..) |e, i| {
+            if (e.live or e.card or e.opacity < 0.999) continue;
+            if (!windowDrawable(fr, e.key)) continue;
+            const b = @min(glass_mod.Glass.bandWidth(e.prm, fr.scale, e.radius), @divTrunc(@min(e.rect.w, e.rect.h), 2));
+            const inner = Box{ .x = e.rect.x + b, .y = e.rect.y + b, .w = e.rect.w - 2 * b, .h = e.rect.h - 2 * b };
+            var read = false;
+            for (plan.els[0..i]) |o| {
+                if (o.live and !o.box.intersect(inner).empty()) read = true;
+            }
+            if (!read) bare.subtract(inner);
+        }
+    }
+
+    /// True when window ID's buffer may be translucent (an ARGB buffer), so
+    /// what lies behind it shows even where it covers everything.
+    fn windowHasAlpha(fr: Frame, id: u64) bool {
+        const surf = fr.lookup.get_surface(fr.lookup.ctx, id) orelse return true;
+        const tex = c.wlr_surface_get_texture(surf) orelse return true;
+        if (!c.wlr_texture_is_gles2(tex)) return true;
+        var attribs: c.wlr_gles2_texture_attribs = undefined;
+        c.wlr_gles2_texture_get_attribs(tex, &attribs);
+        return attribs.has_alpha;
+    }
+
+    /// True when drawFrame draws window ID (and so its glass).
+    fn windowDrawable(fr: Frame, id: u64) bool {
+        const surf = fr.lookup.get_surface(fr.lookup.ctx, id) orelse return false;
+        const tex = c.wlr_surface_get_texture(surf) orelse return false;
+        return c.wlr_texture_is_gles2(tex);
+    }
+
+    fn windowsMeet(scene: *const scene_mod.Scene, r: Box, scale: f32) bool {
+        for (scene.active_wins[0..scene.active_len]) |pw| {
+            const wb = Box{
+                .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale),
+                .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale),
+                .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale),
+                .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale),
+            };
+            if (!wb.intersect(r).empty()) return true;
+        }
+        return false;
+    }
+
+    fn popupsMeet(popups: *const PopupList, r: Box) bool {
+        for (popups.items[0..popups.len]) |pd| {
+            if (!Box.around(pd.rect.x, pd.rect.y, pd.rect.w, pd.rect.h).intersect(r).empty()) return true;
+        }
+        return false;
+    }
+
+    /// Draw the frame inside CLIP: wallpaper, windows, popups and layers,
+    /// segel's cards, text and cursor, with glass where PLAN says.
+    fn drawFrame(self: *GpuRenderer, fr: Frame, plan: *GlassPlan, clip: Clip) void {
+        const scene = fr.scene;
+        const scale = fr.scale;
+        const phys_w = fr.phys_w;
+        const phys_h = fr.phys_h;
+        const fw: f32 = @floatFromInt(phys_w);
+        const fh: f32 = @floatFromInt(phys_h);
+        const wp = scene_mod.coverRect(self.wp_w, self.wp_h, fw, fh);
+        const wp_arr = [4]f32{ wp.x, wp.y, wp.w, wp.h };
+
+        // The wallpaper blur first: switching targets mid-pass costs AGX a
+        // tile flush.
+        if (plan.needs_bg) {
+            self.bindQuadVbo();
+            if (self.glass.prepareBackground(phys_w, phys_h, self.wp_tex, wp_arr, clear_rgb, scene.glass.levels)) {
+                scene.perf.glass_bg_builds += 1;
+            }
+        }
+
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, fr.target_fbo);
         c.glViewport(0, 0, phys_w, phys_h);
         c.glDisable(c.GL_DEPTH_TEST);
         c.glDisable(c.GL_CULL_FACE);
-        c.glDisable(c.GL_SCISSOR_TEST);
         c.glEnable(c.GL_BLEND);
         c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+        clip.apply();
+        if (clip.region.intersect(clip.output).empty()) return;
 
-        const fw: f32 = @floatFromInt(phys_w);
-        const fh: f32 = @floatFromInt(phys_h);
         // wlroots swapchain FBO row 0 is the top scanline (DRM/Wayland top-down),
         // so NDC y = -1 maps to y = 0 (top) and NDC y = +1 maps to y = H (bottom).
         const proj = [4]f32{ 2.0 / fw, 2.0 / fh, -1.0, -1.0 };
-
         self.bindQuadVbo();
 
-        // Background / wallpaper (skipped when opaque windows occlude 100%).
-        if (!scene.isBackgroundOccluded(logical_w, logical_h)) {
-            c.glClearColor(0.067, 0.067, 0.106, 1.0); // Catppuccin Mocha crust #11111b
-            c.glClear(c.GL_COLOR_BUFFER_BIT);
-            if (self.wp_tex != 0) {
-                // Covered, not stretched: the image keeps its shape and the
-                // overflow falls outside the viewport.
-                const wp = scene_mod.coverRect(self.wp_w, self.wp_h, fw, fh);
-                self.drawTexturedQuad(
-                    &self.p_win2d,
-                    c.GL_TEXTURE_2D,
-                    self.wp_tex,
-                    proj,
-                    wp.x,
-                    wp.y,
-                    wp.w,
-                    wp.h,
-                    0,
-                    0,
-                    .{},
-                    1.0,
-                    false,
-                );
+        // Background / wallpaper (skipped when opaque windows occlude 100%),
+        // and not under opaque tiled glass, which paints the wallpaper's blur
+        // over it: a whole layer of fill saved on every glass frame.
+        const occluder = scene.backgroundOccluder(fr.logical_w, fr.logical_h);
+        if (occluder == null or windowHasAlpha(fr, occluder.?)) {
+            var bare = clip_mod.Boxes.of(clip.region.intersect(clip.output));
+            self.cutOpaqueGlass(&bare, fr, plan);
+            c.glClearColor(clear_rgb[0], clear_rgb[1], clear_rgb[2], 1.0); // Catppuccin Mocha crust #11111b
+            for (bare.slice()) |b| {
+                if (!clip.narrow(b)) continue;
+                c.glClear(c.GL_COLOR_BUFFER_BIT);
+                // Under a translucent window covering the screen (fullscreen,
+                // never glass) only the plain backdrop: as it looks scanned
+                // out (DCP planes ignore alpha), and text stays readable.
+                if (self.wp_tex != 0 and occluder == null) {
+                    // Covered, not stretched: the image keeps its shape and the
+                    // overflow falls outside the viewport.
+                    self.drawTexturedQuad(&self.p_win2d, c.GL_TEXTURE_2D, self.wp_tex, proj, wp.x, wp.y, wp.w, wp.h, 0, 0, .{}, 1.0, false);
+                }
             }
+            clip.apply();
         }
 
         // Visible Wayland windows with analytical SDF rounded corners + 1px borders.
         for (scene.active_wins[0..scene.active_len]) |pw| {
-            const surf = lookup.get_surface(lookup.ctx, pw.win_id) orelse continue;
+            const surf = fr.lookup.get_surface(fr.lookup.ctx, pw.win_id) orelse continue;
             const tex = c.wlr_surface_get_texture(surf) orelse continue;
             if (!c.wlr_texture_is_gles2(tex)) continue;
             var attribs: c.wlr_gles2_texture_attribs = undefined;
@@ -812,13 +1272,19 @@ pub const GpuRenderer = struct {
             // geometry) shows at its own size, its geometry at the slot's corner,
             // clipped to the slot over a plain backdrop: never stretched.
             const pl = surfacePlacement(surf, pw, px, py, pwidth, pheight, scale);
+            const slot = Box.around(px, py, pwidth, pheight);
+
+            // The glass goes under the window (and its subsurfaces), at its slot.
+            const glass_src = self.glassSource(fr, plan, pw.win_id, clip);
+            if (glass_src) |gs| self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
+            if (glass_src != null) self.bindQuadVbo();
+
             if (pl.clip) {
-                if (pl.backdrop) {
+                if (pl.backdrop and glass_src == null) {
                     self.drawUiQuad(proj, px, py, pwidth, pheight, 0, pradius, 0, lag_backdrop, .{}, 0);
                     self.bindQuadVbo();
                 }
-                c.glEnable(c.GL_SCISSOR_TEST);
-                c.glScissor(@intFromFloat(px), @intFromFloat(py), @intFromFloat(pwidth), @intFromFloat(pheight));
+                if (!clip.narrow(slot)) continue;
             }
 
             // Only the wp_viewport source box: a client that rounds its buffer
@@ -829,84 +1295,54 @@ pub const GpuRenderer = struct {
 
             const tree = SurfaceTree.of(surf);
             for (tree.underneath()) |it| self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
-            self.drawTexturedQuadUv(
-                prog,
-                attribs.target,
-                attribs.tex,
-                proj,
-                pl.x,
-                pl.y,
-                pl.w,
-                pl.h,
-                pradius,
-                pborder,
-                pw.border_col,
-                pw.opacity,
-                attribs.has_alpha,
-                uv,
-            );
+            self.drawTexturedQuadUv(prog, attribs.target, attribs.tex, proj, pl.x, pl.y, pl.w, pl.h, pradius, pborder, pw.border_col, pw.opacity, attribs.has_alpha, uv);
             for (tree.over()) |it| self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
-            if (pl.clip) c.glDisable(c.GL_SCISSOR_TEST);
+            if (pl.clip) clip.apply();
+            if (glass_src) |gs| {
+                self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
+                self.bindQuadVbo();
+            }
         }
 
-        // Popups (menus, dropdowns) over every window, square and unclipped.
+        // Popups (menus, dropdowns) over every window, square and unclipped,
+        // then the layer surfaces; glass under those of glass windows.
         var popups: PopupList = .{};
-        popups.collect(scene, scale, lookup);
-        for (popups.items[0..popups.len]) |pd| self.drawSurfaceRect(proj, pd.surf, pd.rect, pd.opacity);
-
-        // Check if any UI quad requests translucent backdrop blur.
-        var any_blur = false;
-        if (scene.blur_enabled) {
-            for (scene.ui_tree.quads[0..scene.ui_tree.quads_len]) |q| {
-                if (q.blur) {
-                    any_blur = true;
-                    break;
-                }
+        popups.collect(scene, scale, fr.lookup, phys_w, phys_h);
+        for (popups.items[0..popups.len]) |pd| {
+            const glass_src = if (pd.glass != null) self.glassSource(fr, plan, @intFromPtr(pd.surf), clip) else null;
+            if (glass_src) |gs| {
+                self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
+                self.bindQuadVbo();
+            }
+            self.drawSurfaceRect(proj, pd.surf, pd.rect, pd.opacity);
+            if (glass_src) |gs| {
+                self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
+                self.bindQuadVbo();
             }
         }
-        if (any_blur) {
-            if (scene.blurDamageNeeded(scale) or !self.blur_valid) {
-                self.runKawaseBlur(target_fbo, phys_w, phys_h, scene.blur_offset);
-                scene.perf.blur_passes_run += 1;
-                self.blur_valid = true;
-            } else {
-                scene.perf.blur_passes_skipped += 1;
-            }
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
-            c.glViewport(0, 0, phys_w, phys_h);
-            self.bindQuadVbo();
-        } else {
-            self.blur_valid = false;
-        }
 
-        // Built-in Dusk UI quads (tab bars, toasts, OSD, launcher, which-key, hints).
-        for (scene.ui_tree.quads[0..scene.ui_tree.quads_len]) |q| {
+        // Built-in UI quads (tab bars, toasts, OSD, launcher, which-key, hints);
+        // the cards that ask for :blur sit on glass.
+        for (scene.ui_tree.quads[0..scene.ui_tree.quads_len], 0..) |q, i| {
             const px: f32 = q.x * scale;
             const py: f32 = q.y * scale;
             const pwidth: f32 = q.w * scale;
             const pheight: f32 = q.h * scale;
             const pradius: f32 = q.radius * scale;
-
-            if (q.blur and scene.blur_enabled and self.blur_tex[0] != 0) {
-                self.drawTexturedQuad(
-                    &self.p_win2d,
-                    c.GL_TEXTURE_2D,
-                    self.blur_tex[0],
-                    proj,
-                    px,
-                    py,
-                    pwidth,
-                    pheight,
-                    pradius,
-                    0,
-                    .{},
-                    1.0,
-                    false,
-                );
-            }
-
             const sigma = q.shadow_sigma * scale;
             const pad = if (sigma > 0.5) sigma * 2.5 else 0.0;
+            const glass_src = if (q.blur) self.glassSource(fr, plan, card_key | i, clip) else null;
+            if (glass_src) |gs| {
+                // The shadow first, then the glass over it, then the fill.
+                if (sigma > 0.5) self.drawUiQuad(proj, px - pad, py - pad, pwidth + pad * 2.0, pheight + pad * 2.0, pad, pradius, 0, .{}, .{}, sigma);
+                self.bindQuadVbo();
+                self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, 1.0, gs.el.prm, scale);
+                self.bindQuadVbo();
+                self.drawUiQuad(proj, px, py, pwidth, pheight, 0, pradius, q.border_w * scale, q.fill, q.border, 0);
+                self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, 1.0, gs.el.prm, scale);
+                self.bindQuadVbo();
+                continue;
+            }
             self.drawUiQuad(proj, px - pad, py - pad, pwidth + pad * 2.0, pheight + pad * 2.0, pad, pradius, q.border_w * scale, q.fill, q.border, sigma);
         }
 
@@ -914,63 +1350,81 @@ pub const GpuRenderer = struct {
         self.drawUiTextRuns(scene, proj, scale);
 
         // Software cursors (required on Apple Silicon DCP which has no hardware cursor plane).
-        self.drawSoftwareCursors(output, proj);
-
-        // Optional pixel hash & screenshot readback (for headless E2E & native Shift+Print).
-        if (self.pending_screenshot_len > 0) {
-            self.captureGlesPpm(phys_w, phys_h, self.pending_screenshot_path[0..self.pending_screenshot_len]);
-            self.pending_screenshot_len = 0;
-        }
-
-        c.glFlush();
-        c.wlr_output_state_set_buffer(state, buf);
-        applyDamageToOutputState(state, scene, phys_w, phys_h);
-        markTextured(output, scene, scale, lookup);
-        return c.wlr_output_commit_state(output, state);
+        self.drawSoftwareCursors(fr.output, proj);
     }
 
-    fn runKawaseBlur(self: *GpuRenderer, src_fbo: c.GLuint, phys_w: i32, phys_h: i32, offset: f32) void {
-        if (self.p_kawase_down.prog == 0 or self.p_kawase_up.prog == 0) return;
-        self.ensureBlurTargets(phys_w, phys_h);
-
-        // Copy current framebuffer into blur_tex[0] via glCopyTexSubImage2D on a bound FBO.
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, src_fbo);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.blur_tex[0]);
-        c.glCopyTexSubImage2D(c.GL_TEXTURE_2D, 0, 0, 0, 0, 0, @min(self.blur_w, phys_w), @min(self.blur_h, phys_h));
-
-        const bw: f32 = @floatFromInt(self.blur_w);
-        const bh: f32 = @floatFromInt(self.blur_h);
-        const bproj = [4]f32{ 2.0 / bw, 2.0 / bh, -1.0, -1.0 };
-
-        c.glDisable(c.GL_BLEND);
-        c.glViewport(0, 0, self.blur_w, self.blur_h);
+    /// The glass to draw under element KEY this frame, building its live blur
+    /// when the plan says so; null for no glass.
+    fn glassSource(self: *GpuRenderer, fr: Frame, plan: *GlassPlan, key: u64, clip: Clip) ?struct { el: GlassEl, src: glass_mod.Glass.Source } {
+        const el = plan.find(key) orelse return null;
+        if (!el.live) {
+            return .{ .el = el.*, .src = self.glass.bgSource(fr.phys_w, fr.phys_h, self.wp_tex, wpArr(self, fr)) };
+        }
+        const perf = &fr.scene.perf;
+        var live: *glass_mod.Live = undefined;
+        if (el.rebuild) {
+            live = self.glass.buildLive(key, fr.target_fbo, fr.phys_w, fr.phys_h, el.box, fr.scene.glass.levels);
+            el.rebuild = false;
+            if (el.card) perf.blur_passes_run += 1 else perf.glass_live_builds += 1;
+        } else {
+            // planGlass kept it: nothing under its box changed.
+            live = self.glass.liveFor(key, el.box) orelse return null;
+            if (el.card) perf.blur_passes_skipped += 1 else perf.glass_live_reused += 1;
+        }
+        clip.apply();
         self.bindQuadVbo();
+        return .{ .el = el.*, .src = glass_mod.Glass.liveSource(live) };
+    }
 
-        // Pass 1: Downsample blur_tex[0] -> blur_fbo[1].
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.blur_fbo[1]);
-        c.glUseProgram(self.p_kawase_down.prog);
-        c.glUniform4fv(self.p_kawase_down.u_proj, 1, &bproj);
-        c.glUniform4f(self.p_kawase_down.u_rect, 0, 0, bw, bh);
-        c.glUniform2f(self.p_kawase_down.u_halfpixel, 0.5 / bw, 0.5 / bh);
-        c.glUniform1f(self.p_kawase_down.u_offset, offset);
-        c.glActiveTexture(c.GL_TEXTURE0);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.blur_tex[0]);
-        c.glUniform1i(self.p_kawase_down.u_tex, 0);
-        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    fn wpArr(self: *const GpuRenderer, fr: Frame) [4]f32 {
+        const wp = scene_mod.coverRect(self.wp_w, self.wp_h, @floatFromInt(fr.phys_w), @floatFromInt(fr.phys_h));
+        return .{ wp.x, wp.y, wp.w, wp.h };
+    }
 
-        // Pass 2: Upsample blur_tex[1] -> blur_fbo[0].
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.blur_fbo[0]);
-        c.glUseProgram(self.p_kawase_up.prog);
-        c.glUniform4fv(self.p_kawase_up.u_proj, 1, &bproj);
-        c.glUniform4f(self.p_kawase_up.u_rect, 0, 0, bw, bh);
-        c.glUniform2f(self.p_kawase_up.u_halfpixel, 0.5 / bw, 0.5 / bh);
-        c.glUniform1f(self.p_kawase_up.u_offset, offset);
-        c.glActiveTexture(c.GL_TEXTURE0);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.blur_tex[1]);
-        c.glUniform1i(self.p_kawase_up.u_tex, 0);
-        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    /// The damage check (set-damage-check!): read the frame just drawn inside
+    /// CLIP, draw it again whole with every glass blur rebuilt, and count the
+    /// pixels that differ. A damage-limited frame must equal a full redraw.
+    fn checkDamage(self: *GpuRenderer, fr: Frame, clip: Clip) void {
+        const n: usize = @intCast(@as(i64, fr.phys_w) * fr.phys_h * 4);
+        if (self.check_buf.len != n * 2) {
+            if (self.check_buf.len > 0) std.heap.page_allocator.free(self.check_buf);
+            self.check_buf = std.heap.page_allocator.alloc(u8, n * 2) catch {
+                self.check_buf = &.{};
+                return;
+            };
+        }
+        const a = self.check_buf[0..n];
+        const b = self.check_buf[n .. n * 2];
+        c.glDisable(c.GL_SCISSOR_TEST);
+        c.glReadPixels(0, 0, fr.phys_w, fr.phys_h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, a.ptr);
 
-        c.glEnable(c.GL_BLEND);
+        self.glass.invalidateAll();
+        var plan: GlassPlan = .{};
+        fr.scene.markFullDamage();
+        self.planGlass(&plan, fr);
+        const whole = Clip{ .region = clip.output, .output = clip.output };
+        self.drawFrame(fr, &plan, whole);
+        c.glDisable(c.GL_SCISSOR_TEST);
+        c.glReadPixels(0, 0, fr.phys_w, fr.phys_h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, b.ptr);
+
+        var diff: u64 = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 4) {
+            if (!std.mem.eql(u8, a[i .. i + 3], b[i .. i + 3])) diff += 1;
+        }
+        const perf = &fr.scene.perf;
+        perf.damage_checked += 1;
+        if (diff > 0) {
+            perf.damage_mismatch_frames += 1;
+            perf.damage_mismatch_px_max = @max(perf.damage_mismatch_px_max, diff);
+            if (sys.getenv("SEGEL_DAMAGE_DUMP")) |dir| {
+                var pbuf: [256]u8 = undefined;
+                const pa = std.fmt.bufPrint(&pbuf, "{s}/mismatch-{d}-partial.ppm", .{ dir, perf.damage_mismatch_frames }) catch return;
+                writePpm(pa, a, fr.phys_w, fr.phys_h);
+                const pb = std.fmt.bufPrint(&pbuf, "{s}/mismatch-{d}-full.ppm", .{ dir, perf.damage_mismatch_frames }) catch return;
+                writePpm(pb, b, fr.phys_w, fr.phys_h);
+            }
+        }
     }
 
     fn drawTexturedQuad(
@@ -1329,7 +1783,7 @@ pub const GpuRenderer = struct {
         }
 
         var popups: PopupList = .{};
-        popups.collect(scene, scale, lookup);
+        popups.collect(scene, scale, lookup, phys_w, phys_h);
         for (popups.items[0..popups.len]) |pd| addSurfaceTexture(pass, pd.surf, pd.rect, pd.opacity);
         for (scene.ui_tree.quads[0..scene.ui_tree.quads_len]) |q| {
             c.wlr_render_pass_add_rect(pass, &c.wlr_render_rect_options{
@@ -1354,6 +1808,6 @@ pub const GpuRenderer = struct {
         if (!c.wlr_render_pass_submit(pass)) return false;
         applyDamageToOutputState(state, scene, phys_w, phys_h);
         markTextured(output, scene, scale, lookup);
-        return c.wlr_output_commit_state(output, state);
+        return commitConsumed(output, state, scene);
     }
 };

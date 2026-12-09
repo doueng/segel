@@ -447,7 +447,11 @@
      (let [fits? (fn [[w h]] (every? (fn [r] (and (<= (+ (:x r) (:w r)) w) (<= (+ (:y r) (:h r)) h)))
                                      (vals (visible-rects))))
            on? (fn [pred] (boolean (some #(and (pred %) (:enabled %)) (outputs-of))))
-           frames-run? (fn [] (let [f0 (:frames (core/perf))] (press! 4 2) (pump! 120) (> (:frames (core/perf)) f0)))
+           ;; Something must change to draw: segel repaints only damage, so a
+           ;; key that changes nothing draws no frame.
+           frames-run? (fn [] (let [f0 (:frames (core/perf))]
+                                (vm/open-palette!) (pump! 120) (vm/close-overlays!) (pump! 120)
+                                (> (:frames (core/perf)) f0)))
            before (visible-rects)
            added (core/add-headless-output! 2560 1440)
            _ (pump! 200)

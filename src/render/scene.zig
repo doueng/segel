@@ -107,6 +107,51 @@ pub fn coverRect(iw: i32, ih: i32, ow: f32, oh: f32) FRect {
     return .{ .x = (ow - w) / 2.0, .y = (oh - h) / 2.0, .w = w, .h = h };
 }
 
+/// The Liquid Glass look (set-visuals! :glass-*), used by render/glass.zig.
+/// Compositor.init sets these (Scene.resetVisuals): segel's compositor lives in
+/// zeroed static bytes, where field defaults never apply.
+pub const GlassParams = struct {
+    /// Largest shift of the backdrop at the very edge, logical px. The shader
+    /// caps it at 0.45 x bezel: more would fold the band into a mirror image.
+    refraction: f32 = 11.0,
+    /// Width of the lens band inside the edge, logical px.
+    bezel: f32 = 24.0,
+    /// How much of the unblurred backdrop shows through the lens band (0..1).
+    sharp: f32 = 0.6,
+    /// Rim and specular strength (0 turns them off).
+    highlight: f32 = 1.0,
+    /// Tint mixed over the blur: rgb and amount.
+    tint: [4]f32 = .{ 0.10, 0.10, 0.16, 0.12 },
+    /// Direction the light comes from (screen space, y down): top left.
+    light: [2]f32 = .{ 0.6, 0.8 },
+    /// Dual-Kawase levels below the 1/4-scale copy (1..3): more is blurrier.
+    levels: u8 = 2,
+};
+
+/// One window's glass rule parameters (a :glass map in a window rule): each
+/// field left NaN takes the global value from set-visuals!.
+pub const GlassOverride = struct {
+    refraction: f32 = std.math.nan(f32),
+    bezel: f32 = std.math.nan(f32),
+    sharp: f32 = std.math.nan(f32),
+    highlight: f32 = std.math.nan(f32),
+    tint_r: f32 = std.math.nan(f32),
+    tint_g: f32 = std.math.nan(f32),
+    tint_b: f32 = std.math.nan(f32),
+    tint_a: f32 = std.math.nan(f32),
+
+    pub fn apply(self: GlassOverride, base: GlassParams) GlassParams {
+        var p = base;
+        if (!std.math.isNan(self.refraction)) p.refraction = self.refraction;
+        if (!std.math.isNan(self.bezel)) p.bezel = self.bezel;
+        if (!std.math.isNan(self.sharp)) p.sharp = self.sharp;
+        if (!std.math.isNan(self.highlight)) p.highlight = self.highlight;
+        if (!std.math.isNan(self.tint_r)) p.tint = .{ self.tint_r, self.tint_g, self.tint_b, p.tint[3] };
+        if (!std.math.isNan(self.tint_a)) p.tint[3] = self.tint_a;
+        return p;
+    }
+};
+
 pub const PlacedWindow = struct {
     win_id: u64 = 0,
     x: i32 = 0,
@@ -120,19 +165,16 @@ pub const PlacedWindow = struct {
     floating: bool = false,
     fullscreen: bool = false,
     opaque_surface: bool = true,
+    /// Liquid Glass under this window (a :glass window rule), and the rule's
+    /// own parameters. Its popups get glass too.
+    glass: bool = false,
+    glass_over: GlassOverride = .{},
 };
 
 pub const BarrierEntry = struct {
     win_id: u64 = 0,
     serial: u32 = 0,
     acked: bool = false,
-};
-
-pub const BlurSlot = struct {
-    active: bool = false,
-    phys_rect: Rect = .{},
-    dirty: bool = true,
-    fbo_tex: u32 = 0,
 };
 
 pub const PerfStats = struct {
@@ -145,8 +187,28 @@ pub const PerfStats = struct {
     overlay_frames: u64 = 0,
     partial_damage_frames: u64 = 0,
     full_damage_frames: u64 = 0,
+    /// Glass under segel's own cards (launcher, OSD, notifications): live
+    /// blurs built, and frames that reused one (perf :blur-run, :blur-skipped).
     blur_passes_run: u64 = 0,
     blur_passes_skipped: u64 = 0,
+    glass_bg_builds: u64 = 0,
+    glass_live_builds: u64 = 0,
+    glass_live_reused: u64 = 0,
+    /// Client commits that damaged something: what an idle frame may answer.
+    client_commits: u64 = 0,
+    /// Physical pixels each composed frame repainted (its scissor), summed.
+    repaint_px: u64 = 0,
+    /// GPU time of composed frames (GL_EXT_disjoint_timer_query), us; a ring
+    /// like frame_us. gpu_frames counts frames timed.
+    gpu_us: [limits.perf_ring_max]u32 = @splat(0),
+    gpu_idx: usize = 0,
+    gpu_count: usize = 0,
+    gpu_frames: u64 = 0,
+    /// The damage check (set-damage-check!): frames compared against a full
+    /// redraw, frames that differed, and the most pixels that did.
+    damage_checked: u64 = 0,
+    damage_mismatch_frames: u64 = 0,
+    damage_mismatch_px_max: u64 = 0,
     barriers_committed: u64 = 0,
     barriers_timed_out: u64 = 0,
     last_render_us: u32 = 0,
@@ -180,6 +242,17 @@ pub const PerfStats = struct {
         if (direct_scanout) self.direct_scanout_frames += 1;
     }
 
+    pub fn recordGpu(self: *PerfStats, us: u32) void {
+        self.gpu_us[self.gpu_idx] = us;
+        self.gpu_idx = (self.gpu_idx + 1) % limits.perf_ring_max;
+        if (self.gpu_count < limits.perf_ring_max) self.gpu_count += 1;
+        self.gpu_frames += 1;
+    }
+
+    pub fn gpuPercentileUs(self: *const PerfStats, pct: usize) u32 {
+        return percentileOf(self.gpu_us[0..self.gpu_count], pct);
+    }
+
     pub fn recordDamageKind(self: *PerfStats, partial: bool) void {
         if (partial) {
             self.partial_damage_frames += 1;
@@ -189,11 +262,15 @@ pub const PerfStats = struct {
     }
 
     pub fn percentileUs(self: *const PerfStats, pct: usize) u32 {
-        if (self.ring_count == 0) return 0;
+        return percentileOf(self.frame_us[0..self.ring_count], pct);
+    }
+
+    fn percentileOf(xs: []const u32, pct: usize) u32 {
+        if (xs.len == 0) return 0;
         var tmp: [limits.perf_ring_max]u32 = undefined;
-        @memcpy(tmp[0..self.ring_count], self.frame_us[0..self.ring_count]);
-        std.mem.sort(u32, tmp[0..self.ring_count], {}, std.sort.asc(u32));
-        const idx = @min(self.ring_count - 1, (self.ring_count * pct) / 100);
+        @memcpy(tmp[0..xs.len], xs);
+        std.mem.sort(u32, tmp[0..xs.len], {}, std.sort.asc(u32));
+        const idx = @min(xs.len - 1, (xs.len * pct) / 100);
         return tmp[idx];
     }
 };
@@ -216,12 +293,12 @@ pub const Scene = struct {
     /// can be long enough for Ghostty and Chrome to redraw.
     barrier_timeout_ms: i64 = limits.barrier_timeout_ms,
 
-    /// Cumulative damage rect in physical pixels since last frame commit.
+    /// What changed on screen since the last frame, physical px: one union
+    /// rect, or everything. A frame repaints only this (plus what its buffer
+    /// missed since it was last shown, render/gpu.zig), so whatever changes
+    /// the picture must report it: addDamage and friends, or markFullDamage.
     damage: Rect = .{},
     full_damage: bool = true,
-
-    /// Damage-gated Kawase blur slots (re-blurred only when damage overlaps).
-    blur_slots: [limits.blur_slots_max]BlurSlot = @splat(.{}),
 
     /// Built-in UI tree (wallpaper overlays, tabs, notifications, OSD, launcher, hints).
     ui_tree: ui.UiTree = .{},
@@ -232,50 +309,98 @@ pub const Scene = struct {
     blur_offset: f32 = 2.0,
     corner_radius: f32 = 11.0,
     wallpaper_loaded: bool = false,
+    /// Liquid Glass look (set-visuals! :glass-*).
+    glass: GlassParams = .{},
+
+    /// Glass on for every :glass window, popup, layer and card (set-visuals!
+    /// :glass false turns it all off at once).
+    glass_enabled: bool = true,
+    /// Glass under top and overlay layer surfaces that do not cover the output
+    /// (set-visuals! :glass-layers).
+    glass_layers: bool = false,
+
+    /// What changed under segel's glass since the last frame, for the live
+    /// blurs under floating glass (render/glass.zig): every damage except the
+    /// cursor's (addTopDamage, drawn over everything) and each glass window's
+    /// own commits (addOwnDamage), which change the backdrop of everything
+    /// but that window. A live blur is reused while none of this meets it.
+    backdrop_damage: Rect = .{},
+    backdrop_full: bool = true,
+    own_damage: [limits.own_damage_max]OwnDamage = @splat(.{}),
+    own_len: usize = 0,
 
     perf: PerfStats = .{},
 
+    pub const OwnDamage = struct { win_id: u64 = 0, rect: Rect = .{} };
+
+    /// The look's defaults, which zeroed memory lacks (Compositor.init).
+    pub fn resetVisuals(self: *Scene) void {
+        const d = Scene{};
+        self.blur_enabled = d.blur_enabled;
+        self.blur_passes = d.blur_passes;
+        self.blur_offset = d.blur_offset;
+        self.corner_radius = d.corner_radius;
+        self.glass = d.glass;
+        self.glass_enabled = d.glass_enabled;
+        self.glass_layers = d.glass_layers;
+        self.full_damage = true;
+        self.backdrop_full = true;
+    }
+
     pub fn markFullDamage(self: *Scene) void {
         self.full_damage = true;
-        for (&self.blur_slots) |*s| {
-            if (s.active) s.dirty = true;
-        }
+        self.backdrop_full = true;
     }
 
     pub fn addDamage(self: *Scene, phys_rect: Rect) void {
         self.damage = self.damage.unionWith(phys_rect);
-        for (&self.blur_slots) |*s| {
-            if (s.active and s.phys_rect.intersects(phys_rect)) {
-                s.dirty = true;
+        self.backdrop_damage = self.backdrop_damage.unionWith(phys_rect);
+    }
+
+    /// Damage from glass window WIN_ID's own commit: the backdrop under that
+    /// window stays as it was, so its live blur stays valid.
+    pub fn addOwnDamage(self: *Scene, win_id: u64, phys_rect: Rect) void {
+        self.damage = self.damage.unionWith(phys_rect);
+        for (self.own_damage[0..self.own_len]) |*o| {
+            if (o.win_id == win_id) {
+                o.rect = o.rect.unionWith(phys_rect);
+                return;
             }
         }
+        if (self.own_len < self.own_damage.len) {
+            self.own_damage[self.own_len] = .{ .win_id = win_id, .rect = phys_rect };
+            self.own_len += 1;
+        } else {
+            self.backdrop_damage = self.backdrop_damage.unionWith(phys_rect);
+        }
+    }
+
+    /// Damage drawn over everything (the software cursor): no glass blurs it.
+    pub fn addTopDamage(self: *Scene, phys_rect: Rect) void {
+        self.damage = self.damage.unionWith(phys_rect);
     }
 
     pub fn clearDamage(self: *Scene) void {
         self.damage = .{};
         self.full_damage = false;
+        self.backdrop_damage = .{};
+        self.backdrop_full = false;
+        self.own_len = 0;
+    }
+
+    /// True when the backdrop inside BOX (physical px) of glass element OWNER
+    /// (a window id, or 0 for none) may have changed since the last frame.
+    pub fn backdropChanged(self: *const Scene, box: Rect, owner: u64) bool {
+        if (self.backdrop_full) return true;
+        if (self.backdrop_damage.intersects(box)) return true;
+        for (self.own_damage[0..self.own_len]) |o| {
+            if (o.win_id != owner and o.rect.intersects(box)) return true;
+        }
+        return false;
     }
 
     pub fn isPartialDamage(self: *const Scene) bool {
         return !self.full_damage and self.damage.w > 0 and self.damage.h > 0;
-    }
-
-    /// True when backdrop blur needs recomputing: full damage, or partial damage
-    /// intersecting any blur-enabled UI quad.
-    pub fn blurDamageNeeded(self: *const Scene, scale: f32) bool {
-        if (self.full_damage) return true;
-        if (self.damage.w <= 0 or self.damage.h <= 0) return false;
-        for (self.ui_tree.quads[0..self.ui_tree.quads_len]) |q| {
-            if (!q.blur) continue;
-            const qr = Rect{
-                .x = toPhysical(q.x, scale),
-                .y = toPhysical(q.y, scale),
-                .w = toPhysical(q.w, scale),
-                .h = toPhysical(q.h, scale),
-            };
-            if (qr.intersects(self.damage)) return true;
-        }
-        return false;
     }
 
     /// Stage a new declarative layout. If no windows require configure-serial sync,
@@ -400,6 +525,9 @@ pub const Scene = struct {
         if (self.ui_tree.quads_len > 0 or self.ui_tree.runs_len > 0) return null;
         if (self.active_len == 0) return null;
         const top = self.active_wins[self.active_len - 1];
+        // Glass is composed: a glass window never scans out (it never is
+        // fullscreen, segel.state; this guards the smart-gaps case).
+        if (self.glassy(top)) return null;
         if (!top.opaque_surface or top.opacity < 0.999) return null;
         if (!top.fullscreen and top.radius > 0.5) return null;
         const screen = Rect{ .x = 0, .y = 0, .w = logical_w, .h = logical_h };
@@ -410,13 +538,26 @@ pub const Scene = struct {
 
     /// Front-to-back occlusion test: returns true if background/wallpaper can be skipped.
     pub fn isBackgroundOccluded(self: *const Scene, logical_w: i32, logical_h: i32) bool {
+        return self.backgroundOccluder(logical_w, logical_h) != null;
+    }
+
+    /// The window that hides the whole background, if one does. The renderer
+    /// still draws the background when that window's buffer has alpha (a
+    /// translucent Ghostty), or old frames would show through it.
+    pub fn backgroundOccluder(self: *const Scene, logical_w: i32, logical_h: i32) ?u64 {
         const screen = Rect{ .x = 0, .y = 0, .w = logical_w, .h = logical_h };
         for (self.active_wins[0..self.active_len]) |w| {
-            if (w.opaque_surface and w.opacity >= 0.999 and w.radius <= 0.5) {
-                if ((Rect{ .x = w.x, .y = w.y, .w = w.w, .h = w.h }).covers(screen)) return true;
+            if (w.opaque_surface and !self.glassy(w) and w.opacity >= 0.999 and w.radius <= 0.5) {
+                if ((Rect{ .x = w.x, .y = w.y, .w = w.w, .h = w.h }).covers(screen)) return w.win_id;
             }
         }
-        return false;
+        return null;
+    }
+
+    /// True when W gets glass this frame: a :glass rule, glass on, and not
+    /// fullscreen (a fullscreen window keeps direct scanout).
+    pub fn glassy(self: *const Scene, w: PlacedWindow) bool {
+        return w.glass and self.glass_enabled and !w.fullscreen;
     }
 
     /// Where WIN_ID shows now, or null when it does not.

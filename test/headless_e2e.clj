@@ -101,12 +101,14 @@
               (let [h-pal (core/last-pixel-hash)]
                 (when (and (pos? h-tabs) (pos? h-pal))
                   (assert! (not= h-tabs h-pal) "palette screenshot must differ from tabs")))
-              ;; 3b. Damage-gated Kawase blur cache check: rendering 10 frames while
-              ;; palette is open with no underlying damage must skip blur re-runs!
-              (let [b0 (:blur-skipped (vm/perf))]
+              ;; 3b. The palette's glass is cached: 10 frames with nothing
+              ;; changing under it rebuild no blur (with damage-limited
+              ;; redraws they need not even reach the card).
+              (pump-until! (constantly false) 200)
+              (let [b0 (:blur-run (vm/perf))]
                 (dotimes [_ 10] (core/render-now!))
-                (assert! (>= (- (:blur-skipped (vm/perf)) b0) 9)
-                         (str "expected >= 9 cached blur skips, got " (- (:blur-skipped (vm/perf)) b0))))
+                (assert! (= b0 (:blur-run (vm/perf)))
+                         (str "the palette's glass blur was rebuilt " (- (:blur-run (vm/perf)) b0) " times with nothing under it changing")))
 
               ;; Press Escape via real Zig router injection to close palette
               (core/inject-key! 0 1 true)

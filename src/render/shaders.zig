@@ -116,48 +116,6 @@ pub const window_ext_frag: [:0]const u8 =
     \\}
 ;
 
-/// Dual-Kawase downsample (5 taps) for damage-gated backdrop blur.
-pub const kawase_down_frag: [:0]const u8 =
-    \\#version 100
-    \\precision mediump float;
-    \\varying vec2 v_uv;
-    \\uniform sampler2D u_tex;
-    \\uniform vec2 u_halfpixel;
-    \\uniform float u_offset;
-    \\void main() {
-    \\    vec2 o = u_halfpixel * u_offset;
-    \\    vec4 sum = texture2D(u_tex, v_uv) * 4.0;
-    \\    sum += texture2D(u_tex, v_uv - o);
-    \\    sum += texture2D(u_tex, v_uv + o);
-    \\    sum += texture2D(u_tex, v_uv + vec2(o.x, -o.y));
-    \\    sum += texture2D(u_tex, v_uv - vec2(o.x, -o.y));
-    \\    gl_FragColor = sum * 0.125;
-    \\}
-;
-
-/// Dual-Kawase upsample (8 taps) for smooth 2-pass frosted glass cards.
-pub const kawase_up_frag: [:0]const u8 =
-    \\#version 100
-    \\precision mediump float;
-    \\varying vec2 v_uv;
-    \\uniform sampler2D u_tex;
-    \\uniform vec2 u_halfpixel;
-    \\uniform float u_offset;
-    \\void main() {
-    \\    vec2 o = u_halfpixel * u_offset;
-    \\    vec4 sum = vec4(0.0);
-    \\    sum += texture2D(u_tex, v_uv + vec2(-o.x * 2.0, 0.0));
-    \\    sum += texture2D(u_tex, v_uv + vec2(-o.x, o.y)) * 2.0;
-    \\    sum += texture2D(u_tex, v_uv + vec2(0.0, o.y * 2.0));
-    \\    sum += texture2D(u_tex, v_uv + vec2(o.x, o.y)) * 2.0;
-    \\    sum += texture2D(u_tex, v_uv + vec2(o.x * 2.0, 0.0));
-    \\    sum += texture2D(u_tex, v_uv + vec2(o.x, -o.y)) * 2.0;
-    \\    sum += texture2D(u_tex, v_uv + vec2(0.0, -o.y * 2.0));
-    \\    sum += texture2D(u_tex, v_uv + vec2(-o.x, -o.y)) * 2.0;
-    \\    gl_FragColor = sum / 12.0;
-    \\}
-;
-
 /// Unified SDF UI primitive shader: rounded cards, borders, progress pills,
 /// and soft analytical drop shadows (Evan-Wallace Gaussian approximation).
 pub const ui_sdf_frag: [:0]const u8 =

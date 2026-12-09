@@ -217,8 +217,11 @@ fn setLidF(args: []Value) E!Value {
     return .nil;
 }
 
+/// (render-now!) draws a frame now; (render-now! :full) repaints all of it,
+/// as the GPU budget's full-frame measure does.
 fn renderNowF(args: []Value) E!Value {
-    try arity(args, 0, "render-now!");
+    if (args.len > 1) try arity(args, 1, "render-now!");
+    if (args.len == 1 and asBool(args[0])) comp.scene.markFullDamage();
     return if (comp.renderNow()) .true else .false;
 }
 
@@ -447,12 +450,40 @@ fn commitLayoutF(args: []Value) E!Value {
             .fullscreen = asBool(fs_v),
             .opaque_surface = true,
         };
+        // :glass is true or a map of this window's own glass parameters.
+        const glass_v = try mapGet(item, "glass");
+        placed[n].glass = asBool(glass_v);
+        if (glass_v.is(.array_map) or glass_v.is(.hash_map)) placed[n].glass_over = try glassOverride(glass_v);
         n += 1;
         seq = try api.seq.next(seq);
     }
 
     comp.commitLayout(placed[0..n]);
     return Value.makeFix(@intCast(n));
+}
+
+/// A :glass rule map's own parameters ({:tint \"#rrggbb\" :tint-alpha 0.2
+/// :bezel 30 :refraction 12 :sharp 0.5 :highlight 0.8}); the rest stay global.
+fn glassOverride(m: Value) E!scene_mod.GlassOverride {
+    var o = scene_mod.GlassOverride{};
+    const refr_v = try mapGet(m, "refraction");
+    if (refr_v != .nil) o.refraction = try asFloat(refr_v, "glass rule");
+    const bezel_v = try mapGet(m, "bezel");
+    if (bezel_v != .nil) o.bezel = try asFloat(bezel_v, "glass rule");
+    const sharp_v = try mapGet(m, "sharp");
+    if (sharp_v != .nil) o.sharp = std.math.clamp(try asFloat(sharp_v, "glass rule"), 0.0, 1.0);
+    const hl_v = try mapGet(m, "highlight");
+    if (hl_v != .nil) o.highlight = try asFloat(hl_v, "glass rule");
+    const tint_v = try mapGet(m, "tint");
+    if (tint_v.is(.string)) {
+        const tc = ui_mod.Color.parseHex(api.str.bytesOf(tint_v), 1.0);
+        o.tint_r = tc.r;
+        o.tint_g = tc.g;
+        o.tint_b = tc.b;
+    }
+    const ta_v = try mapGet(m, "tint-alpha");
+    if (ta_v != .nil) o.tint_a = std.math.clamp(try asFloat(ta_v, "glass rule"), 0.0, 1.0);
+    return o;
 }
 
 /// (initial-configure! id w h tiled? fullscreen?): a new window's first size.
@@ -949,8 +980,44 @@ fn measureText(ctx: *anyopaque, text: []const u8, font_size: f32, bold: bool) f3
     return w / measure_scale;
 }
 
+/// The logical box the UI tree draws in (cards with their shadows, and text),
+/// padded for glyphs that hang past their run; null when it draws nothing.
+fn uiBounds(tree: *const ui_mod.UiTree) ?scene_mod.FRect {
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    for (tree.quads[0..tree.quads_len]) |q| {
+        const pad = if (q.shadow_sigma > 0.5) q.shadow_sigma * 2.5 else 0.0;
+        x0 = @min(x0, q.x - pad);
+        y0 = @min(y0, q.y - pad);
+        x1 = @max(x1, q.x + q.w + pad);
+        y1 = @max(y1, q.y + q.h + pad);
+    }
+    for (tree.runs[0..tree.runs_len]) |r| {
+        x0 = @min(x0, r.x);
+        y0 = @min(y0, r.y);
+        x1 = @max(x1, r.x + r.w);
+        y1 = @max(y1, r.y + r.h);
+    }
+    if (x1 < x0 or y1 < y0) return null;
+    const m: f32 = 8.0;
+    return .{ .x = x0 - m, .y = y0 - m, .w = x1 - x0 + 2 * m, .h = y1 - y0 + 2 * m };
+}
+
+/// Damage the UI tree's box at the output's scale (physical px).
+fn damageUi(b: scene_mod.FRect, scale: f32) void {
+    const x0: i32 = @intFromFloat(@floor(b.x * scale));
+    const y0: i32 = @intFromFloat(@floor(b.y * scale));
+    const x1: i32 = @intFromFloat(@ceil((b.x + b.w) * scale));
+    const y1: i32 = @intFromFloat(@ceil((b.y + b.h) * scale));
+    comp.scene.addDamage(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
+}
+
 fn commitUiF(args: []Value) E!Value {
     try arity(args, 1, "commit-ui!");
+    // Only what the old and the new tree cover changes on screen.
+    const before = uiBounds(&comp.scene.ui_tree);
     comp.scene.ui_tree.reset();
     if (args[0] != .nil) {
         try buildUiNode(&comp.scene.ui_tree, -1, args[0], 0);
@@ -969,8 +1036,20 @@ fn commitUiF(args: []Value) E!Value {
         if (comp.gpu.atlas.ft_lib != null) comp.scene.ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
         comp.scene.ui_tree.solve(lw, lh);
     }
-    comp.scene.markFullDamage();
-    comp.scheduleAllOutputs();
+    var scale: ?f32 = null;
+    for (comp.outputs) |slot| {
+        if (slot.used and slot.wlr_output != null) {
+            scale = slot.scale;
+            break;
+        }
+    }
+    if (scale) |s| {
+        if (before) |b| damageUi(b, s);
+        if (uiBounds(&comp.scene.ui_tree)) |b| damageUi(b, s);
+        comp.scheduleDamaged();
+    } else {
+        comp.scheduleAllOutputs();
+    }
     return Value.makeFix(@intCast(comp.scene.ui_tree.quads_len));
 }
 
@@ -985,7 +1064,30 @@ fn setVisualsF(args: []Value) E!Value {
     if (off_v != .nil) comp.scene.blur_offset = try asFloat(off_v, "set-visuals!");
     const rad_v = try mapGet(m, "radius");
     if (rad_v != .nil) comp.scene.corner_radius = try asFloat(rad_v, "set-visuals!");
-    comp.scene.markFullDamage();
+    const g = &comp.scene.glass;
+    const refr_v = try mapGet(m, "glass-refraction");
+    if (refr_v != .nil) g.refraction = try asFloat(refr_v, "set-visuals!");
+    const bezel_v = try mapGet(m, "glass-bezel");
+    if (bezel_v != .nil) g.bezel = try asFloat(bezel_v, "set-visuals!");
+    const sharp_v = try mapGet(m, "glass-sharp");
+    if (sharp_v != .nil) g.sharp = std.math.clamp(try asFloat(sharp_v, "set-visuals!"), 0.0, 1.0);
+    const hl_v = try mapGet(m, "glass-highlight");
+    if (hl_v != .nil) g.highlight = try asFloat(hl_v, "set-visuals!");
+    const tint_v = try mapGet(m, "glass-tint");
+    if (tint_v.is(.string)) {
+        const tc = ui_mod.Color.parseHex(api.str.bytesOf(tint_v), 1.0);
+        g.tint = .{ tc.r, tc.g, tc.b, g.tint[3] };
+    }
+    const lv_v = try mapGet(m, "glass-blur");
+    if (lv_v != .nil) g.levels = @intCast(std.math.clamp(try asInt(lv_v, "set-visuals!"), 1, 3));
+    const tint_a_v = try mapGet(m, "glass-tint-alpha");
+    if (tint_a_v != .nil) g.tint[3] = std.math.clamp(try asFloat(tint_a_v, "set-visuals!"), 0.0, 1.0);
+    // :glass false turns every glass off at once, whatever the rules say.
+    const glass_v = try mapGet(m, "glass");
+    if (glass_v != .nil) comp.scene.glass_enabled = asBool(glass_v);
+    const layers_v = try mapGet(m, "glass-layers");
+    if (layers_v != .nil) comp.scene.glass_layers = asBool(layers_v);
+    comp.gpu.glass.invalidateAll();
     comp.scheduleAllOutputs();
     return .nil;
 }
@@ -998,6 +1100,24 @@ fn loadWallpaperF(args: []Value) E!Value {
     comp.scene.markFullDamage();
     comp.scheduleAllOutputs();
     return if (ok) .true else .false;
+}
+
+/// (set-damage-check! on?): compare every composed frame with a full redraw
+/// that rebuilds every glass blur, counting frames that differ in perf
+/// (:damage-checked, :damage-mismatch). For tests: it doubles each frame.
+fn setDamageCheckF(args: []Value) E!Value {
+    try arity(args, 1, "set-damage-check!");
+    comp.gpu.damage_check = asBool(args[0]);
+    return .nil;
+}
+
+/// Reset the GPU-time ring, so perf's :gpu-p50-us and :gpu-p99-us cover
+/// only frames from now on.
+fn resetGpuTimesF(args: []Value) E!Value {
+    try arity(args, 0, "reset-gpu-times!");
+    comp.scene.perf.gpu_count = 0;
+    comp.scene.perf.gpu_idx = 0;
+    return .nil;
 }
 
 fn screenshotF(args: []Value) E!Value {
@@ -1044,6 +1164,17 @@ fn perfF(args: []Value) E!Value {
         try kwV("last-us"),         Value.makeFix(@intCast(p.last_render_us)),
         try kwV("blur-run"),        Value.makeFix(@intCast(p.blur_passes_run)),
         try kwV("blur-skipped"),    Value.makeFix(@intCast(p.blur_passes_skipped)),
+        try kwV("glass-bg"),        Value.makeFix(@intCast(p.glass_bg_builds)),
+        try kwV("glass-live"),      Value.makeFix(@intCast(p.glass_live_builds)),
+        try kwV("glass-reused"),    Value.makeFix(@intCast(p.glass_live_reused)),
+        try kwV("client-commits"),  Value.makeFix(@intCast(p.client_commits)),
+        try kwV("repaint-px"),      Value.makeFix(@intCast(p.repaint_px)),
+        try kwV("gpu-frames"),      Value.makeFix(@intCast(p.gpu_frames)),
+        try kwV("gpu-p50-us"),      Value.makeFix(@intCast(p.gpuPercentileUs(50))),
+        try kwV("gpu-p99-us"),      Value.makeFix(@intCast(p.gpuPercentileUs(99))),
+        try kwV("damage-checked"),  Value.makeFix(@intCast(p.damage_checked)),
+        try kwV("damage-mismatch"), Value.makeFix(@intCast(p.damage_mismatch_frames)),
+        try kwV("damage-mismatch-px"), Value.makeFix(@intCast(p.damage_mismatch_px_max)),
         try kwV("barriers"),        Value.makeFix(@intCast(p.barriers_committed)),
         try kwV("barrier-timeout"), Value.makeFix(@intCast(p.barriers_timed_out)),
         try kwV("roder-ok"),       Value.makeFix(@intCast(comp.roder.pushes_ok)),
@@ -1097,6 +1228,8 @@ pub fn define() !void {
     try defN(n, "ipc-path", ipcPathF);
     try defN(n, "output-size", outputSizeF);
     try defN(n, "render-now!", renderNowF);
+    try defN(n, "set-damage-check!", setDamageCheckF);
+    try defN(n, "reset-gpu-times!", resetGpuTimesF);
     try defN(n, "set-lid!", setLidF);
     try defN(n, "outputs", outputsF);
     try defN(n, "focus!", focusF);

@@ -73,8 +73,13 @@ pub const ui_glyphs_max: usize = 16384;
 /// Maximum UI declarative layout nodes per tree rebuild.
 pub const ui_nodes_max: usize = 1024;
 
-/// Maximum cached blurred backdrop regions (damage-gated Kawase cache).
-pub const blur_slots_max: usize = 16;
+/// Glass windows whose own commits one frame tracks apart (Scene.own_damage);
+/// past this they count as backdrop damage, which is only slower.
+pub const own_damage_max: usize = 8;
+
+/// Live glass blurs kept at once (render/glass.zig): one per floating glass
+/// window, popup, layer surface or card on screen, least recently used out.
+pub const glass_live_max: usize = 8;
 
 /// Glyph atlas dimensions (R8 texture, 2048x2048 = 4 MB GPU memory).
 pub const atlas_width: u32 = 2048;

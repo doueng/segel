@@ -99,6 +99,13 @@
 #      window the pointer is merely over only marks its target urgent.
 #      test/activation_mbt.clj replays specs/quint/activation.qnt's traces:
 #      focus and urgency after each focus, hover, token and activate agree.
+#  25. Liquid Glass and damage-limited redraws (test/glass_e2e.clj, T403), with
+#      real Ghostty windows: every frame of random typing, menus, cards, floats,
+#      workspace switches and glass toggles equals a full redraw pixel for pixel;
+#      the glass rules (catch-all, Chrome opt-out, per-class map, never
+#      fullscreen); the wallpaper blur built once and the floating window's blur
+#      reused; the GPU budget (GL_EXT_disjoint_timer_query) and no frame when
+#      idle; skipped without ghostty or wtype
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -360,5 +367,8 @@ if command -v quint >/dev/null; then
 else
   echo "SKIPPED: idle and activation model-based tests need quint"
 fi
+
+echo "== 25. Liquid Glass and damage-limited redraws (real Ghostty, GPU budget)"
+run_in_env env SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client ./build/segel --headless-eval '(load-file "test/glass_e2e.clj")'
 
 echo "== all segel checks pass"

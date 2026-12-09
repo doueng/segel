@@ -5,11 +5,22 @@
             [segel.keys :as keys]
             [segel.main :as vm]))
 
-;; Visual tuning for Apple M1 Air (2560x1600 @ 1.6x)
+;; Visual tuning for Apple M1 Air (2560x1600 @ 1.6x). :blur puts segel's own
+;; cards (launcher, OSD, notifications) on glass; :glass false turns all glass
+;; off at once, whatever the rules say.
 (core/set-visuals! {:blur true
-                    :blur-passes 2
-                    :blur-offset 2.0
-                    :radius 11.0})
+                    :radius 11.0
+                    :glass true
+                    :glass-layers true})
+
+;; Liquid Glass: glass under every window, Chrome left opaque (later rules
+;; win), and per-class maps such as {:glass {:bezel 28 :tint-alpha 0.2}}. The
+;; :glass-* keys tune the look; these are the defaults.
+;; (core/set-visuals! {:glass-blur 2 :glass-bezel 24 :glass-refraction 11
+;;                     :glass-sharp 0.6 :glass-highlight 1.0
+;;                     :glass-tint "#1a1a29" :glass-tint-alpha 0.12})
+;; (vm/set-rule! {:name "glass-all" :glass true})
+;; (vm/set-rule! {:name "chrome-opaque" :class "^google-chrome" :glass false})
 
 ;; Touchpad. Clicking is clickfinger, as under Hyprland: a press with two
 ;; fingers is a right click, three a middle click. Tap to click with libinput's

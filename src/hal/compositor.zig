@@ -140,6 +140,9 @@ pub const Window = struct {
     tag_len: usize = 0,
     last_w: i32 = 0,
     last_h: i32 = 0,
+    /// Buffer size and xdg geometry of its last commit: when they change, what
+    /// shows in its slot changes outside the new buffer's damage too.
+    drawn: [6]i32 = @splat(0),
     /// Serial of the last size configure segel sent, to know whether one is in flight.
     last_serial: u32 = 0,
     /// Initial commit seen, initial configure not sent yet (Clojure sizes it).
@@ -226,6 +229,10 @@ pub const OutputSlot = struct {
     l_frame: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_request_state: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_needs_frame: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    /// Someone other than segel wants a frame committed (a screencopy or
+    /// image-copy client such as grim), damage or not.
+    copy_wanted: bool = false,
 };
 
 pub const KeyboardSlot = struct {
@@ -405,6 +412,8 @@ pub const Compositor = struct {
     backend: ?*c.wlr_backend = null,
     session: ?*c.wlr_session = null,
     renderer: ?*c.wlr_renderer = null,
+    /// scheduleDamaged is asking wlroots for a frame (onOutputNeedsFrame).
+    own_schedule: bool = false,
     allocator: ?*c.wlr_allocator = null,
     linux_dmabuf: ?*c.wlr_linux_dmabuf_v1 = null,
     scanout_feedback_surf: ?*c.wlr_surface = null,
@@ -547,6 +556,8 @@ pub const Compositor = struct {
         self.scene.blur_passes = 2;
         self.scene.blur_offset = 2.0;
         self.scene.corner_radius = 11.0;
+        // comp lives in zeroed static bytes (natives.comp_bytes): set defaults here.
+        self.scene.resetVisuals();
         self.scene.barrier_timeout_ms = limits.barrier_timeout_ms;
         self.ipc.listen_fd = -1;
         for (&self.ipc.clients) |*cl| cl.fd = -1;
@@ -838,6 +849,7 @@ pub const Compositor = struct {
                 removeListener(&slot.l_frame);
                 removeListener(&slot.l_request_state);
                 removeListener(&slot.l_destroy);
+                removeListener(&slot.l_needs_frame);
                 if (slot.overlay_layer) |layer| {
                     c.wlr_output_layer_destroy(layer);
                     slot.overlay_layer = null;
@@ -966,14 +978,38 @@ pub const Compositor = struct {
         }
     }
 
+    /// Ask every output for a frame that repaints everything: for changes
+    /// that report no damage of their own (layouts, focus, cursor images).
     pub fn scheduleAllOutputs(self: *Compositor) void {
+        self.scene.markFullDamage();
+        self.scheduleDamaged();
+    }
+
+    /// Ask every output for a frame that repaints only the damage reported
+    /// so far (Scene.addDamage and friends) and the software cursor, whose
+    /// moves the renderer tracks itself (GpuRenderer.trackCursor).
+    pub fn scheduleDamaged(self: *Compositor) void {
         for (&self.outputs) |*slot| {
             if (slot.used) {
                 if (slot.wlr_output) |out| {
+                    self.own_schedule = true;
                     c.wlr_output_schedule_frame(out);
+                    self.own_schedule = false;
                 }
             }
         }
+    }
+
+    /// One scene's damage serves one output: the first output's frame clears
+    /// it. With more than one enabled, each frame repaints everything.
+    fn fullDamageIfShared(self: *Compositor) void {
+        var n: usize = 0;
+        for (&self.outputs) |*slot| {
+            if (!slot.used) continue;
+            const out = slot.wlr_output orelse continue;
+            if (out.enabled) n += 1;
+        }
+        if (n > 1) self.scene.markFullDamage();
     }
 
     /// Force-render a headless frame immediately (used by headless E2E & screenshots).
@@ -986,6 +1022,7 @@ pub const Compositor = struct {
             if (!out.enabled) continue;
             self.scene.perf.recordFrameStart(nowUs());
             self.auditFrame();
+            self.fullDamageIfShared();
             if (self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
                 .ctx = @ptrCast(self),
                 .get_surface = lookupWindowSurface,
@@ -2055,6 +2092,7 @@ pub const Compositor = struct {
                 addListener(&out.events.frame, &slot.l_frame, onOutputFrame);
                 addListener(&out.events.request_state, &slot.l_request_state, onOutputRequestState);
                 addListener(&out.events.destroy, &slot.l_destroy, onOutputDestroy);
+                addListener(&out.events.needs_frame, &slot.l_needs_frame, onOutputNeedsFrame);
                 break;
             }
         }
@@ -2088,6 +2126,9 @@ pub const Compositor = struct {
 
         self.scene.perf.recordFrameStart(nowUs());
         self.auditFrame();
+        self.fullDamageIfShared();
+        self.gpu.force_frame = slot.copy_wanted;
+        slot.copy_wanted = false;
         _ = self.gpu.renderOutput(r, out, &self.scene, slot.scale, .{
             .ctx = @ptrCast(self),
             .get_surface = lookupWindowSurface,
@@ -2099,6 +2140,17 @@ pub const Compositor = struct {
         });
         self.sendFrameDoneAll();
         self.syncPresence();
+    }
+
+    /// wlroots wants a frame on OUT: a screencopy or image-copy client (grim)
+    /// waits for the next commit, which an idle segel would never make, as it
+    /// draws only damage. segel's own schedules (scheduleDamaged) say so too
+    /// and are told apart.
+    fn onOutputNeedsFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *OutputSlot = @fieldParentPtr("l_needs_frame", @as(*c.wl_listener, @ptrCast(listener)));
+        if (slot.comp.own_schedule) return;
+        slot.copy_wanted = true;
+        if (slot.wlr_output) |out| c.wlr_output_schedule_frame(out);
     }
 
     fn onOutputRequestState(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -2115,6 +2167,7 @@ pub const Compositor = struct {
         removeListener(&slot.l_frame);
         removeListener(&slot.l_request_state);
         removeListener(&slot.l_destroy);
+        removeListener(&slot.l_needs_frame);
         if (slot.overlay_layer) |layer| {
             c.wlr_output_layer_destroy(layer);
             slot.overlay_layer = null;
@@ -2541,7 +2594,7 @@ pub const Compositor = struct {
         self.showCursor();
         self.pointerMotion(ev.time_msec, &ev.pointer.*.base, ev.delta_x, ev.delta_y, ev.unaccel_dx, ev.unaccel_dy);
         self.logPointerOnce("motion", &self.logged_first_motion);
-        self.scheduleAllOutputs();
+        self.scheduleDamaged();
     }
 
     fn onCursorMotionAbs(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -2560,7 +2613,7 @@ pub const Compositor = struct {
             self.pointerMotion(ev.time_msec, &ev.pointer.*.base, dx, dy, dx, dy);
         }
         self.logPointerOnce("motion", &self.logged_first_motion);
-        self.scheduleAllOutputs();
+        self.scheduleDamaged();
     }
 
     fn handlePointerButton(self: *Compositor, time_msec: u32, button: u32, state: c.wl_pointer_button_state) void {
@@ -3237,11 +3290,34 @@ pub const Compositor = struct {
             const scale: f32 = if (w.comp.client_scale > 0) w.comp.client_scale else limits.m1_scale;
             const ox = scene_mod.toPhysical(@floatFromInt(pw.x - tl.base.*.geometry.x), scale);
             const oy = scene_mod.toPhysical(@floatFromInt(pw.y - tl.base.*.geometry.y), scale);
+            // A glass window's own frames leave the backdrop under it as it
+            // was, so its live blur stays valid (render/glass.zig).
+            const own = pw.glass;
+            // Scaled bilinear sampling spreads a changed texel into the
+            // physical pixel beside it: pad each rect by that.
+            const pad: i32 = 2;
             var dmg: c.pixman_region32_t = undefined;
             c.pixman_region32_init(&dmg);
             defer c.pixman_region32_fini(&dmg);
             c.wlr_surface_get_effective_damage(surf, &dmg);
+            // A new buffer size or geometry moves the buffer in its slot and
+            // uncovers or covers the backdrop beside it (scene.placeBuffer),
+            // which the surface's damage (its new extent only) misses:
+            // repaint the whole slot.
+            const g = tl.base.*.geometry;
+            const drawn = [6]i32{ surf.*.current.width, surf.*.current.height, g.x, g.y, g.width, g.height };
+            if (!std.mem.eql(i32, &drawn, &w.drawn)) {
+                w.drawn = drawn;
+                const slot = scene_mod.Rect{
+                    .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale) - pad,
+                    .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale) - pad,
+                    .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale) + 2 * pad,
+                    .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale) + 2 * pad,
+                };
+                if (own) w.comp.scene.addOwnDamage(w.id, slot) else w.comp.scene.addDamage(slot);
+            }
             if (c.pixman_region32_not_empty(&dmg) != 0) {
+                w.comp.scene.perf.client_commits += 1;
                 var nrects: c_int = 0;
                 const rects = c.pixman_region32_rectangles(&dmg, &nrects);
                 const count: usize = @intCast(@max(0, nrects));
@@ -3252,21 +3328,17 @@ pub const Compositor = struct {
                     const rw = scene_mod.toPhysical(@floatFromInt(r.x2 - r.x1), scale);
                     const rh = scene_mod.toPhysical(@floatFromInt(r.y2 - r.y1), scale);
                     if (rw > 0 and rh > 0) {
-                        w.comp.scene.addDamage(.{ .x = rx, .y = ry, .w = rw, .h = rh });
+                        const r_dmg = scene_mod.Rect{ .x = rx - pad, .y = ry - pad, .w = rw + 2 * pad, .h = rh + 2 * pad };
+                        if (own) w.comp.scene.addOwnDamage(w.id, r_dmg) else w.comp.scene.addDamage(r_dmg);
                     }
                 }
-            } else {
-                w.comp.scene.addDamage(.{
-                    .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale),
-                    .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale),
-                    .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale),
-                    .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale),
-                });
             }
+            // No damage (GTK commits only to ask for a frame callback):
+            // nothing to repaint, but the frame still answers the callback.
         } else {
             w.comp.scene.markFullDamage();
         }
-        w.comp.scheduleAllOutputs();
+        w.comp.scheduleDamaged();
     }
 
     fn onWinDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {

@@ -53,9 +53,13 @@
           (assert! (= [0 0 1600 1000 0] [(:x w1) (:y w1) (:w w1) (:h w1) (:radius w1)])
                    (str "smart-gaps solo window expected [0 0 1600 1000 0], got " w1)))
 
-        ;; 3. Partial damage: pump additional client frames and verify partial-damage counter grows.
+        ;; 3. Frames while the pointer moves (segel draws only when something
+        ;;    changes, so a still screen draws nothing; the solo window scans
+        ;;    out, so these are not composed partial frames, which
+        ;;    test/glass_e2e.clj covers).
         (let [p0 (core/perf)]
-          (dotimes [_ 8]
+          (dotimes [i 8]
+            (core/inject-pointer! (+ 200.0 (* 40 i)) 300.0)
             (let [evs (core/step! 10)]
               (doseq [ev evs] (vm/handle-event! ev)))
             (core/render-now!))
