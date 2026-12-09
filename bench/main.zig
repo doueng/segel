@@ -1,0 +1,109 @@
+//! segel's microbenchmarks: the frame path's pure Zig (render/scene.zig),
+//! which promises no allocation at 60 Hz, on a P-core with counters
+//! (virke's bench harness; docs/zig-perf-tooling.html in ~/guix).
+//!
+//!   zig build bench [-- --long]   zig build perf   zig build check-allocations
+const std = @import("std");
+const bench = @import("bench");
+const api = @import("segel");
+const scene = api.scene;
+
+const n_windows = 24;
+
+/// A desktop: a tiled grid of windows and a few floating on top.
+fn layout(out: []scene.PlacedWindow, shift: i32) void {
+    for (out, 0..) |*w, i| {
+        const col: i32 = @intCast(i % 6);
+        const row: i32 = @intCast(i / 6);
+        w.* = .{ .win_id = i + 1, .x = col * 320 + shift, .y = row * 225, .w = 316, .h = 221, .floating = i >= 20 };
+    }
+}
+
+const Frame = struct {
+    s: scene.Scene = .{},
+    wins: [n_windows]scene.PlacedWindow = undefined,
+    barriers: [n_windows]scene.BarrierEntry = undefined,
+    now: i64 = 1000,
+    i: u32 = 0,
+
+    /// A layout change: stage it, every client acks its serial, it commits.
+    fn relayout(f: *Frame) void {
+        f.i +%= 1;
+        layout(&f.wins, @intCast(f.i % 7));
+        for (&f.barriers, 0..) |*b, k| b.* = .{ .win_id = k + 1, .serial = f.i };
+        f.s.stageLayout(&f.wins, &f.barriers, f.now);
+        for (f.barriers) |b| bench.keep(f.s.onClientCommit(b.win_id, b.serial));
+    }
+
+    /// One frame's bookkeeping: damage from a few surfaces, the blur
+    /// check, occlusion and scanout gates, then clearing.
+    fn frame(f: *Frame) void {
+        f.i +%= 1;
+        const k: i32 = @intCast(f.i % 20);
+        f.s.addDamage(.{ .x = k * 50, .y = 100, .w = 300, .h = 40 });
+        f.s.addDamage(.{ .x = 900, .y = k * 30, .w = 20, .h = 20 });
+        bench.keep(f.s.blurDamageNeeded(1.6));
+        bench.keep(f.s.isBackgroundOccluded(1920, 1200));
+        bench.keep(f.s.directScanoutCandidate(1920, 1200));
+        f.s.clearDamage();
+    }
+
+    /// Pointer motion: which window is under the cursor.
+    fn hit(f: *Frame) void {
+        f.i +%= 1;
+        const x: f32 = @floatFromInt((f.i * 37) % 1920);
+        const y: f32 = @floatFromInt((f.i * 23) % 1200);
+        bench.keep(f.s.windowAt(x, y));
+    }
+
+    fn percentile(f: *Frame) void {
+        f.s.perf.recordFrame(@intCast(f.i % 16000), false);
+        f.i +%= 1;
+        bench.keep(f.s.perf.percentileUs(99));
+    }
+};
+
+/// A keystroke into a client with the user's full table: 80 binds and
+/// 20 app routes to search, press then release. Every key takes this path.
+const Keys = struct {
+    r: api.router.Router = .{},
+    i: u32 = 0,
+
+    fn setup(k: *Keys) !void {
+        for (0..80) |n| try k.r.addBinding(.{ .id = @intCast(n), .mods = 0x40, .keycode = @intCast(2 + n % 60) });
+        for (0..20) |n| {
+            var route: api.router.AppRoute = .{ .mods = 0x40, .keycode = @intCast(30 + n), .kind = .remap, .out_mods = 0x04, .out_keycode = @intCast(30 + n) };
+            const class = "com.google.Chrome";
+            @memcpy(route.class_buf[0..class.len], class);
+            route.class_len = class.len;
+            k.r.app_routes[k.r.app_routes_len] = route;
+            k.r.app_routes_len += 1;
+        }
+    }
+
+    fn key(k: *Keys) void {
+        k.i +%= 1;
+        const code: u32 = 16 + k.i % 30;
+        bench.keep(k.r.process("com.mitchellh.ghostty", 0, code, true, false));
+        bench.keep(k.r.process("com.mitchellh.ghostty", 0, code, false, false));
+    }
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    var h = try bench.Harness.init(init);
+    defer h.deinit();
+    const f = try init.gpa.create(Frame);
+    defer init.gpa.destroy(f);
+    f.* = .{};
+    f.relayout();
+    try h.run("scene/relayout-24", .{ .max_allocs = 0 }, f, Frame.relayout);
+    try h.run("scene/frame-damage", .{ .max_allocs = 0 }, f, Frame.frame);
+    try h.run("scene/window-at", .{ .max_allocs = 0 }, f, Frame.hit);
+    try h.run("scene/frame-p99", .{ .max_allocs = 0 }, f, Frame.percentile);
+    const k = try init.gpa.create(Keys);
+    defer init.gpa.destroy(k);
+    k.* = .{};
+    try k.setup();
+    try h.run("router/keystroke", .{ .max_allocs = 0 }, k, Keys.key);
+    return h.finish();
+}

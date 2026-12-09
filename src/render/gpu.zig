@@ -12,6 +12,7 @@
 //!   5. Sync dirty FreeType glyph atlas rows and render all UI text runs.
 const std = @import("std");
 const sys = @import("sys");
+const trace = @import("trace");
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const shaders = @import("shaders.zig");
@@ -574,6 +575,9 @@ pub const GpuRenderer = struct {
         scale: f32,
         lookup: WindowTexLookup,
     ) bool {
+        const z = trace.zone(@src(), "renderOutput");
+        defer z.end();
+        defer trace.frame();
         const t0 = sys.nanoTimestamp();
 
         const phys_w: i32 = output.width;

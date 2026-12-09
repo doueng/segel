@@ -28,18 +28,26 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "strip debug info before appending image (default false)");
     const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
 
+    const tracy = b.option(bool, "tracy", "Tracy zones (virke's trace module)") orelse false;
     const snabb_dep = b.dependency("snabb", .{
         .target = target,
         .release = optimize != .debug,
         .pcre2 = pcre2_dir,
         .sqlite = sqlite_dir,
         .zlib = zlib_dir,
+        // The same virke as segel's below, or sys exists twice.
+        .tracy = tracy,
     });
     const snabb = snabb_dep.module("snabb");
     // sys, the posix wrappers, is virke's (github.com/doueng/virke), shared
     // with snabb, Tern and skal; build.zig.zon pins it.
-    const virke = b.dependency("virke", .{ .target = target, .optimize = optimize });
+    // -Dprofile keeps symbols and frame pointers (perf, samply); -Dtracy
+    // turns on the Tracy zone and frame mark of each output's render
+    // (virke's trace module). docs/zig-perf-tooling.html in ~/guix.
+    const prof = @import("virke").profileOption(b);
+    const virke = b.dependency("virke", .{ .target = target, .optimize = optimize, .tracy = tracy });
     const sys = virke.module("sys");
+    const trace = virke.module("trace");
 
     // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
     // xdg-shell-enum.h and other staging enums itself, but still includes this header).
@@ -56,8 +64,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .stack_protector = false,
-        .strip = strip,
+        .strip = if (prof) |p| p.strip else strip,
+        .omit_frame_pointer = if (prof) |p| p.omit_frame_pointer else null,
     });
+    mod.addImport("trace", trace);
     mod.addImport("snabb", snabb);
     mod.addImport("sys", sys);
     mod.addIncludePath(gen_headers.getDirectory());
@@ -118,12 +128,30 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     tmod.addImport("sys", sys);
+    tmod.addImport("trace", trace);
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Zig unit and invariant tests, and that segel reaches into no other project");
     test_step.dependOn(&run_tests.step);
     // deps/snabb until snabb is a pinned package too.
     test_step.dependOn(@import("virke").guard(b, virke, &.{"deps/snabb"}));
+
+    // The benchmarks (bench/main.zig) on the scene's frame path as segel
+    // ships it: zig build bench, perf, check-allocations and profile
+    // (virke's benchSteps); bench/baseline.json is the gate's baseline.
+    @import("virke").benchSteps(b, virke, .{
+        .project = "segel",
+        .root_source_file = b.path("bench/main.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "segel", .module = b.createModule(.{
+            .root_source_file = b.path("src/bench_api.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .strip = false,
+            .omit_frame_pointer = false,
+        }) }},
+    });
 }
 
 const system_libs = [_][]const u8{

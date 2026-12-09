@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # segel verification gates:
-#   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI)
+#   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI),
+#      then the microbenchmarks' allocation check and perf gate (bench/main.zig)
 #   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
 #      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
 #      SQLite and zlib, wlroots with libliftoff, sources as guix.scm selects them, the
@@ -129,6 +130,13 @@ fi
 
 echo "== 1. Zig unit & invariant tests"
 run_in_env zig build test
+
+# bench/main.zig on a P-core: the scene's frame path and the key router
+# allocate nothing, and no case regresses against bench/baseline.json
+# (~1 s). A deliberate change: zig build bench -- --save-baseline.
+echo "== 1b. Microbenchmarks (zig build check-allocations, zig build perf)"
+run_in_env zig build check-allocations
+run_in_env zig build perf
 
 echo "== 2. ReleaseSafe build + pre-booted core image"
 run_in_env zig build -p build --release -Dstrip=true

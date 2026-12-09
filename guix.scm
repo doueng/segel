@@ -40,15 +40,15 @@
 ;; zig-build-system's unpack-dependencies finds it and points build.zig.zon
 ;; at the store copy. virke's own guix.scm runs its tests.
 (define virke
-  (let ((commit "0a82fbe4bd000dda179f5be5f9240ececa3e82b2"))
+  (let ((commit "c6329026d0fa8f0aec6c1a96422534fced71a9c0"))
     (package
       (name "virke")
-      (version "0.2.0")
+      (version "0.3.0")
       (source (origin
                 (method git-fetch)
                 (uri (git-reference (url "https://github.com/doueng/virke") (commit commit)))
                 (file-name (git-file-name name version))
-                (sha256 (base32 "1w09nhk1wzf44ragv9z8d0wf1q495h5r6p31161ragprgw63k9j1"))))
+                (sha256 (base32 "0c1g5ijabd73pvpbvi5d94pvwwwpr2nhc1jcxs18gr805bkj1pcr"))))
       (build-system zig-build-system)
       (arguments (list #:zig zig-0.17 #:skip-build? #t #:tests? #f))
       (home-page "https://github.com/doueng/virke")

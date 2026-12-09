@@ -6,8 +6,8 @@
     .dependencies = .{
         .snabb = .{ .path = "deps/snabb" },
         .virke = .{
-            .url = "git+https://github.com/doueng/virke#0a82fbe4bd000dda179f5be5f9240ececa3e82b2",
-            .hash = "virke-0.2.0-b-SBEq58AACPOTRAHrBn_AjduCADIXM5lXK_pm3LzqCv",
+            .url = "git+https://github.com/doueng/virke#c6329026d0fa8f0aec6c1a96422534fced71a9c0",
+            .hash = "virke-0.3.0-b-SBEmx2AQDVbJs9NVKAjOzN4WB36gDLwAG7QzvxULRX",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "specs", "test", "docs" },
