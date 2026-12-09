@@ -25,6 +25,9 @@ pub const subsurfaces_draw_max: usize = 32;
 /// Maximum layer-shell surfaces (e.g., slurp or third-party overlays).
 pub const layers_max: usize = 32;
 
+/// Maximum idle inhibitors (idle-inhibit-unstable-v1): one per playing video.
+pub const idle_inhibitors_max: usize = 32;
+
 /// Maximum workspaces (1..10, matching bindings.edn).
 pub const workspaces_max: usize = 10;
 

@@ -82,6 +82,13 @@
 #      windows and workspace; a namespace that fails to compile is named and changes
 #      nothing it did not reach; segel restart ends segel with status 75, which
 #      segel-session takes as start-again (docs/upgrade.html)
+#  24. Outputs and idle (T399): test/presence_props.clj drives real clients
+#      (test/presence_client.c) through random windows, workspaces, output
+#      hotplug and the lid; every surface (and its subsurface) has entered
+#      exactly the outputs it overlaps while shown, with no doubled enter or
+#      stray leave. test/idle_mbt.clj replays specs/quint/idle.qnt's traces:
+#      ext-idle-notify-v1 idled/resumed and segel's idle inhibition (only
+#      inhibitors whose window shows count) agree with the model, tick by tick
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -149,6 +156,9 @@ run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
 echo "== 4. Quint formal verification (2,000 traces x 40 steps)"
 if command -v quint >/dev/null; then
   quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/segel.qnt | tail -n 6
+  # Idle notification with inhibitors (T399); test/idle_mbt.clj replays its traces (gate 24).
+  quint test --main=idle specs/quint/idle.qnt | tail -n 3
+  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/idle.qnt | tail -n 3
 else
   echo "SKIPPED: quint not on PATH"
 fi
@@ -301,5 +311,26 @@ if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$gre
 
 echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
 run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client bb test/reload_e2e.bb
+
+echo "== 24. Outputs and idle (T399): wl_surface.enter/leave properties, idle-notify vs the Quint model"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen "$WP/staging/ext-idle-notify/ext-idle-notify-v1.xml" ext-idle-notify-v1
+  gen "$WP/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml" idle-inhibit-unstable-v1
+  gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
+  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/presence_client
+  PRESENCE_CLIENT=build/presence_client ./build/segel --headless-eval "(load-file \"test/presence_props.clj\")"
+'
+if command -v quint >/dev/null; then
+  rm -rf build/idle-itf && mkdir -p build/idle-itf
+  quint run --mbt --seed="${SEGEL_IDLE_SEED:-399}" --n-traces=10 --max-samples=10 --max-steps=30 --invariant=allInvariants \
+    --out-itf='build/idle-itf/idle_{seq}.itf.json' specs/quint/idle.qnt > /dev/null
+  run_in_env env PRESENCE_CLIENT=build/presence_client IDLE_ITF_DIR=build/idle-itf ./build/segel --headless-eval '(load-file "test/idle_mbt.clj")'
+else
+  echo "SKIPPED: idle model-based test needs quint"
+fi
 
 echo "== all segel checks pass"

@@ -23,6 +23,7 @@ const dbus_mod = @import("../bridge/dbus.zig");
 const greetd_mod = @import("../bridge/greetd.zig");
 const ring_mod = @import("../ring.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
+const presence = @import("presence.zig");
 
 pub const BackendMode = enum {
     auto,
@@ -241,6 +242,7 @@ pub const PopupSlot = struct {
     /// a reactive popup is placed again once that changes.
     placed_in: [4]i32 = .{ 0, 0, 0, 0 },
     l_commit: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_unmap: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_reposition: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_subsurface: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -258,6 +260,7 @@ pub const SubsurfaceSlot = struct {
     comp: *Compositor = undefined,
     sub: ?*c.wlr_subsurface = null,
     l_commit: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_unmap: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_subsurface: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
@@ -291,6 +294,15 @@ pub const LayerSlot = struct {
         const ls = self.ls orelse return false;
         return self.used and self.mapped and ls.*.current.layer >= c.ZWLR_LAYER_SHELL_V1_LAYER_TOP;
     }
+};
+
+/// An idle-inhibit-unstable-v1 inhibitor (mpv, a playing video in Chrome).
+/// It counts while its surface shows (presence.zig).
+pub const InhibitorSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    inh: ?*c.wlr_idle_inhibitor_v1 = null,
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
 
 /// A libinput touchpad, kept so a new (set-touchpad! ...) reaches it.
@@ -380,6 +392,13 @@ pub const Compositor = struct {
     /// client under the pointer (pinch is how Chrome and viewers zoom).
     gestures: ?*c.wlr_pointer_gestures_v1 = null,
     session_lock_mgr: ?*c.wlr_session_lock_manager_v1 = null,
+    /// ext-idle-notify-v1: wlroots runs the timers; segel reports activity
+    /// and whether an inhibitor holds idle off.
+    idle_notifier: ?*c.wlr_idle_notifier_v1 = null,
+    idle_inhibit_mgr: ?*c.wlr_idle_inhibit_manager_v1 = null,
+    l_new_inhibitor: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    inhibitors: [limits.idle_inhibitors_max]InhibitorSlot = @splat(.{}),
+    idle_inhibited: bool = false,
 
     socket_name_buf: [64]u8 = @splat(0),
     socket_name_len: usize = 0,
@@ -528,6 +547,11 @@ pub const Compositor = struct {
         _ = c.wlr_ext_image_copy_capture_manager_v1_create(display, 1);
         _ = c.wlr_ext_output_image_capture_source_manager_v1_create(display, 1);
         _ = c.wlr_text_input_manager_v3_create(display);
+        self.idle_notifier = c.wlr_idle_notifier_v1_create(display);
+        if (c.wlr_idle_inhibit_v1_create(display)) |im| {
+            self.idle_inhibit_mgr = im;
+            addListener(&im.*.events.new_inhibitor, &self.l_new_inhibitor, onNewInhibitor);
+        }
 
         // Explicit sync (linux-drm-syncobj-v1) when renderer supports timelines on Mesa 26 AGX.
         const drm_fd = c.wlr_renderer_get_drm_fd(renderer);
@@ -706,6 +730,11 @@ pub const Compositor = struct {
         removeListener(&self.l_hold_end);
         removeListener(&self.l_new_vkbd);
         removeListener(&self.l_new_vptr);
+        removeListener(&self.l_new_inhibitor);
+        for (&self.inhibitors) |*slot| {
+            if (slot.used) removeListener(&slot.l_destroy);
+            slot.* = .{};
+        }
         for (&self.outputs) |*slot| {
             if (slot.used) {
                 removeListener(&slot.l_frame);
@@ -872,6 +901,7 @@ pub const Compositor = struct {
                 rendered = true;
             }
         }
+        if (rendered) self.syncPresence();
         return rendered;
     }
 
@@ -1196,6 +1226,159 @@ pub const Compositor = struct {
         }
     }
 
+    /// Bring every surface's wl_surface.enter and leave, and idle
+    /// inhibition, in line with what segel shows now (presence.zig). Runs
+    /// after each output frame, so it sees every layout flip, map, popup and
+    /// output change. wlroots keeps each surface's entered outputs, ignores
+    /// an enter or leave that changes nothing, and forgets a destroyed
+    /// output, so this sends only real changes.
+    fn syncPresence(self: *Compositor) void {
+        var walk: PresenceWalk = .{};
+        for (&self.outputs, 0..) |*slot, i| {
+            if (!slot.used) continue;
+            const out = slot.wlr_output orelse continue;
+            // A disabled output (the panel with the lid shut) stays known, so
+            // surfaces on it get their leave; it has no box, so none enter it.
+            walk.outs[i] = out;
+            if (!out.enabled) continue;
+            const ol = self.output_layout orelse continue;
+            var b: c.wlr_box = undefined;
+            c.wlr_output_layout_get_box(ol, out, &b);
+            walk.boxes[i] = .{ .x = b.x, .y = b.y, .w = b.width, .h = b.height };
+        }
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const tl = w.toplevel orelse continue;
+            const xs = tl.*.base;
+            const pw = if (w.mapped) self.scene.placed(w.id) else null;
+            walk.shown = pw != null;
+            if (pw) |p| {
+                walk.ox = p.x - xs.*.geometry.x;
+                walk.oy = p.y - xs.*.geometry.y;
+            }
+            c.wlr_xdg_surface_for_each_surface(xs, PresenceWalk.visit, &walk);
+        }
+        for (&self.layers) |*l| {
+            if (!l.used) continue;
+            const ls = l.ls orelse continue;
+            walk.shown = l.above();
+            walk.ox = l.x;
+            walk.oy = l.y;
+            c.wlr_layer_surface_v1_for_each_surface(ls, PresenceWalk.visit, &walk);
+        }
+        self.syncIdleInhibit();
+    }
+
+    const PresenceWalk = struct {
+        boxes: [limits.outputs_max]?presence.Box = @splat(null),
+        outs: [limits.outputs_max]?*c.wlr_output = @splat(null),
+        shown: bool = false,
+        ox: i32 = 0,
+        oy: i32 = 0,
+
+        fn visit(surf: [*c]c.wlr_surface, sx: c_int, sy: c_int, data: ?*anyopaque) callconv(.c) void {
+            const self: *PresenceWalk = @ptrCast(@alignCast(data orelse return));
+            const s: *c.wlr_surface = surf orelse return;
+            const box: ?presence.Box = if (self.shown) .{
+                .x = self.ox + sx,
+                .y = self.oy + sy,
+                .w = s.current.width,
+                .h = s.current.height,
+            } else null;
+            // What wlroots says S has entered, as slots: it drops a destroyed
+            // output from the list itself.
+            var entered: presence.Mask = 0;
+            var it: *c.wl_list = s.current_outputs.next;
+            while (it != &s.current_outputs) : (it = it.next) {
+                const so: *c.wlr_surface_output = @fieldParentPtr("link", it);
+                for (self.outs, 0..) |o, i| {
+                    if (o == so.output) entered |= presence.bit(i);
+                }
+            }
+            const ch = presence.change(entered, presence.outputsOf(box, &self.boxes));
+            if (ch.none()) return;
+            for (self.outs, 0..) |o, i| {
+                const out = o orelse continue;
+                if (ch.enter & presence.bit(i) != 0) c.wlr_surface_send_enter(s, out);
+                if (ch.leave & presence.bit(i) != 0) c.wlr_surface_send_leave(s, out);
+            }
+        }
+    };
+
+    /// Leave every output SURF is on: it unmapped (a subsurface or popup
+    /// whose parent stays, which the frame walk no longer visits).
+    fn leaveAllOutputs(surf: *c.wlr_surface) void {
+        while (c.wl_list_empty(&surf.current_outputs) == 0) {
+            const so: *c.wlr_surface_output = @fieldParentPtr("link", @as(*c.wl_list, surf.current_outputs.next));
+            c.wlr_surface_send_leave(surf, so.output);
+        }
+    }
+
+    /// Tell wlroots' idle notifier whether an inhibitor holds idle off.
+    fn syncIdleInhibit(self: *Compositor) void {
+        const notifier = self.idle_notifier orelse return;
+        var views: [limits.idle_inhibitors_max]presence.Inhibitor = undefined;
+        var n: usize = 0;
+        for (&self.inhibitors) |*slot| {
+            if (!slot.used) continue;
+            const inh = slot.inh orelse continue;
+            views[n] = self.inhibitorView(inh.surface);
+            n += 1;
+        }
+        const want = presence.idleInhibited(views[0..n], false);
+        if (want == self.idle_inhibited) return;
+        self.idle_inhibited = want;
+        c.wlr_idle_notifier_v1_set_inhibited(notifier, want);
+    }
+
+    /// How segel shows the surface an inhibitor is on: a window's tree shows
+    /// while the window is placed, a layer surface's while it is drawn.
+    fn inhibitorView(self: *Compositor, surf: *c.wlr_surface) presence.Inhibitor {
+        const top = c.wlr_surface_get_root_surface(surf) orelse surf;
+        const popup_win = if (c.wlr_xdg_popup_try_from_wlr_surface(top)) |pp| popupWindow(pp) else null;
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const tl = w.toplevel orelse continue;
+            if (tl.*.base.*.surface != top and popup_win != w) continue;
+            return .{ .mapped = surf.mapped and w.mapped, .shown = self.scene.placed(w.id) != null };
+        }
+        for (&self.layers) |*l| {
+            const ls = l.ls orelse continue;
+            if (ls.surface != top) continue;
+            return .{ .mapped = surf.mapped and l.mapped, .shown = l.above() };
+        }
+        return .{ .mapped = surf.mapped, .shown = false };
+    }
+
+    /// Input from the person (any keyboard, pointer, touchpad or switch,
+    /// virtual ones too): every idle notification resumes and restarts.
+    fn noteActivity(self: *Compositor) void {
+        const notifier = self.idle_notifier orelse return;
+        const seat = self.seat orelse return;
+        c.wlr_idle_notifier_v1_notify_activity(notifier, seat);
+    }
+
+    fn onNewInhibitor(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_inhibitor", @as(*c.wl_listener, @ptrCast(listener)));
+        const inh: *c.wlr_idle_inhibitor_v1 = @ptrCast(@alignCast(data orelse return));
+        for (&self.inhibitors) |*slot| {
+            if (slot.used) continue;
+            slot.* = .{ .used = true, .comp = self, .inh = inh };
+            addListener(&inh.events.destroy, &slot.l_destroy, onInhibitorDestroy);
+            self.syncIdleInhibit();
+            return;
+        }
+        std.debug.print("segel: {d} idle inhibitors; ignoring another\n", .{limits.idle_inhibitors_max});
+    }
+
+    fn onInhibitorDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *InhibitorSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        const comp = slot.comp;
+        removeListener(&slot.l_destroy);
+        slot.* = .{};
+        comp.syncIdleInhibit();
+    }
+
     fn sendFrameDone(surf: [*c]c.wlr_surface, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
         const ts: *c.timespec = @ptrCast(@alignCast(data orelse return));
         c.wlr_surface_send_frame_done(surf, ts);
@@ -1289,6 +1472,8 @@ pub const Compositor = struct {
         }
         self.scene.markFullDamage();
         self.scheduleAllOutputs();
+        // A disabled or removed output draws no frame that would sync it.
+        self.syncPresence();
         self.events.push(.{ .kind = .output_change });
     }
 
@@ -1532,6 +1717,7 @@ pub const Compositor = struct {
             .cursor_surface = self.cursor_surface,
         });
         self.sendFrameDoneAll();
+        self.syncPresence();
     }
 
     fn onOutputRequestState(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -1781,6 +1967,7 @@ pub const Compositor = struct {
         const slot: *KeyboardSlot = @fieldParentPtr("l_key", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_keyboard_key_event = @ptrCast(@alignCast(data orelse return));
         const kbd = slot.wlr_kbd orelse return;
+        slot.comp.noteActivity();
         const wlr_mods = c.wlr_keyboard_get_modifiers(kbd);
         var mods: u8 = 0;
         if ((wlr_mods & c.WLR_MODIFIER_SHIFT) != 0) mods |= router_mod.Mod.shift;
@@ -1805,6 +1992,7 @@ pub const Compositor = struct {
     fn onSwitchToggle(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const slot: *SwitchSlot = @fieldParentPtr("l_toggle", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_switch_toggle_event = @ptrCast(@alignCast(data orelse return));
+        slot.comp.noteActivity();
         if (ev.switch_type == c.WLR_SWITCH_TYPE_LID) {
             slot.comp.setLid(ev.switch_state == c.WLR_SWITCH_STATE_ON);
         }
@@ -1963,6 +2151,7 @@ pub const Compositor = struct {
     fn onCursorMotion(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_cursor_motion", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_pointer_motion_event = @ptrCast(@alignCast(data orelse return));
+        self.noteActivity();
         self.showCursor();
         if (self.cursor) |cur| c.wlr_cursor_move(cur, &ev.pointer.*.base, ev.delta_x, ev.delta_y);
         self.updatePointerFocus(ev.time_msec);
@@ -1973,6 +2162,7 @@ pub const Compositor = struct {
     fn onCursorMotionAbs(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_cursor_motion_abs", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_pointer_motion_absolute_event = @ptrCast(@alignCast(data orelse return));
+        self.noteActivity();
         self.showCursor();
         if (self.cursor) |cur| c.wlr_cursor_warp_absolute(cur, &ev.pointer.*.base, ev.x, ev.y);
         self.updatePointerFocus(ev.time_msec);
@@ -2038,12 +2228,14 @@ pub const Compositor = struct {
     fn onCursorButton(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_cursor_button", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_pointer_button_event = @ptrCast(@alignCast(data orelse return));
+        self.noteActivity();
         self.handlePointerButton(ev.time_msec, ev.button, ev.state);
     }
 
     fn onCursorAxis(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_cursor_axis", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_pointer_axis_event = @ptrCast(@alignCast(data orelse return));
+        self.noteActivity();
         self.showCursor();
         if (self.seat) |seat| {
             if (seat.pointer_state.focused_surface == null) {
@@ -2074,6 +2266,7 @@ pub const Compositor = struct {
     /// The gestures global and the seat, with pointer focus brought up to date,
     /// or null when either is missing.
     fn gestureSeat(self: *Compositor, time_msec: u32) ?struct { *c.wlr_pointer_gestures_v1, *c.wlr_seat } {
+        self.noteActivity();
         const g = self.gestures orelse return null;
         const seat = self.seat orelse return null;
         self.showCursor();
@@ -2387,6 +2580,7 @@ pub const Compositor = struct {
             if (slot.used) continue;
             slot.* = .{ .used = true, .comp = self, .sub = sub };
             addListener(&sub.surface.*.events.commit, &slot.l_commit, onSubCommit);
+            addListener(&sub.surface.*.events.unmap, &slot.l_unmap, onSubUnmap);
             addListener(&sub.events.destroy, &slot.l_destroy, onSubDestroy);
             addListener(&sub.surface.*.events.new_subsurface, &slot.l_new_subsurface, onSubNewSubsurface);
             return;
@@ -2403,10 +2597,17 @@ pub const Compositor = struct {
         slot.comp.scheduleAllOutputs();
     }
 
+    fn onSubUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *SubsurfaceSlot = @fieldParentPtr("l_unmap", @as(*c.wl_listener, @ptrCast(listener)));
+        const sub = slot.sub orelse return;
+        leaveAllOutputs(sub.surface);
+    }
+
     fn onSubDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const slot: *SubsurfaceSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
         const comp = slot.comp;
         removeListener(&slot.l_commit);
+        removeListener(&slot.l_unmap);
         removeListener(&slot.l_destroy);
         removeListener(&slot.l_new_subsurface);
         slot.* = .{};
@@ -2467,6 +2668,7 @@ pub const Compositor = struct {
             if (slot.used) continue;
             slot.* = .{ .used = true, .comp = self, .popup = popup };
             addListener(&popup.base.*.surface.*.events.commit, &slot.l_commit, onPopupCommit);
+            addListener(&popup.base.*.surface.*.events.unmap, &slot.l_unmap, onPopupUnmap);
             addListener(&popup.events.reposition, &slot.l_reposition, onPopupReposition);
             addListener(&popup.events.destroy, &slot.l_destroy, onPopupDestroy);
             addListener(&popup.base.*.surface.*.events.new_subsurface, &slot.l_new_subsurface, onPopupNewSubsurface);
@@ -2532,8 +2734,15 @@ pub const Compositor = struct {
         }
     }
 
+    fn onPopupUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *PopupSlot = @fieldParentPtr("l_unmap", @as(*c.wl_listener, @ptrCast(listener)));
+        const popup = slot.popup orelse return;
+        leaveAllOutputs(popup.base.*.surface);
+    }
+
     fn releasePopup(slot: *PopupSlot) void {
         removeListener(&slot.l_commit);
+        removeListener(&slot.l_unmap);
         removeListener(&slot.l_reposition);
         removeListener(&slot.l_destroy);
         removeListener(&slot.l_new_subsurface);

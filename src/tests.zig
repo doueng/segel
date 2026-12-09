@@ -587,3 +587,178 @@ test "directScanoutCandidate accepts smart-gaps solo window (radius 0) and rejec
 test {
     _ = @import("bridge/greetd.zig");
 }
+
+// ------------------------------------------------------------ presence (T399)
+// wl_surface.enter/leave and idle inhibition (src/hal/presence.zig), as
+// generative properties: random moves, resizes, shows and hides, output
+// scale changes and hotplug, with compositor.zig's sync step applied to a
+// simulated wlroots surface (entered outputs, destroyed outputs forgotten).
+
+const presence = @import("hal/presence.zig");
+
+const SimSurface = struct {
+    box: presence.Box = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+    shown: bool = false,
+    entered: presence.Mask = 0,
+    /// Last event per output: 0 none, 1 enter, 2 leave.
+    last: [limits.outputs_max]u8 = @splat(0),
+};
+
+const SimWorld = struct {
+    outs: [limits.outputs_max]?presence.Box = @splat(null),
+    surfs: [6]SimSurface = @splat(.{}),
+    events: usize = 0,
+
+    fn randBox(r: std.Random) presence.Box {
+        return .{
+            .x = r.intRangeAtMost(i32, -3000, 3000),
+            .y = r.intRangeAtMost(i32, -2000, 2000),
+            .w = r.intRangeAtMost(i32, 0, 3000),
+            .h = r.intRangeAtMost(i32, 0, 2000),
+        };
+    }
+
+    /// compositor.zig's PresenceWalk.visit for every surface.
+    fn sync(self: *SimWorld) !void {
+        for (&self.surfs) |*s| {
+            const want = presence.outputsOf(if (s.shown) s.box else null, &self.outs);
+            const ch = presence.change(s.entered, want);
+            try std.testing.expectEqual(@as(presence.Mask, 0), ch.enter & ch.leave);
+            for (0..limits.outputs_max) |i| {
+                if (ch.enter & presence.bit(i) != 0) {
+                    try std.testing.expect(s.last[i] != 1); // never enter twice
+                    s.last[i] = 1;
+                    s.entered |= presence.bit(i);
+                    self.events += 1;
+                }
+                if (ch.leave & presence.bit(i) != 0) {
+                    try std.testing.expectEqual(@as(u8, 1), s.last[i]); // leave only after enter
+                    s.last[i] = 2;
+                    s.entered &= ~presence.bit(i);
+                    self.events += 1;
+                }
+            }
+        }
+    }
+
+    fn check(self: *const SimWorld) !void {
+        var present: presence.Mask = 0;
+        for (self.outs, 0..) |o, i| {
+            if (o != null) present |= presence.bit(i);
+        }
+        for (self.surfs) |s| {
+            // Entered exactly the outputs the surface overlaps while shown.
+            try std.testing.expectEqual(presence.outputsOf(if (s.shown) s.box else null, &self.outs), s.entered);
+            try std.testing.expectEqual(@as(presence.Mask, 0), s.entered & ~present);
+            if (!s.shown) try std.testing.expectEqual(@as(presence.Mask, 0), s.entered);
+            for (s.last, 0..) |l, i| {
+                try std.testing.expectEqual(l == 1, s.entered & presence.bit(i) != 0);
+            }
+        }
+    }
+};
+
+test "enter and leave match geometry after random moves, resizes, scales and hotplug" {
+    var prng = std.Random.DefaultPrng.init(0x7399);
+    const r = prng.random();
+    for (0..300) |_| {
+        var w = SimWorld{};
+        w.outs[0] = .{ .x = 0, .y = 0, .w = 1600, .h = 1000 };
+        for (0..80) |_| {
+            switch (r.uintLessThan(u8, 7)) {
+                0 => w.surfs[r.uintLessThan(usize, w.surfs.len)].box = SimWorld.randBox(r),
+                1 => {
+                    const s = &w.surfs[r.uintLessThan(usize, w.surfs.len)];
+                    s.box.w = r.intRangeAtMost(i32, 0, 3000);
+                    s.box.h = r.intRangeAtMost(i32, 0, 2000);
+                },
+                2 => {
+                    const s = &w.surfs[r.uintLessThan(usize, w.surfs.len)];
+                    s.shown = !s.shown;
+                },
+                3 => {
+                    // A scale change resizes the output's logical box.
+                    const i = r.uintLessThan(usize, limits.outputs_max);
+                    if (w.outs[i]) |*o| {
+                        const scale = @as(f32, @floatFromInt(r.intRangeAtMost(i32, 60, 400))) / 120.0;
+                        o.w = @intFromFloat(2560.0 / scale);
+                        o.h = @intFromFloat(1600.0 / scale);
+                    }
+                },
+                4 => w.outs[r.uintLessThan(usize, limits.outputs_max)] = SimWorld.randBox(r), // hotplug
+                5 => {
+                    // Unplug: wlroots forgets the output without a leave.
+                    const i = r.uintLessThan(usize, limits.outputs_max);
+                    w.outs[i] = null;
+                    for (&w.surfs) |*s| {
+                        s.entered &= ~presence.bit(i);
+                        s.last[i] = 0;
+                    }
+                },
+                else => {},
+            }
+            try w.sync();
+            try w.check();
+            // A second sync with nothing changed sends nothing.
+            const before = w.events;
+            try w.sync();
+            try std.testing.expectEqual(before, w.events);
+        }
+    }
+}
+
+test "outputsOf: only overlapping, present outputs; a hidden surface is on none" {
+    var prng = std.Random.DefaultPrng.init(0x7400);
+    const r = prng.random();
+    for (0..5000) |_| {
+        var outs: [limits.outputs_max]?presence.Box = @splat(null);
+        for (&outs) |*o| {
+            if (r.boolean()) o.* = SimWorld.randBox(r);
+        }
+        const b = SimWorld.randBox(r);
+        const m = presence.outputsOf(b, &outs);
+        try std.testing.expectEqual(@as(presence.Mask, 0), presence.outputsOf(null, &outs));
+        for (outs, 0..) |o, i| {
+            const on = m & presence.bit(i) != 0;
+            if (o) |ob| {
+                try std.testing.expectEqual(b.overlaps(ob), on);
+                try std.testing.expectEqual(b.overlaps(ob), ob.overlaps(b));
+                // A surface inside an output (with area) is on it.
+                if (b.w > 0 and b.h > 0 and ob.x <= b.x and ob.y <= b.y and
+                    @as(i64, b.x) + b.w <= @as(i64, ob.x) + ob.w and @as(i64, b.y) + b.h <= @as(i64, ob.y) + ob.h)
+                    try std.testing.expect(on);
+            } else try std.testing.expect(!on);
+        }
+    }
+    // Touching edges is not overlap.
+    const a = presence.Box{ .x = 0, .y = 0, .w = 10, .h = 10 };
+    try std.testing.expect(!a.overlaps(.{ .x = 10, .y = 0, .w = 10, .h = 10 }));
+    try std.testing.expect(a.overlaps(.{ .x = 9, .y = 9, .w = 10, .h = 10 }));
+}
+
+test "idle inhibition: only mapped, shown inhibitors count, and only lock surfaces while locked" {
+    var prng = std.Random.DefaultPrng.init(0x7401);
+    const r = prng.random();
+    for (0..5000) |_| {
+        var inh: [8]presence.Inhibitor = undefined;
+        const n = r.uintAtMost(usize, inh.len);
+        for (inh[0..n]) |*i| i.* = .{ .mapped = r.boolean(), .shown = r.boolean(), .lock_surface = r.boolean() };
+        const locked = r.boolean();
+        const got = presence.idleInhibited(inh[0..n], locked);
+        var want = false;
+        for (inh[0..n]) |i| {
+            if (i.mapped and (if (locked) i.lock_surface else i.shown)) want = true;
+        }
+        try std.testing.expectEqual(want, got);
+        // Hiding or unmapping every surface ends inhibition when unlocked.
+        var hidden = inh;
+        for (hidden[0..n]) |*i| i.shown = false;
+        if (!locked) try std.testing.expect(!presence.idleInhibited(hidden[0..n], false));
+        // One more inhibitor never ends inhibition.
+        if (n < inh.len) {
+            inh[n] = .{ .mapped = r.boolean(), .shown = r.boolean(), .lock_surface = r.boolean() };
+            if (got) try std.testing.expect(presence.idleInhibited(inh[0 .. n + 1], locked));
+        }
+    }
+}
+

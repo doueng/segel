@@ -304,6 +304,21 @@ fn popupStateF(args: []Value) E!Value {
     }, false);
 }
 
+/// (idle-state): {:inhibited bool :inhibitors n}, whether segel holds idle
+/// off for an inhibitor whose window shows, and how many inhibitors exist.
+/// For tests (test/idle_mbt.clj).
+fn idleStateF(args: []Value) E!Value {
+    try arity(args, 0, "idle-state");
+    var n: i64 = 0;
+    for (comp.inhibitors) |slot| {
+        if (slot.used) n += 1;
+    }
+    return api.coll.mapFromKvs(&.{
+        try kwV("inhibited"),  if (comp.idle_inhibited) Value.true else Value.false,
+        try kwV("inhibitors"), Value.makeFix(n),
+    }, false);
+}
+
 /// Unplug output slot I (negative counts from the last one in use), as a
 /// monitor that goes away. False outside --headless or when no such output.
 fn removeOutputF(args: []Value) E!Value {
@@ -1092,6 +1107,7 @@ pub fn define() !void {
     try defN(n, "tap!", tapF);
     try defN(n, "scroll!", scrollF);
     try defN(n, "popup-state", popupStateF);
+    try defN(n, "idle-state", idleStateF);
     try defN(n, "close!", closeF);
     try defN(n, "windows-raw", windowsRawF);
     try defN(n, "scene-windows", sceneWindowsF);
