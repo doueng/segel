@@ -1064,13 +1064,31 @@ pub const GpuRenderer = struct {
 
             // Lay the run out first (rasterizing what's new), then upload the
             // atlases once, so every glyph drawn is already on the GPU.
+            // A run never draws past its width: what does not fit ends in
+            // an ellipsis inside it (ui.zig bounds the width by the parent).
+            const max_w: f32 = max_x - pen0;
+            var ends: [512]f32 = undefined;
             var n: usize = 0;
+            var more = false;
             var it = self.atlas.layout(text, px_size, run.bold);
-            while (n < placed.len) {
-                const p = it.next() orelse break;
-                if (pen0 + p.pen_x + p.g.advance_x > max_x + 4.0) break;
+            while (it.next()) |p| {
+                if (n == placed.len or p.pen_x > max_w) {
+                    more = true;
+                    break;
+                }
                 placed[n] = p;
+                ends[n] = p.pen_x + p.g.advance_x;
                 n += 1;
+            }
+            if (more or (n > 0 and ends[n - 1] > max_w + 0.5)) {
+                var eit = self.atlas.layout("\u{2026}", px_size, run.bold);
+                const ell = eit.next();
+                const fit = ui.fitRun(ends[0..n], true, max_w, if (ell) |e| e.g.advance_x else max_w + 1);
+                n = @min(fit.n, placed.len - 1);
+                if (fit.ellipsis) {
+                    placed[n] = .{ .g = ell.?.g, .pen_x = if (n == 0) 0 else ends[n - 1] };
+                    n += 1;
+                }
             }
             if (n == 0) continue;
             self.atlas.syncGpu();

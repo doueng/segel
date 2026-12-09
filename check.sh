@@ -30,6 +30,9 @@
 #      clamped to 0-100%, Off when muted, in one pill
 #  13. Colour emoji in notifications (test/emoji_e2e.bb): emoji fall back to the colour
 #      emoji face, ZWJ sequences and keycaps shape to one glyph, plain text stays plain
+#  13b. Tab titles stay in their pills (test/tabbar_e2e.bb): titles far longer than a
+#      pill, with wide CJK and combining characters, end in an ellipsis inside it and
+#      draw nothing over the next pill, whose label stays whole
 #  14. segel under netem (test/netem): Hegel properties drive a headless segel through an
 #      impaired link to its Wayland and control sockets, 2 cases each, plus every repro.
 #      SEGEL_NETEM_CASES=N runs N cases per property instead (a long run)
@@ -204,6 +207,9 @@ run_in_env env SEGEL_BIN=build/segel bb test/osd_e2e.bb
 
 echo "== 13. Colour emoji, ZWJ sequences and keycaps in notifications (headless)"
 run_in_env env SEGEL_BIN=build/segel bb test/emoji_e2e.bb
+
+echo "== 13b. Tab titles stay inside their pills, ending in an ellipsis (headless)"
+run_in_env env SEGEL_BIN=build/segel bb test/tabbar_e2e.bb
 
 echo "== 14. segel under netem (Hegel properties, every repro; SEGEL_NETEM_CASES=N for a long run)"
 if ! command -v uv >/dev/null || ! command -v python3 >/dev/null; then

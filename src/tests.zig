@@ -284,6 +284,49 @@ test "flexbox-lite UI layout and click hit testing" {
     try std.testing.expectEqual(@as(?u32, null), tree.hitTest(500, 60));
 }
 
+test "a text node never lays out wider than its parent gives it (tab pills)" {
+    // Three fixed-width pills in a row, as segel.ui draws a tab bar; the
+    // middle title measures far wider than its pill.
+    var tree = ui_mod.UiTree{};
+    const bar = try tree.addNode(-1, .{ .kind = .row, .w_spec = .fixed, .h_spec = .fixed, .w_val = 604, .h_val = 26, .gap = 2 });
+    const titles = [_][]const u8{ "1 shell", "3 jj ● guix  24 off-trunk · @ +87440 -0 · 7 extra ws 漢字のタイトル", "4 agy" };
+    var pills: [3]i16 = undefined;
+    for (titles, 0..) |t, i| {
+        pills[i] = try tree.addNode(bar, .{ .kind = .row, .w_spec = .fixed, .h_spec = .fixed, .w_val = 200, .h_val = 26, .pad_left = 8, .pad_right = 8, .align_items = .center });
+        const s = tree.internText(t);
+        _ = try tree.addNode(pills[i], .{ .kind = .text, .text_off = s.off, .text_len = s.len, .font_size = 11 });
+    }
+    tree.solve(1600, 1000);
+    try std.testing.expectEqual(@as(usize, 3), tree.runs_len);
+    for (tree.runs[0..tree.runs_len], pills) |run, pi| {
+        const pill = tree.nodes[@intCast(pi)];
+        try std.testing.expect(run.x >= pill.x + pill.pad_left);
+        try std.testing.expect(run.x + run.w <= pill.x + pill.w - pill.pad_right + 0.001);
+    }
+    // A short title keeps its own width.
+    try std.testing.expect(tree.runs[2].w < 184);
+}
+
+test "a run that does not fit its width ends in an ellipsis inside it" {
+    // Glyphs 10 px wide: three fit 30 px whole.
+    const ends = [_]f32{ 10, 20, 30, 40, 50 };
+    const all = ui_mod.fitRun(ends[0..3], false, 30, 8);
+    try std.testing.expectEqual(@as(usize, 3), all.n);
+    try std.testing.expect(!all.ellipsis);
+    // Five in 30 px: two and the 8 px ellipsis (28 <= 30), not three.
+    const cut = ui_mod.fitRun(ends[0..], false, 30, 8);
+    try std.testing.expectEqual(@as(usize, 2), cut.n);
+    try std.testing.expect(cut.ellipsis);
+    // Glyphs that fit but more follow (not laid out) still get the ellipsis.
+    const more = ui_mod.fitRun(ends[0..3], true, 30, 8);
+    try std.testing.expectEqual(@as(usize, 2), more.n);
+    try std.testing.expect(more.ellipsis);
+    // No room even for the ellipsis: nothing.
+    const none = ui_mod.fitRun(ends[0..], false, 5, 8);
+    try std.testing.expectEqual(@as(usize, 0), none.n);
+    try std.testing.expect(!none.ellipsis);
+}
+
 // ---------------------------- IPC queues ----------------------------
 
 const ring_mod = @import("ring.zig");

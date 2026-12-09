@@ -156,6 +156,19 @@ pub const HitBox = struct {
     click_id: u32,
 };
 
+/// How a run's glyphs fit in MAX_W: ENDS holds where each laid-out glyph
+/// ends (its pen plus advance), MORE whether glyphs follow them. All of
+/// them when they fit; else the first N that leave room for an ellipsis
+/// ELL wide after them, and the ellipsis, when that fits at all.
+pub fn fitRun(ends: []const f32, more: bool, max_w: f32, ell: f32) struct { n: usize, ellipsis: bool } {
+    // Half a pixel of slack for the rounding between measure and draw.
+    if (!more and (ends.len == 0 or ends[ends.len - 1] <= max_w + 0.5)) return .{ .n = ends.len, .ellipsis = false };
+    if (ell > max_w) return .{ .n = 0, .ellipsis = false };
+    var k = ends.len;
+    while (k > 0 and ends[k - 1] + ell > max_w) k -= 1;
+    return .{ .n = k, .ellipsis = true };
+}
+
 pub const text_arena_max: usize = 64 * 1024;
 
 /// Measures a run of text with the real font, so text centres and rows space
@@ -291,7 +304,10 @@ pub const UiTree = struct {
         n.w = switch (n.w_spec) {
             .fixed => n.w_val,
             .full => avail_w,
-            .auto => content_w + pad_x,
+            // Text takes no more than its parent gives it: a title longer
+            // than its tab ends in an ellipsis there (gpu.zig), never over
+            // the next tab.
+            .auto => if (n.kind == .text or n.kind == .input) @min(content_w + pad_x, avail_w) else content_w + pad_x,
         };
         n.h = switch (n.h_spec) {
             .fixed => n.h_val,
