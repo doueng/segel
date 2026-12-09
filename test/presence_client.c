@@ -1,4 +1,5 @@
-/* A Wayland client for segel's output and idle tests (T399): one toplevel
+/* A Wayland client for segel's protocol tests (T399: outputs, idle, pointer
+ * constraints, shortcut inhibitors, bell, output power): one toplevel
  * (title from argv[1]) with a 50x50 subsurface at 10,10. It logs which
  * outputs each surface is on and the idle events it gets. It can hold an
  * idle inhibitor and send virtual pointer motion (activity).
@@ -12,6 +13,13 @@
  *                            off), 0 get_input_idle_notification (they don't)
  *   move                     one virtual pointer motion (zwlr_virtual_pointer_v1)
  *   sync N                   a roundtrip, then print synced N
+ *   move DX DY               virtual pointer motion by DX, DY (default 1 0)
+ *   lock | confine X Y W H   a persistent zwp_pointer_constraints_v1 lock, or
+ *                            confinement to that rect of the toplevel
+ *   unconstrain              destroy it
+ *   kbinhibit | unkbinhibit  a zwp_keyboard_shortcuts_inhibitor_v1 on the toplevel
+ *   bell                     xdg_system_bell_v1.ring for the toplevel
+ *   power NAME 0|1           zwlr_output_power_v1.set_mode off or on for output NAME
  *   quit
  * Writes, one per line:
  *   output ID NAME           wl_output global ID is called NAME
@@ -20,6 +28,12 @@
  *   leave main|sub NAME
  *   idled K | resumed K
  *   ready                    the toplevel drew its first configured size
+ *   penter SX SY | pleave | pmotion SX SY   wl_pointer on the toplevel (integers)
+ *   rel DX DY                relative-pointer-v1 motion (integers, rounded)
+ *   locked | unlocked | confined | unconfined
+ *   kbactive | kbinactive    the shortcuts inhibitor's state
+ *   key CODE 1|0             a wl_keyboard key on the toplevel
+ *   power NAME MODE | powerfailed NAME   the output's power mode, or failed
  *   synced N
  *   error MESSAGE
  */
@@ -39,6 +53,12 @@
 #include "ext-idle-notify-v1-client-protocol.h"
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
+#include "pointer-constraints-unstable-v1-client-protocol.h"
+#include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
+#include "xdg-system-bell-v1-client-protocol.h"
+#include "wlr-output-power-management-unstable-v1-client-protocol.h"
+#include <math.h>
 
 #define MAXO 16
 #define MAXN 8
@@ -48,6 +68,7 @@ struct output {
     uint32_t id;
     struct wl_output *wl;
     char name[64];
+    struct zwlr_output_power_v1 *power;
 };
 
 static struct wl_compositor *compositor;
@@ -60,6 +81,16 @@ static uint32_t notifier_ver;
 static struct zwp_idle_inhibit_manager_v1 *inhibit_mgr;
 static struct zwlr_virtual_pointer_manager_v1 *vptr_mgr;
 static struct zwlr_virtual_pointer_v1 *vptr;
+static struct zwp_relative_pointer_manager_v1 *rel_mgr;
+static struct zwp_pointer_constraints_v1 *pc_mgr;
+static struct zwp_keyboard_shortcuts_inhibit_manager_v1 *kbi_mgr;
+static struct xdg_system_bell_v1 *bell;
+static struct zwlr_output_power_manager_v1 *power_mgr;
+static struct wl_pointer *pointer;
+static struct wl_keyboard *keyboard;
+static struct zwp_locked_pointer_v1 *locked;
+static struct zwp_confined_pointer_v1 *confined;
+static struct zwp_keyboard_shortcuts_inhibitor_v1 *kbinh;
 static struct output outputs[MAXO];
 static struct wl_surface *main_surf, *sub_surf;
 static struct xdg_surface *xdg;
@@ -131,6 +162,73 @@ static void n_idled(void *d, struct ext_idle_notification_v1 *n) { (void)n; out(
 static void n_resumed(void *d, struct ext_idle_notification_v1 *n) { (void)n; out("resumed %d", (int)(intptr_t)d); }
 static const struct ext_idle_notification_v1_listener note_l = { n_idled, n_resumed };
 
+static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)s;
+    if (sf == main_surf) out("penter %d %d", wl_fixed_to_int(x), wl_fixed_to_int(y));
+}
+static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) { (void)d; (void)p; (void)s; if (sf == main_surf) out("pleave"); }
+static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)t;
+    out("pmotion %d %d", wl_fixed_to_int(x), wl_fixed_to_int(y));
+}
+static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) { (void)d; (void)p; (void)s; (void)t; (void)b; (void)st; }
+static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
+static const struct wl_pointer_listener pointer_l = { p_enter, p_leave, p_motion, p_button, p_axis };
+
+static void r_motion(void *d, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t ux, wl_fixed_t uy) {
+    (void)d; (void)r; (void)hi; (void)lo; (void)ux; (void)uy;
+    out("rel %ld %ld", lround(wl_fixed_to_double(dx)), lround(wl_fixed_to_double(dy)));
+}
+static const struct zwp_relative_pointer_v1_listener rel_l = { r_motion };
+
+static void l_locked(void *d, struct zwp_locked_pointer_v1 *l) { (void)d; (void)l; out("locked"); }
+static void l_unlocked(void *d, struct zwp_locked_pointer_v1 *l) { (void)d; (void)l; out("unlocked"); }
+static const struct zwp_locked_pointer_v1_listener locked_l = { l_locked, l_unlocked };
+static void c_confined(void *d, struct zwp_confined_pointer_v1 *c) { (void)d; (void)c; out("confined"); }
+static void c_unconfined(void *d, struct zwp_confined_pointer_v1 *c) { (void)d; (void)c; out("unconfined"); }
+static const struct zwp_confined_pointer_v1_listener confined_l = { c_confined, c_unconfined };
+
+static void k_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *k) { (void)d; (void)k; out("kbactive"); }
+static void k_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *k) { (void)d; (void)k; out("kbinactive"); }
+static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener kbinh_l = { k_active, k_inactive };
+
+static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) { (void)d; (void)k; (void)f; (void)sz; close(fd); }
+static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) { (void)d; (void)k; (void)s; (void)sf; (void)keys; }
+static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) { (void)d; (void)k; (void)s; (void)sf; }
+static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) { (void)d; (void)k; (void)s; (void)t; out("key %u %u", key, st); }
+static void kb_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c2, uint32_t g) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c2; (void)g; }
+static void kb_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) { (void)d; (void)k; (void)r; (void)dl; }
+static const struct wl_keyboard_listener keyboard_l = { kb_keymap, kb_enter, kb_leave, kb_key, kb_mods, kb_repeat };
+
+static void pw_mode(void *d, struct zwlr_output_power_v1 *p, uint32_t mode) { (void)p; out("power %s %u", ((struct output *)d)->name, mode); }
+static void pw_failed(void *d, struct zwlr_output_power_v1 *p) {
+    struct output *o = d;
+    out("powerfailed %s", o->name);
+    zwlr_output_power_v1_destroy(p);
+    o->power = NULL;
+}
+static const struct zwlr_output_power_v1_listener power_l = { pw_mode, pw_failed };
+
+/* Take the pointer and keyboard once the seat has them (wlroots refuses
+ * get_keyboard on a seat that never had a keyboard). */
+static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
+    (void)d;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !pointer) {
+        pointer = wl_seat_get_pointer(s);
+        wl_pointer_add_listener(pointer, &pointer_l, NULL);
+        if (rel_mgr) {
+            struct zwp_relative_pointer_v1 *rp = zwp_relative_pointer_manager_v1_get_relative_pointer(rel_mgr, pointer);
+            zwp_relative_pointer_v1_add_listener(rp, &rel_l, NULL);
+        }
+    }
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard) {
+        keyboard = wl_seat_get_keyboard(s);
+        wl_keyboard_add_listener(keyboard, &keyboard_l, NULL);
+    }
+}
+static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
+static const struct wl_seat_listener seat_l = { seat_caps, seat_name };
+
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { (void)d; xdg_wm_base_pong(b, serial); }
 static const struct xdg_wm_base_listener wm_l = { wm_ping };
 
@@ -171,7 +269,20 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (strcmp(iface, wl_shm_interface.name) == 0)
         shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (strcmp(iface, wl_seat_interface.name) == 0 && !seat)
-        seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
+    {
+        seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 4 ? ver : 4);
+        wl_seat_add_listener(seat, &seat_l, NULL);
+    }
+    else if (strcmp(iface, zwp_relative_pointer_manager_v1_interface.name) == 0)
+        rel_mgr = wl_registry_bind(r, name, &zwp_relative_pointer_manager_v1_interface, 1);
+    else if (strcmp(iface, zwp_pointer_constraints_v1_interface.name) == 0)
+        pc_mgr = wl_registry_bind(r, name, &zwp_pointer_constraints_v1_interface, 1);
+    else if (strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0)
+        kbi_mgr = wl_registry_bind(r, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
+    else if (strcmp(iface, zwlr_output_power_manager_v1_interface.name) == 0)
+        power_mgr = wl_registry_bind(r, name, &zwlr_output_power_manager_v1_interface, 1);
+    else if (strcmp(iface, xdg_system_bell_v1_interface.name) == 0)
+        bell = wl_registry_bind(r, name, &xdg_system_bell_v1_interface, 1);
     else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         wm_base = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(wm_base, &wm_l, NULL);
@@ -197,6 +308,7 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
     for (int i = 0; i < MAXO; i++) {
         if (!outputs[i].used || outputs[i].id != name) continue;
         out("gone %u", name);
+        if (outputs[i].power) zwlr_output_power_v1_destroy(outputs[i].power);
         wl_output_release(outputs[i].wl);
         outputs[i].used = false;
     }
@@ -210,7 +322,8 @@ static uint32_t now_ms(void) {
 }
 
 static void command(struct wl_display *dpy, char *line) {
-    int k, ms, obey, n;
+    int k, ms, obey, n, x, y, w, h;
+    double fx, fy;
     if (strcmp(line, "inhibit") == 0) {
         if (!inhibit_mgr) { out("error no idle inhibit manager"); return; }
         if (!inhibitor) inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(inhibit_mgr, main_surf);
@@ -225,10 +338,51 @@ static void command(struct wl_display *dpy, char *line) {
         else
             notes[k] = ext_idle_notifier_v1_get_input_idle_notification(notifier, ms, seat);
         ext_idle_notification_v1_add_listener(notes[k], &note_l, (void *)(intptr_t)k);
-    } else if (strcmp(line, "move") == 0) {
+    } else if (strncmp(line, "move", 4) == 0) {
         if (!vptr) { out("error no virtual pointer"); return; }
-        zwlr_virtual_pointer_v1_motion(vptr, now_ms(), wl_fixed_from_int(1), wl_fixed_from_int(0));
+        if (sscanf(line, "move %lf %lf", &fx, &fy) != 2) { fx = 1; fy = 0; }
+        zwlr_virtual_pointer_v1_motion(vptr, now_ms(), wl_fixed_from_double(fx), wl_fixed_from_double(fy));
         zwlr_virtual_pointer_v1_frame(vptr);
+    } else if (strcmp(line, "lock") == 0) {
+        if (!pc_mgr || !pointer) { out("error no pointer constraints"); return; }
+        locked = zwp_pointer_constraints_v1_lock_pointer(pc_mgr, main_surf, pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        zwp_locked_pointer_v1_add_listener(locked, &locked_l, NULL);
+    } else if (sscanf(line, "confine %d %d %d %d", &x, &y, &w, &h) == 4) {
+        if (!pc_mgr || !pointer) { out("error no pointer constraints"); return; }
+        struct wl_region *rg = wl_compositor_create_region(compositor);
+        wl_region_add(rg, x, y, w, h);
+        confined = zwp_pointer_constraints_v1_confine_pointer(pc_mgr, main_surf, pointer, rg, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        wl_region_destroy(rg);
+        zwp_confined_pointer_v1_add_listener(confined, &confined_l, NULL);
+    } else if (strcmp(line, "unconstrain") == 0) {
+        if (locked) zwp_locked_pointer_v1_destroy(locked);
+        if (confined) zwp_confined_pointer_v1_destroy(confined);
+        locked = NULL;
+        confined = NULL;
+    } else if (strcmp(line, "kbinhibit") == 0) {
+        if (!kbi_mgr) { out("error no shortcuts inhibit manager"); return; }
+        if (!kbinh) {
+            kbinh = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(kbi_mgr, main_surf, seat);
+            zwp_keyboard_shortcuts_inhibitor_v1_add_listener(kbinh, &kbinh_l, NULL);
+        }
+    } else if (strcmp(line, "unkbinhibit") == 0) {
+        if (kbinh) zwp_keyboard_shortcuts_inhibitor_v1_destroy(kbinh);
+        kbinh = NULL;
+    } else if (strncmp(line, "power ", 6) == 0) {
+        char nm[64];
+        int mode;
+        if (!power_mgr || sscanf(line, "power %63s %d", nm, &mode) != 2) { out("error power"); return; }
+        for (int i = 0; i < MAXO; i++) {
+            if (!outputs[i].used || strcmp(outputs[i].name, nm) != 0) continue;
+            if (!outputs[i].power) {
+                outputs[i].power = zwlr_output_power_manager_v1_get_output_power(power_mgr, outputs[i].wl);
+                zwlr_output_power_v1_add_listener(outputs[i].power, &power_l, &outputs[i]);
+            }
+            zwlr_output_power_v1_set_mode(outputs[i].power, mode ? ZWLR_OUTPUT_POWER_V1_MODE_ON : ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        }
+    } else if (strcmp(line, "bell") == 0) {
+        if (!bell) { out("error no system bell"); return; }
+        xdg_system_bell_v1_ring(bell, main_surf);
     } else if (sscanf(line, "sync %d", &n) == 1) {
         wl_display_roundtrip(dpy);
         out("synced %d", n);

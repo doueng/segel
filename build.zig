@@ -57,8 +57,15 @@ pub fn build(b: *std.Build) void {
     scan_layer.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
     const layer_hdr = scan_layer.addOutputFileArg("wlr-layer-shell-unstable-v1-protocol.h");
 
+    // And for wlr-output-power-management-unstable-v1 (DPMS, T399), which
+    // wlroots' wlr_output_power_management_v1.h includes the same way.
+    const scan_power = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
+    scan_power.addFileArg(b.path("protocols/wlr-output-power-management-unstable-v1.xml"));
+    const power_hdr = scan_power.addOutputFileArg("wlr-output-power-management-unstable-v1-protocol.h");
+
     const gen_headers = b.addWriteFiles();
     _ = gen_headers.addCopyFile(layer_hdr, "wlr-layer-shell-unstable-v1-protocol.h");
+    _ = gen_headers.addCopyFile(power_hdr, "wlr-output-power-management-unstable-v1-protocol.h");
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

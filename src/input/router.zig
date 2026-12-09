@@ -224,6 +224,19 @@ pub const Router = struct {
         return null;
     }
 
+    /// While the focused client inhibits shortcuts
+    /// (keyboard-shortcuts-inhibit: a remote desktop, a VM), its keys reach
+    /// it, bound ones included. The escape hatch (VT switch, emergency exit
+    /// and reload) still works, and a hold begun before still ends on its
+    /// release.
+    pub fn processInhibited(self: *Router, mods: u8, keycode: u32, pressed: bool) Decision {
+        if (checkEscapeHatch(mods, keycode, pressed)) |d| return d;
+        if (!pressed) {
+            if (self.checkHoldRelease(keycode)) |id| return .{ .hold_end = id };
+        }
+        return .forward;
+    }
+
     fn checkEscapeHatch(mods: u8, keycode: u32, pressed: bool) ?Decision {
         if (!pressed) return null;
         const ctrl_alt = Mod.ctrl | Mod.alt;

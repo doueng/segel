@@ -25,6 +25,21 @@ test "hold-to-talk releases exactly once on key or modifier up" {
     try std.testing.expectEqual(router_mod.Decision.swallow, r.process("chrome", 0, 50, false, false));
 }
 
+test "shortcuts inhibited: bound keys reach the client, the escape hatch and hold releases still work" {
+    var r = Router{};
+    try r.addBinding(.{ .id = 7, .mods = Mod.alt, .keycode = 3 });
+    try r.addBinding(.{ .id = 1, .mods = Mod.super, .keycode = 50, .kind = .hold });
+    // A hold begun before the inhibitor ends on its release.
+    try std.testing.expectEqual(router_mod.Decision{ .hold_start = 1 }, r.process("vm", Mod.super, 50, true, false));
+    try std.testing.expectEqual(router_mod.Decision{ .hold_end = 1 }, r.processInhibited(0, 50, false));
+    // Alt+2 goes to the remote desktop instead of switching workspace.
+    try std.testing.expectEqual(router_mod.Decision.forward, r.processInhibited(Mod.alt, 3, true));
+    try std.testing.expectEqual(router_mod.Decision.forward, r.processInhibited(Mod.alt, 3, false));
+    try std.testing.expectEqual(router_mod.Decision.forward, r.processInhibited(Mod.super, 50, true));
+    // Ctrl+Alt+F2 still switches VT.
+    try std.testing.expectEqual(router_mod.Decision{ .vt_switch = 2 }, r.processInhibited(Mod.ctrl | Mod.alt, Key.f1 + 1, true));
+}
+
 test "a bound key's release never reaches the window that gains focus" {
     var r = Router{};
     try r.addBinding(.{ .id = 7, .mods = Mod.alt, .keycode = 3 });

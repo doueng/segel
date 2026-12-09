@@ -88,7 +88,12 @@
 #      exactly the outputs it overlaps while shown, with no doubled enter or
 #      stray leave. test/idle_mbt.clj replays specs/quint/idle.qnt's traces:
 #      ext-idle-notify-v1 idled/resumed and segel's idle inhibition (only
-#      inhibitors whose window shows count) agree with the model, tick by tick
+#      inhibitors whose window shows count) agree with the model, tick by tick.
+#      test/input_props.clj: under random motion a locked pointer stays put and
+#      a confined one stays in its region while relative-pointer motion arrives
+#      whole; a persistent lock follows its window; a shortcut inhibitor gets
+#      Alt+2 instead of a workspace switch; xdg-system-bell marks a window
+#      urgent; wlr-output-power off disables an output and surfaces leave it
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -312,7 +317,7 @@ if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$gre
 echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
 run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client bb test/reload_e2e.bb
 
-echo "== 24. Outputs and idle (T399): wl_surface.enter/leave properties, idle-notify vs the Quint model"
+echo "== 24. Outputs, idle and input protocols (T399): enter/leave, idle-notify vs the Quint model, pointer locks, shortcut inhibitors, bell, DPMS"
 run_in_env sh -c '
   WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
   WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
@@ -321,8 +326,16 @@ run_in_env sh -c '
   gen "$WP/staging/ext-idle-notify/ext-idle-notify-v1.xml" ext-idle-notify-v1
   gen "$WP/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml" idle-inhibit-unstable-v1
   gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
-  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/presence_client
+  gen "$WP/unstable/relative-pointer/relative-pointer-unstable-v1.xml" relative-pointer-unstable-v1
+  gen "$WP/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml" pointer-constraints-unstable-v1
+  gen "$WP/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml" keyboard-shortcuts-inhibit-unstable-v1
+  gen "$WP/staging/xdg-system-bell/xdg-system-bell-v1.xml" xdg-system-bell-v1
+  gen protocols/wlr-output-power-management-unstable-v1.xml wlr-output-power-management-unstable-v1
+  gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
+  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c build/relative-pointer-unstable-v1-client-protocol.c build/pointer-constraints-unstable-v1-client-protocol.c build/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.c build/xdg-system-bell-v1-client-protocol.c build/wlr-output-power-management-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -lm -o build/presence_client
+  zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client xkbcommon) -o build/vkbd_hold
   PRESENCE_CLIENT=build/presence_client ./build/segel --headless-eval "(load-file \"test/presence_props.clj\")"
+  PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ./build/segel --headless-eval "(load-file \"test/input_props.clj\")"
 '
 if command -v quint >/dev/null; then
   rm -rf build/idle-itf && mkdir -p build/idle-itf

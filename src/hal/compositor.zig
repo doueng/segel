@@ -296,6 +296,25 @@ pub const LayerSlot = struct {
     }
 };
 
+/// A zwp_pointer_constraints_v1 lock or confinement (a game, Blender, a page
+/// in Pointer Lock). It holds while its surface has the pointer.
+pub const ConstraintSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    pc: ?*c.wlr_pointer_constraint_v1 = null,
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_set_region: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
+/// A zwp_keyboard_shortcuts_inhibitor_v1 (a remote desktop, a VM): while its
+/// surface has the keyboard, segel's bindings go to it (router.processInhibited).
+pub const ShortcutsSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    inh: ?*c.wlr_keyboard_shortcuts_inhibitor_v1 = null,
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
 /// An idle-inhibit-unstable-v1 inhibitor (mpv, a playing video in Chrome).
 /// It counts while its surface shows (presence.zig).
 pub const InhibitorSlot = struct {
@@ -399,6 +418,20 @@ pub const Compositor = struct {
     l_new_inhibitor: c.wl_listener = std.mem.zeroes(c.wl_listener),
     inhibitors: [limits.idle_inhibitors_max]InhibitorSlot = @splat(.{}),
     idle_inhibited: bool = false,
+    relative_mgr: ?*c.wlr_relative_pointer_manager_v1 = null,
+    constraints_mgr: ?*c.wlr_pointer_constraints_v1 = null,
+    l_new_constraint: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    constraints: [16]ConstraintSlot = @splat(.{}),
+    active_constraint: ?*c.wlr_pointer_constraint_v1 = null,
+    shortcuts_mgr: ?*c.wlr_keyboard_shortcuts_inhibit_manager_v1 = null,
+    l_new_shortcuts: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    shortcuts: [16]ShortcutsSlot = @splat(.{}),
+    /// wlr-output-power-management (DPMS): an idle daemon turns outputs off.
+    output_power_mgr: ?*c.wlr_output_power_manager_v1 = null,
+    l_output_power_set_mode: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    /// xdg-system-bell: a terminal's bell marks its window urgent.
+    system_bell: ?*c.wlr_xdg_system_bell_v1 = null,
+    l_bell_ring: c.wl_listener = std.mem.zeroes(c.wl_listener),
 
     socket_name_buf: [64]u8 = @splat(0),
     socket_name_len: usize = 0,
@@ -551,6 +584,23 @@ pub const Compositor = struct {
         if (c.wlr_idle_inhibit_v1_create(display)) |im| {
             self.idle_inhibit_mgr = im;
             addListener(&im.*.events.new_inhibitor, &self.l_new_inhibitor, onNewInhibitor);
+        }
+        self.relative_mgr = c.wlr_relative_pointer_manager_v1_create(display);
+        if (c.wlr_pointer_constraints_v1_create(display)) |pcm| {
+            self.constraints_mgr = pcm;
+            addListener(&pcm.*.events.new_constraint, &self.l_new_constraint, onNewConstraint);
+        }
+        if (c.wlr_output_power_manager_v1_create(display)) |opm| {
+            self.output_power_mgr = opm;
+            addListener(&opm.*.events.set_mode, &self.l_output_power_set_mode, onOutputPowerSetMode);
+        }
+        if (c.wlr_xdg_system_bell_v1_create(display, 1)) |bell| {
+            self.system_bell = bell;
+            addListener(&bell.*.events.ring, &self.l_bell_ring, onBellRing);
+        }
+        if (c.wlr_keyboard_shortcuts_inhibit_v1_create(display)) |km| {
+            self.shortcuts_mgr = km;
+            addListener(&km.*.events.new_inhibitor, &self.l_new_shortcuts, onNewShortcutsInhibitor);
         }
 
         // Explicit sync (linux-drm-syncobj-v1) when renderer supports timelines on Mesa 26 AGX.
@@ -732,6 +782,22 @@ pub const Compositor = struct {
         removeListener(&self.l_new_vptr);
         removeListener(&self.l_new_inhibitor);
         for (&self.inhibitors) |*slot| {
+            if (slot.used) removeListener(&slot.l_destroy);
+            slot.* = .{};
+        }
+        removeListener(&self.l_new_constraint);
+        for (&self.constraints) |*slot| {
+            if (slot.used) {
+                removeListener(&slot.l_destroy);
+                removeListener(&slot.l_set_region);
+            }
+            slot.* = .{};
+        }
+        self.active_constraint = null;
+        removeListener(&self.l_output_power_set_mode);
+        removeListener(&self.l_bell_ring);
+        removeListener(&self.l_new_shortcuts);
+        for (&self.shortcuts) |*slot| {
             if (slot.used) removeListener(&slot.l_destroy);
             slot.* = .{};
         }
@@ -1267,6 +1333,7 @@ pub const Compositor = struct {
             c.wlr_layer_surface_v1_for_each_surface(ls, PresenceWalk.visit, &walk);
         }
         self.syncIdleInhibit();
+        self.syncShortcutsInhibit();
     }
 
     const PresenceWalk = struct {
@@ -1377,6 +1444,181 @@ pub const Compositor = struct {
         removeListener(&slot.l_destroy);
         slot.* = .{};
         comp.syncIdleInhibit();
+    }
+
+    /// zwlr_output_power_v1.set_mode: off disables the output (DPMS), on
+    /// enables it again at its mode and scale. Then the mirror roles and
+    /// every surface's outputs follow (applyOutputRoles).
+    fn onOutputPowerSetMode(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_output_power_set_mode", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_output_power_v1_set_mode_event = @ptrCast(@alignCast(data orelse return));
+        const out = ev.output;
+        const on = ev.mode == c.ZWLR_OUTPUT_POWER_V1_MODE_ON;
+        // The lid owns the panel while it is shut.
+        if (on and self.lid_closed) {
+            for (self.outputs) |slot| {
+                if (slot.used and slot.wlr_output == out and slot.internal) return;
+            }
+        }
+        var st: c.wlr_output_state = undefined;
+        c.wlr_output_state_init(&st);
+        defer c.wlr_output_state_finish(&st);
+        c.wlr_output_state_set_enabled(&st, on);
+        if (on) {
+            for (self.outputs) |slot| {
+                if (slot.used and slot.wlr_output == out) c.wlr_output_state_set_scale(&st, slot.scale);
+            }
+            if (c.wlr_output_preferred_mode(out)) |mode| c.wlr_output_state_set_mode(&st, mode);
+        }
+        _ = c.wlr_output_commit_state(out, &st);
+        self.applyOutputRoles();
+    }
+
+    /// xdg_system_bell_v1.ring: the window it came from (or none) is marked
+    /// urgent, as a bell character in a terminal does on sway.
+    fn onBellRing(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_bell_ring", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_xdg_system_bell_v1_ring_event = @ptrCast(@alignCast(data orelse return));
+        const surf = ev.surface orelse return;
+        const root = c.wlr_surface_get_root_surface(surf) orelse surf;
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const tl = w.toplevel orelse continue;
+            if (tl.*.base.*.surface != root) continue;
+            if (w.id != self.focused_win_id) self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 0 });
+            return;
+        }
+    }
+
+    // ---------------------------------------------- pointer constraints (T399)
+
+    /// Pointer motion by DX, DY (layout px): relative-pointer-v1 gets it all,
+    /// as games and Pointer Lock want; the cursor moves only as far as an
+    /// active lock (not at all) or confinement (inside its region) lets it.
+    fn pointerMotion(self: *Compositor, time_msec: u32, dev: *c.wlr_input_device, dx_in: f64, dy_in: f64, ux: f64, uy: f64) void {
+        const cur = self.cursor orelse return;
+        if (self.relative_mgr) |rm| {
+            if (self.seat) |seat| c.wlr_relative_pointer_manager_v1_send_relative_motion(rm, seat, @as(u64, time_msec) * 1000, dx_in, dy_in, ux, uy);
+        }
+        var dx = dx_in;
+        var dy = dy_in;
+        if (self.active_constraint) |pc| {
+            if (pc.type == c.WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+                dx = 0;
+                dy = 0;
+            } else if (self.seat) |seat| {
+                const sx = seat.pointer_state.sx;
+                const sy = seat.pointer_state.sy;
+                var nx: f64 = 0;
+                var ny: f64 = 0;
+                if (c.wlr_region_confine(&pc.region, sx, sy, sx + dx, sy + dy, &nx, &ny)) {
+                    dx = nx - sx;
+                    dy = ny - sy;
+                }
+            }
+        }
+        if (dx != 0 or dy != 0) c.wlr_cursor_move(cur, dev, dx, dy);
+        self.updatePointerFocus(time_msec);
+    }
+
+    /// Activate the constraint of the surface under the pointer (once the
+    /// pointer is inside its region) and deactivate any other. A lock with a
+    /// cursor hint leaves the cursor where the client says on release.
+    fn syncConstraint(self: *Compositor) void {
+        const mgr = self.constraints_mgr orelse return;
+        const seat = self.seat orelse return;
+        var want: ?*c.wlr_pointer_constraint_v1 = null;
+        if (seat.pointer_state.focused_surface) |s| {
+            if (c.wlr_pointer_constraints_v1_constraint_for_surface(mgr, s, seat)) |pc| {
+                // An empty region (no region given, before the surface's next
+                // commit) is the whole surface, which has the pointer.
+                const inside = c.pixman_region32_empty(&pc.*.region) != 0 or
+                    c.pixman_region32_contains_point(&pc.*.region, @intFromFloat(@floor(seat.pointer_state.sx)), @intFromFloat(@floor(seat.pointer_state.sy)), null) != 0;
+                if (pc == self.active_constraint or inside) want = pc;
+            }
+        }
+        if (want == self.active_constraint) return;
+        if (self.active_constraint) |old| {
+            if (old.type == c.WLR_POINTER_CONSTRAINT_V1_LOCKED and old.current.cursor_hint.enabled) {
+                if (self.cursor) |cur| {
+                    const ox = cur.x - seat.pointer_state.sx;
+                    const oy = cur.y - seat.pointer_state.sy;
+                    _ = c.wlr_cursor_warp(cur, null, ox + old.current.cursor_hint.x, oy + old.current.cursor_hint.y);
+                }
+            }
+            c.wlr_pointer_constraint_v1_send_deactivated(old);
+        }
+        self.active_constraint = want;
+        if (want) |pc| c.wlr_pointer_constraint_v1_send_activated(pc);
+    }
+
+    fn onNewConstraint(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_constraint", @as(*c.wl_listener, @ptrCast(listener)));
+        const pc: *c.wlr_pointer_constraint_v1 = @ptrCast(@alignCast(data orelse return));
+        for (&self.constraints) |*slot| {
+            if (slot.used) continue;
+            slot.* = .{ .used = true, .comp = self, .pc = pc };
+            addListener(&pc.events.destroy, &slot.l_destroy, onConstraintDestroy);
+            addListener(&pc.events.set_region, &slot.l_set_region, onConstraintSetRegion);
+            self.syncConstraint();
+            return;
+        }
+    }
+
+    fn onConstraintSetRegion(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *ConstraintSlot = @fieldParentPtr("l_set_region", @as(*c.wl_listener, @ptrCast(listener)));
+        slot.comp.syncConstraint();
+    }
+
+    fn onConstraintDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *ConstraintSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        const comp = slot.comp;
+        if (comp.active_constraint == slot.pc) comp.active_constraint = null;
+        removeListener(&slot.l_destroy);
+        removeListener(&slot.l_set_region);
+        slot.* = .{};
+    }
+
+    // ---------------------------------------- keyboard shortcuts inhibit (T399)
+
+    /// True while the surface with the keyboard holds an active inhibitor.
+    fn shortcutsInhibited(self: *Compositor) bool {
+        for (self.shortcuts) |slot| {
+            const inh = slot.inh orelse continue;
+            if (slot.used and inh.active) return true;
+        }
+        return false;
+    }
+
+    /// An inhibitor is active exactly while its surface has the keyboard.
+    fn syncShortcutsInhibit(self: *Compositor) void {
+        const seat = self.seat orelse return;
+        const focused = seat.keyboard_state.focused_surface;
+        for (&self.shortcuts) |*slot| {
+            if (!slot.used) continue;
+            const inh = slot.inh orelse continue;
+            const want = focused != null and inh.surface == focused;
+            if (want == inh.active) continue;
+            if (want) c.wlr_keyboard_shortcuts_inhibitor_v1_activate(inh) else c.wlr_keyboard_shortcuts_inhibitor_v1_deactivate(inh);
+        }
+    }
+
+    fn onNewShortcutsInhibitor(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_shortcuts", @as(*c.wl_listener, @ptrCast(listener)));
+        const inh: *c.wlr_keyboard_shortcuts_inhibitor_v1 = @ptrCast(@alignCast(data orelse return));
+        for (&self.shortcuts) |*slot| {
+            if (slot.used) continue;
+            slot.* = .{ .used = true, .comp = self, .inh = inh };
+            addListener(&inh.events.destroy, &slot.l_destroy, onShortcutsInhibitorDestroy);
+            self.syncShortcutsInhibit();
+            return;
+        }
+    }
+
+    fn onShortcutsInhibitorDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *ShortcutsSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&slot.l_destroy);
+        slot.* = .{};
     }
 
     fn sendFrameDone(surf: [*c]c.wlr_surface, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
@@ -1529,7 +1771,11 @@ pub const Compositor = struct {
         time_msec: u32,
         wlr_kbd: ?*c.wlr_keyboard,
     ) void {
-        const decision = self.router.process(self.getFocusedClass(), mods, keycode, pressed, is_repeat);
+        self.syncShortcutsInhibit();
+        const decision = if (self.shortcutsInhibited())
+            self.router.processInhibited(mods, keycode, pressed)
+        else
+            self.router.process(self.getFocusedClass(), mods, keycode, pressed, is_repeat);
         switch (decision) {
             .forward => {
                 if (self.seat) |seat| {
@@ -2058,6 +2304,11 @@ pub const Compositor = struct {
     }
 
     fn updatePointerFocus(self: *Compositor, time_msec: u32) void {
+        self.updatePointerFocusInner(time_msec);
+        self.syncConstraint();
+    }
+
+    fn updatePointerFocusInner(self: *Compositor, time_msec: u32) void {
         const cur = self.cursor orelse return;
         const seat = self.seat orelse return;
 
@@ -2153,8 +2404,7 @@ pub const Compositor = struct {
         const ev: *c.wlr_pointer_motion_event = @ptrCast(@alignCast(data orelse return));
         self.noteActivity();
         self.showCursor();
-        if (self.cursor) |cur| c.wlr_cursor_move(cur, &ev.pointer.*.base, ev.delta_x, ev.delta_y);
-        self.updatePointerFocus(ev.time_msec);
+        self.pointerMotion(ev.time_msec, &ev.pointer.*.base, ev.delta_x, ev.delta_y, ev.unaccel_dx, ev.unaccel_dy);
         self.logPointerOnce("motion", &self.logged_first_motion);
         self.scheduleAllOutputs();
     }
@@ -2164,8 +2414,16 @@ pub const Compositor = struct {
         const ev: *c.wlr_pointer_motion_absolute_event = @ptrCast(@alignCast(data orelse return));
         self.noteActivity();
         self.showCursor();
-        if (self.cursor) |cur| c.wlr_cursor_warp_absolute(cur, &ev.pointer.*.base, ev.x, ev.y);
-        self.updatePointerFocus(ev.time_msec);
+        // As relative motion (sway does the same), so a lock or confinement
+        // holds for a tablet or an absolute virtual pointer too.
+        if (self.cursor) |cur| {
+            var lx: f64 = 0;
+            var ly: f64 = 0;
+            c.wlr_cursor_absolute_to_layout_coords(cur, &ev.pointer.*.base, ev.x, ev.y, &lx, &ly);
+            const dx = lx - cur.x;
+            const dy = ly - cur.y;
+            self.pointerMotion(ev.time_msec, &ev.pointer.*.base, dx, dy, dx, dy);
+        }
         self.logPointerOnce("motion", &self.logged_first_motion);
         self.scheduleAllOutputs();
     }
