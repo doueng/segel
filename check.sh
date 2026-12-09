@@ -93,7 +93,9 @@
 #      a confined one stays in its region while relative-pointer motion arrives
 #      whole; a persistent lock follows its window; a shortcut inhibitor gets
 #      Alt+2 instead of a workspace switch; xdg-system-bell marks a window
-#      urgent; wlr-output-power off disables an output and surfaces leave it
+#      urgent; wlr-output-power off disables an output and surfaces leave it;
+#      both foreign-toplevel lists show windows (activated, on an output) and a
+#      taskbar's activate and close reach segel
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -332,7 +334,9 @@ run_in_env sh -c '
   gen "$WP/staging/xdg-system-bell/xdg-system-bell-v1.xml" xdg-system-bell-v1
   gen protocols/wlr-output-power-management-unstable-v1.xml wlr-output-power-management-unstable-v1
   gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
-  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c build/relative-pointer-unstable-v1-client-protocol.c build/pointer-constraints-unstable-v1-client-protocol.c build/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.c build/xdg-system-bell-v1-client-protocol.c build/wlr-output-power-management-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -lm -o build/presence_client
+  gen "$WLR/unstable/wlr-foreign-toplevel-management-unstable-v1.xml" wlr-foreign-toplevel-management-unstable-v1
+  gen "$WP/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml" ext-foreign-toplevel-list-v1
+  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c build/relative-pointer-unstable-v1-client-protocol.c build/pointer-constraints-unstable-v1-client-protocol.c build/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.c build/xdg-system-bell-v1-client-protocol.c build/wlr-output-power-management-unstable-v1-client-protocol.c build/wlr-foreign-toplevel-management-unstable-v1-client-protocol.c build/ext-foreign-toplevel-list-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -lm -o build/presence_client
   zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client xkbcommon) -o build/vkbd_hold
   PRESENCE_CLIENT=build/presence_client ./build/segel --headless-eval "(load-file \"test/presence_props.clj\")"
   PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ./build/segel --headless-eval "(load-file \"test/input_props.clj\")"

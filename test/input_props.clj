@@ -53,7 +53,7 @@
         w (java.io.BufferedWriter. (java.io.OutputStreamWriter. (:in proc)))
         c {:proc proc :title title :lines (atom [])
            :rdr (java.io.BufferedReader. (java.io.InputStreamReader. (:out proc)))
-           :send! (fn [s] (.write w (str s "\n")) (.flush w))}]
+           :send! (fn [s] (try (.write w (str s "\n")) (.flush w) (catch Exception _ nil)))}]
     (swap! clients conj c)
     (let [d (+ (now-ms) 5000)]
       (loop [] (step!)
@@ -227,6 +227,40 @@
 (pump! 100)
 (check! (get-in @vm/wm [:windows (win-id b) :urgent]) "xdg-system-bell marks an unfocused window urgent"
         (get-in @vm/wm [:windows (win-id b)]))
+
+;; Foreign toplevels: a taskbar (client b's lists) sees both windows in both
+;; lists, on an output when shown, activated when focused; its activate
+;; focuses a window, its close closes one.
+(defn ftl-state [c title]
+  (some #(when-let [[_ t act outs] (re-matches #"ftl (\S+) (\d) (-?\d+)" %)]
+           (when (= t title) {:activated (= act "1") :outputs (parse-long outs)}))
+        (reverse @(:lines c))))
+(core/focus! (win-id a))
+(pump! 150)
+(sync! b)
+(let [ext-a (some #{"ext input-a input-a"} @(:lines b))
+      ext-b (some #{"ext input-b input-b"} @(:lines b))
+      sa (ftl-state b "input-a")
+      sb (ftl-state b "input-b")]
+  (check! (and ext-a ext-b (:activated sa) (not (:activated sb)) (pos? (:outputs sa)))
+          "foreign toplevels: both lists show the windows, the focused one activated and on an output"
+          {:ext [ext-a ext-b] :a sa :b sb}))
+((:send! b) "ftlactivate input-b")
+(sync! b)
+(pump! 200)
+(sync! b)
+(check! (and (= (win-id b) (:focused @vm/wm)) (:activated (ftl-state b "input-b")))
+        "a taskbar's activate focuses the window" {:focused (:focused @vm/wm) :b (ftl-state b "input-b")})
+(def c3 (spawn! "input-c"))
+(pump! 150)
+(sync! b)
+((:send! b) "ftlclose input-c")
+(sync! b)
+(let [d (+ (now-ms) 2000)]
+  (loop [] (step!) (when (and (win-id c3) (< (now-ms) d)) (recur))))
+(sync! b)
+(check! (and (nil? (win-id c3)) (some #{"ftlclosed input-c"} @(:lines b)) (some #{"extclosed input-c"} @(:lines b)))
+        "a taskbar's close closes the window, and both lists drop it" {:still (win-id c3)})
 
 ;; Output power: off disables the output, its surfaces leave it; on enables it.
 (core/add-headless-output! 1920 1080)

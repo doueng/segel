@@ -20,6 +20,8 @@
  *   kbinhibit | unkbinhibit  a zwp_keyboard_shortcuts_inhibitor_v1 on the toplevel
  *   bell                     xdg_system_bell_v1.ring for the toplevel
  *   power NAME 0|1           zwlr_output_power_v1.set_mode off or on for output NAME
+ *   ftlactivate TITLE | ftlclose TITLE   ask segel to focus or close the
+ *                            toplevel called TITLE (wlr-foreign-toplevel-management)
  *   quit
  * Writes, one per line:
  *   output ID NAME           wl_output global ID is called NAME
@@ -34,6 +36,9 @@
  *   kbactive | kbinactive    the shortcuts inhibitor's state
  *   key CODE 1|0             a wl_keyboard key on the toplevel
  *   power NAME MODE | powerfailed NAME   the output's power mode, or failed
+ *   ftl TITLE ACTIVATED OUTPUTS   a wlr foreign toplevel's state at each done
+ *   ftlclosed TITLE
+ *   ext TITLE APPID | extclosed TITLE    ext-foreign-toplevel-list handles
  *   synced N
  *   error MESSAGE
  */
@@ -58,6 +63,8 @@
 #include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "xdg-system-bell-v1-client-protocol.h"
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
+#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include <math.h>
 
 #define MAXO 16
@@ -86,6 +93,22 @@ static struct zwp_pointer_constraints_v1 *pc_mgr;
 static struct zwp_keyboard_shortcuts_inhibit_manager_v1 *kbi_mgr;
 static struct xdg_system_bell_v1 *bell;
 static struct zwlr_output_power_manager_v1 *power_mgr;
+
+#define MAXT 16
+struct ftl {
+    bool used;
+    struct zwlr_foreign_toplevel_handle_v1 *h;
+    char title[128];
+    bool activated;
+    int outputs;
+};
+static struct ftl ftls[MAXT];
+struct extl {
+    bool used;
+    struct ext_foreign_toplevel_handle_v1 *h;
+    char title[128], app_id[128];
+};
+static struct extl extls[MAXT];
 static struct wl_pointer *pointer;
 static struct wl_keyboard *keyboard;
 static struct zwp_locked_pointer_v1 *locked;
@@ -229,6 +252,56 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
 static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
 static const struct wl_seat_listener seat_l = { seat_caps, seat_name };
 
+static void ft_title(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, const char *t) { (void)h; snprintf(((struct ftl *)d)->title, 128, "%s", t); }
+static void ft_app_id(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, const char *a) { (void)d; (void)h; (void)a; }
+static void ft_out_enter(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) { (void)h; (void)o; ((struct ftl *)d)->outputs++; }
+static void ft_out_leave(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) { (void)h; (void)o; ((struct ftl *)d)->outputs--; }
+static void ft_state(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *st) {
+    (void)h;
+    struct ftl *f = d;
+    f->activated = false;
+    uint32_t *s;
+    wl_array_for_each(s, st) if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) f->activated = true;
+}
+static void ft_done(void *d, struct zwlr_foreign_toplevel_handle_v1 *h) { (void)h; struct ftl *f = d; out("ftl %s %d %d", f->title, f->activated, f->outputs); }
+static void ft_closed(void *d, struct zwlr_foreign_toplevel_handle_v1 *h) {
+    struct ftl *f = d;
+    out("ftlclosed %s", f->title);
+    zwlr_foreign_toplevel_handle_v1_destroy(h);
+    f->used = false;
+}
+static void ft_parent(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, struct zwlr_foreign_toplevel_handle_v1 *p) { (void)d; (void)h; (void)p; }
+static const struct zwlr_foreign_toplevel_handle_v1_listener ftl_l = { ft_title, ft_app_id, ft_out_enter, ft_out_leave, ft_state, ft_done, ft_closed, ft_parent };
+static void fm_toplevel(void *d, struct zwlr_foreign_toplevel_manager_v1 *m, struct zwlr_foreign_toplevel_handle_v1 *h) {
+    (void)d; (void)m;
+    for (int i = 0; i < MAXT; i++) {
+        if (ftls[i].used) continue;
+        ftls[i] = (struct ftl){ .used = true, .h = h };
+        zwlr_foreign_toplevel_handle_v1_add_listener(h, &ftl_l, &ftls[i]);
+        return;
+    }
+}
+static void fm_finished(void *d, struct zwlr_foreign_toplevel_manager_v1 *m) { (void)d; (void)m; }
+static const struct zwlr_foreign_toplevel_manager_v1_listener ftm_l = { fm_toplevel, fm_finished };
+
+static void ex_closed(void *d, struct ext_foreign_toplevel_handle_v1 *h) { struct extl *e = d; out("extclosed %s", e->title); ext_foreign_toplevel_handle_v1_destroy(h); e->used = false; }
+static void ex_done(void *d, struct ext_foreign_toplevel_handle_v1 *h) { (void)h; struct extl *e = d; out("ext %s %s", e->title, e->app_id); }
+static void ex_title(void *d, struct ext_foreign_toplevel_handle_v1 *h, const char *t) { (void)h; snprintf(((struct extl *)d)->title, 128, "%s", t); }
+static void ex_app_id(void *d, struct ext_foreign_toplevel_handle_v1 *h, const char *a) { (void)h; snprintf(((struct extl *)d)->app_id, 128, "%s", a); }
+static void ex_ident(void *d, struct ext_foreign_toplevel_handle_v1 *h, const char *i) { (void)d; (void)h; (void)i; }
+static const struct ext_foreign_toplevel_handle_v1_listener ext_l = { ex_closed, ex_done, ex_title, ex_app_id, ex_ident };
+static void el_toplevel(void *d, struct ext_foreign_toplevel_list_v1 *l, struct ext_foreign_toplevel_handle_v1 *h) {
+    (void)d; (void)l;
+    for (int i = 0; i < MAXT; i++) {
+        if (extls[i].used) continue;
+        extls[i] = (struct extl){ .used = true, .h = h };
+        ext_foreign_toplevel_handle_v1_add_listener(h, &ext_l, &extls[i]);
+        return;
+    }
+}
+static void el_finished(void *d, struct ext_foreign_toplevel_list_v1 *l) { (void)d; (void)l; }
+static const struct ext_foreign_toplevel_list_v1_listener extlist_l = { el_toplevel, el_finished };
+
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { (void)d; xdg_wm_base_pong(b, serial); }
 static const struct xdg_wm_base_listener wm_l = { wm_ping };
 
@@ -279,7 +352,13 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
         pc_mgr = wl_registry_bind(r, name, &zwp_pointer_constraints_v1_interface, 1);
     else if (strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0)
         kbi_mgr = wl_registry_bind(r, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
-    else if (strcmp(iface, zwlr_output_power_manager_v1_interface.name) == 0)
+    else if (strcmp(iface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
+        struct zwlr_foreign_toplevel_manager_v1 *m = wl_registry_bind(r, name, &zwlr_foreign_toplevel_manager_v1_interface, 3);
+        zwlr_foreign_toplevel_manager_v1_add_listener(m, &ftm_l, NULL);
+    } else if (strcmp(iface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
+        struct ext_foreign_toplevel_list_v1 *l = wl_registry_bind(r, name, &ext_foreign_toplevel_list_v1_interface, 1);
+        ext_foreign_toplevel_list_v1_add_listener(l, &extlist_l, NULL);
+    } else if (strcmp(iface, zwlr_output_power_manager_v1_interface.name) == 0)
         power_mgr = wl_registry_bind(r, name, &zwlr_output_power_manager_v1_interface, 1);
     else if (strcmp(iface, xdg_system_bell_v1_interface.name) == 0)
         bell = wl_registry_bind(r, name, &xdg_system_bell_v1_interface, 1);
@@ -379,6 +458,14 @@ static void command(struct wl_display *dpy, char *line) {
                 zwlr_output_power_v1_add_listener(outputs[i].power, &power_l, &outputs[i]);
             }
             zwlr_output_power_v1_set_mode(outputs[i].power, mode ? ZWLR_OUTPUT_POWER_V1_MODE_ON : ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        }
+    } else if (strncmp(line, "ftlactivate ", 12) == 0 || strncmp(line, "ftlclose ", 9) == 0) {
+        bool act = line[3] == 'a';
+        const char *t = line + (act ? 12 : 9);
+        for (int i = 0; i < MAXT; i++) {
+            if (!ftls[i].used || strcmp(ftls[i].title, t) != 0) continue;
+            if (act) zwlr_foreign_toplevel_handle_v1_activate(ftls[i].h, seat);
+            else zwlr_foreign_toplevel_handle_v1_close(ftls[i].h);
         }
     } else if (strcmp(line, "bell") == 0) {
         if (!bell) { out("error no system bell"); return; }

@@ -156,6 +156,14 @@ pub const Window = struct {
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_set_title: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_set_app_id: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    /// Its handles for taskbars and switchers while mapped (T399):
+    /// ext-foreign-toplevel-list and wlr-foreign-toplevel-management.
+    ftl_ext: ?*c.wlr_ext_foreign_toplevel_handle_v1 = null,
+    ftl: ?*c.wlr_foreign_toplevel_handle_v1 = null,
+    ftl_outputs: presence.Mask = 0,
+    l_ftl_activate: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_ftl_close: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_ftl_fullscreen: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_req_fullscreen: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_req_maximize: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_new_subsurface: c.wl_listener = std.mem.zeroes(c.wl_listener),
@@ -432,6 +440,8 @@ pub const Compositor = struct {
     /// xdg-system-bell: a terminal's bell marks its window urgent.
     system_bell: ?*c.wlr_xdg_system_bell_v1 = null,
     l_bell_ring: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    ext_toplevel_list: ?*c.wlr_ext_foreign_toplevel_list_v1 = null,
+    ftl_mgr: ?*c.wlr_foreign_toplevel_manager_v1 = null,
 
     socket_name_buf: [64]u8 = @splat(0),
     socket_name_len: usize = 0,
@@ -594,6 +604,8 @@ pub const Compositor = struct {
             self.output_power_mgr = opm;
             addListener(&opm.*.events.set_mode, &self.l_output_power_set_mode, onOutputPowerSetMode);
         }
+        self.ext_toplevel_list = c.wlr_ext_foreign_toplevel_list_v1_create(display, 1);
+        self.ftl_mgr = c.wlr_foreign_toplevel_manager_v1_create(display);
         if (c.wlr_xdg_system_bell_v1_create(display, 1)) |bell| {
             self.system_bell = bell;
             addListener(&bell.*.events.ring, &self.l_bell_ring, onBellRing);
@@ -784,6 +796,9 @@ pub const Compositor = struct {
         for (&self.inhibitors) |*slot| {
             if (slot.used) removeListener(&slot.l_destroy);
             slot.* = .{};
+        }
+        for (&self.windows) |*w| {
+            if (w.used) ftlDestroy(w);
         }
         removeListener(&self.l_new_constraint);
         for (&self.constraints) |*slot| {
@@ -1000,6 +1015,7 @@ pub const Compositor = struct {
                 if (prev.toplevel) |tl| {
                     if (tl.*.base.*.initialized) _ = c.wlr_xdg_toplevel_set_activated(tl, false);
                 }
+                if (prev.ftl) |h| c.wlr_foreign_toplevel_handle_v1_set_activated(h, false);
             }
         }
         self.focused_win_id = win_id;
@@ -1027,6 +1043,7 @@ pub const Compositor = struct {
         // not re-activate or re-push it to roder.
         if (seat.keyboard_state.focused_surface == tl.*.base.*.surface and tl.*.current.activated) return;
         _ = c.wlr_xdg_toplevel_set_activated(tl, true);
+        if (win.ftl) |h| c.wlr_foreign_toplevel_handle_v1_set_activated(h, true);
 
         const kbd = c.wlr_seat_get_keyboard(seat);
         if (kbd != null) {
@@ -1323,6 +1340,22 @@ pub const Compositor = struct {
                 walk.oy = p.y - xs.*.geometry.y;
             }
             c.wlr_xdg_surface_for_each_surface(xs, PresenceWalk.visit, &walk);
+            // The taskbar handle is on the outputs its window is on.
+            if (w.ftl) |h| {
+                var present: presence.Mask = 0;
+                for (walk.outs, 0..) |o, i| {
+                    if (o != null) present |= presence.bit(i);
+                }
+                w.ftl_outputs &= present; // wlroots forgets a destroyed output
+                const box: ?presence.Box = if (pw) |p| .{ .x = p.x, .y = p.y, .w = p.w, .h = p.h } else null;
+                const ch = presence.change(w.ftl_outputs, presence.outputsOf(box, &walk.boxes));
+                for (walk.outs, 0..) |o, i| {
+                    const out = o orelse continue;
+                    if (ch.enter & presence.bit(i) != 0) c.wlr_foreign_toplevel_handle_v1_output_enter(h, out);
+                    if (ch.leave & presence.bit(i) != 0) c.wlr_foreign_toplevel_handle_v1_output_leave(h, out);
+                }
+                w.ftl_outputs = (w.ftl_outputs | ch.enter) & ~ch.leave;
+            }
         }
         for (&self.layers) |*l| {
             if (!l.used) continue;
@@ -1488,6 +1521,91 @@ pub const Compositor = struct {
             if (w.id != self.focused_win_id) self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 0 });
             return;
         }
+    }
+
+    // ------------------------------------------------ foreign toplevels (T399)
+
+    /// Title and app id as NUL-terminated copies for wlroots.
+    fn ftlStrings(w: *Window, title: *[257]u8, app_id: *[129]u8) void {
+        const t = w.titleSlice();
+        const tn = @min(t.len, title.len - 1);
+        @memcpy(title[0..tn], t[0..tn]);
+        title[tn] = 0;
+        const a = w.appIdSlice();
+        const an = @min(a.len, app_id.len - 1);
+        @memcpy(app_id[0..an], a[0..an]);
+        app_id[an] = 0;
+    }
+
+    /// A mapped window gets a handle in both lists (waybar's taskbar, rofi and
+    /// fuzzel window switchers, xdg-desktop-portal-wlr's share picker).
+    fn ftlCreate(self: *Compositor, w: *Window) void {
+        ftlDestroy(w);
+        var title: [257]u8 = undefined;
+        var app_id: [129]u8 = undefined;
+        ftlStrings(w, &title, &app_id);
+        if (self.ext_toplevel_list) |list| {
+            var st = c.wlr_ext_foreign_toplevel_handle_v1_state{ .title = &title, .app_id = &app_id };
+            w.ftl_ext = c.wlr_ext_foreign_toplevel_handle_v1_create(list, &st);
+        }
+        if (self.ftl_mgr) |mgr| {
+            if (c.wlr_foreign_toplevel_handle_v1_create(mgr)) |h| {
+                w.ftl = h;
+                c.wlr_foreign_toplevel_handle_v1_set_title(h, &title);
+                c.wlr_foreign_toplevel_handle_v1_set_app_id(h, &app_id);
+                c.wlr_foreign_toplevel_handle_v1_set_activated(h, w.id == self.focused_win_id);
+                addListener(&h.*.events.request_activate, &w.l_ftl_activate, onFtlActivate);
+                addListener(&h.*.events.request_close, &w.l_ftl_close, onFtlClose);
+                addListener(&h.*.events.request_fullscreen, &w.l_ftl_fullscreen, onFtlFullscreen);
+            }
+        }
+    }
+
+    fn ftlUpdate(self: *Compositor, w: *Window) void {
+        _ = self;
+        if (w.ftl_ext == null and w.ftl == null) return;
+        var title: [257]u8 = undefined;
+        var app_id: [129]u8 = undefined;
+        ftlStrings(w, &title, &app_id);
+        if (w.ftl_ext) |h| {
+            var st = c.wlr_ext_foreign_toplevel_handle_v1_state{ .title = &title, .app_id = &app_id };
+            c.wlr_ext_foreign_toplevel_handle_v1_update_state(h, &st);
+        }
+        if (w.ftl) |h| {
+            c.wlr_foreign_toplevel_handle_v1_set_title(h, &title);
+            c.wlr_foreign_toplevel_handle_v1_set_app_id(h, &app_id);
+        }
+    }
+
+    fn ftlDestroy(w: *Window) void {
+        if (w.ftl_ext) |h| c.wlr_ext_foreign_toplevel_handle_v1_destroy(h);
+        w.ftl_ext = null;
+        if (w.ftl) |h| {
+            removeListener(&w.l_ftl_activate);
+            removeListener(&w.l_ftl_close);
+            removeListener(&w.l_ftl_fullscreen);
+            c.wlr_foreign_toplevel_handle_v1_destroy(h);
+        }
+        w.ftl = null;
+        w.ftl_outputs = 0;
+    }
+
+    /// A taskbar click: as an activation from the person's input, which
+    /// segel.main answers by focusing the window (its workspace too).
+    fn onFtlActivate(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_ftl_activate", @as(*c.wl_listener, @ptrCast(listener)));
+        w.comp.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 1 });
+    }
+
+    fn onFtlClose(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_ftl_close", @as(*c.wl_listener, @ptrCast(listener)));
+        if (w.toplevel) |tl| c.wlr_xdg_toplevel_send_close(tl);
+    }
+
+    fn onFtlFullscreen(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_ftl_fullscreen", @as(*c.wl_listener, @ptrCast(listener)));
+        const ev: *c.wlr_foreign_toplevel_handle_v1_fullscreen_event = @ptrCast(@alignCast(data orelse return));
+        w.comp.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = if (ev.fullscreen) 1 else 0 });
     }
 
     // ---------------------------------------------- pointer constraints (T399)
@@ -3039,6 +3157,7 @@ pub const Compositor = struct {
             Window.copyStr(&w.app_id, &w.app_id_len, tl.app_id);
             Window.copyStr(&w.title, &w.title_len, tl.title);
         }
+        w.comp.ftlCreate(w);
         var ev = Event{ .kind = .window_map, .id = w.id };
         ev.setText(w.appIdSlice());
         ev.setExtra(w.titleSlice());
@@ -3056,6 +3175,7 @@ pub const Compositor = struct {
                 w.comp.scanout_feedback_surf = null;
             }
         }
+        ftlDestroy(w);
         w.comp.events.push(.{ .kind = .window_unmap, .id = w.id });
         w.comp.scene.markFullDamage();
         w.comp.scheduleAllOutputs();
@@ -3153,6 +3273,7 @@ pub const Compositor = struct {
         removeListener(&w.l_deco_destroy);
         removeListener(&w.l_deco_mode);
         w.deco = null;
+        ftlDestroy(w);
         if (comp.focused_win_id == wid) comp.focused_win_id = 0;
         w.used = false;
         w.mapped = false;
@@ -3165,6 +3286,7 @@ pub const Compositor = struct {
     fn onWinSetTitle(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const w: *Window = @fieldParentPtr("l_set_title", @as(*c.wl_listener, @ptrCast(listener)));
         if (w.toplevel) |tl| Window.copyStr(&w.title, &w.title_len, tl.title);
+        w.comp.ftlUpdate(w);
         var ev = Event{ .kind = .window_title, .id = w.id };
         ev.setText(w.titleSlice());
         w.comp.events.push(ev);
@@ -3173,6 +3295,7 @@ pub const Compositor = struct {
     fn onWinSetAppId(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const w: *Window = @fieldParentPtr("l_set_app_id", @as(*c.wl_listener, @ptrCast(listener)));
         if (w.toplevel) |tl| Window.copyStr(&w.app_id, &w.app_id_len, tl.app_id);
+        w.comp.ftlUpdate(w);
         var ev = Event{ .kind = .window_class, .id = w.id };
         ev.setText(w.appIdSlice());
         w.comp.events.push(ev);
