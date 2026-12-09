@@ -414,6 +414,26 @@ pub fn runCtlClient(sock_path: []const u8, expr: []const u8) !void {
     }
 }
 
+/// One request to the running segel at sock_path, its reply in out.
+pub fn ctlRequest(sock_path: []const u8, expr: []const u8, out: []u8) ![]const u8 {
+    const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer sys.close(fd);
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) };
+    if (sock_path.len >= addr.path.len) return error.PathTooLong;
+    @memcpy(addr.path[0..sock_path.len], sock_path);
+    try sys.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    try writeAll(fd, expr);
+    try writeAll(fd, "\n");
+    try sys.shutdown(fd, .send);
+    var n: usize = 0;
+    while (n < out.len) {
+        const k = try posix.read(fd, out[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    return std.mem.trimEnd(u8, out[0..n], "\n");
+}
+
 /// Blocking write of all of `data`.
 fn writeAll(fd: posix.fd_t, data: []const u8) !void {
     var off: usize = 0;

@@ -10,6 +10,10 @@
 //!   segel --drm-eval EXPR     the same on the DRM backend wlroots picks from the environment
 //!                             (test/vkms_e2e.bb drives a vkms card with it)
 //!   segel ctl EXPR            send EDN/Clojure expression to running $SEGEL_SOCKET
+//!   segel reload [DIR]        load this binary's segel.* namespaces (or DIR/segel/*.clj)
+//!                             into the running segel, live (docs/upgrade.html)
+//!   segel restart             restart the running segel in place: the login stays
+//!                             (segel-session starts the newest segel)
 //!   segel --greeter CONFIG    the login screen greetd runs (segel.greeter); with
 //!                             --headless or --nested for tests
 const std = @import("std");
@@ -92,11 +96,53 @@ fn initImage() anyerror!void {
     );
 }
 
+/// `segel reload [DIR]`: segel's own namespaces, in load order, into the
+/// running segel: this binary's, or DIR/segel/NAME.clj for a checkout's
+/// src/clj. Then segel re-reads init.clj and redraws. Zig changes need
+/// `segel restart`.
+fn runReload(args: []const [:0]const u8) !void {
+    const sock = sys.getenv("SEGEL_SOCKET") orelse "/tmp/segel.sock";
+    var reply: [4096]u8 = undefined;
+    var failed = false;
+    var form: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer form.deinit();
+    for (libs) |l| {
+        form.clearRetainingCapacity();
+        const w = &form.writer;
+        try w.writeAll("(segel.main/reload-ns! ");
+        try std.json.Stringify.encodeJsonString(l.name, .{}, w);
+        try w.writeAll(" ");
+        if (args.len >= 2) {
+            const base = l.name["segel.".len..];
+            try w.writeAll("(slurp ");
+            var pbuf: [1024]u8 = undefined;
+            const path = try std.fmt.bufPrint(&pbuf, "{s}/segel/{s}.clj", .{ args[1], base });
+            try std.json.Stringify.encodeJsonString(path, .{}, w);
+            try w.writeAll(")");
+        } else try std.json.Stringify.encodeJsonString(l.src, .{}, w);
+        try w.writeAll(")");
+        const r = ipc.ctlRequest(sock, form.written(), &reply) catch |e| {
+            std.debug.print("segel reload: cannot reach segel at {s}: {s}\n", .{ sock, @errorName(e) });
+            std.process.exit(1);
+        };
+        if (!std.mem.eql(u8, r, ":ok")) failed = true;
+        std.debug.print("{s}: {s}\n", .{ l.name, r });
+    }
+    const r = try ipc.ctlRequest(sock, "(segel.main/after-reload!)", &reply);
+    std.debug.print("config and scene: {s}\n", .{r});
+    if (failed) std.process.exit(1);
+}
+
 fn entry(args: []const [:0]const u8) anyerror!void {
     // Subcommand: `segel ctl EXPR` (zero compositor boot, talks straight to socket)
     if (args.len >= 2 and std.mem.eql(u8, args[0], "ctl")) {
         const sock = sys.getenv("SEGEL_SOCKET") orelse "/tmp/segel.sock";
         return ipc.runCtlClient(sock, args[1]);
+    }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "reload")) return runReload(args);
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "restart")) {
+        const sock = sys.getenv("SEGEL_SOCKET") orelse "/tmp/segel.sock";
+        return ipc.runCtlClient(sock, "(segel.main/restart!)");
     }
 
     // Pure Clojure eval mode (unit tests & scripting without starting wlroots)
@@ -162,7 +208,17 @@ fn entry(args: []const [:0]const u8) anyerror!void {
     }
 
     _ = try evalStr("(segel.main/main)");
+    // (segel.main/restart!): segel-session starts segel again, the login stays.
+    if (try evalStr("@segel.main/restart-requested") == .true) {
+        db.closeDb();
+        natives.comp.deinit();
+        std.debug.print("segel: restart requested, exiting {d}\n", .{restart_exit});
+        std.process.exit(restart_exit);
+    }
 }
+
+/// The exit status that asks segel-session to start segel again.
+const restart_exit: u8 = 75;
 
 /// The greeter: no control socket, D-Bus, user config or database; its
 /// launcher keeps its stderr. segel.greeter/main returns when the session is

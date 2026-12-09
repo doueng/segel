@@ -71,6 +71,11 @@
 #      password, Caps Lock, 256-character cap, UTF-8, a 44-key burst, a session that cannot
 #      start, the fallback after segel exits at once, greetd restarting, and keypress-to-frame
 #      time; skipped without wtype or grim
+#  23. Live reload and restart (test/reload_e2e.bb): segel reload loads a checkout's
+#      segel.* namespaces into a headless segel with live clients, which stay, as do
+#      windows and workspace; a namespace that fails to compile is named and changes
+#      nothing it did not reach; segel restart ends segel with status 75, which
+#      segel-session takes as start-again (docs/upgrade.html)
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -272,5 +277,8 @@ SEGEL_BIN=build/segel bb test/greeter_e2e.bb build/segel
 greeter_rc=$?
 set -e
 if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$greeter_rc" -ne 0 ]; then exit "$greeter_rc"; fi
+
+echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
+run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client bb test/reload_e2e.bb
 
 echo "== all segel checks pass"

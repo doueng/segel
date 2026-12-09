@@ -413,6 +413,39 @@
         (sync-scene!)
         :error))))
 
+;; ---------------------------- live reload & restart ----------------------------
+;; segel reload loads segel's own namespaces into this runtime (Clojure
+;; changes, live); segel restart ends segel so segel-session starts the
+;; newest one (Zig changes; the login stays). docs/upgrade.html.
+
+(defn reload-ns!
+  "Loads SRC, the source of segel namespace NS, over the running one; defonce
+  state stays. :ok, or {:error msg}."
+  [ns-name src]
+  (try
+    (load-string src)
+    :ok
+    (catch Exception e
+      {:error (str ns-name ": " (or (ex-message e) (str e)))})))
+
+(defn after-reload!
+  "After segel reload: init.clj again (over the new defaults), and the whole
+  scene redrawn by the new code."
+  []
+  (let [r (reload-config!)]
+    (resync!)
+    r))
+
+(defonce restart-requested (atom false))
+
+(defn restart!
+  "Ends segel so its login session starts it again (segel-session): a new
+  segel binary takes over, and windows close but you stay logged in."
+  []
+  (reset! restart-requested true)
+  (core/quit!)
+  :restarting)
+
 (defn- maybe-hot-reload! []
   (let [cfg (config-path)]
     (when (fs/exists? cfg)
@@ -608,7 +641,12 @@
   (let [wp (str (System/getenv "HOME") "/.config/dusk/wallpaper.jpg")]
     (when (fs/exists? wp)
       (core/load-wallpaper! wp)))
-  (reload-config!))
+  (reload-config!)
+  ;; segel-session started this segel again: say why.
+  (case (System/getenv "SEGEL_RESTARTED")
+    "upgrade" (notify! "segel restarted" "A new segel build took over; you are still logged in." :timeout-ms 5000)
+    "crash" (notify! "segel restarted after a crash" "You are still logged in. The log is in ~/.local/state/segel/session.log." :urgency 2 :timeout-ms 15000)
+    nil))
 
 (defn main []
   (init-runtime!)

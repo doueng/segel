@@ -82,6 +82,10 @@ it. A file that throws keeps the last working config and shows the error.
 
 [docs/init.example.clj](docs/init.example.clj) has more.
 
+`segel reload` loads a new build's Clojure into the running segel, and
+`segel restart` starts a new build in the same login, so a change to segel
+never needs a re-login: [docs/upgrade.html](docs/upgrade.html).
+
 ## Learn more
 
 The guide, with how it works and how it is tested: https://doueng.github.io/segel/
