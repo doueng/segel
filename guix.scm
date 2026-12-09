@@ -32,8 +32,10 @@
            ((getenv "SNABB_DIR") => identity)
            (else (string-append (dirname %source-dir) "/snabb"))))))
 
-;; Zig 0.17.1, which Guix does not package yet: snabb's zig.scm.
+;; Zig 0.17.1, which Guix does not package yet: snabb's zig.scm, and its
+;; build runner compiled once (snabb's zig-cache.scm).
 (define zig-0.17 (primitive-load (string-append %snabb-dir "/zig.scm")))
+(define zig-cache (primitive-load (string-append %snabb-dir "/zig-cache.scm")))
 
 ;; virke (github.com/doueng/virke), the Zig modules segel shares with snabb, Tern and skal,
 ;; at the commit build.zig.zon pins: its source under src/zig, where
@@ -56,8 +58,19 @@
       (description "virke's source, for zig-build-system.")
       (license license:expat))))
 
-(define (source-file? file stat)
-  (not (member (basename file) '(".zig-cache" "zig-out" "zig-pkg" "build" "rel" "deps" "results" ".jj" ".jj-workspaces" ".git" "local.env"))))
+;; What the build reads from a checkout, and nothing else, so a commit to
+;; the docs, tests or specs rebuilds nothing.
+(define (checkout-files dir names)
+  (lambda (file stat)
+    (or (string=? file dir)
+        (let ((rel (string-drop file (+ 1 (string-length dir)))))
+          (and (member (car (string-split rel #\/)) names)
+               (not (member (basename file) '(".zig-cache" "zig-out"))))))))
+
+(define source-file?
+  (checkout-files %source-dir '("build.zig" "build.zig.zon" "src" "protocols" "LICENSE")))
+(define snabb-file?
+  (checkout-files %snabb-dir '("build.zig" "build.zig.zon" "runtime" "LICENSE")))
 
 ;; wlroots 0.20 built with libliftoff so wlr_output_layer can offload the
 ;; cursor and video subsurfaces onto Apple DCP's hardware Overlay Plane 1.
@@ -114,12 +127,16 @@
               "-Dzlib=/tmp/zlib-src")
       #:phases
       #~(modify-phases %standard-phases
+          (add-after 'configure 'warm-zig-cache
+            (lambda _
+              (copy-recursively #$zig-cache "/tmp/zig-cache" #:log (%make-void-port "w"))
+              (for-each make-file-writable (find-files "/tmp/zig-cache" #:directories? #t))))
           (add-after 'unpack 'add-snabb
             (lambda _
               (mkdir-p "deps")
               (copy-recursively #$(local-file %snabb-dir "snabb-checkout"
                                               #:recursive? #t
-                                              #:select? source-file?)
+                                              #:select? snabb-file?)
                                 "deps/snabb")))
           (add-after 'unpack 'unpack-pcre2
             (lambda _
@@ -136,7 +153,7 @@
           ;; Guix writes Zig's libc paths file in Zig 0.13's format. Zig 0.17
           ;; needs cc_dir (where gcc's crtbegin.o lives) on Linux and a
           ;; darwin_sdk_dir line, empty off macOS.
-          (add-before 'build 'libc-paths-for-zig-0.17
+          (add-after 'unpack-dependencies 'libc-paths-for-zig-0.17
             (lambda _
               (let ((file (getenv "ZIG_LIBC")))
                 (when (and file (file-exists? file))
@@ -148,15 +165,17 @@
                        (string-append "cc_dir=" (dirname crt) "\ndarwin_sdk_dir=\n"))))))))
           ;; The store's dynamic linker, not /lib's, and a RUNPATH of the
           ;; inputs' libraries, so the build can run segel to dump its core
-          ;; image and the installed segel runs on Guix.
-          (replace 'build
+          ;; image and the installed segel runs on Guix. The phase is
+          ;; 'build+install since Guix merged build and install (3 Nov 2026).
+          (replace (if (assq 'build+install %standard-phases) 'build+install 'build)
             (lambda* (#:key inputs zig-build-flags #:allow-other-keys #:rest args)
               (let loop ((rest args) (kept '()))
                 (match rest
                   ((#:zig-build-flags _ . more) (loop more kept))
                   ((x . more) (loop more (cons x kept)))
                   (()
-                   (apply (assoc-ref %standard-phases 'build)
+                   (apply (or (assoc-ref %standard-phases 'build+install)
+                              (assoc-ref %standard-phases 'build))
                           #:zig-build-flags
                           (cons* (string-append "-Ddynamic-linker="
                                                 (search-input-file inputs "lib/ld-linux-aarch64.so.1"))
@@ -169,7 +188,8 @@
                           (reverse kept)))))))
           ;; Core image is appended to the ELF; strip after install would cut it off.
           (delete 'strip)
-          (add-after 'install 'move-to-bin
+          ;; patch-shebangs follows the install in both zig-build-systems.
+          (add-before 'patch-shebangs 'move-to-bin
             (lambda _
               (let ((bin (string-append #$output "/bin"))
                     (sessions (string-append #$output "/share/wayland-sessions"))

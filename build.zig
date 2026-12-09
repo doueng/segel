@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
         b.pathJoin(&.{ home, ".cache/snabb/src/zlib-1.3.1" });
     const strip = b.option(bool, "strip", "strip debug info before appending image (default false)");
     const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
+    const cdeps = b.option([]const u8, "cdeps", "prebuilt libsnabbc.a (snabb's zig build cdeps)");
 
     const tracy = b.option(bool, "tracy", "Tracy zones (virke's trace module)") orelse false;
     const snabb_dep = b.dependency("snabb", .{
@@ -37,6 +38,7 @@ pub fn build(b: *std.Build) void {
         .zlib = zlib_dir,
         // The same virke as segel's below, or sys exists twice.
         .tracy = tracy,
+        .cdeps = cdeps,
     });
     const snabb = snabb_dep.module("snabb");
     // sys, the posix wrappers, is virke's (github.com/doueng/virke), shared
