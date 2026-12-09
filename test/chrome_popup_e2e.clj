@@ -5,7 +5,9 @@
 ;; its own throwaway profile and WAYLAND_DEBUG=1, gives the seat a keyboard
 ;; (build/vkbd_hold), then opens Chrome's popups the way a person does: the
 ;; three-dot menu and a submenu from it, the page's right-click menu in the
-;; middle and in the bottom-right corner, and a <select> dropdown. After each
+;; middle and in the bottom-right corner, a <select> dropdown, then its
+;; bubbles (subsurfaces): the bookmark star's, site info, the profile menu,
+;; the omnibox dropdown and the download bubble. After each
 ;; step it records how far Chrome's protocol log has got, segel's popup state
 ;; and, where a popup should show, a screenshot. Writes CHROME_OUT/facts.edn.
 ;;
@@ -34,10 +36,14 @@
 (def wl-log (str out "/chrome.err"))
 ;; Inside the flatpak's own home, so the sandbox can write it.
 (def profile (str (System/getenv "CHROME_PROFILE_ROOT") "/segel-popup-e2e-" (System/currentTimeMillis)))
-(fs/create-dirs profile)
+(fs/create-dirs (str profile "/Default"))
+;; Downloads land in the throwaway profile, without a save dialog.
+(spit (str profile "/Default/Preferences")
+      (str "{\"download\":{\"default_directory\":\"" profile "\",\"prompt_for_download\":false}}"))
 
 (def page
   (str "data:text/html,<body style='margin:0'>"
+       "<a style='position:absolute;left:20px;top:20px;font-size:40px' href='data:text/plain,hi' download='x.txt'>download</a>"
        "<select style='position:absolute;left:200px;top:200px;width:300px;height:80px;font-size:30px'>"
        "<option>alpha</option><option>beta</option><option>gamma</option></select></body>"))
 
@@ -116,7 +122,31 @@
     (pump! 1000)
     (record! :select true)
     (key! down) (key! enter)
-    (record! :select-closed false)))
+    (record! :select-closed false)
+    ;; Bubbles (T363): Chrome draws these Views bubbles as wl_subsurfaces of
+    ;; its window, not xdg_popups. Each opens from a toolbar click and Escape
+    ;; closes it. Positions are from the right edge (star, profile) or the
+    ;; left (site info, omnibox) of a fresh profile's toolbar.
+    (let [bar (+ y 63)
+          bubble! (fn [step bx]
+                    (move! bx bar) (click! 272) (pump! 1500)
+                    (record! step true)
+                    (key! esc) (pump! 600)
+                    (record! (keyword (str (name step) "-closed")) false))]
+      (bubble! :star (+ x w -260))
+      (bubble! :site-info (+ x 138))
+      (bubble! :profile (+ x w -60))
+      ;; The omnibox dropdown: typing in the address bar.
+      (move! (+ x 600) bar) (click! 272) (pump! 300)
+      (key! 20) (key! 18) (pump! 1500)
+      (record! :omnibox true)
+      (key! esc) (key! esc) (pump! 600)
+      (record! :omnibox-closed false)
+      ;; The download bubble opens by itself when a download finishes.
+      (move! (+ x 60) (+ y 140)) (click! 272) (pump! 2500)
+      (record! :download true)
+      (key! esc) (pump! 600)
+      (record! :download-closed false))))
 
 (spit (str out "/facts.edn") (pr-str @facts))
 (p/destroy-tree chrome)

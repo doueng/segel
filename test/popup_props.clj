@@ -3,8 +3,11 @@
 ;;
 ;; Each case is a random tree of 1-4 popups on window A, tiled beside window
 ;; B: every popup has a random parent (A or an earlier popup), a random anchor
-;; rect inside its parent, size, anchor, gravity, constraint adjustment bits
-;; and offset. The client opens them one by one. Then:
+;; rect inside its parent, size, anchor, gravity, constraint adjustment bits,
+;; offset and reactive flag. Either none grabs (a tooltip, a bubble) or each
+;; grabs with a click's serial, opening on the one before (a menu). Up to 3
+;; desync subsurfaces hang on A or a popup, above or below their parent (as
+;; Chrome's bubbles do, above). The client opens them one by one. Then:
 ;;
 ;;   mapped       every popup is configured and draws, and segel counts them all
 ;;   placed       an axis with no adjustment bits keeps the position and size
@@ -12,11 +15,18 @@
 ;;                keeps its position; an axis that may slide or resize ends on
 ;;                the output when the popup fits it; only a resize may change
 ;;                the size
+;;   grab         segel holds a grab exactly while grabbing popups are up
+;;   reactive     when A moves and resizes, each reactive popup is configured
+;;                again and placed by the rules above in its new spot; others
+;;                are left alone
 ;;   on top       each popup shows its own colour where no other popup covers
-;;                it, over its parent and over window B
-;;   dismissed    the case ends by closing the popups (children first) or by
-;;                focusing B, which dismisses every popup of A (popup_done to
-;;                each); either way segel holds no popup and no grab after
+;;                it, over its parent and over window B; each subsurface shows
+;;                its own, or its parent's where it is below its parent
+;;   frames       a subsurface's own commit gets its frame callback
+;;   dismissed    the case ends by closing the popups (children first), by
+;;                focusing B or by clicking B, which dismisses every popup of A
+;;                (popup_done to each); either way segel holds no popup and no
+;;                grab after
 ;;
 ;; Then, once: unmapping A dismisses its popups.
 ;;
@@ -131,11 +141,28 @@
                 :h (gen/frequency [[3 (gen/choose 8 300)] [1 (gen/choose 300 900)]])
                 :anchor (gen/choose 0 8) :gravity (gen/choose 0 8)
                 :adj (gen/frequency [[2 (gen/return 0)] [1 (gen/return 63)] [4 (gen/choose 0 63)]])
-                :ox (gen/choose -40 40) :oy (gen/choose -40 40)))
+                :ox (gen/choose -40 40) :oy (gen/choose -40 40)
+                :reactive gen/boolean))
+
+;; A wl_subsurface of the window or of a popup, at a point inside its parent,
+;; maybe hanging past it, above its parent (as Chrome's bubbles) or below.
+(def gen-sub
+  (gen/hash-map :parent-pick gen/nat
+                :fx (gen/choose 0 99) :fy (gen/choose 0 99)
+                :w (gen/choose 8 300) :h (gen/choose 8 300)
+                :below (gen/frequency [[3 (gen/return false)] [1 (gen/return true)]])))
 
 (def gen-case
   (gen/hash-map :popups (gen/vector gen-popup 1 4)
-                :end (gen/elements [:close :focus-away])))
+                ;; Grabbing popups (a menu) or none grabbing (a tooltip, a
+                ;; bubble): with a grab each opens on the one before, as the
+                ;; protocol requires of a grab.
+                :grab gen/boolean
+                :subs (gen/vector gen-sub 0 3)
+                ;; Move and resize window A while the popups are up.
+                :relayout gen/boolean
+                :ratio (gen/choose 25 75)
+                :end (gen/elements [:close :focus-away :click-outside])))
 
 ;; ------------------------------------------------------------------ one case
 
@@ -165,97 +192,213 @@
 
 (defn inside? [[x y w h] [px py]] (and (<= x px) (< px (+ x w)) (<= y py) (< py (+ y h))))
 
+(def grey [96 96 96])
+
+(defn placement-problems
+  "The positioner rules for popup ID placed at ABS under a parent at PARENT-ABS."
+  [id {:keys [abs pos parent-abs]} [ow oh]]
+  (let [[ux uy uw uh] (unconstrained pos)
+        [px py] parent-abs
+        want-abs [(+ px ux) (+ py uy) uw uh]
+        adj (:adj pos)]
+    (for [[axis pos-i size-i sl fl rs out-len] [[:x 0 2 slide-x flip-x resize-x ow] [:y 1 3 slide-y flip-y resize-y oh]]
+          :let [moves? (or (bit? adj sl) (bit? adj fl) (bit? adj rs))
+                start (want-abs pos-i) len (want-abs size-i)
+                fits-unconstrained? (and (>= start 0) (<= (+ start len) out-len))
+                info {:got abs :want want-abs :adj adj :output [ow oh]}]
+          p [(when (and (not moves?) (not (and (= (abs pos-i) start) (= (abs size-i) len))))
+               [:moved-without-adjustment id axis info])
+             (when (and moves? fits-unconstrained? (not (and (= (abs pos-i) start) (= (abs size-i) len))))
+               [:moved-though-it-fit id axis info])
+             (when (and (not (bit? adj rs)) (not= (abs size-i) len))
+               [:resized-without-resize id axis info])
+             ;; A slide always brings it on; a resize only when part of it is
+             ;; on already (wholly off, it would need a size below 1).
+             (when (and (or (bit? adj sl) (and (bit? adj rs) (< start out-len) (> (+ start len) 0)))
+                        (<= len out-len)
+                        (not (and (>= (abs pos-i) 0) (<= (+ (abs pos-i) (abs size-i)) out-len))))
+               [:off-output id axis info])]
+          :when p]
+      p)))
+
+(defn last-configure [c id from]
+  (some->> (drop from @(:lines c))
+           (keep #(re-matches (re-pattern (str "configure " id " (-?\\d+) (-?\\d+) (\\d+) (\\d+)")) %))
+           last rest (mapv parse-long)))
+
+(defn absolutes
+  "PLACED with :abs and :parent-abs from WIN's rect and each popup's :rel,
+  parents first."
+  [placed win]
+  (reduce (fn [m id]
+            (let [{:keys [parent rel]} (m id)
+                  [bx by] (if (zero? parent) [(:x win) (:y win)] (take 2 (:abs (m parent))))]
+              (update m id assoc :parent-abs [bx by] :abs [(+ bx (rel 0)) (+ by (rel 1)) (rel 2) (rel 3)])))
+          placed (sort (keys placed))))
+
+(defn click-at! [[x y]]
+  (core/inject-pointer! (double x) (double y)) (pump! 60)
+  (core/inject-button! 272 true) (pump! 60)
+  (core/inject-button! 272 false) (pump! 100))
+
 (defn run-case
-  "Open CASE's popups on A; return {:problems [...]} after closing them."
-  [{:keys [popups end]}]
+  "Open CASE's popups and subsurfaces on A; return {:problems [...]} after
+  closing them."
+  [{:keys [popups end grab subs relayout ratio] :or {subs [] ratio 50}}]
   (let [c @a
         send! (:send! c)
         win (window-of c)
-        [ow oh] (core/output-size)
+        out-size (core/output-size)
+        [ow oh] out-size
         problems (atom [])
         bad! (fn [& xs] (swap! problems conj (vec xs)))
-        placed (atom {})] ; id -> {:abs [x y w h] :rel [..] :spec ..}
+        placed (atom (sorted-map)) ; id -> {:rel [x y w h] :pos .. :parent ..}
+        sub-specs (atom (sorted-map))] ; id -> {:parent :rel [x y w h] :below}
     (vm/focus! (:id win))
     (pump! 60)
+    ;; A grab needs the serial of a button the client got.
+    (when grab
+      (let [from (count @(:lines c))]
+        (click-at! [(+ (:x win) (quot (:w win) 2)) (+ (:y win) (quot (:h win) 2))])
+        (when-not (wait-line c #"button \d+" from 1000) (bad! :no-button-serial))))
     (doseq [[i spec] (map-indexed vector popups)
             :let [id (inc i)
                   parents (into [0] (keys @placed))
-                  parent (nth parents (mod (:parent-pick spec) (count parents)))
+                  parent (if grab (peek parents) (nth parents (mod (:parent-pick spec) (count parents))))
                   [pw ph] (if (zero? parent) [(:w win) (:h win)] (drop 2 (:rel (@placed parent))))
                   ax (quot (* (:fx spec) pw) 100) ay (quot (* (:fy spec) ph) 100)
                   aw (max 1 (quot (* (:fw spec) (- pw ax)) 100)) ah (max 1 (quot (* (:fh spec) (- ph ay)) 100))
                   pos (merge spec {:ax ax :ay ay :aw aw :ah ah})
                   from (count @(:lines c))]]
-      (send! (str/join " " (into ["popup" id parent ax ay aw ah] (map pos [:w :h :anchor :gravity :adj :ox :oy]))))
+      (send! (str/join " " (concat ["popup" id parent ax ay aw ah] (map pos [:w :h :anchor :gravity :adj :ox :oy])
+                                    [(if grab 1 0) (if (:reactive spec) 1 0)])))
       (if-let [[_ x y w h] (wait-line c (re-pattern (str "configure " id " (-?\\d+) (-?\\d+) (\\d+) (\\d+)")) from 2000)]
-        (let [rel (mapv parse-long [x y w h])
-              [bx by] (if (zero? parent) [(:x win) (:y win)] (take 2 (:abs (@placed parent))))
-              abs [(+ bx (rel 0)) (+ by (rel 1)) (rel 2) (rel 3)]]
-          (swap! placed assoc id {:abs abs :rel rel :pos pos :parent parent :parent-abs [bx by]})
-          (when-not (wait-line c (re-pattern (str "mapped " id " .*")) from 2000)
-            (bad! :not-mapped id)))
+        (do (swap! placed assoc id {:rel (mapv parse-long [x y w h]) :pos pos :parent parent})
+            (swap! placed absolutes win)
+            (when-not (wait-line c (re-pattern (str "mapped " id " .*")) from 2000)
+              (bad! :not-mapped id)))
         (bad! :not-configured id pos)))
+    ;; Subsurfaces: ids after the popups', so every colour differs.
+    (doseq [[i spec] (map-indexed vector subs)
+            :let [id (+ 5 i)
+                  parents (into [0] (keys @placed))
+                  parent (nth parents (mod (:parent-pick spec) (count parents)))
+                  [pw ph] (if (zero? parent) [(:w win) (:h win)] (drop 2 (:rel (@placed parent))))
+                  rel [(quot (* (:fx spec) pw) 100) (quot (* (:fy spec) ph) 100) (:w spec) (:h spec)]
+                  from (count @(:lines c))]]
+      (send! (str/join " " (concat ["sub" id parent] rel [(if (:below spec) 1 0)])))
+      (if (wait-line c (re-pattern (str "sub " id)) from 2000)
+        (swap! sub-specs assoc id {:parent parent :rel rel :below (:below spec)})
+        (bad! :sub-not-made id)))
     (pump! 200)
     (let [n (count @placed)
           st (popup-state)]
       (when-not (= n (:popups st)) (bad! :popup-count n st))
+      (when-not (= (boolean (and grab (pos? n))) (:grab st)) (bad! :grab-state {:grab grab :segel st}))
       ;; placed
-      (doseq [[id {:keys [abs rel pos parent-abs]}] @placed
-              :let [[ux uy uw uh] (unconstrained pos)
-                    [px py] parent-abs
-                    want-abs [(+ px ux) (+ py uy) uw uh]
-                    [x y w h] abs
-                    adj (:adj pos)]]
-        (doseq [[axis pos-i size-i sl fl rs out-len] [[:x 0 2 slide-x flip-x resize-x ow] [:y 1 3 slide-y flip-y resize-y oh]]
-                :let [moves? (or (bit? adj sl) (bit? adj fl) (bit? adj rs))
-                      start (want-abs pos-i) len (want-abs size-i)
-                      fits-unconstrained? (and (>= start 0) (<= (+ start len) out-len))]]
-          (when-not moves?
-            (when-not (and (= (abs pos-i) start) (= (abs size-i) len))
-              (bad! :moved-without-adjustment id axis {:got abs :want want-abs :adj adj})))
-          (when (and moves? fits-unconstrained?)
-            (when-not (and (= (abs pos-i) start) (= (abs size-i) len))
-              (bad! :moved-though-it-fit id axis {:got abs :want want-abs :adj adj})))
-          (when (and (not (bit? adj rs)) (not= (abs size-i) len))
-            (bad! :resized-without-resize id axis {:got abs :want want-abs :adj adj}))
-          (when (and (or (bit? adj sl) (bit? adj rs)) (<= len out-len))
-            (when-not (and (>= (abs pos-i) 0) (<= (+ (abs pos-i) (abs size-i)) out-len))
-              (bad! :off-output id axis {:got abs :want want-abs :adj adj :output [ow oh]})))))
-      ;; on top: each popup's own colour where no other popup covers it
-      (when (and (pos? n) (empty? @problems))
+      (doseq [[id p] @placed, pr (placement-problems id p out-size)] (apply bad! pr))
+      ;; reactive: moving and resizing A places its reactive popups again
+      (when (and relayout (pos? n) (empty? @problems))
+        (let [from (count @(:lines c))
+              ida (:id win) idb (:id (window-of @b))]
+          (vm/set-layout! [:hsplit {:ratio (/ ratio 100.0)} [:win idb] [:win ida]])
+          (wait-line c #"toplevel \d+ \d+" from 2000)
+          (pump! 300)
+          (let [win2 (window-of c)]
+            (when (= (mapv win [:x :y :w :h]) (mapv win2 [:x :y :w :h])) (bad! :relayout-did-not-move win win2))
+            (doseq [[id {:keys [pos]}] @placed
+                    :let [again (last-configure c id from)]]
+              (if (:reactive pos)
+                (if again
+                  (swap! placed assoc-in [id :rel] again)
+                  (bad! :reactive-not-placed-again id))
+                (when again (bad! :non-reactive-placed-again id again))))
+            (swap! placed absolutes win2)
+            (doseq [[id p] @placed :when (:reactive (:pos p)), pr (placement-problems id p out-size)]
+              (apply bad! :after-relayout pr)))))
+      ;; on top: each popup's own colour where no other popup covers it, and
+      ;; each subsurface's where nothing else is, or its parent's when it is
+      ;; below its parent
+      (when (and (or (pos? n) (seq @sub-specs)) (empty? @problems))
         (let [shot (screenshot)
-              scale (/ (double (:w shot)) ow)]
+              scale (/ (double (:w shot)) ow)
+              win-now (window-of c)
+              win-rect (mapv win-now [:x :y :w :h])
+              sub-abs (into {} (for [[id {:keys [parent rel]}] @sub-specs
+                                     :let [[bx by] (if (zero? parent) [(:x win-now) (:y win-now)] (take 2 (:abs (@placed parent))))]]
+                                 [id [(+ bx (rel 0)) (+ by (rel 1)) (rel 2) (rel 3)]]))
+              grid (fn [[x y w h]]
+                     (for [fx [0.5 0.2 0.8 0.35 0.65 0.1 0.9] fy [0.5 0.2 0.8 0.35 0.65 0.1 0.9]]
+                       [(int (+ x (* fx w))) (int (+ y (* fy h)))]))
+              clear? (fn [[x y w h] [px py :as pt] others]
+                       (and (<= 3 px (- ow 4)) (<= 3 py (- oh 4))
+                            (>= (- px x) 3) (>= (- (+ x w) px) 4) (>= (- py y) 3) (>= (- (+ y h) py) 4)
+                            (not-any? #(inside? (mapv + % [-3 -3 6 6]) pt) others)))
+              check! (fn [what id pt want]
+                       (let [got (rgb-at shot (int (* scale (first pt))) (int (* scale (second pt))))]
+                         (swap! pixel-checks inc)
+                         (when-not (near? got want)
+                           (bad! what id {:at pt :got got :want want}))))]
           (doseq [[id {:keys [abs]}] @placed
-                  :let [[x y w h] abs
-                        others (vals (dissoc @placed id))
-                        pts (for [fx [0.5 0.2 0.8 0.35 0.65] fy [0.5 0.2 0.8 0.35 0.65]]
-                              [(int (+ x (* fx w))) (int (+ y (* fy h)))])
-                        pt (first (filter (fn [[px py :as pt]]
-                                            (and (<= 3 px (- ow 4)) (<= 3 py (- oh 4))
-                                                 (>= (- px x) 3) (>= (- (+ x w) px) 4) (>= (- py y) 3) (>= (- (+ y h) py) 4)
-                                                 (not-any? #(inside? (mapv + (:abs %) [-3 -3 6 6]) pt) others)))
-                                          pts))]
-                  :when pt
-                  :let [got (rgb-at shot (int (* scale (first pt))) (int (* scale (second pt))))]]
-            (swap! pixel-checks inc)
-            (when-not (near? got (colour-of id))
-              (bad! :not-on-top id {:at pt :got got :want (colour-of id)})))))
+                  :let [others (concat (map :abs (vals (dissoc @placed id))) (vals sub-abs))
+                        pt (first (filter #(clear? abs % others) (grid abs)))]
+                  :when pt]
+            (check! :not-on-top id pt (colour-of id)))
+          (doseq [[id {:keys [parent below]}] @sub-specs
+                  :let [r (sub-abs id)
+                        parent-abs (when (pos? parent) (:abs (@placed parent)))
+                        others (concat (map :abs (vals (dissoc @placed parent))) (vals (dissoc sub-abs id)))
+                        ;; A window's subsurface is checked inside its window,
+                        ;; where window B never draws.
+                        pt (first (filter #(and (clear? r % others) (or (pos? parent) (inside? win-rect %)))
+                                          (grid r)))]
+                  :when pt]
+            (check! :subsurface-not-drawn id pt
+                    (cond (not below) (colour-of id)
+                          (zero? parent) grey
+                          (inside? parent-abs pt) (colour-of parent)
+                          :else (colour-of id))))))
+      ;; a subsurface's own commit (desync) gets its frame callback, so a
+      ;; bubble that animates keeps drawing (segel renders each output frame,
+      ;; so this guards the frame-done walk, not the commit listener)
+      (doseq [id (keys @sub-specs)
+              :let [from (count @(:lines c))]]
+        (send! (str "subframe " id))
+        (when-not (wait-line c (re-pattern (str "frame " id)) from 1000)
+          (bad! :subsurface-no-frame id)))
       ;; dismissed
       (let [from (count @(:lines c))
-            ids (keys @placed)]
+            ids (keys @placed)
+            spot (when (= end :click-outside)
+                   (let [wb (window-of @b)
+                         rects (concat (map :abs (vals @placed)) [(mapv (window-of c) [:x :y :w :h])])]
+                     (first (filter (fn [pt] (not-any? #(inside? (mapv + % [-2 -2 4 4]) pt) rects))
+                                    (for [fx [0.5 0.1 0.9 0.3 0.7] fy [0.5 0.1 0.9 0.3 0.7]]
+                                      [(int (+ (:x wb) (* fx (:w wb)))) (int (+ (:y wb) (* fy (:h wb))))])))))
+            end (if (and (= end :click-outside) (nil? spot)) :focus-away end)]
         (case end
           :close (doseq [id (sort > ids)] (send! (str "close " id)))
-          :focus-away (do (vm/focus! (:id (window-of @b))) (pump! 100)))
+          :focus-away (do (vm/focus! (:id (window-of @b))) (pump! 100))
+          :click-outside (click-at! spot))
         (doseq [id ids]
           (when-not (wait-line c (re-pattern (str "closed " id)) from 2000)
             (bad! :not-closed id end)))
-        (when (= end :focus-away)
+        (when (not= end :close)
           (doseq [id ids]
             (when-not (some #(= (str "done " id) %) (drop from @(:lines c)))
-              (bad! :not-dismissed-on-focus-away id))))
+              (bad! :not-dismissed id end))))
+        (doseq [[id {:keys [parent]}] @sub-specs :when (zero? parent)] (send! (str "unsub " id)))
+        (doseq [id (keys @sub-specs)]
+          (when-not (wait-line c (re-pattern (str "unsubbed " id)) from 2000)
+            (bad! :sub-not-gone id)))
         (pump! 150)
         (let [st (popup-state)]
           (when-not (= {:popups 0 :grab false} st) (bad! :left-over st)))
+        (when relayout
+          (let [from (count @(:lines c))]
+            (vm/set-layout! [:hsplit {:ratio 0.5} [:win (:id win)] [:win (:id (window-of @b))]])
+            (wait-line c #"toplevel \d+ \d+" from 2000)
+            (pump! 300)))
         ;; A client that hit a protocol error is gone; later cases would lie.
         (when-let [e (some #(when (str/starts-with? % "error") %) @(:lines c))]
           (bad! :client-error e))))
@@ -272,6 +415,9 @@
 (up! @a)
 (reset! b (spawn-client "props-b"))
 (up! @b)
+(pump! 300)
+;; A known layout: A left, B right, halves (a case that moves A puts it back).
+(vm/set-layout! [:hsplit {:ratio 0.5} [:win (:id (window-of @a))] [:win (:id (window-of @b))]])
 (pump! 500)
 (println "popup properties: seed" seed "cases" n-tests "windows" (window-of @a) (window-of @b) "output" (core/output-size))
 

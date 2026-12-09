@@ -12,6 +12,16 @@ pub const windows_max: usize = 1024;
 /// rather than left unconfigured holding a grab.
 pub const popups_max: usize = 64;
 
+/// Maximum wl_subsurfaces tracked at once, across all windows, popups and
+/// layer surfaces (Chrome's bubbles: the bookmark star's, site info, the
+/// profile menu, the omnibox dropdown). Tracking is what damages the frame
+/// when one commits; one past this still draws, but its own commits add no
+/// damage.
+pub const subsurfaces_max: usize = 128;
+
+/// Maximum subsurfaces drawn per window per frame, below and above it.
+pub const subsurfaces_draw_max: usize = 32;
+
 /// Maximum layer-shell surfaces (e.g., slurp or third-party overlays).
 pub const layers_max: usize = 32;
 

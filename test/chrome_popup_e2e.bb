@@ -10,6 +10,13 @@
 ;;   a submenu nests (a popup whose parent is a popup)
 ;;   Escape, an outside click and picking an item close it
 ;;
+;; and Chrome's bubbles, which it draws as wl_subsurfaces of its window, not
+;; popups: the bookmark star's, site info, the profile menu, the omnibox
+;; dropdown and the download bubble each show (screenshot changed at the
+;; middle of the subsurface) and Escape closes them. The extensions (puzzle)
+;; menu cannot be shown: branded Chrome ignores --load-extension, and a fresh
+;; profile has no extension to show it.
+;;
 ;; Usage: bb test/chrome_popup_e2e.bb  (SEGEL_BIN, default build/segel; VKBD,
 ;; default build/vkbd_hold). Exits 77 when the com.google.Chrome flatpak is
 ;; missing. Chrome runs on its own throwaway profile, never the user's.
@@ -93,6 +100,50 @@
         (when (@popups pid) (swap! popups assoc-in [pid :done] n))))
     {:popups @popups :toplevel @toplevel :xdg->popup @xdg->popup}))
 
+(defn parse-subs
+  "Subsurfaces from a WAYLAND_DEBUG log, where Chrome draws its bubbles (the
+  bookmark star's, site info, the profile menu, the omnibox dropdown, the
+  download bubble): {sub-id {:surface :parent :at :pos [[line x y]] :size
+  [[line w h]] :mapped line :destroyed line}}, sizes from the surface's
+  wp_viewport destination, and the toplevel's window geometry [[line x y]]."
+  [lines]
+  (let [subs (atom {}) wl->sub (atom {}) vp->wl (atom {}) geo (atom []) tl-xdg (atom nil)]
+    (doseq [[n l] (map-indexed vector lines)]
+      (when-let [[_ s] (re-find #"-> xdg_surface#(\d+)\.get_toplevel" l)] (reset! tl-xdg s))
+      (when-let [[_ s x y] (re-find #"-> xdg_surface#(\d+)\.set_window_geometry\((-?\d+), (-?\d+)," l)]
+        (when (= s @tl-xdg) (swap! geo conj [n (parse-long x) (parse-long y)])))
+      (when-let [[_ v w] (re-find #"-> wp_viewporter#\d+\.get_viewport\(new id wp_viewport#(\d+), wl_surface#(\d+)\)" l)]
+        (swap! vp->wl assoc v w))
+      (when-let [[_ sid w par] (re-find #"-> wl_subcompositor#\d+\.get_subsurface\(new id wl_subsurface#(\d+), wl_surface#(\d+), wl_surface#(\d+)\)" l)]
+        (swap! subs assoc sid {:surface w :parent par :at n :pos [] :size []})
+        (swap! wl->sub assoc w sid))
+      (when-let [[_ sid x y] (re-find #"-> wl_subsurface#(\d+)\.set_position\((-?\d+), (-?\d+)\)" l)]
+        (when (@subs sid) (swap! subs update-in [sid :pos] conj [n (parse-long x) (parse-long y)])))
+      (when-let [[_ v w h] (re-find #"-> wp_viewport#(\d+)\.set_destination\((-?\d+), (-?\d+)\)" l)]
+        (when-let [sid (@wl->sub (@vp->wl v))]
+          (when (@subs sid) (swap! subs update-in [sid :size] conj [n (parse-long w) (parse-long h)]))))
+      (when-let [[_ w] (re-find #"-> wl_surface#(\d+)\.attach\(wl_buffer#\d+" l)]
+        (when-let [sid (@wl->sub w)]
+          (when (and (@subs sid) (not (get-in @subs [sid :mapped]))) (swap! subs assoc-in [sid :mapped] n))))
+      (when-let [[_ sid] (re-find #"-> wl_subsurface#(\d+)\.destroy\(\)" l)]
+        (when (@subs sid)
+          (swap! subs assoc-in [sid :destroyed] n)
+          (swap! wl->sub dissoc (get-in @subs [sid :surface]))
+          (swap! subs (fn [m] (assoc m (str sid "@" n) (m sid))))
+          (swap! subs dissoc sid))))
+    {:subs @subs :geometry @geo}))
+
+(defn sub-rect
+  "Output-logical [x y w h] of subsurface S as of LINE: the window's origin
+  less its geometry offset, plus the subsurface position, at its viewport size."
+  [{:keys [geometry]} win s line]
+  (let [before #(last (filter (fn [[n]] (< n line)) %))
+        [_ gx gy] (before geometry)
+        [_ x y] (before (:pos s))
+        [_ w h] (before (:size s))]
+    (when (and gx x w)
+      [(+ (:x win) (- gx) x) (+ (:y win) (- gy) y) w h])))
+
 (defn alive-at [popups line]
   (into {} (filter (fn [[_ p]] (and (< (:at p) line) (not (some-> (:destroyed p) (< line)))))) popups))
 
@@ -119,6 +170,7 @@
       facts (let [f (str dir "/facts.edn")] (when (fs/exists? f) (edn/read-string (slurp f))))
       lines (let [f (str dir "/chrome.err")] (if (fs/exists? f) (vec (str/split-lines (slurp f))) []))
       wl (parse-wl lines)
+      sw (parse-subs lines)
       win (:window facts)
       [ow oh] (:output facts)
       steps (:steps facts)
@@ -151,6 +203,24 @@
                                 (str what ": opens at the pointer") {:rect nr :pointer near})))
                      (when-let [ps (:popup (step s))]
                        (gate! (= n (:popups ps)) (str what ": segel's popup-state agrees") ps))))
+      check-bubble (fn [s what]
+                     (let [line (:wl (step s) 0)
+                           ;; The bubble is the largest subsurface made since
+                           ;; the step before and still up (a tooltip is smaller).
+                           prev (:wl (last (take-while #(not= s (:step %)) steps)) 0)
+                           made (filter (fn [[_ b]] (< prev (:at b) line)) (:subs sw))
+                           up (filter (fn [[_ b]] (not (some-> (:destroyed b) (< line)))) made)
+                           area (fn [[_ b]] (let [[_ w h] (last (filter #(< (first %) line) (:size b)))] (* (or w 0) (or h 0))))
+                           [_ b] (last (sort-by area up))
+                           alive? (some? b)
+                           rect (when b (sub-rect sw win b line))]
+                       (gate! alive? (str what ": Chrome made a subsurface for it") (count made))
+                       (gate! (and b (:mapped b) (< (:mapped b) line)) (str what ": it attached a buffer"))
+                       (gate! (on-output? rect) (str what ": it lies on the output") {:rect rect :output [ow oh]})
+                       (gate! (shows? s rect) (str what ": segel draws it (screenshot changed at its middle)") rect)
+                       (when-let [c (step (keyword (str (name s) "-closed")))]
+                         (gate! (and b (:destroyed b) (< (:destroyed b) (:wl c)))
+                                (str what ": Escape closes it")))))
       check-closed (fn [s what]
                      (gate! (empty? (alive s)) (str what) (keys (alive s)))
                      (when-let [ps (:popup (step s))]
@@ -174,6 +244,12 @@
     (println "<select>")
     (check-open :select "select list" 1)
     (check-closed :select-closed "picking an item closes it")
+    (println "bubbles (subsurfaces)")
+    (check-bubble :star "bookmark star bubble")
+    (check-bubble :site-info "site info bubble")
+    (check-bubble :profile "profile menu")
+    (check-bubble :omnibox "omnibox dropdown")
+    (check-bubble :download "download bubble")
     (println "invariants")
     (let [ps (:popups wl)]
       (gate! (every? #(seq (:configure %)) (vals ps)) "every popup Chrome made was configured"

@@ -157,6 +157,7 @@ pub const Window = struct {
     l_set_app_id: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_req_fullscreen: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_req_maximize: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_subsurface: c.wl_listener = std.mem.zeroes(c.wl_listener),
 
     /// Server-side decoration object; its mode is sent once the surface is initialized.
     deco: ?*c.wlr_xdg_toplevel_decoration_v1 = null,
@@ -236,9 +237,29 @@ pub const PopupSlot = struct {
     used: bool = false,
     comp: *Compositor = undefined,
     popup: ?*c.wlr_xdg_popup = null,
+    /// The slot (logical x, y, w, h) of its window when segel last placed it:
+    /// a reactive popup is placed again once that changes.
+    placed_in: [4]i32 = .{ 0, 0, 0, 0 },
     l_commit: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_reposition: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_subsurface: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
+/// A wl_subsurface of a window, popup or layer surface, or of another
+/// subsurface: Chrome draws its Views bubbles (the bookmark star's, site
+/// info, the profile menu, the omnibox dropdown, the download bubble) in
+/// one over its window. render/gpu.zig draws the tree with its window;
+/// this slot damages the frame and schedules one when it commits on its own
+/// (a desync subsurface's commit never reaches its window's, whose handler
+/// damages only the window's rect) or goes away, as a popup's commit does (T363).
+pub const SubsurfaceSlot = struct {
+    used: bool = false,
+    comp: *Compositor = undefined,
+    sub: ?*c.wlr_subsurface = null,
+    l_commit: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_subsurface: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
 
 /// A wlr-layer-shell surface: slurp's region picker, a bar, a launcher
@@ -263,6 +284,7 @@ pub const LayerSlot = struct {
     l_map: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_unmap: c.wl_listener = std.mem.zeroes(c.wl_listener),
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    l_new_subsurface: c.wl_listener = std.mem.zeroes(c.wl_listener),
 
     /// Drawn and hit-tested above windows: the top and overlay layers.
     fn above(self: *const LayerSlot) bool {
@@ -376,6 +398,8 @@ pub const Compositor = struct {
 
     windows: [limits.windows_max]Window = @splat(.{}),
     popups: [limits.popups_max]PopupSlot = @splat(.{}),
+    subsurfaces: [limits.subsurfaces_max]SubsurfaceSlot = @splat(.{}),
+    subsurfaces_full_logged: bool = false,
     layers: [limits.layers_max]LayerSlot = @splat(.{}),
     /// Buttons whose press went to segel's own UI (tab bar, palette): their
     /// release goes there too, never to a client that saw no press.
@@ -762,6 +786,7 @@ pub const Compositor = struct {
         if (self.scene.checkBarrierTimeout(now)) {
             self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
             self.syncSuspendedStates();
+            self.replaceReactivePopups();
             self.scheduleAllOutputs();
         }
 
@@ -970,6 +995,7 @@ pub const Compositor = struct {
         if (!self.scene.has_pending) {
             self.scene.perf.last_flip_wait_us = 0;
             self.syncSuspendedStates();
+            self.replaceReactivePopups();
         }
         self.scheduleAllOutputs();
     }
@@ -2228,6 +2254,7 @@ pub const Compositor = struct {
                 addListener(&tl.events.set_app_id, &slot.l_set_app_id, onWinSetAppId);
                 addListener(&tl.events.request_fullscreen, &slot.l_req_fullscreen, onWinReqFullscreen);
                 addListener(&tl.events.request_maximize, &slot.l_req_maximize, onWinReqMaximize);
+                addListener(&tl.base.*.surface.*.events.new_subsurface, &slot.l_new_subsurface, onWinNewSubsurface);
                 return;
             }
         }
@@ -2256,6 +2283,7 @@ pub const Compositor = struct {
             addListener(&ls.surface.*.events.map, &slot.l_map, onLayerMap);
             addListener(&ls.surface.*.events.unmap, &slot.l_unmap, onLayerUnmap);
             addListener(&ls.events.destroy, &slot.l_destroy, onLayerDestroy);
+            addListener(&ls.surface.*.events.new_subsurface, &slot.l_new_subsurface, onLayerNewSubsurface);
             return;
         }
         std.debug.print("segel: {d} layer surfaces open; refusing a new one\n", .{limits.layers_max});
@@ -2327,8 +2355,66 @@ pub const Compositor = struct {
         removeListener(&slot.l_map);
         removeListener(&slot.l_unmap);
         removeListener(&slot.l_destroy);
+        removeListener(&slot.l_new_subsurface);
         slot.* = .{};
         comp.layersChanged();
+    }
+
+    fn onWinNewSubsurface(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const w: *Window = @fieldParentPtr("l_new_subsurface", @as(*c.wl_listener, @ptrCast(listener)));
+        w.comp.trackSubsurface(@ptrCast(@alignCast(data orelse return)));
+    }
+
+    fn onPopupNewSubsurface(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const slot: *PopupSlot = @fieldParentPtr("l_new_subsurface", @as(*c.wl_listener, @ptrCast(listener)));
+        slot.comp.trackSubsurface(@ptrCast(@alignCast(data orelse return)));
+    }
+
+    fn onLayerNewSubsurface(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const slot: *LayerSlot = @fieldParentPtr("l_new_subsurface", @as(*c.wl_listener, @ptrCast(listener)));
+        slot.comp.trackSubsurface(@ptrCast(@alignCast(data orelse return)));
+    }
+
+    fn onSubNewSubsurface(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const slot: *SubsurfaceSlot = @fieldParentPtr("l_new_subsurface", @as(*c.wl_listener, @ptrCast(listener)));
+        slot.comp.trackSubsurface(@ptrCast(@alignCast(data orelse return)));
+    }
+
+    /// Follow SUB's commits, its own subsurfaces and its end, so the screen
+    /// redraws when it changes (see SubsurfaceSlot).
+    fn trackSubsurface(self: *Compositor, sub: *c.wlr_subsurface) void {
+        for (&self.subsurfaces) |*slot| {
+            if (slot.used) continue;
+            slot.* = .{ .used = true, .comp = self, .sub = sub };
+            addListener(&sub.surface.*.events.commit, &slot.l_commit, onSubCommit);
+            addListener(&sub.events.destroy, &slot.l_destroy, onSubDestroy);
+            addListener(&sub.surface.*.events.new_subsurface, &slot.l_new_subsurface, onSubNewSubsurface);
+            return;
+        }
+        if (!self.subsurfaces_full_logged) {
+            self.subsurfaces_full_logged = true;
+            std.debug.print("segel: {d} subsurfaces tracked; the commits of more add no damage\n", .{limits.subsurfaces_max});
+        }
+    }
+
+    fn onSubCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *SubsurfaceSlot = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
+        slot.comp.scene.markFullDamage();
+        slot.comp.scheduleAllOutputs();
+    }
+
+    fn onSubDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *SubsurfaceSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        const comp = slot.comp;
+        removeListener(&slot.l_commit);
+        removeListener(&slot.l_destroy);
+        removeListener(&slot.l_new_subsurface);
+        slot.* = .{};
+        comp.scene.markFullDamage();
+        comp.scheduleAllOutputs();
+        // The pointer may now be over the window under where it was.
+        const t: u32 = @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+        comp.updatePointerFocus(t);
     }
 
     /// The surface of the topmost mapped layer surface that asked for the
@@ -2383,6 +2469,7 @@ pub const Compositor = struct {
             addListener(&popup.base.*.surface.*.events.commit, &slot.l_commit, onPopupCommit);
             addListener(&popup.events.reposition, &slot.l_reposition, onPopupReposition);
             addListener(&popup.events.destroy, &slot.l_destroy, onPopupDestroy);
+            addListener(&popup.base.*.surface.*.events.new_subsurface, &slot.l_new_subsurface, onPopupNewSubsurface);
             return;
         }
         // Every slot taken: an untracked popup would never be configured and
@@ -2395,7 +2482,8 @@ pub const Compositor = struct {
     /// its positioner allows (sway's popup_unconstrain), and schedule its
     /// configure. wlroots sends a popup no configure by itself: without this
     /// it never maps, while its grab holds the pointer and keyboard (T343).
-    fn configurePopup(self: *Compositor, popup: *c.wlr_xdg_popup) void {
+    fn configurePopup(self: *Compositor, slot: *PopupSlot) void {
+        const popup = slot.popup orelse return;
         const w = popupWindow(popup) orelse {
             _ = c.wlr_xdg_surface_schedule_configure(popup.base);
             return;
@@ -2405,6 +2493,7 @@ pub const Compositor = struct {
             _ = c.wlr_xdg_surface_schedule_configure(popup.base);
             return;
         };
+        slot.placed_in = .{ pw.x, pw.y, pw.w, pw.h };
         const ow, const oh = self.outputSize();
         const box = c.wlr_box{
             .x = -pw.x + tl.*.base.*.geometry.x,
@@ -2418,21 +2507,36 @@ pub const Compositor = struct {
     fn onPopupCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const slot: *PopupSlot = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
         const popup = slot.popup orelse return;
-        if (popup.base.*.initial_commit) slot.comp.configurePopup(popup);
+        if (popup.base.*.initial_commit) slot.comp.configurePopup(slot);
         slot.comp.scene.markFullDamage();
         slot.comp.scheduleAllOutputs();
     }
 
     fn onPopupReposition(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const slot: *PopupSlot = @fieldParentPtr("l_reposition", @as(*c.wl_listener, @ptrCast(listener)));
-        const popup = slot.popup orelse return;
-        slot.comp.configurePopup(popup);
+        slot.comp.configurePopup(slot);
+    }
+
+    /// xdg_positioner.set_reactive: a reactive popup is placed again when its
+    /// window's slot moves or resizes (a layout change), so it stays at its
+    /// anchor and on the output. Called after each layout flip.
+    fn replaceReactivePopups(self: *Compositor) void {
+        for (&self.popups) |*slot| {
+            if (!slot.used) continue;
+            const popup = slot.popup orelse continue;
+            if (!popup.scheduled.rules.reactive or !popup.base.*.initialized) continue;
+            const w = popupWindow(popup) orelse continue;
+            const pw = self.scene.placed(w.id) orelse continue;
+            if (std.mem.eql(i32, &slot.placed_in, &[4]i32{ pw.x, pw.y, pw.w, pw.h })) continue;
+            self.configurePopup(slot);
+        }
     }
 
     fn releasePopup(slot: *PopupSlot) void {
         removeListener(&slot.l_commit);
         removeListener(&slot.l_reposition);
         removeListener(&slot.l_destroy);
+        removeListener(&slot.l_new_subsurface);
         slot.used = false;
         slot.popup = null;
     }
@@ -2518,6 +2622,7 @@ pub const Compositor = struct {
         if (w.comp.scene.onClientCommit(w.id, tl.base.*.current.configure_serial)) {
             w.comp.scene.perf.last_flip_wait_us = nowUs() - w.comp.scene.perf.staged_at_us;
             w.comp.syncSuspendedStates();
+            w.comp.replaceReactivePopups();
             w.comp.scheduleAllOutputs();
         }
         // A hidden window's frames change nothing on screen: no redraw.
@@ -2577,6 +2682,7 @@ pub const Compositor = struct {
         removeListener(&w.l_set_app_id);
         removeListener(&w.l_req_fullscreen);
         removeListener(&w.l_req_maximize);
+        removeListener(&w.l_new_subsurface);
         removeListener(&w.l_deco_destroy);
         removeListener(&w.l_deco_mode);
         w.deco = null;

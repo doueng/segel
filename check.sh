@@ -47,13 +47,17 @@
 #      dmabuf feedback in the card's modifiers, is scanned out directly, and its cursor
 #      goes on the overlay plane; skipped, saying how to load vkms, without a vkms card
 #  19. Popup properties (test/popup_props.clj): random xdg_popup trees from
-#      test/positioner_client.c on random positioners and parents are configured and
-#      mapped, placed as the positioner and its constraint adjustments allow, drawn above
-#      their parents and other windows, and dismissed by closing, a focus change or their
-#      window unmapping, leaving no popup or grab
-#  20. Real Chrome menus (test/chrome_popup_e2e.bb): the Google Chrome flatpak's three-dot
-#      menu, a submenu, right-click menus and a <select> list are configured, mapped, on
-#      the output and drawn, and Escape, an outside click or a pick closes them; skipped
+#      test/positioner_client.c on random positioners and parents, grabbing or not, are
+#      configured and mapped, placed as the positioner and its constraint adjustments
+#      allow (reactive ones again when their window moves), drawn above their parents and
+#      other windows, with random subsurfaces drawn above or below their parent, and
+#      dismissed by closing, a focus change, a click outside or their window unmapping,
+#      leaving no popup or grab
+#  20. Real Chrome menus and bubbles (test/chrome_popup_e2e.bb): the Google Chrome
+#      flatpak's three-dot menu, a submenu, right-click menus and a <select> list are
+#      configured, mapped, on the output and drawn, and Escape, an outside click or a pick
+#      closes them; its bubbles (subsurfaces: bookmark star, site info, profile menu,
+#      omnibox dropdown, download bubble) are drawn and Escape closes them; skipped
 #      without the flatpak
 #  21. Greeter properties (test/greeter_props.clj): segel.greeter's reducer against a
 #      pure model of greetd and PAM over random typing, Enter, Escape, Caps Lock, late
@@ -246,7 +250,7 @@ run_in_env sh -c '
   POSITIONER_CLIENT=build/positioner_client ./build/segel --headless-eval "(load-file \"test/popup_props.clj\")"
 '
 
-echo "== 20. Real Chrome menus under headless segel (Google Chrome flatpak)"
+echo "== 20. Real Chrome menus and bubbles under headless segel (Google Chrome flatpak)"
 set +e
 run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold bb test/chrome_popup_e2e.bb
 chrome_rc=$?

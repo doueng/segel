@@ -114,6 +114,82 @@ fn hasMappedPopup(surf: *c.wlr_surface) bool {
     return c.wl_list_empty(&xs.*.popups) == 0;
 }
 
+/// A window's mapped subsurfaces in draw order (wlr_surface_for_each_surface):
+/// those below the window's own surface, then those above it, each at its
+/// offset (logical) from that surface. Chrome draws its bubbles (the
+/// bookmark star's, site info, the profile menu, the omnibox dropdown) in
+/// subsurfaces over its window (T363).
+const SurfaceTree = struct {
+    const Item = struct { surf: *c.wlr_surface, sx: i32, sy: i32 };
+    items: [limits.subsurfaces_draw_max]Item = undefined,
+    len: usize = 0,
+    /// Items before this index are below the window's own surface.
+    below: usize = 0,
+    root: ?*c.wlr_surface = null,
+
+    fn add(surf: [*c]c.wlr_surface, sx: c_int, sy: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self: *SurfaceTree = @ptrCast(@alignCast(data orelse return));
+        const s: *c.wlr_surface = surf orelse return;
+        if (s == self.root) {
+            self.below = self.len;
+            return;
+        }
+        if (self.len >= self.items.len) return;
+        self.items[self.len] = .{ .surf = s, .sx = sx, .sy = sy };
+        self.len += 1;
+    }
+
+    fn of(root: *c.wlr_surface) SurfaceTree {
+        var t: SurfaceTree = .{ .root = root };
+        c.wlr_surface_for_each_surface(root, add, &t);
+        return t;
+    }
+
+    fn underneath(self: *const SurfaceTree) []const Item {
+        return self.items[0..self.below];
+    }
+
+    fn over(self: *const SurfaceTree) []const Item {
+        return self.items[self.below..self.len];
+    }
+};
+
+/// Physical rect of subsurface IT of a window whose buffer origin is OX,OY.
+fn subRect(it: SurfaceTree.Item, ox: f32, oy: f32, scale: f32) scene_mod.FRect {
+    return scene_mod.popupRect(ox, oy, it.sx, it.sy, it.surf.*.current.width, it.surf.*.current.height, scale);
+}
+
+/// Add SURF's texture to PASS at physical RECT (the fallback renderer).
+fn addSurfaceTexture(pass: *c.wlr_render_pass, surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32) void {
+    const tex = c.wlr_surface_get_texture(surf) orelse return;
+    var alpha = opacity;
+    var src: c.wlr_fbox = undefined;
+    c.wlr_surface_get_buffer_source_box(surf, &src);
+    if (src.width <= 0 or src.height <= 0) src = .{ .x = 0, .y = 0, .width = @floatFromInt(tex.*.width), .height = @floatFromInt(tex.*.height) };
+    c.wlr_render_pass_add_texture(pass, &c.wlr_render_texture_options{
+        .texture = tex,
+        .src_box = src,
+        .dst_box = .{
+            .x = @intFromFloat(@round(rect.x)),
+            .y = @intFromFloat(@round(rect.y)),
+            .width = @intFromFloat(@round(rect.w)),
+            .height = @intFromFloat(@round(rect.h)),
+        },
+        .alpha = &alpha,
+        .clip = null,
+        .transform = c.WL_OUTPUT_TRANSFORM_NORMAL,
+        .filter_mode = c.WLR_SCALE_FILTER_BILINEAR,
+        .blend_mode = c.WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+        .transfer_function = c.WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+        .primaries = null,
+        .color_encoding = c.WLR_COLOR_ENCODING_NONE,
+        .color_range = c.WLR_COLOR_RANGE_NONE,
+        .luminance_multiplier = null,
+        .wait_timeline = null,
+        .wait_point = 0,
+    });
+}
+
 const QuadProg = struct {
     prog: c.GLuint = 0,
     a_pos: c.GLint = -1,
@@ -494,6 +570,7 @@ pub const GpuRenderer = struct {
             const win_id = scene.directScanoutCandidate(logical_w, logical_h) orelse break :blk null;
             const surf = lookup.get_surface(lookup.ctx, win_id) orelse break :blk null;
             if (hasMappedPopup(surf)) break :blk null;
+            if (SurfaceTree.of(surf).len > 0) break :blk null;
             if (layerUp(lookup)) break :blk null;
             break :blk surf;
         };
@@ -723,6 +800,8 @@ pub const GpuRenderer = struct {
             c.wlr_surface_get_buffer_source_box(surf, &src);
             const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, surf.*.current.buffer_width, surf.*.current.buffer_height);
 
+            const tree = SurfaceTree.of(surf);
+            for (tree.underneath()) |it| self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
             self.drawTexturedQuadUv(
                 prog,
                 attribs.target,
@@ -739,26 +818,14 @@ pub const GpuRenderer = struct {
                 attribs.has_alpha,
                 uv,
             );
+            for (tree.over()) |it| self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
             if (pl.clip) c.glDisable(c.GL_SCISSOR_TEST);
         }
 
         // Popups (menus, dropdowns) over every window, square and unclipped.
         var popups: PopupList = .{};
         popups.collect(scene, scale, lookup);
-        for (popups.items[0..popups.len]) |pd| {
-            const tex = c.wlr_surface_get_texture(pd.surf) orelse continue;
-            if (!c.wlr_texture_is_gles2(tex)) continue;
-            var attribs: c.wlr_gles2_texture_attribs = undefined;
-            c.wlr_gles2_texture_get_attribs(tex, &attribs);
-            const prog = if (attribs.target == c.GL_TEXTURE_EXTERNAL_OES and self.p_winext.prog != 0)
-                &self.p_winext
-            else
-                &self.p_win2d;
-            var src: c.wlr_fbox = undefined;
-            c.wlr_surface_get_buffer_source_box(pd.surf, &src);
-            const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, pd.surf.*.current.buffer_width, pd.surf.*.current.buffer_height);
-            self.drawTexturedQuadUv(prog, attribs.target, attribs.tex, proj, pd.rect.x, pd.rect.y, pd.rect.w, pd.rect.h, 0, 0, .{}, pd.opacity, attribs.has_alpha, uv);
-        }
+        for (popups.items[0..popups.len]) |pd| self.drawSurfaceRect(proj, pd.surf, pd.rect, pd.opacity);
 
         // Check if any UI quad requests translucent backdrop blur.
         var any_blur = false;
@@ -895,6 +962,22 @@ pub const GpuRenderer = struct {
         has_alpha: bool,
     ) void {
         self.drawTexturedQuadUv(p, target, tex, proj, x, y, w, h, radius, border_w, border_col, opacity, has_alpha, .{ 0, 0, 1, 1 });
+    }
+
+    /// Draw SURF's buffer square at physical RECT (a popup, a subsurface).
+    fn drawSurfaceRect(self: *GpuRenderer, proj: [4]f32, surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32) void {
+        const tex = c.wlr_surface_get_texture(surf) orelse return;
+        if (!c.wlr_texture_is_gles2(tex)) return;
+        var attribs: c.wlr_gles2_texture_attribs = undefined;
+        c.wlr_gles2_texture_get_attribs(tex, &attribs);
+        const prog = if (attribs.target == c.GL_TEXTURE_EXTERNAL_OES and self.p_winext.prog != 0)
+            &self.p_winext
+        else
+            &self.p_win2d;
+        var src: c.wlr_fbox = undefined;
+        c.wlr_surface_get_buffer_source_box(surf, &src);
+        const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, surf.*.current.buffer_width, surf.*.current.buffer_height);
+        self.drawTexturedQuadUv(prog, attribs.target, attribs.tex, proj, rect.x, rect.y, rect.w, rect.h, 0, 0, .{}, opacity, attribs.has_alpha, uv);
     }
 
     /// drawTexturedQuad showing only the part UV (u0, v0, du, dv) of the texture.
@@ -1177,6 +1260,8 @@ pub const GpuRenderer = struct {
                     });
                 }
             }
+            const tree = SurfaceTree.of(surf);
+            for (tree.underneath()) |it| addSurfaceTexture(pass, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
             c.wlr_render_pass_add_texture(pass, &c.wlr_render_texture_options{
                 .texture = tex,
                 .src_box = src,
@@ -1194,40 +1279,12 @@ pub const GpuRenderer = struct {
                 .wait_timeline = null,
                 .wait_point = 0,
             });
+            for (tree.over()) |it| addSurfaceTexture(pass, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
         }
 
         var popups: PopupList = .{};
         popups.collect(scene, scale, lookup);
-        for (popups.items[0..popups.len]) |pd| {
-            const tex = c.wlr_surface_get_texture(pd.surf) orelse continue;
-            var alpha = pd.opacity;
-            var src: c.wlr_fbox = undefined;
-            c.wlr_surface_get_buffer_source_box(pd.surf, &src);
-            if (src.width <= 0 or src.height <= 0) src = .{ .x = 0, .y = 0, .width = @floatFromInt(tex.*.width), .height = @floatFromInt(tex.*.height) };
-            c.wlr_render_pass_add_texture(pass, &c.wlr_render_texture_options{
-                .texture = tex,
-                .src_box = src,
-                .dst_box = .{
-                    .x = @intFromFloat(@round(pd.rect.x)),
-                    .y = @intFromFloat(@round(pd.rect.y)),
-                    .width = @intFromFloat(@round(pd.rect.w)),
-                    .height = @intFromFloat(@round(pd.rect.h)),
-                },
-                .alpha = &alpha,
-                .clip = null,
-                .transform = c.WL_OUTPUT_TRANSFORM_NORMAL,
-                .filter_mode = c.WLR_SCALE_FILTER_BILINEAR,
-                .blend_mode = c.WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
-                .transfer_function = c.WLR_COLOR_TRANSFER_FUNCTION_SRGB,
-                .primaries = null,
-                .color_encoding = c.WLR_COLOR_ENCODING_NONE,
-                .color_range = c.WLR_COLOR_RANGE_NONE,
-                .luminance_multiplier = null,
-                .wait_timeline = null,
-                .wait_point = 0,
-            });
-        }
-
+        for (popups.items[0..popups.len]) |pd| addSurfaceTexture(pass, pd.surf, pd.rect, pd.opacity);
         for (scene.ui_tree.quads[0..scene.ui_tree.quads_len]) |q| {
             c.wlr_render_pass_add_rect(pass, &c.wlr_render_rect_options{
                 .box = .{
