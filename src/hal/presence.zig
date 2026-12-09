@@ -70,6 +70,26 @@ pub fn change(entered: Mask, want: Mask) Change {
     return .{ .enter = want & ~entered, .leave = entered & ~want };
 }
 
+/// An xdg-activation-v1 token as segel judges it when a window asks to be
+/// activated with it (mutter's and KWin's rule; sway asks only for the
+/// serial). It focuses only if it carries an input serial (wlroots checked
+/// it against the seat) and was made by the surface that had the keyboard
+/// then: the focused app passing focus on (a clicked link, an Open with).
+/// wlroots already rejects a token whose surface has neither the keyboard
+/// nor the pointer; this also refuses one the pointer merely passes over.
+/// Any other token marks the window urgent, so a background app can't
+/// steal focus.
+pub const Token = struct {
+    seat: bool,
+    from_focused: bool,
+};
+
+pub const Activation = enum { focus, urgent };
+
+pub fn activation(t: Token) Activation {
+    return if (t.seat and t.from_focused) .focus else .urgent;
+}
+
 /// One idle inhibitor's surface as segel sees it.
 pub const Inhibitor = struct {
     /// The surface (or the window it belongs to) is mapped.

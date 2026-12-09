@@ -22,6 +22,9 @@
  *   power NAME 0|1           zwlr_output_power_v1.set_mode off or on for output NAME
  *   ftlactivate TITLE | ftlclose TITLE   ask segel to focus or close the
  *                            toplevel called TITLE (wlr-foreign-toplevel-management)
+ *   token | token bare       an xdg-activation token with the last input serial,
+ *                            or without a serial
+ *   activate TOKEN           xdg_activation_v1.activate the toplevel with TOKEN
  *   quit
  * Writes, one per line:
  *   output ID NAME           wl_output global ID is called NAME
@@ -39,6 +42,7 @@
  *   ftl TITLE ACTIVATED OUTPUTS   a wlr foreign toplevel's state at each done
  *   ftlclosed TITLE
  *   ext TITLE APPID | extclosed TITLE    ext-foreign-toplevel-list handles
+ *   token TOKEN              the token's done
  *   synced N
  *   error MESSAGE
  */
@@ -65,6 +69,7 @@
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 #include <math.h>
 
 #define MAXO 16
@@ -110,6 +115,8 @@ struct extl {
 };
 static struct extl extls[MAXT];
 static struct wl_pointer *pointer;
+static struct xdg_activation_v1 *activation;
+static uint32_t last_serial;
 static struct wl_keyboard *keyboard;
 static struct zwp_locked_pointer_v1 *locked;
 static struct zwp_confined_pointer_v1 *confined;
@@ -186,7 +193,7 @@ static void n_resumed(void *d, struct ext_idle_notification_v1 *n) { (void)n; ou
 static const struct ext_idle_notification_v1_listener note_l = { n_idled, n_resumed };
 
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)p; (void)s;
+    (void)d; (void)p; last_serial = s;
     if (sf == main_surf) out("penter %d %d", wl_fixed_to_int(x), wl_fixed_to_int(y));
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) { (void)d; (void)p; (void)s; if (sf == main_surf) out("pleave"); }
@@ -216,12 +223,15 @@ static void k_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *k) {
 static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener kbinh_l = { k_active, k_inactive };
 
 static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) { (void)d; (void)k; (void)f; (void)sz; close(fd); }
-static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) { (void)d; (void)k; (void)s; (void)sf; (void)keys; }
+static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) { (void)d; (void)k; last_serial = s; (void)sf; (void)keys; }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) { (void)d; (void)k; (void)s; (void)sf; }
-static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) { (void)d; (void)k; (void)s; (void)t; out("key %u %u", key, st); }
+static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) { (void)d; (void)k; last_serial = s; (void)t; out("key %u %u", key, st); }
 static void kb_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c2, uint32_t g) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c2; (void)g; }
 static void kb_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) { (void)d; (void)k; (void)r; (void)dl; }
 static const struct wl_keyboard_listener keyboard_l = { kb_keymap, kb_enter, kb_leave, kb_key, kb_mods, kb_repeat };
+
+static void t_done(void *d, struct xdg_activation_token_v1 *t, const char *tok) { (void)d; out("token %s", tok); xdg_activation_token_v1_destroy(t); }
+static const struct xdg_activation_token_v1_listener token_l = { t_done };
 
 static void pw_mode(void *d, struct zwlr_output_power_v1 *p, uint32_t mode) { (void)p; out("power %s %u", ((struct output *)d)->name, mode); }
 static void pw_failed(void *d, struct zwlr_output_power_v1 *p) {
@@ -358,7 +368,9 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     } else if (strcmp(iface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
         struct ext_foreign_toplevel_list_v1 *l = wl_registry_bind(r, name, &ext_foreign_toplevel_list_v1_interface, 1);
         ext_foreign_toplevel_list_v1_add_listener(l, &extlist_l, NULL);
-    } else if (strcmp(iface, zwlr_output_power_manager_v1_interface.name) == 0)
+    } else if (strcmp(iface, xdg_activation_v1_interface.name) == 0)
+        activation = wl_registry_bind(r, name, &xdg_activation_v1_interface, 1);
+    else if (strcmp(iface, zwlr_output_power_manager_v1_interface.name) == 0)
         power_mgr = wl_registry_bind(r, name, &zwlr_output_power_manager_v1_interface, 1);
     else if (strcmp(iface, xdg_system_bell_v1_interface.name) == 0)
         bell = wl_registry_bind(r, name, &xdg_system_bell_v1_interface, 1);
@@ -467,6 +479,15 @@ static void command(struct wl_display *dpy, char *line) {
             if (act) zwlr_foreign_toplevel_handle_v1_activate(ftls[i].h, seat);
             else zwlr_foreign_toplevel_handle_v1_close(ftls[i].h);
         }
+    } else if (strcmp(line, "token") == 0 || strcmp(line, "token bare") == 0) {
+        if (!activation) { out("error no xdg-activation"); return; }
+        struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(activation);
+        xdg_activation_token_v1_add_listener(t, &token_l, NULL);
+        if (line[5] == '\0') xdg_activation_token_v1_set_serial(t, last_serial, seat);
+        xdg_activation_token_v1_set_surface(t, main_surf);
+        xdg_activation_token_v1_commit(t);
+    } else if (strncmp(line, "activate ", 9) == 0) {
+        if (activation) xdg_activation_v1_activate(activation, line + 9, main_surf);
     } else if (strcmp(line, "bell") == 0) {
         if (!bell) { out("error no system bell"); return; }
         xdg_system_bell_v1_ring(bell, main_surf);

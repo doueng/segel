@@ -95,7 +95,10 @@
 #      Alt+2 instead of a workspace switch; xdg-system-bell marks a window
 #      urgent; wlr-output-power off disables an output and surfaces leave it;
 #      both foreign-toplevel lists show windows (activated, on an output) and a
-#      taskbar's activate and close reach segel
+#      taskbar's activate and close reach segel; an activation token from a
+#      window the pointer is merely over only marks its target urgent.
+#      test/activation_mbt.clj replays specs/quint/activation.qnt's traces:
+#      focus and urgency after each focus, hover, token and activate agree.
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -166,6 +169,9 @@ if command -v quint >/dev/null; then
   # Idle notification with inhibitors (T399); test/idle_mbt.clj replays its traces (gate 24).
   quint test --main=idle specs/quint/idle.qnt | tail -n 3
   quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/idle.qnt | tail -n 3
+  # xdg-activation focus rules (T399); test/activation_mbt.clj replays its traces (gate 24).
+  quint test --main=activation specs/quint/activation.qnt | tail -n 3
+  quint run --max-samples=2000 --max-steps=30 --invariant=allInvariants specs/quint/activation.qnt | tail -n 3
 else
   echo "SKIPPED: quint not on PATH"
 fi
@@ -319,7 +325,7 @@ if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$gre
 echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
 run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client bb test/reload_e2e.bb
 
-echo "== 24. Outputs, idle and input protocols (T399): enter/leave, idle-notify vs the Quint model, pointer locks, shortcut inhibitors, bell, DPMS"
+echo "== 24. Outputs, idle and input protocols (T399): enter/leave, idle-notify and xdg-activation vs their Quint models, pointer locks, shortcut inhibitors, bell, DPMS, foreign toplevels"
 run_in_env sh -c '
   WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
   WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
@@ -336,7 +342,8 @@ run_in_env sh -c '
   gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
   gen "$WLR/unstable/wlr-foreign-toplevel-management-unstable-v1.xml" wlr-foreign-toplevel-management-unstable-v1
   gen "$WP/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml" ext-foreign-toplevel-list-v1
-  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c build/relative-pointer-unstable-v1-client-protocol.c build/pointer-constraints-unstable-v1-client-protocol.c build/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.c build/xdg-system-bell-v1-client-protocol.c build/wlr-output-power-management-unstable-v1-client-protocol.c build/wlr-foreign-toplevel-management-unstable-v1-client-protocol.c build/ext-foreign-toplevel-list-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -lm -o build/presence_client
+  gen "$WP/staging/xdg-activation/xdg-activation-v1.xml" xdg-activation-v1
+  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c build/relative-pointer-unstable-v1-client-protocol.c build/pointer-constraints-unstable-v1-client-protocol.c build/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.c build/xdg-system-bell-v1-client-protocol.c build/wlr-output-power-management-unstable-v1-client-protocol.c build/wlr-foreign-toplevel-management-unstable-v1-client-protocol.c build/ext-foreign-toplevel-list-v1-client-protocol.c build/xdg-activation-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -lm -o build/presence_client
   zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client xkbcommon) -o build/vkbd_hold
   PRESENCE_CLIENT=build/presence_client ./build/segel --headless-eval "(load-file \"test/presence_props.clj\")"
   PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ./build/segel --headless-eval "(load-file \"test/input_props.clj\")"
@@ -346,8 +353,12 @@ if command -v quint >/dev/null; then
   quint run --mbt --seed="${SEGEL_IDLE_SEED:-399}" --n-traces=10 --max-samples=10 --max-steps=30 --invariant=allInvariants \
     --out-itf='build/idle-itf/idle_{seq}.itf.json' specs/quint/idle.qnt > /dev/null
   run_in_env env PRESENCE_CLIENT=build/presence_client IDLE_ITF_DIR=build/idle-itf ./build/segel --headless-eval '(load-file "test/idle_mbt.clj")'
+  rm -rf build/activation-itf && mkdir -p build/activation-itf
+  quint run --mbt --seed="${SEGEL_ACTIVATION_SEED:-399}" --n-traces=20 --max-samples=20 --max-steps=25 --invariant=allInvariants \
+    --out-itf='build/activation-itf/act_{seq}.itf.json' specs/quint/activation.qnt > /dev/null
+  run_in_env env PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ACTIVATION_ITF_DIR=build/activation-itf ./build/segel --headless-eval '(load-file "test/activation_mbt.clj")'
 else
-  echo "SKIPPED: idle model-based test needs quint"
+  echo "SKIPPED: idle and activation model-based tests need quint"
 fi
 
 echo "== all segel checks pass"

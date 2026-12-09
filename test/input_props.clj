@@ -220,7 +220,7 @@
 ;; System bell from an unfocused window.
 (def b (spawn! "input-b"))
 (pump! 200)
-(core/focus! (win-id a))
+(vm/focus! (win-id a))
 (pump! 100)
 ((:send! b) "bell")
 (sync! b)
@@ -251,6 +251,40 @@
 (sync! b)
 (check! (and (= (win-id b) (:focused @vm/wm)) (:activated (ftl-state b "input-b")))
         "a taskbar's activate focuses the window" {:focused (:focused @vm/wm) :b (ftl-state b "input-b")})
+;; xdg-activation: wlroots only accepts a token whose window has the keyboard
+;; or the pointer. One from a window the pointer is merely over (b, its
+;; serial from the pointer's enter) only marks the target urgent, so moving
+;; the mouse across a background app can't let it take focus; a token from
+;; the focused window (a) passes focus on.
+(defn token-of [c]
+  (let [from (count @(:lines c))]
+    ((:send! c) "token")
+    (sync! c)
+    (pump! 50)
+    (sync! c)
+    (some #(second (re-matches #"token (\S+)" %)) (drop from @(:lines c)))))
+(vm/focus! (win-id a))
+(pump! 150)
+(def focused-before (:focused @vm/wm))
+(let [pb (placed b) from (count @(:lines b))]
+  (core/inject-pointer! (+ (:x pb) 100.0) (+ (:y pb) 100.0))
+  (pump! 50)
+  (sync! b)
+  (def b-hovered (boolean (some #(str/starts-with? % "penter") (drop from @(:lines b))))))
+(let [tb (token-of b)]
+  (when tb ((:send! b) (str "activate " tb)))
+  (sync! b)
+  (pump! 150)
+  (check! (and tb b-hovered (= (win-id a) (:focused @vm/wm)) (get-in @vm/wm [:windows (win-id b) :urgent]))
+          "an activation token from an unfocused window only marks the target urgent"
+          {:token tb :hovered b-hovered :before focused-before :a (win-id a) :focused (:focused @vm/wm) :b (get-in @vm/wm [:windows (win-id b)])}))
+(let [ta (token-of a)]
+  (when ta ((:send! b) (str "activate " ta)))
+  (sync! b)
+  (pump! 150)
+  (check! (and ta (= (win-id b) (:focused @vm/wm)))
+          "an activation token from the focused window passes focus on"
+          {:token ta :focused (:focused @vm/wm)}))
 (def c3 (spawn! "input-c"))
 (pump! 150)
 (sync! b)

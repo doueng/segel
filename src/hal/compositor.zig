@@ -323,6 +323,15 @@ pub const ShortcutsSlot = struct {
     l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
 };
 
+/// An xdg-activation-v1 token, with whether its surface had the keyboard
+/// when it was made (presence.activation).
+pub const TokenSlot = struct {
+    used: bool = false,
+    token: ?*c.wlr_xdg_activation_token_v1 = null,
+    from_focused: bool = false,
+    l_destroy: c.wl_listener = std.mem.zeroes(c.wl_listener),
+};
+
 /// An idle-inhibit-unstable-v1 inhibitor (mpv, a playing video in Chrome).
 /// It counts while its surface shows (presence.zig).
 pub const InhibitorSlot = struct {
@@ -442,6 +451,8 @@ pub const Compositor = struct {
     l_bell_ring: c.wl_listener = std.mem.zeroes(c.wl_listener),
     ext_toplevel_list: ?*c.wlr_ext_foreign_toplevel_list_v1 = null,
     ftl_mgr: ?*c.wlr_foreign_toplevel_manager_v1 = null,
+    l_new_token: c.wl_listener = std.mem.zeroes(c.wl_listener),
+    tokens: [32]TokenSlot = @splat(.{}),
 
     socket_name_buf: [64]u8 = @splat(0),
     socket_name_len: usize = 0,
@@ -643,6 +654,7 @@ pub const Compositor = struct {
         if (c.wlr_xdg_activation_v1_create(display)) |act| {
             self.xdg_activation = act;
             addListener(&act.*.events.request_activate, &self.l_req_activate, onRequestActivate);
+            addListener(&act.*.events.new_token, &self.l_new_token, onNewToken);
         }
         const lsh = c.wlr_layer_shell_v1_create(display, 4) orelse return error.LayerShellFailed;
         self.layer_shell = lsh;
@@ -774,6 +786,11 @@ pub const Compositor = struct {
         removeListener(&self.l_set_tag);
         removeListener(&self.l_new_deco);
         removeListener(&self.l_req_activate);
+        removeListener(&self.l_new_token);
+        for (&self.tokens) |*slot| {
+            if (slot.used) removeListener(&slot.l_destroy);
+            slot.* = .{};
+        }
         removeListener(&self.l_req_set_selection);
         removeListener(&self.l_req_set_cursor);
         removeListener(&self.l_req_cursor_shape);
@@ -3361,6 +3378,28 @@ pub const Compositor = struct {
         w.deco = null;
     }
 
+    /// Note whether a new token's surface has the keyboard now.
+    fn onNewToken(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+        const self: *Compositor = @fieldParentPtr("l_new_token", @as(*c.wl_listener, @ptrCast(listener)));
+        const token: *c.wlr_xdg_activation_token_v1 = @ptrCast(@alignCast(data orelse return));
+        const seat = self.seat orelse return;
+        const focused = seat.keyboard_state.focused_surface;
+        const from_focused = token.surface != null and focused != null and
+            (c.wlr_surface_get_root_surface(token.surface) orelse token.surface) == focused;
+        for (&self.tokens) |*slot| {
+            if (slot.used) continue;
+            slot.* = .{ .used = true, .token = token, .from_focused = from_focused };
+            addListener(&token.events.destroy, &slot.l_destroy, onTokenDestroy);
+            return;
+        }
+    }
+
+    fn onTokenDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+        const slot: *TokenSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
+        removeListener(&slot.l_destroy);
+        slot.* = .{};
+    }
+
     fn onRequestActivate(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         const self: *Compositor = @fieldParentPtr("l_req_activate", @as(*c.wl_listener, @ptrCast(listener)));
         const ev: *c.wlr_xdg_activation_v1_request_activate_event = @ptrCast(@alignCast(data orelse return));
@@ -3368,11 +3407,15 @@ pub const Compositor = struct {
             if (w.used) {
                 if (w.toplevel) |tl| {
                     if (tl.base.*.surface == ev.surface) {
-                        // a=1: the token came with a seat serial, so the
-                        // person's own input (a clicked link, a launcher key)
-                        // asked for this window; a bare token only marks it.
-                        const from_input = ev.token.*.seat != null;
-                        self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = if (from_input) 1 else 0 });
+                        // a=1: the focused app passed focus on with the
+                        // person's input (presence.activation); else the
+                        // window is only marked urgent.
+                        var from_focused = false;
+                        for (self.tokens) |slot| {
+                            if (slot.used and slot.token == ev.token) from_focused = slot.from_focused;
+                        }
+                        const act = presence.activation(.{ .seat = ev.token.*.seat != null, .from_focused = from_focused });
+                        self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = if (act == .focus) 1 else 0 });
                         break;
                     }
                 }

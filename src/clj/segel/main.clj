@@ -556,11 +556,12 @@
       :window-urgent
       ;; Activation the person caused (a link clicked in a terminal brings
       ;; Chrome forward) focuses the window, on its workspace; any other
-      ;; request only marks it urgent, so nothing steals focus.
-      (if (= 1 a)
-        (focus! id)
-        (do (swap! wm state/mark-urgent id true)
-            (sync-scene!)))
+      ;; request only marks it urgent, so nothing steals focus (the focused
+      ;; window has nothing to be urgent about).
+      (cond (= 1 a) (focus! id)
+            (= id (:focused @wm)) nil
+            :else (do (swap! wm state/mark-urgent id true)
+                      (sync-scene!)))
 
       :window-fullscreen-req
       (do (swap! wm state/set-fullscreen id (= 1 a))

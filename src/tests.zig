@@ -777,3 +777,12 @@ test "idle inhibition: only mapped, shown inhibitors count, and only lock surfac
     }
 }
 
+
+test "xdg-activation: only an input token from the keyboard's window focuses" {
+    for ([_]bool{ false, true }) |seat| {
+        for ([_]bool{ false, true }) |from_focused| {
+            const want: presence.Activation = if (seat and from_focused) .focus else .urgent;
+            try std.testing.expectEqual(want, presence.activation(.{ .seat = seat, .from_focused = from_focused }));
+        }
+    }
+}
