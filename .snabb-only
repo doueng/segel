@@ -1,2 +1,2 @@
 # snabb-only (T404): what may stay. GLOB [RULE...]  # why. See ~/guix desktop/lib/snabb_only.clj.
-test/netem/**  # T314 Hegel netem harness, being ported to snabb's test.check (T404)
+test/netem/**  # T314 Hegel netem harness, kept until its port to snabb's test.check (T404 follow-up thread)
