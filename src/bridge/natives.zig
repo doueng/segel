@@ -1155,6 +1155,7 @@ fn perfF(args: []Value) E!Value {
         try kwV("frames"),          Value.makeFix(@intCast(p.frames_total)),
         try kwV("direct-scanout"),  Value.makeFix(@intCast(p.direct_scanout_frames)),
         try kwV("dmabuf-feedback"), Value.makeFix(@intCast(p.dmabuf_feedback_sent)),
+        try kwV("acquire-waits"),   Value.makeFix(@intCast(p.acquire_waits)),
         try kwV("overlay-frames"),  Value.makeFix(@intCast(p.overlay_frames)),
         try kwV("partial-damage"),  Value.makeFix(@intCast(p.partial_damage_frames)),
         try kwV("full-damage"),     Value.makeFix(@intCast(p.full_damage_frames)),

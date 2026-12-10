@@ -199,6 +199,69 @@ const GpuTimer = struct {
     }
 };
 
+/// The explicit-sync acquire point of SURF's current buffer (linux-drm-syncobj-v1),
+/// or null for a surface that synchronises implicitly.
+const Acquire = struct { timeline: *c.wlr_drm_syncobj_timeline, point: u64 };
+
+fn acquireOf(surf: *c.wlr_surface) ?Acquire {
+    const st = c.wlr_linux_drm_syncobj_v1_get_surface_state(surf) orelse return null;
+    const tl = st.*.acquire_timeline orelse return null;
+    return .{ .timeline = tl, .point = st.*.acquire_point };
+}
+
+/// Makes the GL stream wait for a client's acquire point before it samples
+/// the client's buffer, as wlroots' render pass does for wait_timeline.
+/// segel advertises linux-drm-syncobj-v1, so a Vulkan client (Mesa's WSI:
+/// oilfm, Zed) attaches no implicit fence and commits while its GPU may still
+/// be drawing; sampling then showed half-drawn AGX tiles as magenta blocks
+/// and streaks (T420). The wait is on the GPU, so segel's loop never blocks.
+const FenceWait = struct {
+    tried: bool = false,
+    create: c.PFNEGLCREATESYNCKHRPROC = null,
+    wait: c.PFNEGLWAITSYNCKHRPROC = null,
+    destroy: c.PFNEGLDESTROYSYNCKHRPROC = null,
+    disp: c.EGLDisplay = null,
+    /// GPU waits issued since the last take(), for (segel.main/perf).
+    waits: u64 = 0,
+
+    fn init(self: *FenceWait, disp: c.EGLDisplay) void {
+        self.disp = disp;
+        if (self.tried) return;
+        self.tried = true;
+        self.create = @ptrCast(c.eglGetProcAddress("eglCreateSyncKHR"));
+        self.wait = @ptrCast(c.eglGetProcAddress("eglWaitSyncKHR"));
+        self.destroy = @ptrCast(c.eglGetProcAddress("eglDestroySyncKHR"));
+    }
+
+    /// Before sampling SURF: if its acquire point has not signalled yet, the
+    /// GL commands after this wait for it. Without EGL_ANDROID_native_fence_sync
+    /// it draws as before, unsynchronised.
+    fn before(self: *FenceWait, surf: *c.wlr_surface) void {
+        const acq = acquireOf(surf) orelse return;
+        var signalled = false;
+        if (c.wlr_drm_syncobj_timeline_check(acq.timeline, acq.point, 0, &signalled) and signalled) return;
+        const create = self.create orelse return;
+        const wait = self.wait orelse return;
+        const destroy = self.destroy orelse return;
+        const fd = c.wlr_drm_syncobj_timeline_export_sync_file(acq.timeline, acq.point);
+        if (fd < 0) return;
+        const attribs = [_]c.EGLint{ c.EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, c.EGL_NONE };
+        const sync = create(self.disp, c.EGL_SYNC_NATIVE_FENCE_ANDROID, &attribs);
+        // EGL owns the fd only once the sync exists.
+        if (sync == c.EGL_NO_SYNC_KHR) {
+            _ = c.close(fd);
+            return;
+        }
+        if (wait(self.disp, sync, 0) == c.EGL_TRUE) self.waits += 1;
+        _ = destroy(self.disp, sync);
+    }
+
+    fn take(self: *FenceWait) u64 {
+        defer self.waits = 0;
+        return self.waits;
+    }
+};
+
 fn writePpm(path: []const u8, rgba: []const u8, w: i32, h: i32) void {
     const uw: usize = @intCast(w);
     const uh: usize = @intCast(h);
@@ -410,6 +473,7 @@ fn subRect(it: SurfaceTree.Item, ox: f32, oy: f32, scale: f32) scene_mod.FRect {
 /// Add SURF's texture to PASS at physical RECT (the fallback renderer).
 fn addSurfaceTexture(pass: *c.wlr_render_pass, surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32) void {
     const tex = c.wlr_surface_get_texture(surf) orelse return;
+    const acq = acquireOf(surf);
     var alpha = opacity;
     var src: c.wlr_fbox = undefined;
     c.wlr_surface_get_buffer_source_box(surf, &src);
@@ -433,8 +497,8 @@ fn addSurfaceTexture(pass: *c.wlr_render_pass, surf: *c.wlr_surface, rect: scene
         .color_encoding = c.WLR_COLOR_ENCODING_NONE,
         .color_range = c.WLR_COLOR_RANGE_NONE,
         .luminance_multiplier = null,
-        .wait_timeline = null,
-        .wait_point = 0,
+        .wait_timeline = if (acq) |a| a.timeline else null,
+        .wait_point = if (acq) |a| a.point else 0,
     });
 }
 
@@ -521,6 +585,7 @@ pub const GpuRenderer = struct {
     cursor_marks: [cursor_slots]CursorMark = @splat(.{}),
     cursor_n: usize = 0,
     timer: GpuTimer = .{},
+    fence: FenceWait = .{},
     /// set-damage-check!: compare every composed frame with a full redraw.
     damage_check: bool = false,
     check_buf: []u8 = &.{},
@@ -960,6 +1025,7 @@ pub const GpuRenderer = struct {
         if (target_fbo == 0) return false;
 
         self.timer.poll(&scene.perf);
+        self.fence.init(egl_disp);
         if (!self.glass.warmed) {
             self.bindQuadVbo();
             self.glass.warmUp(target_fbo, phys_w, phys_h, scene.glass);
@@ -988,6 +1054,7 @@ pub const GpuRenderer = struct {
         self.timer.begin();
         self.drawFrame(fr, &plan, clip);
         self.timer.end();
+        scene.perf.acquire_waits += self.fence.take();
 
         if (self.damage_check) self.checkDamage(fr, clip);
 
@@ -1252,6 +1319,7 @@ pub const GpuRenderer = struct {
             const surf = fr.lookup.get_surface(fr.lookup.ctx, pw.win_id) orelse continue;
             const tex = c.wlr_surface_get_texture(surf) orelse continue;
             if (!c.wlr_texture_is_gles2(tex)) continue;
+            self.fence.before(surf);
             var attribs: c.wlr_gles2_texture_attribs = undefined;
             c.wlr_gles2_texture_get_attribs(tex, &attribs);
 
@@ -1450,6 +1518,7 @@ pub const GpuRenderer = struct {
     fn drawSurfaceRect(self: *GpuRenderer, proj: [4]f32, surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32) void {
         const tex = c.wlr_surface_get_texture(surf) orelse return;
         if (!c.wlr_texture_is_gles2(tex)) return;
+        self.fence.before(surf);
         var attribs: c.wlr_gles2_texture_attribs = undefined;
         c.wlr_gles2_texture_get_attribs(tex, &attribs);
         const prog = if (attribs.target == c.GL_TEXTURE_EXTERNAL_OES and self.p_winext.prog != 0)
@@ -1776,8 +1845,8 @@ pub const GpuRenderer = struct {
                 .color_encoding = c.WLR_COLOR_ENCODING_NONE,
                 .color_range = c.WLR_COLOR_RANGE_NONE,
                 .luminance_multiplier = null,
-                .wait_timeline = null,
-                .wait_point = 0,
+                .wait_timeline = if (acquireOf(surf)) |a| a.timeline else null,
+                .wait_point = if (acquireOf(surf)) |a| a.point else 0,
             });
             for (tree.over()) |it| addSurfaceTexture(pass, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
         }

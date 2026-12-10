@@ -106,6 +106,12 @@
 #      fullscreen); the wallpaper blur built once and the floating window's blur
 #      reused; the GPU budget (GL_EXT_disjoint_timer_query) and no frame when
 #      idle; skipped without ghostty or wtype
+#  26. Explicit sync (test/syncobj_e2e.clj, T420): a client that commits a dma-buf
+#      with a linux-drm-syncobj-v1 acquire point its GPU has not reached yet
+#      (test/syncobj_client.c) is not sampled before the point signals: segel
+#      makes the GPU wait (:acquire-waits) and the frame shows the finished
+#      buffer. Without it, Vulkan clients such as oilfm showed half-drawn AGX
+#      tiles (magenta blocks) while they redrew quickly
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -374,5 +380,16 @@ fi
 
 echo "== 25. Liquid Glass and damage-limited redraws (real Ghostty, GPU budget)"
 run_in_env env SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client ./build/segel --headless-eval '(load-file "test/glass_e2e.clj")'
+
+echo "== 26. Explicit sync: no client buffer shown before its acquire point signals (T420)"
+run_in_env sh -c '
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen "$WP/stable/linux-dmabuf/linux-dmabuf-v1.xml" linux-dmabuf-v1
+  gen "$WP/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" linux-drm-syncobj-v1
+  zig cc -O2 -Ibuild test/syncobj_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c build/linux-drm-syncobj-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm egl glesv2) -o build/syncobj_client
+  SYNCOBJ_CLIENT=build/syncobj_client ./build/segel --headless-eval "(load-file \"test/syncobj_e2e.clj\")"
+'
 
 echo "== all segel checks pass"

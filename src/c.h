@@ -30,6 +30,7 @@
 #include <wlr/render/pass.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/egl.h>
+#include <wlr/render/drm_syncobj.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_subcompositor.h>

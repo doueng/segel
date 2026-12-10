@@ -184,6 +184,8 @@ pub const PerfStats = struct {
     frames_total: u64 = 0,
     direct_scanout_frames: u64 = 0,
     dmabuf_feedback_sent: u64 = 0,
+    /// GPU waits for a client's explicit-sync acquire point before sampling its buffer (T420).
+    acquire_waits: u64 = 0,
     overlay_frames: u64 = 0,
     partial_damage_frames: u64 = 0,
     full_damage_frames: u64 = 0,
