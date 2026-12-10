@@ -228,12 +228,16 @@
 ;; castle and the man who means to inherit it stay in view. Black and white
 ;; throughout; claret is the one colour, for what needs attention.
 
-(def ink "#161514")
-(def ink-soft "#4a4743")
-(def rule "#8f8a82")
-(def paper "#f3f0e8")
-(def paper-glass "#f3f0e8d9")
-(def paper-light "#fbfaf6")
+;; The greys are the still's own: ink its shadows (#212121), rule its
+;; mid-tones (#5e5e5e-#9b9b9b), paper its highlights (#c9c9c9) lifted to a
+;; card, a touch warm, as paper is. Claret complements them.
+(def ink "#1b1b1a")
+(def ink-soft "#474644")
+(def rule "#8c8b87")
+(def rule-faint "#8c8b8780")
+(def paper "#eeede9")
+(def paper-glass "#eeede9d9")
+(def well "#ffffff80")
 (def claret "#7b1d2a")
 
 (def ^:private days ["måndag" "tisdag" "onsdag" "torsdag" "fredag" "lördag" "söndag"])
@@ -265,14 +269,29 @@
   (merge {:kind :text :text s :font-size 17 :color ink} o))
 
 (defn- chip [s warn?]
-  {:kind :row :height 28 :padding [0 12] :align :center :radius 2 :border 1
-   :bg (if warn? claret paper-light) :border-color (if warn? claret rule)
+  {:kind :row :height 28 :padding [0 12] :align :center :radius 2 :border (if warn? 1 0)
+   :bg (if warn? claret well) :border-color claret
    :children [(txt s :font-size 15 :color (if warn? paper ink) :bold warn?)]})
 
 (defn- round-button [label id armed?]
   {:kind :row :width (if armed? 132 44) :height 44 :radius 2 :border 1 :align :center :justify :center
    :blur (not armed?) :bg (if armed? claret paper-glass) :border-color (if armed? claret ink) :click-id id
    :children [(txt label :font-size (if armed? 15 20) :color (if armed? paper ink) :bold armed?)]})
+
+(defn- line-field
+  "A field written on the card as on a ruled line: TEXT in a lighter well
+  over a 2 px rule, ink when focused, claret on an error, faint
+  otherwise; a hairline caret after the text when CARET?, END at the right."
+  [text {:keys [focused? error? caret? end]}]
+  {:kind :column :width :full
+   :children [{:kind :row :width :full :height 44 :padding [0 8 0 14] :gap 3 :align :center
+               :bg well
+               :children (cond-> [(txt text :font-size 23)]
+                           caret? (conj {:kind :box :width 1.25 :height 24 :bg (if error? claret ink)})
+                           true (conj {:kind :box :grow true :height 1})
+                           end (conj end))}
+              {:kind :box :width :full :height 2
+               :bg (cond error? claret focused? ink :else rule-faint)}]})
 
 (def card-w
   "The card's width, logical px."
@@ -293,9 +312,9 @@
         editing-user? (and (= :typing phase) (= :user focus))
         busy? (#{:authenticating :starting :cancelling :done} phase)
         error? (= :error (:kind message))
-        dots (apply str (repeat (min (count password) 24) "•"))
+        ;; Spaced with thin spaces, as the engraved name is.
+        dots (str/join "\u2009" (repeat (min (count password) 24) "•"))
         secret-text (if (and prompt (not (:secret? prompt))) password dots)
-        caret (if (or busy? editing-user?) "" "|")
         sess (get sessions session)
         others (remove #(= % sess) sessions)]
     {:kind :box :width vw :height vh
@@ -320,18 +339,14 @@
            :radius 1 :border 1 :border-color rule
            :children
            (cond-> [(if editing-user?
-                      {:kind :input :width :full :height 44 :padding [0 14] :radius 1 :border 1
-                       :bg paper-light :border-color claret
-                       :text (str user "|") :font-size 24 :color ink}
+                      (line-field user {:focused? true :caret? true})
                       (txt (engraved user) :font-size 27 :color ink :click-id 4))
                     (txt (or (:text prompt) (greeting (or hour 12))) :font-size 18 :color ink-soft)
-                    {:kind :row :width :full :height 44 :padding [0 5 0 14] :gap 8 :align :center
-                     :radius 1 :border 1 :bg paper-light
-                     :border-color (cond error? claret (= :password focus) ink :else rule)
-                     :children [{:kind :text :grow true :text (str secret-text caret) :font-size 24 :color ink}
-                                {:kind :row :width 34 :height 34 :radius 1 :border 1 :align :center :justify :center
-                                 :bg paper :border-color (if busy? rule ink)
-                                 :children [(txt "→" :font-size 22 :color (if busy? rule ink))]}]}
+                    (line-field secret-text
+                                {:focused? (= :password focus) :error? error?
+                                 :caret? (not (or busy? editing-user?))
+                                 :end (txt "→" :font-size 22
+                                           :color (if (and (seq password) (not busy?)) ink rule))})
                     (when message
                       (txt (:text message) :font-size 16 :bold error? :color (if error? claret ink-soft)))
                     {:kind :row :gap 10 :justify :center
