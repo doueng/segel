@@ -5,6 +5,7 @@
     [:win id]
     [:hsplit {:ratio 0.55} left right]
     [:vsplit {:ratio 0.5}  top bottom]
+    [:vsplit {:bottom-px 180} top bottom]   ; bottom keeps 180 px, top the rest
     [:tabs   {:id :rex :active id :bar-height 18} [id1 id2 id3]]
     [:dwindle [id1 id2 id3 ...]]
 
@@ -91,7 +92,12 @@
               top-node (if has-meta? b meta-or-a)
               bot-node (if has-meta? maybe-c b)
               avail (max 2 (- h gap))
-              th (snap-coord (* avail ratio))
+              ;; A fixed bottom (a terminal pane sized in rows, T415) keeps
+              ;; its height while the top takes the rest, at least a third.
+              bottom-px (when has-meta? (:bottom-px meta-or-a))
+              th (if bottom-px
+                   (max (snap-coord (/ avail 3)) (- avail (snap-coord bottom-px)))
+                   (snap-coord (* avail ratio)))
               bh (max 1 (- avail th))
               tres (solve-node top-node {:x x :y y :w w :h th} opts)
               bres (solve-node bot-node {:x x :y (+ y th gap) :w w :h bh} opts)]

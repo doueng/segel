@@ -443,8 +443,11 @@
 (defn reconcile-rex-tabs
   "First-class declarative Rex tab-group reconciliation (replaces 555 LOC of brygga.hypr!).
   Given {:workspace ws :tabs [w1 w2 ...] :active w1 :tiled [w4 w5] :hidden [w6] :focus w1},
-  produces an exact declarative layout tree with zero directional hacks or hidden workspaces."
-  [st {:keys [workspace tabs active tiled hidden focus ours? raise?] :or {ours? true}}]
+  produces an exact declarative layout tree with zero directional hacks or hidden workspaces.
+  :below {:window w :px h} (T415): tiled window w is the bottom pane of a
+  Tern pair, stacked under the tab group, h logical px high, with the gap
+  between them, so each shows as its own glass pane."
+  [st {:keys [workspace tabs active tiled hidden focus ours? raise? below] :or {ours? true}}]
   (let [ws (or workspace (:active-ws st))
         valid? #(contains? (:windows st) %)
         ;; Each window goes in one place: a tab, else tiled, else hidden.
@@ -453,12 +456,18 @@
         hidden (vec (distinct (remove (set (concat tabs tiled)) (filter valid? hidden))))
         active (if (some #{active} tabs) active (first tabs))
         tab-node (when (seq tabs) [:tabs {:id :rex-tabs :active active :always-bar true} tabs])
-        tree (cond
-               (and tab-node (seq tiled))
-               [:hsplit {:ratio 0.55} tab-node [:dwindle tiled]]
-               tab-node tab-node
-               (seq tiled) [:dwindle tiled]
-               :else nil)
+        pair (when (and tab-node (some #{(:window below)} tiled)) below)
+        tiled (if pair (vec (remove #{(:window pair)} tiled)) tiled)
+        top (cond
+              (and tab-node (seq tiled))
+              [:hsplit {:ratio 0.55} tab-node [:dwindle tiled]]
+              tab-node tab-node
+              (seq tiled) [:dwindle tiled]
+              :else nil)
+        tree (if pair
+               [:vsplit {:bottom-px (max 40 (long (:px pair 200)))} top [:win (:window pair)]]
+               top)
+        tiled (if pair (conj tiled (:window pair)) tiled)
         all-ids (into (into tabs tiled) hidden)
         st (reduce (fn [s id] (move-to-workspace s id ws)) st all-ids)
         st (if tree

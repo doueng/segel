@@ -63,6 +63,35 @@
         (is (= #{2 4 6} vis3))
         (is (not (contains? vis3 5)))))))
 
+(deftest rex-pair-below-test
+  (testing "T415: a Tern pair's bottom pane stacks under the Rex tab group at its height, with the gap between"
+    (let [st (-> (fx/rules-state)
+                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "shell"})
+                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "varv"})
+                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "varv list"})
+                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :below {:window 3 :px 200} :focus 2}))
+          {:keys [windows tab-bars]} (state/solve-active st)
+          by-id (into {} (map (juxt :id identity)) windows)
+          top (by-id 2) bottom (by-id 3)]
+      (is (= #{2 3} (set (keys by-id))))
+      (is (= 1 (count tab-bars)))
+      (is (= (:x top) (:x bottom)) "one column")
+      (is (= (:w top) (:w bottom)))
+      (is (< (:y top) (:y bottom)) "the pair's pane is under")
+      (is (= 5 (- (:y bottom) (+ (:y top) (:h top)))) "the inner gap between them")
+      (is (= 200 (:h bottom)))
+      (testing "another tab: the pair's pane hides with its tab"
+        (let [st2 (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 1 :hidden [3] :focus 1})]
+          (is (= #{1} (set (map :id (:windows (state/solve-active st2))))))))
+      (testing "without :below the pane tiles beside the group, as before"
+        (let [st3 (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :focus 2})
+              ws (into {} (map (juxt :id identity)) (:windows (state/solve-active st3)))]
+          (is (< (:x (ws 2)) (:x (ws 3))))))
+      (testing "a tiny window never squeezes the top below a third"
+        (let [st4 (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :below {:window 3 :px 5000} :focus 2})
+              ws (into {} (map (juxt :id identity)) (:windows (state/solve-active st4)))]
+          (is (>= (:h (ws 2)) 300)))))))
+
 (deftest window-rules-and-focus-invariants-test
   (testing "IntelliJ goes to workspace 4, varv-popup floats centered with 1px #4c4f69 border"
     (let [st (-> (fx/rules-state)
