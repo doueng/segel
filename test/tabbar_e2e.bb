@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Does each tab pill keep its title inside it (T365)? Boots headless segel
 ;; (GLES, 2560x1600 @ 1.6) and draws a tab bar of four pills: a short active
 ;; one, then two titles far longer than a pill (one with ● and ·, one with

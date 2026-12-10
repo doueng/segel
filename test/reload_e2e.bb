@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; segel reload and segel restart (T391, docs/upgrade.html), headless with
 ;; two real clients (test/wl_client.c):
 ;;   - reload from a checkout whose segel.main has a new function: it runs

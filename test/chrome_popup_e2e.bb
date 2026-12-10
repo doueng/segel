@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Chrome's menus under segel (T363): the three-dot menu showed nothing. Runs
 ;; headless segel with test/chrome_popup_e2e.clj, which drives the real Google
 ;; Chrome flatpak, and judges Chrome's own Wayland protocol log (WAYLAND_DEBUG)

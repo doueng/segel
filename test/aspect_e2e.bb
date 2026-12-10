@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Proportions at the panel's scale: does segel show things at the size and
 ;; shape Hyprland does? Runs headless segel at 2560x1600 @ 1.6 and measures its
 ;; screenshots, so it never touches a live session.

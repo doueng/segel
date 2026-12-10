@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Do the default volume and brightness keys show the real level in the OSD?
 ;; Runs a private PipeWire and WirePlumber in a temp runtime dir with one
 ;; dummy (null) sink and no device monitors, so nothing reaches the session's

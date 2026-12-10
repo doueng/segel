@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Touchpad gestures reach the client under the pointer, as on Hyprland: pinch
 ;; is how Chrome (Ozone Wayland), Tern and image or PDF viewers zoom, and they
 ;; take it from zwp_pointer_gestures_v1. Taps click: with the default :lrm map a

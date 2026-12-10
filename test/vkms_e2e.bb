@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; segel on vkms, a virtual DRM/KMS card: dmabuf feedback, direct scanout and
 ;; overlay-plane frames on real atomic KMS, without touching the panel.
 ;;

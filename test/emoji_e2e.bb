@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Do notifications draw emoji in colour, ZWJ sequences as one glyph?
 ;; Boots headless segel (GLES, 2560x1600 @ 1.6) and shows one notification at
 ;; a time, saving each frame, then measures the toast's colourful pixels:

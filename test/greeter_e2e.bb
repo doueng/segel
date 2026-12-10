@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; The greeter end to end: `segel --greeter CONFIG --headless`, talking to
 ;; test/fake_greetd.bb over a real greetd socket, typed into through a real
 ;; Wayland virtual keyboard (wtype, its own keymap, so xkb's text path is the

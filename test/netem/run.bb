@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; segel under netem, driven by Hegel properties. See README.md.
 ;;   bb run.bb [--cases N] [-k EXPR] [--backend shaper|kernel|auto] [--out DIR]
 ;;   bb run.bb repro CASE.json [--times N] [--keep]

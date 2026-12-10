@@ -110,6 +110,10 @@
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
 cd "$(dirname "$0")"
+echo '== snabb only (snabb-only: no Python, no bb)'
+# snabb-only comes from ~/guix (desktop/bin); elsewhere this step is skipped.
+if command -v snabb-only >/dev/null; then snabb-only; else echo 'SKIPPED: no snabb-only on PATH'; fi
+
 
 # Never touch the user's live Wayland session or live roder daemon!
 unset WAYLAND_DISPLAY SEGEL_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
@@ -223,7 +227,7 @@ run_in_env sh -c '
   gen "$WP/stable/viewporter/viewporter.xml" viewporter
   gen "$WP/staging/fractional-scale/fractional-scale-v1.xml" fractional-scale-v1
   zig cc -O2 -Ibuild test/pattern_client.c build/xdg-shell-client-protocol.c build/viewporter-client-protocol.c build/fractional-scale-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pattern_client
-  SEGEL_BIN=build/segel PATTERN_CLIENT=build/pattern_client bb test/aspect_e2e.bb
+  SEGEL_BIN=build/segel PATTERN_CLIENT=build/pattern_client snabb test/aspect_e2e.bb
 '
 
 echo "== 9. Touchpad gestures and taps reach the client (pinch to zoom, swipe, hold, two-finger tap right click)"
@@ -237,7 +241,7 @@ run_in_env sh -c '
   WL=$(pkg-config --cflags --libs wayland-client)
   zig cc -O2 -Ibuild test/gesture_client.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c $WL -o build/gesture_client
   zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
-  SEGEL_BIN=build/segel GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client bb test/gesture_e2e.bb
+  SEGEL_BIN=build/segel GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client snabb test/gesture_e2e.bb
 '
 
 echo "== 10. Layout properties (generative, in segel's runtime)"
@@ -251,13 +255,13 @@ run_in_env sh -c '
 ' sh "$TILING_DIR"
 
 echo "== 12. OSD shows the real volume and brightness (private PipeWire, dummy sink)"
-run_in_env env SEGEL_BIN=build/segel bb test/osd_e2e.bb
+run_in_env env SEGEL_BIN=build/segel snabb test/osd_e2e.bb
 
 echo "== 13. Colour emoji, ZWJ sequences and keycaps in notifications (headless)"
-run_in_env env SEGEL_BIN=build/segel bb test/emoji_e2e.bb
+run_in_env env SEGEL_BIN=build/segel snabb test/emoji_e2e.bb
 
 echo "== 13b. Tab titles stay inside their pills, ending in an ellipsis (headless)"
-run_in_env env SEGEL_BIN=build/segel bb test/tabbar_e2e.bb
+run_in_env env SEGEL_BIN=build/segel snabb test/tabbar_e2e.bb
 
 echo "== 14. segel under netem (Hegel properties, every repro; SEGEL_NETEM_CASES=N for a long run)"
 if ! command -v uv >/dev/null || ! command -v python3 >/dev/null; then
@@ -265,9 +269,9 @@ if ! command -v uv >/dev/null || ! command -v python3 >/dev/null; then
 elif ! unshare -rn true 2>/dev/null; then
   echo "SKIPPED: test/netem needs unprivileged user namespaces (unshare -rn)"
 elif [ -n "${SEGEL_NETEM_CASES:-}" ]; then
-  SEGEL_BIN=build/segel bb test/netem/run.bb --cases "$SEGEL_NETEM_CASES"
+  SEGEL_BIN=build/segel snabb test/netem/run.bb --cases "$SEGEL_NETEM_CASES"
 else
-  SEGEL_BIN=build/segel bb test/netem/run.bb self-test
+  SEGEL_BIN=build/segel snabb test/netem/run.bb self-test
 fi
 
 echo "== 15. Right-click menus from the touchpad (xdg_popup, grabs, press and release)"
@@ -276,11 +280,11 @@ run_in_env sh -c '
   gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
   gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
   zig cc -O2 -Ibuild test/popup_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/popup_client
-  SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client bb test/popup_e2e.bb
+  SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client snabb test/popup_e2e.bb
 '
 
 echo "== 16. Layer-shell surfaces: slurp's region picker (test/layer_e2e.bb)"
-SEGEL_BIN=build/segel bb test/layer_e2e.bb
+SEGEL_BIN=build/segel snabb test/layer_e2e.bb
 
 echo "== 17. Unified memory: smart-gaps scanout, partial damage, suspend & wallpaper cleanup"
 run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/unified_mem_e2e.clj")'
@@ -292,7 +296,7 @@ run_in_env sh -c '
   gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
   gen "$WP/stable/linux-dmabuf/linux-dmabuf-v1.xml" linux-dmabuf-v1
   zig cc -O2 -Ibuild test/dmabuf_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm) -o build/dmabuf_client
-  SEGEL_BIN=build/segel DMABUF_CLIENT=build/dmabuf_client bb test/vkms_e2e.bb
+  SEGEL_BIN=build/segel DMABUF_CLIENT=build/dmabuf_client snabb test/vkms_e2e.bb
 '
 
 echo "== 19. Popup properties (random positioners and parents, headless)"
@@ -307,14 +311,14 @@ run_in_env sh -c '
 
 echo "== 20. Real Chrome menus and bubbles under headless segel (Google Chrome flatpak)"
 set +e
-run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold bb test/chrome_popup_e2e.bb
+run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold snabb test/chrome_popup_e2e.bb
 chrome_rc=$?
 set -e
 if [ "$chrome_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_rc" -ne 0 ]; then exit "$chrome_rc"; fi
 
 echo "== 20b. Chrome's fullscreen notice hides (presentation feedback, Google Chrome flatpak)"
 set +e
-run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold bb test/chrome_fullscreen_e2e.bb
+run_in_env env SEGEL_BIN=build/segel VKBD=build/vkbd_hold snabb test/chrome_fullscreen_e2e.bb
 chrome_rc=$?
 set -e
 if [ "$chrome_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_rc" -ne 0 ]; then exit "$chrome_rc"; fi
@@ -324,13 +328,13 @@ run_in_env ./build/segel --eval '(load-file "test/greeter_props.clj")'
 
 echo "== 22. Greeter end to end (headless segel --greeter, fake greetd, wtype, grim)"
 set +e
-SEGEL_BIN=build/segel bb test/greeter_e2e.bb build/segel
+SEGEL_BIN=build/segel snabb test/greeter_e2e.bb build/segel
 greeter_rc=$?
 set -e
 if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$greeter_rc" -ne 0 ]; then exit "$greeter_rc"; fi
 
 echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
-run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client bb test/reload_e2e.bb
+run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client snabb test/reload_e2e.bb
 
 echo "== 24. Outputs, idle and input protocols (T399): enter/leave, idle-notify and xdg-activation vs their Quint models, pointer locks, shortcut inhibitors, bell, DPMS, foreign toplevels"
 run_in_env sh -c '

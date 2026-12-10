@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Layer-shell surfaces (T353): slurp, the region picker grim's region shots
 ;; and varv's Cmd+Shift+I use, waits for a configure segel never sent while it
 ;; only advertised zwlr_layer_shell_v1. Runs headless segel with

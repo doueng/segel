@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Chrome's fullscreen notice under segel (T396): 'To exit full screen, press
 ;; Esc' showed when a page went fullscreen and never went away. Runs headless
 ;; segel with test/chrome_fullscreen_e2e.clj, which drives the real Google

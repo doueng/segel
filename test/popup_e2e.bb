@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; Right-click menus from the touchpad (T343). A two-finger tap and a
 ;; two-finger press (clickfinger) are BTN_RIGHT; Chrome and GTK apps answer with
 ;; an xdg_popup menu and a popup grab. segel must draw that menu, send it frame

@@ -1,4 +1,4 @@
-#!/usr/bin/env bb
+#!/usr/bin/env snabb
 ;; A stand-in for greetd for the greeter tests (test/greeter_e2e.bb): it
 ;; serves greetd's IPC (u32 native-endian length + JSON) on FAKE_GREETD_SOCK
 ;; with greetd's rules for one session at a time, and PAM's for one user:
