@@ -157,6 +157,23 @@
                       parsed (json/parse-string (:out res) true)]
                   (assert! (= 3 (count parsed)) "hyprctl compat clients count != 3")))
 
+              ;; 6a. A request wakes the loop (T421): the control socket's fds are
+              ;; on the event loop, so a round trip never waits out a step's
+              ;; timeout (100 ms here; segel.main's loop uses 16 ms). The client,
+              ;; test/ctl_rtt.c, times its own round trips while the loop pumps
+              ;; with that long timeout.
+              (let [proc (p/process ["build/ctl_rtt" ipc-sock "10"] {:out :string :err :string})
+                    deadline (+ (System/currentTimeMillis) 10000)]
+                (while (and (.isAlive (:proc proc)) (< (System/currentTimeMillis) deadline))
+                  (doseq [ev (core/step! 100)] (vm/handle-event! ev)))
+                (assert! (not (.isAlive (:proc proc))) "ctl round trips timed out")
+                (let [res @proc
+                      _ (assert! (= 0 (:exit res)) (str "ctl_rtt failed: " (:err res)))
+                      rtts (mapv parse-double (str/split (str/trim (:out res)) #" "))
+                      p50 (nth (sort rtts) 5)]
+                  (println (format "  ctl round trip p50 %.2f ms (loop timeout 100 ms)" p50))
+                  (assert! (< p50 20.0) (str "ctl round trip waited for the step timeout: " (pr-str rtts)))))
+
               ;; 6b. Pointer motion, click-to-focus, and tab-bar click
               (vm/focus! w1)
               (let [solved (segel.state/solve-active @vm/wm)

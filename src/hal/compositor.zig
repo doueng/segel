@@ -512,6 +512,14 @@ pub const Compositor = struct {
     greeter: bool = false,
     greetd: greetd_mod.Client = .{},
     greetd_src: ?*c.wl_event_source = null,
+    /// The control socket's fds on the event loop, so a connection or a
+    /// request wakes the step at once rather than after its timeout (16 ms
+    /// in segel.main's loop). The loop holds a dup of each fd (libwayland).
+    ipc_listen_src: ?*c.wl_event_source = null,
+    ipc_client_src: [limits.ipc_clients_max]?*c.wl_event_source = @splat(null),
+    /// Which client fd (and connection) each source watches; -1 for none.
+    ipc_client_fd: [limits.ipc_clients_max]posix.fd_t = @splat(-1),
+    ipc_client_gen: [limits.ipc_clients_max]u32 = @splat(0),
     events: EventQueue = .{},
     /// ipc_eval events queued and not yet handed to Clojure.
     ipc_queued: usize = 0,
@@ -759,6 +767,9 @@ pub const Compositor = struct {
             break :blk std.fmt.bufPrint(&ipc_buf, "{s}/segel-{s}.sock", .{ rt_dir, self.socketName() }) catch "/tmp/segel.sock";
         };
         if (!self.greeter) self.ipc.start(ipc_path) catch {};
+        if (self.ipc.listen_fd >= 0) {
+            self.ipc_listen_src = c.wl_event_loop_add_fd(loop, self.ipc.listen_fd, c.WL_EVENT_READABLE, onIpcReadable, self);
+        }
 
         // Export session environment so spawned apps and scripts connect to segel
         // rather than inheriting an outer Hyprland/Sway session (or none at all).
@@ -787,6 +798,7 @@ pub const Compositor = struct {
     pub fn deinit(self: *Compositor) void {
         self.running = false;
         self.dbus.close();
+        self.ipcUnwatchAll();
         self.ipc.stop();
         self.greetdClose();
         removeListener(&self.l_new_output);
@@ -905,6 +917,9 @@ pub const Compositor = struct {
         // Wake for a waiting layout's deadline, not up to a step later.
         if (self.scene.msUntilDeadline(nowMs())) |left| wait = @min(wait, @as(i32, @intCast(@min(left + 1, 1000))));
         c.wl_display_flush_clients(display);
+        // A client closed since the last step (a reply between steps) must
+        // lose the loop's dup of its fd before waiting, or it never sees EOF.
+        self.ipcWatch();
         _ = c.wl_event_loop_dispatch(loop, wait);
         c.wl_display_flush_clients(display);
 
@@ -912,6 +927,7 @@ pub const Compositor = struct {
         const now = nowMs();
         self.ipc.acceptPending(now);
         self.ipc.drainClients(self, onIpcLine, now);
+        self.ipcWatch();
         self.drainGreetd();
 
         // D-Bus notifications: (re)connects while the bus is down, serves it while owned.
@@ -938,6 +954,56 @@ pub const Compositor = struct {
                 self.scheduleAllOutputs();
             }
         }
+    }
+
+    /// The control socket's readable fds wake the loop; step reads them.
+    fn onIpcReadable(_: c_int, _: u32, _: ?*anyopaque) callconv(.c) c_int {
+        return 0;
+    }
+
+    /// Watch each client that step would read now: open, not at EOF or
+    /// closing, and with no reply waiting to be read (else a level-triggered
+    /// fd it will not read would keep the loop spinning). Removals first: a
+    /// closed client's fd number may already belong to a new one.
+    fn ipcWatch(self: *Compositor) void {
+        const loop = self.event_loop orelse return;
+        var want: [limits.ipc_clients_max]posix.fd_t = undefined;
+        for (&self.ipc.clients, 0..) |*cl, i| {
+            want[i] = if (cl.fd >= 0 and !cl.eof and !cl.closing and cl.out.pending() == 0) cl.fd else -1;
+            if (self.ipc_client_src[i]) |src| {
+                if (want[i] != self.ipc_client_fd[i] or cl.gen != self.ipc_client_gen[i]) {
+                    _ = c.wl_event_source_remove(src);
+                    self.ipc_client_src[i] = null;
+                    self.ipc_client_fd[i] = -1;
+                }
+            }
+        }
+        // A full table leaves a connection in the backlog (acceptPending):
+        // its listen fd stays readable, so it wakes nothing until a slot frees.
+        if (self.ipc_listen_src) |src| {
+            const full = for (self.ipc.clients) |cl| {
+                if (cl.fd < 0) break false;
+            } else true;
+            _ = c.wl_event_source_fd_update(src, if (full) 0 else c.WL_EVENT_READABLE);
+        }
+        for (&self.ipc.clients, 0..) |*cl, i| {
+            if (want[i] < 0 or self.ipc_client_src[i] != null) continue;
+            self.ipc_client_src[i] = c.wl_event_loop_add_fd(loop, want[i], c.WL_EVENT_READABLE, onIpcReadable, self);
+            if (self.ipc_client_src[i] != null) {
+                self.ipc_client_fd[i] = want[i];
+                self.ipc_client_gen[i] = cl.gen;
+            }
+        }
+    }
+
+    fn ipcUnwatchAll(self: *Compositor) void {
+        for (&self.ipc_client_src, 0..) |*s, i| {
+            if (s.*) |src| _ = c.wl_event_source_remove(src);
+            s.* = null;
+            self.ipc_client_fd[i] = -1;
+        }
+        if (self.ipc_listen_src) |src| _ = c.wl_event_source_remove(src);
+        self.ipc_listen_src = null;
     }
 
     /// Connect to greetd at PATH, its fd on the event loop so a reply wakes
