@@ -1,5 +1,5 @@
-;; segel --greeter CONFIG: the login screen greetd runs (design A, Brygga: a
-;; cream paper card over the watercolour boatyard). It speaks greetd's IPC
+;; segel --greeter CONFIG: the login screen greetd runs (design B: an ivory
+;; calling card over a still from Kind Hearts and Coronets). It speaks greetd's IPC
 ;; (create_session, post_auth_message_response, start_session,
 ;; cancel_session) and exits once greetd has the session to start.
 ;;
@@ -223,12 +223,18 @@
      fx]))
 
 ;; -------------------------------------------------------------------- view
+;; Design B, Kind Hearts and Coronets: a frosted ivory calling card, black
+;; type in a Garamond, lower left on the lawn of the 1949 still, so the
+;; castle and the man who means to inherit it stay in view. Black and white
+;; throughout; claret is the one colour, for what needs attention.
 
-(def ink "#2b211a")
-(def paper "#f7f1e2")
-(def paper-light "#fffdf6")
-(def falu "#8a2a1e")
-(def ink-soft "#3d3026")
+(def ink "#161514")
+(def ink-soft "#4a4743")
+(def rule "#8f8a82")
+(def paper "#f3f0e8")
+(def paper-glass "#f3f0e8d9")
+(def paper-light "#fbfaf6")
+(def claret "#7b1d2a")
 
 (def ^:private days ["måndag" "tisdag" "onsdag" "torsdag" "fredag" "lördag" "söndag"])
 (def ^:private months ["januari" "februari" "mars" "april" "maj" "juni" "juli"
@@ -246,31 +252,47 @@
 (defn- greeting [hour]
   (cond (< hour 5) "God natt." (< hour 10) "God morgon." (< hour 18) "God dag." :else "God kväll."))
 
+(defn- engraved
+  "S in capitals spaced with thin spaces, as a name is engraved on a card."
+  [s]
+  (str/join "\u2009" (map str (str/upper-case s))))
+
 (defn- pill [children]
-  {:kind :row :height 34 :padding [0 14] :gap 14 :align :center :radius 17 :border 1.5
-   :bg "#f7f1e2eb" :border-color ink :children children})
+  {:kind :row :height 32 :padding [0 14] :gap 14 :align :center :radius 2 :border 1 :blur true
+   :bg paper-glass :border-color ink :children children})
 
 (defn- txt [s & {:as o}]
   (merge {:kind :text :text s :font-size 17 :color ink} o))
 
 (defn- chip [s warn?]
-  {:kind :row :height 30 :padding [0 12] :align :center :radius 15 :border 1.5
-   :bg (if warn? falu paper-light) :border-color (if warn? falu ink)
+  {:kind :row :height 28 :padding [0 12] :align :center :radius 2 :border 1
+   :bg (if warn? claret paper-light) :border-color (if warn? claret rule)
    :children [(txt s :font-size 15 :color (if warn? paper ink) :bold warn?)]})
 
 (defn- round-button [label id armed?]
-  {:kind :row :width (if armed? 132 44) :height 44 :radius 22 :border 2 :align :center :justify :center
-   :bg (if armed? falu paper) :border-color ink :click-id id
+  {:kind :row :width (if armed? 132 44) :height 44 :radius 2 :border 1 :align :center :justify :center
+   :blur (not armed?) :bg (if armed? claret paper-glass) :border-color (if armed? claret ink) :click-id id
    :children [(txt label :font-size (if armed? 15 20) :color (if armed? paper ink) :bold armed?)]})
+
+(def card-w
+  "The card's width, logical px."
+  420)
+
+(defn card-box
+  "[left top-limit bottom] of the card on a VW x VH output: it stands on the
+  lawn in the lower left corner, its bottom edge BOTTOM, never above TOP-LIMIT."
+  [[_vw vh]]
+  [26 70 (- vh 22)])
 
 (defn view
   "The UI tree for ST on a VW x VH logical output."
   [st [vw vh]]
   (let [{:keys [phase focus user password caps? layout sessions session message prompt confirm status]} st
         {:keys [date time hour battery wifi]} status
-        card-w 440
+        [card-left card-top card-bottom] (card-box [vw vh])
         editing-user? (and (= :typing phase) (= :user focus))
         busy? (#{:authenticating :starting :cancelling :done} phase)
+        error? (= :error (:kind message))
         dots (apply str (repeat (min (count password) 24) "•"))
         secret-text (if (and prompt (not (:secret? prompt))) password dots)
         caret (if (or busy? editing-user?) "" "|")
@@ -278,51 +300,55 @@
         others (remove #(= % sess) sessions)]
     {:kind :box :width vw :height vh
      :children
-     (cond->
-      [{:kind :row :position :absolute :left 26 :top 14
-        :children [(assoc (pill [(txt (str date " ·")) (txt (or time "") :bold true)]) :gap 6)]}
-       {:kind :row :position :absolute :left (- vw 26 470) :top 14 :width 470 :justify :end
-        ;; No pill at all without Wi-Fi or a battery, rather than an empty one.
-        :children (if (or wifi battery)
-                    [(pill (cond-> []
-                             wifi (conj (txt (str "Wi-Fi " (:ssid wifi))))
-                             battery (conj (txt (str (when (:charging? battery) "⚡") (:pct battery) " %")))))]
-                    [])}
-       {:kind :column :position :absolute :left (quot (- vw card-w) 2) :top 214 :width card-w
-        :padding [24 34 22 34] :gap 10 :align :center :radius 7 :border 2 :shadow 6
-        :bg paper :border-color ink
-        :children
-        (cond-> [(if editing-user?
-                   {:kind :input :width :full :height 46 :padding [0 14] :radius 5 :border 2
-                    :bg paper-light :border-color falu
-                    :text (str user "|") :font-size 26 :bold true :color falu}
-                   (txt user :font-size 31 :bold true :color falu :click-id 4))
-                 (txt (or (:text prompt) (str (greeting (or hour 12)) " The boat is ready."))
-                      :font-size 18 :color ink-soft)
-                 {:kind :row :width :full :height 46 :padding [0 6 0 14] :gap 8 :align :center
-                  :radius 5 :border 2 :bg paper-light
-                  :border-color (cond (= :error (:kind message)) falu (= :password focus) ink :else "#8c8170")
-                  :children [{:kind :text :grow true :text (str secret-text caret) :font-size 26 :color ink}
-                             {:kind :row :width 34 :height 34 :radius 4 :align :center :justify :center
-                              :bg (if busy? "#b8a48a" falu)
-                              :children [(txt "→" :font-size 24 :color paper :bold true)]}]}
-                 (when message
-                   (txt (:text message) :font-size 16 :bold (= :error (:kind message))
-                        :color (if (= :error (:kind message)) falu ink-soft)))
-                 {:kind :row :gap 10 :justify :center
-                  :children (cond-> []
-                              caps? (conj (chip "⇪ Caps Lock is on" true))
-                              layout (conj (chip layout false)))}]
-          sess (conj {:kind :row :gap 6 :align :center :click-id 1
-                      :children [(txt "Session:" :font-size 17 :color ink-soft)
-                                 (txt (str (:name sess) " ▾") :font-size 17 :bold true)
-                                 (txt (if (seq others) (str "· fallback: " (str/join ", " (map :name others))) "")
-                                      :font-size 17 :color ink-soft)]}))}
-       {:kind :row :position :absolute :left 26 :top (- vh 22 38)
-        :children [(pill [(txt "Ctrl+Alt+F2: text login" :font-size 15)])]}
-       {:kind :row :position :absolute :left (- vw 26 280) :top (- vh 20 44) :width 280 :gap 10 :justify :end
-        :children [(round-button (if (= :reboot (:action confirm)) "Restart?" "↻") 3 (= :reboot (:action confirm)))
-                   (round-button (if (= :poweroff (:action confirm)) "Shut down?" "⏻") 2 (= :poweroff (:action confirm)))]}])}))
+     [{:kind :row :position :absolute :left 26 :top 14
+       :children [(assoc (pill [(txt (str date " ·")) (txt (or time "") :bold true)]) :gap 6)]}
+      {:kind :row :position :absolute :left (- vw 26 470) :top 14 :width 470 :justify :end
+       ;; No pill at all without Wi-Fi or a battery, rather than an empty one.
+       :children (if (or wifi battery)
+                   [(pill (cond-> []
+                            wifi (conj (txt (str "Wi-Fi " (:ssid wifi))))
+                            battery (conj (txt (str (when (:charging? battery) "⚡") (:pct battery) " %")))))]
+                   [])}
+      ;; The card hangs from its bottom edge, so a message or a chip grows it upwards.
+      {:kind :column :position :absolute :left card-left :top card-top :width card-w
+       :height (- card-bottom card-top) :justify :end
+       :children
+       [{:kind :column :width :full :padding 7 :radius 2 :border 1 :shadow 12 :blur true
+         :bg paper-glass :border-color ink
+         :children
+         [{:kind :column :width :full :padding [20 28 18 28] :gap 10 :align :center
+           :radius 1 :border 1 :border-color rule
+           :children
+           (cond-> [(if editing-user?
+                      {:kind :input :width :full :height 44 :padding [0 14] :radius 1 :border 1
+                       :bg paper-light :border-color claret
+                       :text (str user "|") :font-size 24 :color ink}
+                      (txt (engraved user) :font-size 27 :color ink :click-id 4))
+                    (txt (or (:text prompt) (greeting (or hour 12))) :font-size 18 :color ink-soft)
+                    {:kind :row :width :full :height 44 :padding [0 5 0 14] :gap 8 :align :center
+                     :radius 1 :border 1 :bg paper-light
+                     :border-color (cond error? claret (= :password focus) ink :else rule)
+                     :children [{:kind :text :grow true :text (str secret-text caret) :font-size 24 :color ink}
+                                {:kind :row :width 34 :height 34 :radius 1 :border 1 :align :center :justify :center
+                                 :bg paper :border-color (if busy? rule ink)
+                                 :children [(txt "→" :font-size 22 :color (if busy? rule ink))]}]}
+                    (when message
+                      (txt (:text message) :font-size 16 :bold error? :color (if error? claret ink-soft)))
+                    {:kind :row :gap 10 :justify :center
+                     :children (cond-> []
+                                 caps? (conj (chip "⇪ Caps Lock is on" true))
+                                 layout (conj (chip layout false)))}]
+             sess (conj {:kind :row :gap 6 :align :center :click-id 1
+                         :children [(txt "Session:" :font-size 16 :color ink-soft)
+                                    (txt (str (:name sess) " ▾") :font-size 16 :bold true)
+                                    (txt (if (seq others) (str "· fallback: " (str/join ", " (map :name others))) "")
+                                         :font-size 16 :color ink-soft)]}))}]}]}
+      ;; Bottom centre: the card has the lower left corner.
+      {:kind :row :position :absolute :left 0 :top (- vh 22 32) :width vw :justify :center
+       :children [(pill [(txt "Ctrl+Alt+F2: text login" :font-size 15)])]}
+      {:kind :row :position :absolute :left (- vw 26 280) :top (- vh 20 44) :width 280 :gap 10 :justify :end
+       :children [(round-button (if (= :reboot (:action confirm)) "Restart?" "↻") 3 (= :reboot (:action confirm)))
+                  (round-button (if (= :poweroff (:action confirm)) "Shut down?" "⏻") 2 (= :poweroff (:action confirm)))]}]}))
 
 ;; ---------------------------------------------------------------- effects
 

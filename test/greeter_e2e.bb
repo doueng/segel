@@ -100,7 +100,9 @@
 (defn type! [d s] (wl d "wtype" "-d" "1" "--" s))
 (defn key! [d k] (wl d "wtype" "-k" k))
 
-(def card "580,214 440x300")
+;; The card in logical px: segel.greeter/card-box's lower left corner of the
+;; 1600x1000 output, tall enough for the card with a message and a chip.
+(def card "26,540 420x438")
 
 (defn region-bytes [d geom]
   (let [f (str d "/region.ppm")]
@@ -138,7 +140,8 @@
 (defn exits? [{:keys [proc]} ms]
   (let [r (deref proc ms nil)] (when r (:exit r))))
 
-(def falu [138 42 30])
+;; segel.greeter/claret, the one colour on the card.
+(def claret [123 29 42])
 
 ;; -------------------------------------------------------------- scenarios
 
@@ -146,7 +149,7 @@
 (def startup
   (with-greeter {}
     (fn [d g]
-      (def card-ink (count-color d card falu))
+      (def card-ink (count-color d card claret))
       (type! d "wrongpass")
       (key! d "Return")
       (check! (wait-until 3000 #(some #{{:type "cancel_session"}} (requests d)))
@@ -157,7 +160,7 @@
                  (requests d))
               "greetd got create_session, the typed password, cancel_session")
       (check! (nil? (exits? g 200)) "the greeter stays up after a wrong password")
-      (check! (> (count-color d card falu) (+ card-ink 1500)) "the card shows the error in falu red")
+      (check! (> (count-color d card claret) (+ card-ink 1500)) "the card shows the error in claret")
       (type! d "hunter2")
       (key! d "Return")
       (check! (= 0 (exits? g 5000)) "the right password ends the greeter with exit 0")
@@ -174,9 +177,9 @@
 (println "greeter: Caps Lock, long input, Escape and Ctrl+U")
 (with-greeter {}
   (fn [d g]
-    (let [before (count-color d card falu)]
+    (let [before (count-color d card claret)]
       (wl d "wtype" "-M" "capslock" "-d" "1" "--" "abc")
-      (check! (wait-until 2000 #(> (count-color d card falu) (+ before 2000)))
+      (check! (wait-until 2000 #(> (count-color d card claret) (+ before 2000)))
               "the Caps Lock chip shows while Caps Lock is on")
       (key! d "Escape")
       (type! d (apply str (repeat 300 "x")))
@@ -233,13 +236,13 @@
 (println "greeter: greetd restarts")
 (with-greeter {}
   (fn [d g]
-    (def card-ink (count-color d card falu))
+    (def card-ink (count-color d card claret))
     (type! d "hunter2")
     (p/destroy-tree (:greetd g))
     (deref (:greetd g) 3000 nil)
     (let [greetd2 (start-greetd d {})]
       (try
-        (check! (wait-until 4000 #(> (count-color d card falu) (+ card-ink 1500)))
+        (check! (wait-until 4000 #(> (count-color d card claret) (+ card-ink 1500)))
                 "the card says greetd went away")
         (Thread/sleep 1500)
         (type! d "hunter2")
