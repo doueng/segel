@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<meta name="description" content="Measured ranking of performance tricks for segel on the M1 Air&#39;s 2560x1600@60 panel: damage-gated frames, event waits, P-core uclamp, compressed client buffers, render-late, build flags, planes and memory.">
+<meta name="varv-doc" content="T405">
+<title>segel on one fixed panel: which specialisations pay</title>
+<style>
+:root{--fg:#1c2230;--mut:#5d6678;--bg:#f7f6f2;--card:#fff;--line:#dedad0;--lap:#2f6f8f;--lapbg:#e6f0f5;--bld:#7a4fa0;--bldbg:#f0e9f6;--net:#2e7d4f;--netbg:#e4f3ea;--ext:#8a6a1f;--extbg:#f7efdc;--bad:#b3382c;--badbg:#f8e3e0;--hi:#f2b705}
+*{box-sizing:border-box}html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--fg);background:var(--bg)}
+main{max-width:920px;margin:0 auto;padding:22px 16px 64px}
+h1{font-size:25px;line-height:1.25;margin:0 0 4px}h2{font-size:20px;margin:36px 0 8px;padding-bottom:4px;border-bottom:2px solid var(--line)}h3{font-size:16.5px;margin:22px 0 6px}
+.sub{color:var(--mut);margin:0 0 12px;font-size:14px}
+nav{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+nav a{color:var(--lap);text-decoration:none;margin-right:14px;font-weight:600}
+nav summary{cursor:pointer;color:var(--lap);font-weight:600}nav ol{margin:6px 0}nav li a{margin:0;font-weight:500}
+ul,ol{padding-left:22px}li{margin:3px 0}
+a{color:var(--lap);overflow-wrap:break-word}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:#ece9e1;padding:1px 4px;border-radius:3px;overflow-wrap:break-word}
+pre{background:#ece9e1;border-radius:6px;padding:10px 12px;overflow-x:auto}pre code{background:none;padding:0}
+.cite{font:11.5px ui-monospace,Menlo,monospace;color:var(--mut);overflow-wrap:anywhere}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0}
+.card.good{border-left:6px solid var(--net)}.card.warn{border-left:6px solid var(--ext)}.card.bad{border-left:6px solid var(--bad)}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:9px;border:1px solid var(--line);background:#faf9f5;vertical-align:1px}
+.tag.measured{background:var(--netbg);color:var(--net)}.tag.inferred{background:var(--lapbg);color:var(--lap)}.tag.guess{background:var(--extbg);color:var(--ext)}
+.table{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{background:#efece4}
+svg{width:100%;height:auto;display:block}svg text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:700px){.split{grid-template-columns:1fr}}
+@media(max-width:480px){body{font-size:14.5px}main{padding:14px 12px 48px}h1{font-size:22px}}
+</style></head>
+<body><main>
+<h1>segel on one fixed panel: which specialisations pay</h1>
+
+<style>
+.m{color:#0a6b2e;font-weight:600}.i{color:#8a5a00;font-weight:600}.g{color:#9a1b1b;font-weight:600}
+table{border-collapse:collapse;width:100%;font-size:.92em}td,th{border-bottom:1px solid #ddd;padding:5px 7px;vertical-align:top;text-align:left}
+th{background:#f4f2ee}.rank{font-weight:700}code{font-size:.9em}
+</style>
+<p><b>The goal.</b> segel only ever runs on the M1 Air's built-in panel, so it can be specialised for that one fixed target. I tested each specialisation you listed, plus a few of my own, with prototypes and measurements. This page ranks them by what they bought in frame time, input latency, power and memory.</p>
+<p><b>In short.</b> The biggest win is <b>not</b> a fixed-panel trick. Today segel draws and commits a full frame at every vblank, even when nothing changed: an idle desktop is a 60 fps full redraw. Gating frames on damage stops that.</p>
+<ul>
+<li>Idle frames drop from 61/s to 0, and idle syscalls drop from 834/s to 2/s once the main loop also stops polling every 16 ms <span class=m>measured</span>.</li>
+<li>A 60 Hz full redraw costs <b>+0.38 W</b> <span class=m>measured</span>.</li>
+<li>Typing latency on a real 60 Hz vblank grid (vkms) drops from 25.2 ms to 12.0 ms, damage to present, median <span class=m>measured</span>.</li>
+</ul>
+<p>Next come two cheap wins:</p>
+<ul>
+<li>Asking the scheduler for a P-core with <code>uclamp_min</code>, which needs no root, cuts segel's CPU time per frame from about 245 µs to about 42 µs <span class=m>measured headless</span>.</li>
+<li>Letting clients use AGX's compressed tiles cuts a full composite from 1.26 ms to 1.05 ms of GPU <span class=m>measured</span>.</li>
+</ul>
+<p>Most of the size-specific ideas buy nothing measurable:</p>
+<ul>
+<li>comptime panel constants;</li>
+<li>preallocating;</li>
+<li>16 KB or huge pages;</li>
+<li><code>-mcpu=apple_m1</code>;</li>
+<li>stripping hotplug.</li>
+</ul>
+<p>The hardware also rules out three ideas:</p>
+<ul>
+<li>The DCP has only <b>one</b> overlay plane.</li>
+<li>Its primary plane takes no damage hints.</li>
+<li>The only render format the DCP and AGX share is LINEAR <span class=m>measured</span>.</li>
+</ul>
+<p>Labels: <span class=m>measured</span> means I ran it here and cite the output. <span class=i>inferred</span> means it follows from code, a model or the data. <span class=g>guess</span> means it is unverified.</p>
+<p>Evidence directory: /home/engstrand/.local/state/varv/workflows/20261210-100120-322-investigation/evidence (raw outputs). Harnesses: /home/engstrand/projects/segel/bench/t405/ on bookmark <code>t405-fixed-panel</code>. The prototypes are commit 5f186a0f on that bookmark: <code>SEGEL_IDLE_GATE</code>, <code>SEGEL_RENDER_LATE_US</code>, <code>SEGEL_IDLE_WAIT_MS</code>, and new <code>(segel.main/perf)</code> keys <code>:idle-skipped :lat-p50-us :lat-p99-us</code>. snabb's ReleaseFast switch is on snabb bookmark <code>t405-snabb-fast</code>. Neither is meant for main.</p>
+
+<h2>1. The fixed target, as measured</h2>
+<table>
+<tr><th>Fact</th><th>Value</th><th>Source</th></tr>
+<tr><td>Model</td><td>MacBook Air (M1, 2020): 60 Hz only, no ProMotion. The connector has <code>VRR_ENABLED</code>, but the panel has one mode.</td><td><span class=m>measured</span> /proc/device-tree/model; drm_info</td></tr>
+<tr><td>Mode</td><td>2560×1600@60.00, the only mode. Scale 1.6 (segel's <code>limits.m1_scale</code>).</td><td><span class=m>measured</span> /sys/class/drm/card1-eDP-1/modes</td></tr>
+<tr><td>DCP planes</td><td>Primary (XRGB/ARGB/ABGR 8888, 2101010, FP16, NV12/P010…) and <b>one</b> Overlay (alpha formats and YUV only, no XRGB). zpos is immutable. The primary has no <code>FB_DAMAGE_CLIPS</code>.</td><td><span class=m>measured</span> <code>drm_info</code></td></tr>
+<tr><td>Plane limits</td><td>Scaling from 0.5× to 4×. Every plane must be at least 32×32 on screen, or the DCP crashes. Pitch 64-byte aligned. No per-plane alpha (T401).</td><td><span class=i>inferred</span> from drivers/gpu/drm/apple/plane.c in the Asahi tree (aurora-stable)</td></tr>
+<tr><td>Modifiers</td><td>The DCP takes LINEAR and 0x0c00000000000003. AGX (Mesa 26.0.2) renders XRGB8888 as LINEAR, 0x0c…01 (tiled) and 0x0c…02 (tiled, compressed). The intersection is <b>LINEAR only</b>, so the live primary plane scans out LINEAR XRGB8888 with pitch 10240.</td><td><span class=m>measured</span> drm_info, <code>eglQueryDmaBufModifiersEXT</code> in modbench</td></tr>
+<tr><td>CPU</td><td>CPUs 0–3 are Icestorm (600 MHz–2.06 GHz) and CPUs 4–7 are Firestorm (up to 3.2 GHz). Governor schedutil, EAS on, <code>uclamp</code> available. <code>ulimit -r</code> is 0, so no SCHED_FIFO.</td><td><span class=m>measured</span></td></tr>
+<tr><td>Memory</td><td>16 GB unified, 16 KB pages, THP <code>always</code> (a 32 MB huge page at 16 KB). One LINEAR 2560×1600×4 buffer is 16.4 MB, so a 3-buffer swapchain is 49 MB.</td><td><span class=m>measured</span>; arithmetic</td></tr>
+</table>
+
+<h2>2. Ranking</h2>
+<p>Ranked by measured gain on this machine. Each one is followed by what it costs to adopt.</p>
+<table>
+<tr><th>#</th><th>Trick</th><th>Gain</th><th>Cost / risk</th><th>Verdict</th></tr>
+<tr><td class=rank>1</td><td><b>Damage-gated frames</b>: no draw and no commit when nothing changed</td>
+<td>Idle frames 306 → 24 per 5 s with three idle Ghostty windows, and 61/s → 0 with no clients. Typing 120 characters: 355 → 137 frames. 60 Hz full redraw power: <b>+0.38 W</b> mean, 12 of 12 rounds positive. Idle ioctls 3969 → 0 per 8 s. Latency while typing on vkms (damage→present, p50): <b>25.2 → 12.0 ms</b>; headless damage→commit 8.6 → 0.23 ms. <span class=m>measured</span></td>
+<td>Every path that needs a frame must add damage. That covers the software cursor (on the DCP the cursor only gets a plane during direct scanout), screenshots and timed UI. Needs check.sh's smoothness and popup gates. <span class=i>inferred</span></td><td><b>Adopt first</b></td></tr>
+<tr><td class=rank>2</td><td><b>Deadline-based event wait</b> instead of <code>(core/step! 16)</code></td>
+<td>Idle <code>segel --headless</code> over 8 s: 970 → 16 syscalls, 475 → 8 wakeups (on top of the gate). <span class=m>measured</span> Power: a few mW. <span class=g>guess</span></td>
+<td>The wait must end at the next OSD, notification, barrier or D-Bus deadline. The prototype just waits up to 1 s. <span class=i>inferred</span></td><td><b>Adopt with #1</b></td></tr>
+<tr><td class=rank>3</td><td><b>P-core placement</b>: <code>uclamp_min</code> 512 (no privilege needed), or pinning</td>
+<td>renderOutput CPU time (headless, 2560×1600, three Ghostty windows), p50: unpinned 43–304 µs (EAS often picks an E-core). <code>uclamp_min=512</code> gives 41–45 µs. Pinning to CPU 7 gives 35–39 µs. E-core 0 pinned gives 220–290 µs. p99 ~700 → ~300–450 µs. <span class=m>measured</span></td>
+<td>The live segel sat on P-core 6 in 100 of 100 samples, so its real gain may be smaller <span class=m>measured</span>. segel is one thread (Clojure, input and render share it), so you can't put input on an E-core and render on a P-core without a redesign. SCHED_FIFO and nice −5 are refused (EPERM). <span class=m>measured</span></td><td><b>Adopt</b> (one <code>sched_setattr</code> at start)</td></tr>
+<tr><td class=rank>4</td><td><b>Compressed client buffers</b> (AGX 0x0c…02) for composited windows</td>
+<td>A full 2560×1600 composite (wallpaper plus three rounded windows), GPU time at a 60 Hz pace: LINEAR sources 1.26 ms → compressed sources 1.05 ms (−17%). With a compressed target too it is 0.98 ms, but the target must stay LINEAR for scanout. Typing frames (scissored): 0.05–0.06 ms whatever the modifier. <span class=m>measured</span></td>
+<td>Clients pick from segel's linux-dmabuf feedback. What Ghostty and Chrome pick now needs root to see. Rendering compressed then blitting to LINEAR costs a full-screen pass more than it saves. <span class=i>inferred</span></td><td><b>Check, then adopt</b> (feedback order)</td></tr>
+<tr><td class=rank>5</td><td><b>Timer slack 1 ns</b> (<code>prctl(PR_SET_TIMERSLACK)</code>)</td>
+<td>A 60 Hz absolute-deadline sleep wakes late by 52 µs at p50 by default on a P-core (64 µs on an E-core). With 1 ns slack it's 2.2 µs (14 µs on an E-core). Tails of 1–2 ms come from other load either way. <span class=m>measured</span></td>
+<td>Only matters if segel times frames with a timer (#6). <span class=i>inferred</span></td><td>With #6 only</td></tr>
+<tr><td class=rank>6</td><td><b>Render late</b>: draw N µs before vblank</td>
+<td>vkms (1024×768, a real 60 Hz grid), typing, damage→present p50: today 25.2 ms. Render-late 3 ms alone gives 15.2 ms. Gate alone gives 12.0 ms. Gate plus render-late gives 13.6 ms. <span class=m>measured</span></td>
+<td>Adds nothing once #1 is in: an idle-gated frame already renders at once and catches the next vblank. It would help only under continuous animation <span class=i>inferred</span>. The prototype's timer has 1 ms granularity.</td><td>Park</td></tr>
+<tr><td class=rank>7</td><td><b>Shader cache / precompiled pipelines</b></td>
+<td>First frame (shader compile): 22–24 ms with <code>MESA_SHADER_CACHE_DISABLE</code>, 4.5–4.9 ms with Mesa's warm disk cache (the default). Steady state: 0. <span class=m>measured</span></td>
+<td>Already done by Mesa. Keep ~/.cache/mesa_shader_cache. <span class=i>inferred</span></td><td>Nothing to do</td></tr>
+<tr><td class=rank>8</td><td><b>ReleaseFast build</b></td>
+<td>segel's build refuses it: virke's <code>sys</code> module would exist in two modes, ReleaseFast for segel and ReleaseSafe for snabb. snabb alone in ReleaseFast: seq-300k −28%, assoc-map −20%, str-join −25%, read-edn ~−10%, fib unchanged. Frame time is unaffected, since Clojure isn't in the frame. <span class=m>measured</span></td>
+<td>Loses the runtime's bounds checks, which snabb keeps on deliberately. Gains about 10–30 µs per bound key. <span class=i>inferred</span></td><td>Don't</td></tr>
+<tr><td class=rank>9</td><td><b><code>-mcpu=apple_m1</code></b> vs the Guix package's baseline CPU (also LTO)</td>
+<td>Pinned P-core renderOutput p50 is the same within noise, 37–91 µs vs 38–71 µs over two runs each, and so is Clojure eval. <span class=m>measured</span> LTO wasn't built: the hot path is in shared Mesa and wlroots, which segel's flags don't touch. <span class=i>inferred</span></td>
+<td>Builds tied to M1 lose Guix substitutes. The guix-builder cost isn't worth it.</td><td>Don't</td></tr>
+<tr><td class=rank>10</td><td><b>No allocation after init</b>, arenas and pools for the one size</td>
+<td>segel's Zig frame path already allocates 0 (virke <code>check-allocations</code>). wlroots and Mesa allocate about 9 blocks and about 99 KB per full frame. Idle: 3551 allocations and 30.7 MB per 5 s today, about 1000 and 2.5 MB with the gate. <span class=m>measured</span> (LD_PRELOAD counter)</td>
+<td>virke's freeze allocator can't reach C libraries. At ~100 ns per malloc that's ~1 µs per frame. <span class=i>inferred</span> The swapchain is already allocated once for the fixed size. <span class=i>inferred</span> (<code>wlr_output_configure_primary_swapchain</code> reuses it)</td><td>Don't</td></tr>
+<tr><td class=rank>11</td><td><b>More windows on DCP planes</b> (libliftoff)</td>
+<td>There is only one overlay. segel already puts the cursor on it while a fullscreen window scans out. <span class=m>measured</span> (drm_info; vkms_e2e) Overlay formats include NV12/P010, so a topmost video could scan out from YUV. <span class=i>inferred</span></td>
+<td>The overlay can't sit under anything, needs ≥32×32 on screen and has no alpha control.</td><td>Video only, later</td></tr>
+<tr><td class=rank>12</td><td><b>Partial updates to the DCP</b></td>
+<td>Not possible: the primary plane has no FB_DAMAGE_CLIPS, so the DCP fetches the whole 16 MB LINEAR buffer each frame. <span class=m>measured</span> Partial redraw already saves the GPU side (T403: 0.07 ms per typing frame).</td><td>–</td><td>Nothing to do</td></tr>
+<tr><td class=rank>13</td><td><b>comptime panel constants</b>, hotplug and multi-output stripped behind a flag</td>
+<td>segel's Zig per-frame bookkeeping totals ~1 µs: relayout-24 0.8 µs, frame-damage 50 ns, window-at 27 ns (T394 bench). Constants could only shave nanoseconds. <span class=i>inferred</span></td>
+<td>Loses nested, headless and vkms testing, which all use other sizes. (The bench itself uses 1920×1200, not the panel's size.)</td><td>Don't</td></tr>
+<tr><td class=rank>14</td><td><b>16 KB pages / huge pages</b></td>
+<td>Frame buffers are GPU buffer objects, not heap memory. A THP is 32 MB here. Headless RSS is 92 MB. <span class=m>measured</span> No hot-path page faults: 10–26 minor faults per 5 s. <span class=m>measured</span></td><td>–</td><td>Nothing to do</td></tr>
+<tr><td class=rank>15</td><td><b>Batching IPC and Wayland events</b></td>
+<td><code>wl_display_flush_clients</code> already runs once on each side of each dispatch. Idle sendmsg: 78 per 8 s. <span class=m>measured</span></td><td>–</td><td>Nothing to do</td></tr>
+<tr><td class=rank>16</td><td><b>dma-buf everywhere</b></td>
+<td>Client dma-bufs are imported and fullscreen windows scan out directly. The only CPU copies are the one-time wallpaper decode and screenshots. <span class=i>inferred</span> (gpu.zig)</td><td>–</td><td>Nothing to do</td></tr>
+</table>
+
+<h2>3. Why idle redraw happens</h2>
+<p><code>onOutputFrame</code> (src/hal/compositor.zig) calls <code>renderOutput</code> on every frame event. <code>applyDamageToOutputState</code> (src/render/gpu.zig) turns <i>empty</i> damage into <i>full</i> damage. Every commit makes wlroots send another frame event after the next vblank, so the loop feeds itself.</p>
+<ul>
+<li>Headless, the full-damage counter rose about 58 per second while idle. <span class=m>measured</span></li>
+<li>On the live session, the DCP and GPU mailboxes (231c08000.mbox, 206408000.mbox) took 240 and 120–184 IRQ/s in some 5–10 s samples, and 0 in others, with segel at 30–48 ms CPU per second. I can't tell idle from your activity in those samples. <span class=m>measured</span>, cause <span class=g>guess</span></li>
+</ul>
+<p>The prototype skips the frame when there is no damage. Damage already calls <code>wlr_output_schedule_frame</code> through <code>scheduleAllOutputs</code>, so the loop restarts when something changes.</p>
+
+<h2>4. How it was measured</h2>
+<ul>
+<li><b>GPU time.</b> modbench.c: GBM plus EGL on renderD128 draws a segel-like frame into a dma-buf of a chosen modifier. GL_TIME_ELAPSED on Asahi reported 0.04 ms for a full frame, which is wrong on this tile-based GPU, so I timed each frame with glFinish. Three runs, 400 frames free-running or 180 paced at 60 Hz. modmatrix.txt</li>
+<li><b>segel frames.</b> w563_harness.clj runs in <code>segel --headless-eval</code> (or <code>--drm-eval</code> on vkms) with three real Ghostty windows. It has phases idle 5 s, typing 120 characters at 30 Hz, and idle 5 s, and reads <code>(segel.main/perf)</code> and /proc/self. h-*.txt</li>
+<li><b>Power.</b> macsmc_hwmon <code>power1</code> (Total System Power) at 5 Hz, alternating 10 s on and 10 s off for 12 rounds against roughly 14 W of other load (other Workers' builds). The +0.38 W is the GPU and submit cost of a paced LINEAR full frame. The DCP flip and segel's CPU come on top. power_redraw.txt. A headless segel A/B was swamped by noise (power_ab.txt).</li>
+<li><b>Syscalls.</b> <code>strace -f -c -p</code> attached for 8 s. wakeups.txt, syscalls.txt</li>
+<li><b>Caveat.</b> CPU timings were taken while other Workers had CPUs 0, 2, 4 and 7 busy, so absolute µs vary between runs. Each comparison ran back to back.</li>
+</ul>
+
+<h2>5. Recommended adoption plan</h2>
+<ol>
+<li><b>Damage gate plus deadline wait</b> (one change). Skip the frame on empty damage. Damage the cursor rectangle on software-cursor motion. Make <code>step!</code>'s timeout the next deadline. Add a check.sh gate: an idle headless segel makes 0 frames and ≤ 2 wakeups/s over 5 s, and smooth_e2e and popup_props stay green. Expect −0.4 W idle and about −13 ms typing latency.</li>
+<li><b><code>uclamp_min</code> on segel's thread</b> at startup, with <code>SCHED_FLAG_RESET_ON_FORK</code> so spawned apps keep the defaults. Optionally add 1 ns timer slack.</li>
+<li><b>Compressed modifiers first</b> in the default dmabuf feedback tranche, keeping LINEAR in the scanout tranche, which already exists. Verify with the panel steps below.</li>
+<li>Park render-late, ReleaseFast, comptime specialisation, huge pages and the freeze allocator for C libraries.</li>
+</ol>
+<p>Coordination:</p>
+<ul>
+<li><b>T403</b>: its scissored redraw and backdrop-damage logic is what the gate relies on. Glass must add damage when its live blur needs a frame.</li>
+<li><b>T401</b>: skipping glClear (0.18 ms) adds to #4.</li>
+<li><b>T399</b>: presentation-time and dmabuf feedback are the protocol side of #1 and #4.</li>
+<li><b>T391</b>: a live upgrade must schedule a first frame, since an idle-gated segel otherwise draws nothing.</li>
+<li><b>T392</b>: SIMD can't move the frame much. segel's own Zig is ~1 µs of the ~40 µs of CPU, and the rest is Mesa and wlroots.</li>
+</ul>
+
+<h2>6. Steps for you on the real panel</h2>
+<ol>
+<li>Build the prototype: <code>cd ~/projects/segel && jj workspace add ../segel-t405 -r t405-fixed-panel && cd ../segel-t405 && ./check.sh build</code> (a separate workspace, so your checkout stays as it is).</li>
+<li>On a spare VT (Ctrl+Alt+F3), log in and run <code>SEGEL_IDLE_GATE=1 SEGEL_IDLE_WAIT_MS=1000 ~/projects/segel-t405/build/segel</code>. Run it again without the variables for the baseline. Switching back to your session should leave it untouched, since logind hands DRM master to the active VT <span class=i>inferred</span>.</li>
+<li>In each run, open Ghostty and leave the machine alone for 20 s. From the terminal, run <code>grep 231c08000 /proc/interrupts</code> twice 10 s apart (DCP swaps). For power, unplug and read <code>cat /sys/class/hwmon/hwmon2/power1_input</code> a few times.</li>
+<li>Type for 10 s, then run <code>segel ctl '(select-keys (segel.main/perf) [:frames :idle-skipped :lat-p50-us :lat-p99-us])'</code>. <code>lat-*</code> is damage→vblank (present) in µs.</li>
+<li>Optional input-to-photon check: film the keyboard and screen at 240 fps with a phone, and count frames from key-down to the glyph, over 20 presses each way.</li>
+<li>Client modifiers, as root: <code>sudo cat /sys/kernel/debug/dri/*/framebuffer | grep -i modifier</code>.</li>
+</ol>
+
+</main></body></html>
