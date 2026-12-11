@@ -105,7 +105,8 @@
 #      the glass rules (catch-all, Chrome opt-out, per-class map, never
 #      fullscreen); the wallpaper blur built once and the floating window's blur
 #      reused; the GPU budget (GL_EXT_disjoint_timer_query) and no frame when
-#      idle; skipped without ghostty or wtype
+#      idle; the rim a light catch at the lit corner that fades along the
+#      edges, not a white outline; skipped without ghostty or wtype
 #  26. Explicit sync (test/syncobj_e2e.clj, T420): a client that commits a dma-buf
 #      with a linux-drm-syncobj-v1 acquire point its GPU has not reached yet
 #      (test/syncobj_client.c) is not sampled before the point signals: segel

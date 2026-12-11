@@ -44,7 +44,11 @@ const glass_common =
 
 /// The lens band and rim. U_MODE 0 draws the backdrop, 1 only the rim (added
 /// over the window's own pixels so its background does not dim it), 2 paints
-/// the strips red (SEGEL_GLASS_DEBUG).
+/// the strips red (SEGEL_GLASS_DEBUG). The rim is a light catch, not an
+/// outline: a 1 px line with a 3 px inward feather, strong where the edge
+/// faces U_LIGHT and fading along the edge away from the lit corner (a fainter
+/// counter-catch on the far corner), tinted towards the backdrop's hue from
+/// the blur already bound, so it costs one tap and no extra pass.
 pub const edge_frag: [:0]const u8 =
     \\#version 100
     \\precision highp float;
@@ -81,8 +85,15 @@ pub const edge_frag: [:0]const u8 =
     \\    if (u_mode > 1.5) { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); return; }
     \\    if (u_mode > 0.5) {
     \\        float lit = max(dot(n, -u_light), 0.0);
-    \\        float hl = u_spec * (e * e * e * e * (0.3 + 0.7 * lit) * 0.35 + (1.0 - smoothstep(0.0, 1.6, -d)) * (0.25 + 0.75 * lit));
-    \\        gl_FragColor = vec4(vec3(hl * aa * u_opacity), 0.0);
+    \\        float back = max(dot(n, u_light), 0.0);
+    \\        vec2 lc = -sign(u_light) * h;
+    \\        float fall = 8.0 * u_bezel;
+    \\        float catchl = lit * lit * (0.2 + 0.8 * exp(-length(p - lc) / fall)) + 0.3 * back * back * exp(-length(p + lc) / fall);
+    \\        float line = 1.0 - smoothstep(0.0, 1.0, -d) + 0.3 * (1.0 - smoothstep(0.0, 3.0, -d));
+    \\        float hl = u_spec * catchl * (0.6 * line + 0.12 * e * e * e * e);
+    \\        vec3 bd = texture2D(u_blur, (gl_FragCoord.xy - u_blur_rect.xy) / u_blur_rect.zw).rgb;
+    \\        vec3 hue = bd / max(max(bd.r, bd.g), max(bd.b, 0.001));
+    \\        gl_FragColor = vec4(mix(vec3(1.0), hue, 0.35) * (hl * aa * u_opacity), 0.0);
     \\        return;
     \\    }
     \\    float rf = min(u_refr, 0.45 * u_bezel);

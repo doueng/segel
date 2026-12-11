@@ -16,6 +16,8 @@
 ;;    windows and the floating one at a 60 Hz pace stays within 2 ms of GPU
 ;;    at the median, and glass adds at most 1 ms to a typing frame or a full
 ;;    redraw (GL_EXT_disjoint_timer_query); idle, segel draws no frame at all.
+;; 4. The rim is a light catch: it peaks at the top-left corner and fades
+;;    along the top and left edges, not a white outline.
 ;;
 ;;   SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/glass_e2e.clj")'
 (ns glass-e2e
@@ -242,6 +244,46 @@
                "glass adds " (- (:gpu-p50-us full-on) (:gpu-p50-us full-off)) " us to a full redraw, over 1 ms"))
     (println "SKIPPED budget: no GL_EXT_disjoint_timer_query on this renderer")))
 (core/set-visuals! {:glass true})
+
+;; ---------------------------------------------------------------------------
+;; 4. The rim is a light catch, not a white outline: what :glass-highlight 1
+;; adds over 0 peaks at the corner the light comes from (top left) and has
+;; faded to at most a third of that peak at the far end of the top and left
+;; edges. The old rim added near white along every lit edge.
+(defn ppm-lum
+  "Luminance at (x, y) of the screenshot NAME.ppm, as a function."
+  [name]
+  (let [b (fs/read-all-bytes (str out-dir "/" name ".ppm"))
+        [w off] (loop [i 0 toks [] cur ""]
+                  (if (= 4 (count toks))
+                    [(parse-long (toks 1)) i]
+                    (let [ch (char (bit-and 0xff (aget b i)))]
+                      (if (Character/isWhitespace ch)
+                        (recur (inc i) (if (seq cur) (conj toks cur) toks) "")
+                        (recur (inc i) toks (str cur ch))))))]
+    (fn [x y]
+      (let [i (+ off (* 3 (+ x (* w y)))) v #(bit-and 0xff (aget b (+ i %)))]
+        (+ (* 0.2126 (v 0)) (* 0.7152 (v 1)) (* 0.0722 (v 2)))))))
+(vm/switch-workspace! 1)
+(pump! 300)
+(let [r (rect-of a)
+      [x0 y0 w h] (map #(int (* 1.6 (% r))) [:x :y :w :h])
+      _ (core/set-visuals! {:glass-highlight 0.0})
+      _ (shot! "rim-off")
+      _ (core/set-visuals! {:glass-highlight 1.0})
+      _ (shot! "rim-on")
+      off (ppm-lum "rim-off") on (ppm-lum "rim-on")
+      add (fn [xs ys] (apply max (for [x xs y ys] (- (on x y) (off x y)))))
+      top (fn [f] (add [(+ x0 (int (* f w)))] (range (- y0 2) (+ y0 6))))
+      left (fn [f] (add (range (- x0 2) (+ x0 6)) [(+ y0 (int (* f h)))]))
+      rim {:corner (add (range x0 (+ x0 14)) (range y0 (+ y0 14)))
+           :top-near (top 0.1) :top-far (top 0.9) :left-near (left 0.1) :left-far (left 0.9)}]
+  (println "RIM" rim)
+  (assert! (>= (:corner rim) 80) "no light catch at the lit corner: " rim)
+  (assert! (> (:top-near rim) (:top-far rim)) "the rim does not fade along the top edge: " rim)
+  (assert! (> (:left-near rim) (:left-far rim)) "the rim does not fade down the left edge: " rim)
+  (assert! (<= (max (:top-far rim) (:left-far rim)) (/ (:corner rim) 3.0)) "the rim is an outline, not a light catch: " rim))
+
 ;; ---------------------------------------------------------------------------
 ;; 1. The damage property.
 (defn lcg [seed] (atom (long seed)))
