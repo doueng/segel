@@ -179,6 +179,63 @@
    (sync-scene!)
    :ok))
 
+;; ---------------------------- notification history ----------------------------
+;; Toasts expire; the history keeps the last ones shown, newest first, in
+;; notifications.edn beside segel.db, so a restart keeps them. Tern's SPC n
+;; reads it over segel ctl. Items: {:id :summary :body :urgency :at :session}:
+;; :id is the D-Bus id, which starts again at each segel start, so :session
+;; (that start's time) tells a replacement from an old item with the same id.
+
+(def history-limit 100)
+
+;; A delay: segel's namespaces are compiled into its image, so a plain value
+;; would be the build's time, the same at every start.
+(defonce ^:private session (delay (System/currentTimeMillis)))
+
+(defn remember
+  "HISTORY with ITEM in front: one replacing an item of the same id and
+  session moves up in its place, and only the newest LIMIT stay."
+  [history item limit]
+  (vec (take limit (cons item (remove #(= (select-keys % [:id :session]) (select-keys item [:id :session])) history)))))
+
+(defn forget
+  "HISTORY without notification ID shown at AT (every one of ID when AT is nil)."
+  [history id at]
+  (vec (remove #(and (= (:id %) id) (or (nil? at) (= (:at %) at))) history)))
+
+(defn- history-path []
+  (str (fs/parent (state-db-path)) "/notifications.edn"))
+
+(defonce ^:private history
+  (delay (atom (or (try (let [h (read-string (slurp (history-path)))] (when (vector? h) h))
+                        (catch Exception _ nil))
+                   []))))
+
+(defn- save-history! [h]
+  (try (spit (history-path) (pr-str h)) (catch Exception _ nil))
+  h)
+
+(defn notification-history
+  "The notifications shown, newest first, up to history-limit."
+  []
+  @@history)
+
+(defn forget-notification!
+  "Drops notification ID shown at AT from the history, and ID from the screen."
+  [id & [at]]
+  (save-history! (swap! @history forget id at))
+  (swap! ui-state update :notifications #(vec (remove (fn [n] (= (:id n) id)) %)))
+  (sync-scene!)
+  :ok)
+
+(defn clear-notification-history!
+  "Empties the history and the toasts on screen."
+  []
+  (save-history! (reset! @history []))
+  (swap! ui-state assoc :notifications [])
+  (sync-scene!)
+  :ok)
+
 (defn notify! [summary body & {:keys [id urgency timeout-ms] :or {urgency 1 timeout-ms -1}}]
   (let [nid (or id (long (mod (System/nanoTime) 1000000)))
         effective-ms (cond
@@ -190,6 +247,7 @@
     (swap! ui-state update :notifications
            (fn [ns]
              (vec (take 8 (cons item (remove #(= (:id %) nid) ns))))))
+    (save-history! (swap! @history remember (-> item (dissoc :expires-at) (assoc :at (System/currentTimeMillis) :session @session)) history-limit))
     (sync-scene!)
     nid))
 

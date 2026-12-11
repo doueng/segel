@@ -394,6 +394,23 @@
       (is (= 2 (count (:windows with-float))))
       (is (= 9 (:x (first (:windows with-float))))))))
 
+(deftest notification-history-test
+  (let [remember @(resolve 'segel.main/remember)
+        forget @(resolve 'segel.main/forget)
+        item (fn [id session at] {:id id :summary (str "n" id) :body "" :urgency 1 :at at :session session})
+        h (reduce #(remember %1 %2 3) [] [(item 1 :a 10) (item 2 :a 20) (item 3 :a 30)])]
+    (testing "newest first, at most the limit"
+      (is (= [3 2 1] (map :id h)))
+      (is (= [4 3 2] (map :id (remember h (item 4 :a 40) 3)))))
+    (testing "a replacement in the same session moves up in place of the old"
+      (is (= [[2 25] [3 30] [1 10]] (map (juxt :id :at) (remember h (item 2 :a 25) 3)))))
+    (testing "the same id after a restart is a new item"
+      (is (= [[2 :b] [3 :a] [2 :a]] (map (juxt :id :session) (remember h (item 2 :b 50) 3)))))
+    (testing "forget drops the one shown at that time, or every one of the id"
+      (let [h2 (remember h (item 2 :b 50) 4)]
+        (is (= [[2 50] [3 30] [1 10]] (map (juxt :id :at) (forget h2 2 20))))
+        (is (= [3 1] (map :id (forget h2 2 nil))))))))
+
 (deftest glass-rules-test
   (testing "a catch-all :glass rule glasses every window but the Chrome opt-out after it, and never a fullscreen one"
     (let [st (-> (fx/rules-state)

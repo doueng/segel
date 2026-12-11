@@ -113,6 +113,10 @@
 #      makes the GPU wait (:acquire-waits) and the frame shows the finished
 #      buffer. Without it, Vulkan clients such as oilfm showed half-drawn AGX
 #      tiles (magenta blocks) while they redrew quickly
+#  27. Notification history (test/notify_history_e2e.bb, T428): on a private D-Bus,
+#      notify-send's items are kept newest first, a replacement takes its old
+#      item's place, forget and clear drop them, and a restarted segel still has
+#      them (notifications.edn); Tern's SPC n reads it over segel ctl
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -393,5 +397,8 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/syncobj_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c build/linux-drm-syncobj-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm egl glesv2) -o build/syncobj_client
   SYNCOBJ_CLIENT=build/syncobj_client ./build/segel --headless-eval "(load-file \"test/syncobj_e2e.clj\")"
 '
+
+echo "== 27. Notification history (private D-Bus, notify-send, restart)"
+run_in_env env SEGEL_BIN=build/segel snabb test/notify_history_e2e.bb
 
 echo "== all segel checks pass"
