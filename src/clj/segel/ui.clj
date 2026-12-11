@@ -198,30 +198,47 @@
                                  {:kind :text :text label :font-size 13 :color (:on-surface theme)}]}))
              (conj {:kind :text :text "Esc  Cancel" :font-size 11 :color (:on-surface-variant theme)}))}))))
 
+(defn token-hint-nodes
+  "Tiny fingers' look for one token at X Y (its first cell) of W by H, CW a
+  cell's width, all logical: a faint wash of the accent over the token, and
+  over its first cells a chip of the accent as many cells wide as LABEL has
+  letters, in the terminal's own size (JetBrains Mono's advance is 0.6 em),
+  as tmux-fingers and Vimium label in place. The letters already TYPED dim."
+  [idx {:keys [label x y w h cw]} typed]
+  (let [cw (double (or cw 8.4))
+        h (or h 18)
+        n (count label)
+        k (min (count typed) n)]
+    [{:kind :box :position :absolute :left x :top y :width (max (or w 0) (* n cw)) :height h
+      :radius 2 :bg (hex-alpha (:primary theme) 0.16)}
+     {:kind :row :position :absolute
+      :left x :top y :width (long (Math/ceil (* n cw))) :height h :align :center
+      :radius 2 :bg (hex-alpha (:primary theme) 0.94)
+      :click-id (+ 50000 idx)
+      :children (vec (keep identity
+                           [(when (pos? k)
+                              {:kind :text :text (subs label 0 k) :font-size (/ cw 0.6) :bold true
+                               :color (hex-alpha (:on-primary theme) 0.45)})
+                            {:kind :text :text (subs label k) :font-size (/ cw 0.6) :bold true
+                             :color (:on-primary theme)}]))}]))
+
 (defn- winhints-nodes [hints]
   (when-let [{:keys [targets typed style]} hints]
-    (map-indexed
-     (fn [idx {:keys [label x y w h cw id]}]
+    (mapcat
+     (fn [idx {:keys [label x y w h id] :as t}]
        (if (= :token style)
-         (let [bw (max 22 (long (Math/ceil (+ 10 (* (count label) (or cw 8.5))))))
-               bh (max 18 (or h 18))]
-           {:kind :row
-            :position :absolute
-            :left x :top y :width bw :height bh :padding [0 5] :align :center :justify :center
-            :radius 4 :border 1 :border-color (:primary theme)
-            :bg (:surface theme)
-            :click-id (+ 50000 idx)
-            :children [{:kind :text :text label :font-size 12 :bold true :color (:primary theme)}]})
-         {:kind :column
-          :position :absolute
-          :left x :top y :width w :height h :align :center :justify :center
-          :radius radius :border 2 :border-color (:primary theme)
-          :bg (hex-alpha (:surface theme) 0.25)
-          :click-id (if id (+ 40000 id) (+ 50000 idx))
-          :children
-          [{:kind :row :padding [8 18] :radius radius :border 1 :shadow :lg
-            :bg (hex-alpha (:surface theme) 0.92) :border-color (:outline theme)
-            :children [{:kind :text :text label :font-size 36 :bold true :color (:primary theme)}]}]}))
+         (token-hint-nodes idx t typed)
+         [{:kind :column
+           :position :absolute
+           :left x :top y :width w :height h :align :center :justify :center
+           :radius radius :border 2 :border-color (:primary theme)
+           :bg (hex-alpha (:surface theme) 0.25)
+           :click-id (if id (+ 40000 id) (+ 50000 idx))
+           :children
+           [{:kind :row :padding [8 18] :radius radius :border 1 :shadow :lg
+             :bg (hex-alpha (:surface theme) 0.92) :border-color (:outline theme)
+             :children [{:kind :text :text label :font-size 36 :bold true :color (:primary theme)}]}]}]))
+     (range)
      (filter (fn [{:keys [label x]}] (and x (str/starts-with? label typed))) targets))))
 
 (defn- error-banner-node [err-msg vw]

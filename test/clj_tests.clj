@@ -190,6 +190,29 @@
       (is (= 5 (count (:children notif-card))))
       (is (= "Line 5" (:text (last (:children notif-card))))))))
 
+(deftest token-hints-sit-on-their-cells-test
+  ;; T272: tiny fingers label a token in place, in the terminal's size.
+  (let [tree (ui/build-ui-tree
+              {:tab-bars [] :windows {} :notifications [] :osd nil :launcher nil :leader-panel nil :error-msg nil
+               :winhints {:style :token :typed ""
+                          :targets [{:label "as" :x 56 :y 178 :w 120 :h 16 :cw 7.5}
+                                    {:label "df" :x 86 :y 389 :w 52 :h 16 :cw 7.5}]}}
+              [1600 1000])
+        [wash chip] (:children tree)]
+    (is (= 4 (count (:children tree))) "a wash and a chip per token")
+    (is (= [56 178 120 16] ((juxt :left :top :width :height) wash)) "the wash covers the token")
+    (is (= [56 178 15 16] ((juxt :left :top :width :height) chip)) "the chip covers as many cells as letters")
+    (is (= [12.5] (map :font-size (:children chip))) "the label is in the terminal's size"))
+  (testing "typed letters dim and hints that no longer match go"
+    (let [tree (ui/build-ui-tree
+                {:tab-bars [] :windows {} :notifications [] :osd nil :launcher nil :leader-panel nil :error-msg nil
+                 :winhints {:style :token :typed "a"
+                            :targets [{:label "as" :x 56 :y 178 :w 120 :h 16 :cw 7.5}
+                                      {:label "df" :x 86 :y 389 :w 52 :h 16 :cw 7.5}]}}
+                [1600 1000])]
+      (is (= 2 (count (:children tree))))
+      (is (= ["a" "s"] (map :text (:children (second (:children tree)))))))))
+
 (deftest sqlite-fts5-clipboard-and-keylog-test
   (let [tmp-db (str "/tmp/segel-test-" (System/nanoTime) ".db")]
     (try
