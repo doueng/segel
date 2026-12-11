@@ -23,6 +23,13 @@
   (when-not cond
     (throw (ex-info (str "E2E ASSERTION FAILED: " msg) {}))))
 
+;; Timing budgets fail on a machine loaded by other work (T436), so they gate
+;; only under SEGEL_PERF=1 (./check.sh perf); otherwise a miss is printed.
+(defn budget! [cond msg]
+  (if (= "1" (System/getenv "SEGEL_PERF"))
+    (assert! cond msg)
+    (when-not cond (println (str "  over budget, not gated (./check.sh perf gates it): " msg)))))
+
 (defn pump-until!
   "Pump real Wayland/IPC events until (pred) returns truthy or timeout-ms elapses."
   [pred timeout-ms]
@@ -84,7 +91,7 @@
             (when (and (pos? h-tiled) (pos? h-tabs))
               (assert! (not= h-tiled h-tabs) "tiled and tabbed screenshots must differ"))
 
-            ;; 3. Benchmark Command Palette open + UI solve (gate: < 2.0 ms median!)
+            ;; 3. Benchmark Command Palette open + UI solve (budget: 5 ms median)
             (let [times-ms
                   (vec
                    (for [_ (range 20)]
@@ -94,7 +101,7 @@
                          (vm/close-overlays!)
                          dt))))
                   med-palette-ms (nth (sort times-ms) 10)]
-              (assert! (< med-palette-ms 5.0) (str "palette open too slow: " med-palette-ms " ms"))
+              (budget! (< med-palette-ms 5.0) (str "palette open too slow: " med-palette-ms " ms"))
               (vm/open-palette!)
               (core/screenshot! "/tmp/segel-e2e-palette.ppm")
               (assert! (core/render-now!) "palette render-now! failed")
@@ -237,7 +244,7 @@
                     steady-p99 (nth sorted 118)
                     pstats (vm/perf)
                     {:keys [rss-mb pss-mb]} (mem-stats-mb)]
-                (assert! (< steady-p99 3000) (str "steady 2560x1600 p99 render > 3ms: " steady-p99 " us"))
+                (budget! (< steady-p99 3000) (str "steady 2560x1600 p99 render > 3ms: " steady-p99 " us"))
                 (println (format "E2E PASS | palette_open=%.3f ms | render_p50=%d us | render_p99=%d us | blur_run=%d | blur_skip=%d | pss=%.1f MiB | rss=%.1f MiB | frames=%d"
                                  med-palette-ms
                                  steady-p50

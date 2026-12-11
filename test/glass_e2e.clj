@@ -44,6 +44,12 @@
   (System/exit 1))
 
 (defn assert! [ok & msg] (when-not ok (apply fail! msg)))
+;; Timing budgets fail on a machine loaded by other work (T436), so they gate
+;; only under SEGEL_PERF=1 (./check.sh perf); otherwise a miss is printed.
+(defn budget! [ok & msg]
+  (if (= "1" (System/getenv "SEGEL_PERF"))
+    (apply assert! ok msg)
+    (when-not ok (println (apply str "over budget, not gated (./check.sh perf gates it): " msg)))))
 
 (when-not (and (fs/which "ghostty") (fs/which "wtype"))
   (println "SKIPPED: ghostty or wtype not on PATH")
@@ -237,10 +243,10 @@
   (println "BUDGET typing under the floating glass popup (not gated)" (typing-gpu true [a b c d pop a]))
   (if (and (pos? (:frames on)) (pos? (:gpu-p50-us on)))
     (do
-      (assert! (<= (:gpu-p50-us on) 2000) "typing with glass: GPU p50 " (:gpu-p50-us on) " us, over 2 ms")
-      (assert! (<= (- (:gpu-p50-us on) (:gpu-p50-us off)) 1000)
+      (budget! (<= (:gpu-p50-us on) 2000) "typing with glass: GPU p50 " (:gpu-p50-us on) " us, over 2 ms")
+      (budget! (<= (- (:gpu-p50-us on) (:gpu-p50-us off)) 1000)
                "glass adds " (- (:gpu-p50-us on) (:gpu-p50-us off)) " us to a typing frame, over 1 ms")
-      (assert! (<= (- (:gpu-p50-us full-on) (:gpu-p50-us full-off)) 1000)
+      (budget! (<= (- (:gpu-p50-us full-on) (:gpu-p50-us full-off)) 1000)
                "glass adds " (- (:gpu-p50-us full-on) (:gpu-p50-us full-off)) " us to a full redraw, over 1 ms"))
     (println "SKIPPED budget: no GL_EXT_disjoint_timer_query on this renderer")))
 (core/set-visuals! {:glass true})

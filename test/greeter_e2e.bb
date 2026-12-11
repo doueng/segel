@@ -30,6 +30,13 @@
   (when-not ok? (swap! failures conj what))
   ok?)
 
+;; Timing budgets fail on a machine loaded by other work (T436), so they gate
+;; only under SEGEL_PERF=1 (./check.sh perf); otherwise a miss is printed.
+(defn budget! [ok? what]
+  (if (= "1" (System/getenv "SEGEL_PERF"))
+    (check! ok? what)
+    (println (str (if ok? "  ok   " "  over budget, not gated (./check.sh perf gates it): ") what))))
+
 (defn now [] (System/currentTimeMillis))
 
 (defn wait-until [ms f]
@@ -260,7 +267,8 @@
                    segel "--headless-eval" (str "(load-file \"" here "/greeter_latency.clj\")"))
         m (some-> (re-find #"\{:samples-us.*\}" (:out r)) edn/read-string)]
     (fs/delete-tree d)
-    (check! (and m (< (nth (:samples-us m) (quot (count (:samples-us m)) 2)) 34000))
+    (check! m "keypress-to-frame measured inside segel")
+    (budget! (and m (< (nth (:samples-us m) (quot (count (:samples-us m)) 2)) 34000))
             "a key shows on the next frame or the one after (median under two 60 Hz frames)")
     m))
 

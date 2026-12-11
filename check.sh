@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # segel verification gates:
 #   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI),
-#      then the microbenchmarks' allocation check and perf gate (bench/main.zig)
+#      then the microbenchmarks' allocation check (bench/main.zig)
 #   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
 #      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
 #      SQLite and zlib, wlroots with libliftoff, sources as guix.scm selects them, the
@@ -117,6 +117,14 @@
 #      notify-send's items are kept newest first, a replacement takes its old
 #      item's place, forget and clear drop them, and a restarted segel still has
 #      them (notifications.edn); Tern's SPC n reads it over segel ctl
+# Timing budgets do not gate ./check.sh: a machine loaded by other work misses them
+# (T436), so gates 5, 7, 11, 22 and 25 print a miss instead of failing. ./check.sh perf,
+# by hand on a quiet machine, runs every gate with SEGEL_PERF=1, which makes them fail:
+# the microbenchmarks against bench/baseline.json (zig build perf), Command Palette
+# open (5 ms median) and 2560x1600 render p99 (3 ms) in gate 5, late frames and
+# layouts that waited out the barrier in gate 7, map-to-tiled and close-to-retiled
+# budgets and layout timeouts in gate 11, the greeter's keypress-to-frame median
+# (two 60 Hz frames) in gate 22, and glass's GPU budget in gate 25.
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
@@ -147,6 +155,10 @@ run_in_env() {
   fi
 }
 
+export SEGEL_PERF=
+if [ "${1:-}" = perf ]; then export SEGEL_PERF=1
+elif [ -n "${1:-}" ] && [ "$1" != build ] && [ "$1" != guix ]; then echo 'usage: ./check.sh [perf|build|guix]'; exit 2; fi
+
 if [ "${1:-}" = build ]; then
   run_in_env zig build -p build --release -Dstrip=true
   exit
@@ -170,12 +182,16 @@ fi
 echo "== 1. Zig unit & invariant tests"
 run_in_env zig build test
 
-# bench/main.zig on a P-core: the scene's frame path and the key router
-# allocate nothing, and no case regresses against bench/baseline.json
-# (~1 s). A deliberate change: zig build bench -- --save-baseline.
-echo "== 1b. Microbenchmarks (zig build check-allocations, zig build perf)"
+# bench/main.zig: the scene's frame path and the key router allocate
+# nothing (counts, not times). With perf, on a P-core, no case regresses
+# against bench/baseline.json (~1 s). A deliberate change: zig build bench --
+# --save-baseline.
+echo "== 1b. Microbenchmarks allocate nothing (zig build check-allocations)"
 run_in_env zig build check-allocations
-run_in_env zig build perf
+if [ -n "$SEGEL_PERF" ]; then
+  echo "== 1c. Microbenchmarks against bench/baseline.json (zig build perf)"
+  run_in_env zig build perf
+fi
 
 echo "== 2. ReleaseSafe build + pre-booted core image"
 run_in_env zig build -p build --release -Dstrip=true

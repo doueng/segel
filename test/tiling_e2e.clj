@@ -16,7 +16,8 @@
 ;;     inside the work area, focus on a window that shows
 ;;
 ;; TILING_OUT (default /tmp/segel-tiling) gets metrics.edn. TILING_GATE=1 asserts
-;; the budgets at the end and exits 1 on a failure.
+;; the gates at the end and exits 1 on a failure; the time budgets among them
+;; only with SEGEL_PERF=1 (./check.sh perf), else a miss is printed.
 (ns tiling-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
@@ -42,6 +43,13 @@
 (def metrics (atom {}))
 (def failures (atom []))
 (defn check! [ok? msg] (when-not ok? (swap! failures conj msg)) ok?)
+;; Timing budgets fail on a machine loaded by other work (T436), so they gate
+;; only under SEGEL_PERF=1 (./check.sh perf); otherwise a miss is printed.
+(defn timing! [ok? msg]
+  (if (= "1" (System/getenv "SEGEL_PERF"))
+    (check! ok? msg)
+    (when-not ok? (println "over budget, not gated (./check.sh perf gates it):" msg)))
+  ok?)
 
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
@@ -244,7 +252,8 @@
   (doseq [[k {:keys [open close]}] (:scenarios m)
           [i o] (map-indexed vector open)]
     (check! (:shown o) (str k " open " i ": never shown"))
-    (check! (<= (or (:map-to-tiled-ms o) 1e9) (:map-to-tiled-ms budget))
+    (check! (some? (:map-to-tiled-ms o)) (str k " open " i ": never tiled"))
+    (timing! (<= (or (:map-to-tiled-ms o) 1e9) (:map-to-tiled-ms budget))
             (str k " open " i ": map-to-tiled " (:map-to-tiled-ms o) " ms > " (:map-to-tiled-ms budget)))
     (check! (:first-frame-final o) (str k " open " i ": first frame not at its tile size"))
     (check! (zero? (:redundant-configures o)) (str k " open " i ": " (:redundant-configures o) " redundant configures"))
@@ -253,12 +262,12 @@
   (doseq [[k {:keys [close]}] (:scenarios m)
           [i o] (map-indexed vector close)]
     (check! (some? (:close-to-retiled-ms o)) (str k " close " i ": never retiled"))
-    (check! (<= (or (:close-to-retiled-ms o) 1e9)
+    (timing! (<= (or (:close-to-retiled-ms o) 1e9)
                 (if (= k :fast) (:close-to-retiled-fast-ms budget) (:close-to-retiled-max-ms budget)))
             (str k " close " i ": close-to-retiled " (:close-to-retiled-ms o) " ms"))
     (check! (empty? (:problems o)) (str k " close " i ": " (:problems o))))
   (doseq [k [:fast :ghostty :chrome]]
-    (check! (zero? (reduce + (map :timeouts (get-in m [:scenarios k :open])))) (str k ": an open waited out the layout timeout")))
+    (timing! (zero? (reduce + (map :timeouts (get-in m [:scenarios k :open])))) (str k ": an open waited out the layout timeout")))
   (doseq [s (get-in m [:ipc :steps])]
     (check! (empty? (:problems s)) (str "ipc " (:step s) ": " (:problems s))))
   (check! (= "0" (get-in m [:ipc :windows-reply])) (str "ipc: windows left: " (get-in m [:ipc :windows-reply]))))

@@ -17,7 +17,9 @@
 ;;   - frame pacing while a client animates, and hidden clients' frame callbacks
 ;;
 ;; SMOOTH_OUT (default /tmp/segel-smooth) gets metrics.edn and screenshots.
-;; SMOOTH_GATE=1 also asserts the regression gates at the end.
+;; SMOOTH_GATE=1 also asserts the regression gates at the end; the timed ones
+;; (late frames, layouts that waited out the barrier) only with SEGEL_PERF=1
+;; (./check.sh perf), else a miss is printed.
 (load-file "test/fixtures.clj")
 
 (ns smooth-e2e
@@ -43,6 +45,13 @@
 (def failures (atom []))
 (defn record! [k v] (swap! metrics assoc k v) v)
 (defn check! [ok? msg] (when-not ok? (swap! failures conj msg)) ok?)
+;; Timing budgets fail on a machine loaded by other work (T436), so they gate
+;; only under SEGEL_PERF=1 (./check.sh perf); otherwise a miss is printed.
+(defn timing! [ok? msg]
+  (if (= "1" (System/getenv "SEGEL_PERF"))
+    (check! ok? msg)
+    (when-not ok? (println "over budget, not gated (./check.sh perf gates it):" msg)))
+  ok?)
 
 ;; Every spawn! a binding makes is recorded instead of run: no real mux-tab,
 ;; rex, wpctl or Chrome may start from a test (they would reach the live session).
@@ -292,8 +301,8 @@
       (check! (get-in ac [:linked :focused-chrome]) "a link clicked in a terminal did not bring Chrome forward")
       (check! (ok? (:linked ac)) (str "focus after activation: " (get-in ac [:linked :focus])))
       (check! (zero? (get-in ac [:linked :mismatch-frames] 0)) "activation showed a stretched window"))
-    (check! (<= (get-in m [:pacing :late-frames] 0) 2) (str "frames late while a client animates: " (:pacing m)))
-    (check! (<= (get-in m [:perf :barrier-timeout]) 1) (str "layouts gave up waiting for clients: " (get-in m [:perf :barrier-timeout])))
+    (timing! (<= (get-in m [:pacing :late-frames] 0) 2) (str "frames late while a client animates: " (:pacing m)))
+    (timing! (<= (get-in m [:perf :barrier-timeout]) 1) (str "layouts gave up waiting for clients: " (get-in m [:perf :barrier-timeout])))
     (when (seq @failures)
       (throw (ex-info (str "SMOOTHNESS GATES FAILED:\n  " (str/join "\n  " @failures)) {})))
     (println "smooth: all gates pass")))

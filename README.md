@@ -90,7 +90,11 @@ never needs a re-login: [docs/upgrade.html](docs/upgrade.html).
 
 The guide, with how it works and how it is tested: https://doueng.github.io/segel/
 
-`./check.sh` runs every test.
+`./check.sh` runs every test. Its timing budgets (the microbenchmarks against
+bench/baseline.json, palette, render, tiling, frame pacing, greeter latency and
+glass GPU time) only print a miss there, since a machine loaded by other work
+misses them; `./check.sh perf` runs every gate with them failing, by hand on a
+quiet machine.
 
 ## Licence
 
