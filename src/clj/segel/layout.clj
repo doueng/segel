@@ -19,7 +19,8 @@
    :radius 11
    :smart-gaps false
    :tab-bar-height 18
-   :tab-bar-gap 2
+   ;; As far from its windows as its pills are apart (segel.ui/tab-gap).
+   :tab-bar-gap 6
    :scale 1.6})
 
 (defn snap-coord

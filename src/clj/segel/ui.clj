@@ -2,7 +2,7 @@
   "Built-in Dusk replacement rendered directly by segel's GPU SDF + FreeType pass.
 
   Covers every visual surface Dusk + Hyprland groupbar draw:
-    1. Tab group bars (active #89b4fa / #1e1e2e, inactive #1f2430 / #c8ccd4)
+    1. Tab group bars: glass pills like the panes, the active one tinted brighter
     2. Notification toasts (top-right stack, max 5, critical error border)
     3. OSD popup (volume / mic / brightness progress pill)
     4. Command Palette / Launcher (Cmd+Space) & Clipboard FTS5 picker (Cmd+Ctrl+V)
@@ -19,10 +19,11 @@
    :on-surface-variant "#a3b4eb"
    :outline            "#4c4f69"
    :error              "#f38ba8"
+   ;; Tabs are glass (T440): these tints go over the blurred backdrop.
    :tab-active-bg      "#89b4fa"
-   :tab-active-fg      "#1e1e2e"
-   :tab-inactive-bg    "#1f2430"
-   :tab-inactive-fg    "#c8ccd4"})
+   :tab-active-fg      "#11111b"
+   :tab-inactive-bg    "#1e1e2e"
+   :tab-inactive-fg    "#cdd6f4"})
 
 (def radius 11.7)
 
@@ -67,11 +68,27 @@
 
 ;; ---------------------------- UI tree builders ----------------------------
 
-(defn- tab-bars-nodes [tab-bars windows]
+(def tab-gap
+  "Logical px between two tab pills."
+  6)
+
+(def tab-glass
+  "A tab pill's glass: set-visuals!'s parameters (rim, tint, blur) with a
+  lens band and shift that fit a bar 18 px high, and no sharp backdrop."
+  {:bezel 6 :refraction 2 :sharp 0})
+
+(defn- tab-bars-nodes
+  "Each tab bar as a row of glass pills (T440): the panes' glass under a
+  tint (:blur, so the same Liquid Glass parameters and rim), fully round
+  ends, a bold title centred both ways, the active pill tinted brighter.
+  Over the wallpaper a pill reads the cached wallpaper blur, so the bar
+  costs no live blur."
+  [tab-bars windows]
   (for [{:keys [x y w h members active]} tab-bars
         :let [n (max 1 (count members))
-              gap 2
-              pill-w (max 20 (quot (- w (* gap (dec n))) n))]]
+              gap tab-gap
+              ;; Fractional, so the last pill ends at the window's edge.
+              pill-w (max 20 (/ (double (- w (* gap (dec n)))) n))]]
     {:kind :row
      :position :absolute
      :left x :top y :width w :height h :gap gap
@@ -83,13 +100,18 @@
                   title (let [t (or (:title win) (:class win) (str "tab " mid))]
                           (if (str/blank? t) (str "pane " mid) t))]]
         {:kind :row
-         :width pill-w :height h :padding [0 8] :radius 4 :align :center
-         :bg (if act? (:tab-active-bg theme) (:tab-inactive-bg theme))
+         :width pill-w :height h :padding [0 (quot h 2)] :radius (/ h 2.0) :align :center :justify :center
+         ;; The panes' glass and rim, its lens narrowed to the pill: the
+         ;; default 24 px band would fill it and refract the sharp backdrop
+         ;; into speckles.
+         :blur tab-glass
+         :bg (if act? (hex-alpha (:tab-active-bg theme) 0.85) (hex-alpha (:tab-inactive-bg theme) 0.25))
+         ;; No border: the rim is the glass's own light catch, as on the panes.
          :click-id (+ 10000 mid)
          :children [{:kind :text
                      :text title
                      :font-size 11
-                     :bold act?
+                     :bold true
                      :color (if act? (:tab-active-fg theme) (:tab-inactive-fg theme))}]}))}))
 
 (defn- notifications-node [notifs vw]

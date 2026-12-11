@@ -7,6 +7,8 @@
 //! and clickable hit-test regions.
 const std = @import("std");
 const limits = @import("../limits.zig");
+/// A card's own glass parameters (its :blur map), as a window rule's :glass.
+const GlassOverride = @import("scene.zig").GlassOverride;
 
 pub const Color = struct {
     r: f32 = 0,
@@ -99,6 +101,7 @@ pub const Node = struct {
     radius: f32 = 0,
     shadow_sigma: f32 = 0,
     blur: bool = false,
+    glass: GlassOverride = .{},
 
     // Text / Input / Progress fields
     text_off: u32 = 0,
@@ -133,6 +136,7 @@ pub const Quad = struct {
     border: Color,
     shadow_sigma: f32,
     blur: bool,
+    glass: GlassOverride = .{},
 };
 
 pub const TextRun = struct {
@@ -408,6 +412,7 @@ pub const UiTree = struct {
                     .border = n.border_col,
                     .shadow_sigma = n.shadow_sigma,
                     .blur = n.blur,
+                    .glass = n.glass,
                 };
                 self.quads_len += 1;
             }

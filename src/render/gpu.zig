@@ -1194,7 +1194,7 @@ pub const GpuRenderer = struct {
                 // A card over nothing but the wallpaper (the greeter's) reads
                 // the wallpaper blur for free.
                 const over = plan.coversAny(r) or windowsMeet(scene, r, scale) or popupsMeet(&popups, r);
-                plan.add(self, scene, .{ .key = card_key | i, .rect = r, .radius = q.radius * scale, .prm = scene.glass, .opacity = 1.0, .live = over, .card = true }, out_box, scale);
+                plan.add(self, scene, .{ .key = card_key | i, .rect = r, .radius = q.radius * scale, .prm = q.glass.apply(scene.glass), .opacity = 1.0, .live = over, .card = true }, out_box, scale);
             }
         }
         plan.spill(scene);

@@ -933,7 +933,13 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
             node.shadow_sigma = try asFloat(sh_v, "commit-ui!");
         }
     }
-    node.blur = asBool(try mapGet(m, "blur"));
+    // :blur true, or a map of glass parameters as a window rule's :glass
+    // (T440: a tab pill's lens fits its height).
+    const blur_v = try mapGet(m, "blur");
+    if (blur_v.is(.array_map) or blur_v.is(.hash_map)) {
+        node.blur = true;
+        node.glass = try glassOverride(blur_v);
+    } else node.blur = asBool(blur_v);
 
     const txt_v = try mapGet(m, "text");
     if (txt_v.is(.string)) {

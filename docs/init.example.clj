@@ -6,8 +6,9 @@
             [segel.main :as vm]))
 
 ;; Visual tuning for Apple M1 Air (2560x1600 @ 1.6x). :blur puts segel's own
-;; cards (launcher, OSD, notifications) on glass; :glass false turns all glass
-;; off at once, whatever the rules say.
+;; cards (tab pills, launcher, OSD, notifications) on glass; :glass false turns
+;; all glass off at once, whatever the rules say. A UI node's :blur may be a
+;; map like a rule's :glass (the tab pills: {:bezel 6 :refraction 2 :sharp 0}).
 (core/set-visuals! {:blur true
                     :radius 11.0
                     :glass true
