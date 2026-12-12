@@ -132,6 +132,58 @@ test "scene atomic configure-serial barrier holds visual swap until all clients 
     try std.testing.expectEqual(@as(u64, 0), sc.perf.barriers_timed_out);
 }
 
+test "a resize glides from where the window was drawn to its new slot, easing out" {
+    var sc = scene_mod.Scene{};
+    sc.motion_ms = 150;
+    const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .x = 9, .y = 9, .w = 1582, .h = 982 }};
+    sc.stageLayout(&w_old, &.{}, 100);
+    // The first layout has nothing to glide from.
+    try std.testing.expect(!sc.moving);
+    try std.testing.expectEqual(@as(f32, 1582), sc.active_wins[0].draw.w);
+
+    const w_new = [_]scene_mod.PlacedWindow{
+        .{ .win_id = 1, .x = 9, .y = 9, .w = 788, .h = 982 },
+        .{ .win_id = 2, .x = 802, .y = 9, .w = 789, .h = 982 },
+    };
+    sc.stageLayout(&w_new, &.{.{ .win_id = 1, .serial = 10 }}, 200);
+    // Nothing moves while the layout waits for its clients.
+    try std.testing.expect(!sc.moving);
+    try std.testing.expect(sc.onClientCommit(1, 10));
+    try std.testing.expect(sc.moving);
+    // The slot is the new one at once (input, configures); only the drawing glides.
+    try std.testing.expectEqual(@as(i32, 788), sc.active_wins[0].w);
+    try std.testing.expect(sc.tickMotion(1000));
+    try std.testing.expectEqual(@as(f32, 1582), sc.active_wins[0].draw.w);
+    // A new window shows in its slot at once.
+    try std.testing.expectEqual(@as(f32, 789), sc.active_wins[1].draw.w);
+    try std.testing.expect(sc.directScanoutCandidate(1600, 1000) == null);
+    // Ease-out: past half the distance at half the time.
+    try std.testing.expect(sc.tickMotion(1075));
+    const mid = sc.active_wins[0].draw.w;
+    try std.testing.expect(mid < 1582 - (1582 - 788) / 2 and mid > 788);
+    // A new layout mid-glide starts from where the window is drawn now.
+    const w_back = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .x = 9, .y = 9, .w = 1582, .h = 982 }};
+    sc.stageLayout(&w_back, &.{}, 1080);
+    try std.testing.expectEqual(mid, sc.active_wins[0].from.w);
+    try std.testing.expect(sc.tickMotion(2000));
+    try std.testing.expect(!sc.tickMotion(2150));
+    try std.testing.expectEqual(@as(f32, 1582), sc.active_wins[0].draw.w);
+    try std.testing.expect(!sc.moving);
+
+    // :resize-ms 0 (reduced motion) shows every layout at once.
+    sc.motion_ms = 0;
+    sc.stageLayout(&w_new, &.{}, 3000);
+    try std.testing.expect(!sc.moving);
+    try std.testing.expectEqual(@as(f32, 788), sc.active_wins[0].draw.w);
+}
+
+test "easeOut runs from 0 to 1, fast first" {
+    try std.testing.expectEqual(@as(f32, 0), scene_mod.easeOut(0));
+    try std.testing.expectEqual(@as(f32, 1), scene_mod.easeOut(1));
+    try std.testing.expect(scene_mod.easeOut(0.5) > 0.8);
+    try std.testing.expectEqual(@as(f32, 1), scene_mod.easeOut(2));
+}
+
 test "a restaged layout keeps waiting for windows that have not drawn their size" {
     var sc = scene_mod.Scene{};
     const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 1582, .h = 982 }};

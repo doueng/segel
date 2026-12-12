@@ -190,6 +190,53 @@
       (is (= 5 (count (:children notif-card))))
       (is (= "Line 5" (:text (last (:children notif-card))))))))
 
+(deftest overlays-do-not-overlap-test
+  ;; T447: the OSD sat on the first notification (both at the top right).
+  ;; It goes to the bottom centre, clear of the notifications and the tab
+  ;; bars along the top, and to the top centre while the palette is there.
+  (let [notif [{:id 1 :summary "Build finished" :body "make lint: 0 problems" :urgency 1}]
+        osd {:label "Vol" :percent 62 :muted? false}
+        launcher {:query "" :matches [{:label "a"} {:label "b"}] :selected 0}
+        span (fn [n] [(:left n) (+ (:left n) (:width n))])
+        apart? (fn [[a0 a1] [b0 b1]] (or (<= a1 b0) (<= b1 a0)))
+        pill-of (fn [tree] (some #(when (some #{"Vol"} (map :text (:children %))) %) (:children tree)))
+        vh 1000]
+    (doseq [vw [600 800 1000 1280 1600 2560] err [nil "bad form"] pal [nil launcher]]
+      (let [tree (ui/build-ui-tree {:notifications notif :osd osd :error-msg err :launcher pal} [vw vh])
+            notes (first (:children tree))
+            pill (pill-of tree)
+            top? (< (:top pill) (/ vh 2))]
+        (testing (str vw " wide, banner " (boolean err) ", palette " (boolean pal))
+          (if top?
+            (do (is pal "only the palette sends the OSD to the top")
+                (is (apart? (span notes) (span pill)) "at the top, beside the notifications")
+                (when err (is (>= (:top pill) (+ 12 ui/banner-height)) "under the banner")))
+            (do (is (<= (+ (:top pill) (:height pill)) vh) "on the screen")
+                (when (and pal (>= vw 1280))
+                  (is false "with the palette open on a wide output the OSD goes to the top")))))))))
+
+(deftest top-overlays-clear-the-tab-bars-test
+  (let [bar {:x 9 :y 9 :w 1582 :h 18 :members [1 2] :active 1}
+        tree (ui/build-ui-tree {:tab-bars [bar] :windows {}
+                                :notifications [{:id 1 :summary "Hi" :body "there" :urgency 1}]}
+                               [1600 1000])
+        notes (last (:children tree))]
+    (is (>= (:top notes) (+ 9 18)) "the notifications start under the tab bar"))
+  (let [tree (ui/build-ui-tree {:tab-bars [] :windows {}
+                                :notifications [{:id 1 :summary "Hi" :body "there" :urgency 1}]}
+                               [1600 1000])]
+    (is (= 12 (:top (first (:children tree)))) "with no tab bar there, at the overlay edge")))
+
+(deftest tokens-set-the-look-test
+  (try
+    (ui/set-tokens! {:color {:accent "#ff0000"} :radius {:lg 3}})
+    (let [tree (ui/build-ui-tree {:osd {:label "Vol" :percent 5 :muted? false}} [1600 1000])
+          pill (first (:children tree))]
+      (is (= 3 (:radius pill)) "the card radius is the :lg token")
+      (is (= "#ff0000" (:color (first (:children pill)))) "the label is the accent")
+      (is (= "#cdd6f4" (:color (last (:children pill)))) "tokens left out keep their defaults"))
+    (finally (ui/set-tokens! nil))))
+
 (deftest token-hints-sit-on-their-cells-test
   ;; T272: tiny fingers label a token in place, in the terminal's size.
   (let [tree (ui/build-ui-tree

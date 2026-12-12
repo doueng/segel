@@ -282,6 +282,15 @@ fn writePpm(path: []const u8, rgba: []const u8, w: i32, h: i32) void {
     }
 }
 
+/// Where window PW is drawn this frame, physical px: its slot, or where a
+/// resize glide has it now (Scene.tickMotion). Only drawing reads this.
+fn drawnBox(pw: scene_mod.PlacedWindow, scale: f32) Box {
+    const d = if (pw.draw.w > 0 and pw.draw.h > 0) pw.draw else pw.slot();
+    // Each field rounded alone, as the slot always was: a window shown 1:1
+    // must keep the exact width its client drew (gate 8's 1-px stripes).
+    return .{ .x = scene_mod.toPhysical(d.x, scale), .y = scene_mod.toPhysical(d.y, scale), .w = scene_mod.toPhysical(d.w, scale), .h = scene_mod.toPhysical(d.h, scale) };
+}
+
 /// Behind a window that has not drawn its new size yet (Catppuccin Mocha base).
 const lag_backdrop = ui.Color{ .r = 0.118, .g = 0.118, .b = 0.18, .a = 1.0 };
 
@@ -350,10 +359,11 @@ const PopupList = struct {
             const surf = lookup.get_surface(lookup.ctx, pw.win_id) orelse continue;
             const xs = c.wlr_xdg_surface_try_from_wlr_surface(surf) orelse continue;
             if (c.wl_list_empty(&xs.*.popups) != 0) continue;
-            const px: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.x), scale));
-            const py: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.y), scale));
-            const pwidth: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.w), scale));
-            const pheight: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.h), scale));
+            const db = drawnBox(pw, scale);
+            const px: f32 = @floatFromInt(db.x);
+            const py: f32 = @floatFromInt(db.y);
+            const pwidth: f32 = @floatFromInt(db.w);
+            const pheight: f32 = @floatFromInt(db.h);
             const pl = surfacePlacement(surf, pw, px, py, pwidth, pheight, scale);
             self.ox = pl.x;
             self.oy = pl.y;
@@ -1170,12 +1180,7 @@ pub const GpuRenderer = struct {
 
         for (scene.active_wins[0..scene.active_len]) |pw| {
             if (!scene.glassy(pw)) continue;
-            const r = Box{
-                .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale),
-                .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale),
-                .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale),
-                .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale),
-            };
+            const r = drawnBox(pw, scale);
             // Tiled windows only have the wallpaper behind them.
             plan.add(self, scene, .{ .key = pw.win_id, .rect = r, .radius = pw.radius * scale, .prm = pw.glass_over.apply(scene.glass), .opacity = pw.opacity, .live = pw.floating }, out_box, scale);
         }
@@ -1238,12 +1243,7 @@ pub const GpuRenderer = struct {
 
     fn windowsMeet(scene: *const scene_mod.Scene, r: Box, scale: f32) bool {
         for (scene.active_wins[0..scene.active_len]) |pw| {
-            const wb = Box{
-                .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale),
-                .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale),
-                .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale),
-                .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale),
-            };
+            const wb = drawnBox(pw, scale);
             if (!wb.intersect(r).empty()) return true;
         }
         return false;
@@ -1323,10 +1323,11 @@ pub const GpuRenderer = struct {
             var attribs: c.wlr_gles2_texture_attribs = undefined;
             c.wlr_gles2_texture_get_attribs(tex, &attribs);
 
-            const px: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.x), scale));
-            const py: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.y), scale));
-            const pwidth: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.w), scale));
-            const pheight: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(pw.h), scale));
+            const db = drawnBox(pw, scale);
+            const px: f32 = @floatFromInt(db.x);
+            const py: f32 = @floatFromInt(db.y);
+            const pwidth: f32 = @floatFromInt(db.w);
+            const pheight: f32 = @floatFromInt(db.h);
             const pradius: f32 = if (pw.fullscreen) 0.0 else pw.radius * scale;
             const pborder: f32 = pw.border_w * scale;
 

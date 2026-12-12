@@ -2191,6 +2191,8 @@ pub const Compositor = struct {
         const r = self.renderer orelse return;
 
         self.scene.perf.recordFrameStart(nowUs());
+        // A resize glide draws every frame until it settles.
+        const gliding = self.scene.tickMotion(nowMs());
         self.auditFrame();
         self.fullDamageIfShared();
         self.gpu.force_frame = slot.copy_wanted;
@@ -2206,6 +2208,11 @@ pub const Compositor = struct {
         });
         self.sendFrameDoneAll();
         self.syncPresence();
+        if (gliding) {
+            self.own_schedule = true;
+            c.wlr_output_schedule_frame(out);
+            self.own_schedule = false;
+        }
     }
 
     /// wlroots wants a frame on OUT: a screencopy or image-copy client (grim)

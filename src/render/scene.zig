@@ -169,7 +169,30 @@ pub const PlacedWindow = struct {
     /// own parameters. Its popups get glass too.
     glass: bool = false,
     glass_over: GlassOverride = .{},
+    /// Where the window is drawn this frame, logical and fractional: its
+    /// slot, or on the way there from FROM while a resize animates
+    /// (Scene.tickMotion). Input, configures and scanout use the slot.
+    draw: FRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    from: FRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+
+    pub fn slot(self: PlacedWindow) FRect {
+        return .{ .x = @floatFromInt(self.x), .y = @floatFromInt(self.y), .w = @floatFromInt(self.w), .h = @floatFromInt(self.h) };
+    }
 };
+
+/// Cubic ease-out: fast at first, settling gently.
+pub fn easeOut(t: f32) f32 {
+    const u = 1.0 - std.math.clamp(t, 0.0, 1.0);
+    return 1.0 - u * u * u;
+}
+
+pub fn lerpRect(a: FRect, b: FRect, k: f32) FRect {
+    return .{ .x = a.x + (b.x - a.x) * k, .y = a.y + (b.y - a.y) * k, .w = a.w + (b.w - a.w) * k, .h = a.h + (b.h - a.h) * k };
+}
+
+fn sameRect(a: FRect, b: FRect) bool {
+    return @abs(a.x - b.x) < 0.01 and @abs(a.y - b.y) < 0.01 and @abs(a.w - b.w) < 0.01 and @abs(a.h - b.h) < 0.01;
+}
 
 pub const BarrierEntry = struct {
     win_id: u64 = 0,
@@ -333,6 +356,16 @@ pub const Scene = struct {
 
     perf: PerfStats = .{},
 
+    /// Window and pane resizes glide from where each window was drawn to its
+    /// new slot over this many ms, easing out (set-visuals! :resize-ms); 0
+    /// shows a layout at once. Only the drawn rect moves: each client draws
+    /// its new size once, before the layout shows (the barrier), and the GPU
+    /// scales that buffer into the rect, so nothing re-lays out per frame.
+    motion_ms: u32 = 0,
+    /// When the running animation started; 0 until its first frame.
+    motion_start_ms: i64 = 0,
+    moving: bool = false,
+
     pub const OwnDamage = struct { win_id: u64 = 0, rect: Rect = .{} };
 
     /// The look's defaults, which zeroed memory lacks (Compositor.init).
@@ -345,6 +378,7 @@ pub const Scene = struct {
         self.glass = d.glass;
         self.glass_enabled = d.glass_enabled;
         self.glass_layers = d.glass_layers;
+        self.motion_ms = d.motion_ms;
         self.full_damage = true;
         self.backdrop_full = true;
     }
@@ -441,11 +475,9 @@ pub const Scene = struct {
             }
         }
         if (m == 0) {
-            @memcpy(self.active_wins[0..n], wins[0..n]);
-            self.active_len = n;
+            self.activate(wins[0..n]);
             self.has_pending = false;
             self.barrier_len = 0;
-            self.markFullDamage();
             return;
         }
         @memcpy(self.pending_wins[0..n], wins[0..n]);
@@ -511,21 +543,64 @@ pub const Scene = struct {
         return false;
     }
 
+    /// Show WINS now. A window that was already drawn elsewhere glides from
+    /// where it was drawn (mid-way through an earlier glide too) to its new
+    /// slot; a window that just appeared shows in its slot at once.
+    fn activate(self: *Scene, wins: []const PlacedWindow) void {
+        var next: [limits.layout_rects_max]PlacedWindow = undefined;
+        var any = false;
+        for (wins, 0..) |w, i| {
+            var nw = w;
+            const to = w.slot();
+            nw.draw = to;
+            nw.from = to;
+            if (self.motion_ms > 0 and !w.fullscreen) {
+                for (self.active_wins[0..self.active_len]) |old| {
+                    if (old.win_id != w.win_id or old.fullscreen) continue;
+                    if (!sameRect(old.draw, to) and old.draw.w > 0 and old.draw.h > 0) {
+                        nw.from = old.draw;
+                        nw.draw = old.draw;
+                        any = true;
+                    }
+                    break;
+                }
+            }
+            next[i] = nw;
+        }
+        @memcpy(self.active_wins[0..wins.len], next[0..wins.len]);
+        self.active_len = wins.len;
+        self.moving = any;
+        self.motion_start_ms = 0;
+        self.markFullDamage();
+    }
+
+    /// Advance a running glide to NOW_MS. True while it still runs, so the
+    /// output asks for another frame; each of its frames repaints all.
+    pub fn tickMotion(self: *Scene, now_ms: i64) bool {
+        if (!self.moving) return false;
+        if (self.motion_start_ms == 0) self.motion_start_ms = @max(now_ms, 1);
+        const dur: f32 = @floatFromInt(@max(self.motion_ms, 1));
+        const t = std.math.clamp(@as(f32, @floatFromInt(now_ms - self.motion_start_ms)) / dur, 0.0, 1.0);
+        const k = easeOut(t);
+        for (self.active_wins[0..self.active_len]) |*w| w.draw = lerpRect(w.from, w.slot(), k);
+        if (t >= 1.0) self.moving = false;
+        self.markFullDamage();
+        return self.moving;
+    }
+
     fn commitPending(self: *Scene, timed_out: bool) void {
-        @memcpy(self.active_wins[0..self.pending_len], self.pending_wins[0..self.pending_len]);
-        self.active_len = self.pending_len;
+        self.activate(self.pending_wins[0..self.pending_len]);
         self.has_pending = false;
         self.barrier_len = 0;
         self.perf.barriers_committed += 1;
         if (timed_out) self.perf.barriers_timed_out += 1;
-        self.markFullDamage();
     }
 
     /// Direct scanout gate: true when a single opaque fullscreen window covers the
     /// entire physical output with no UI quads or text runs on top.
     pub fn directScanoutCandidate(self: *const Scene, logical_w: i32, logical_h: i32) ?u64 {
         if (self.ui_tree.quads_len > 0 or self.ui_tree.runs_len > 0) return null;
-        if (self.active_len == 0) return null;
+        if (self.active_len == 0 or self.moving) return null;
         const top = self.active_wins[self.active_len - 1];
         // Glass is composed: a glass window never scans out (it never is
         // fullscreen, segel.state; this guards the smart-gaps case).

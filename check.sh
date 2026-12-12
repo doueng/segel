@@ -229,6 +229,10 @@ run_in_env sh -c '
   SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval "(load-file \"test/headless_e2e.clj\")"
 '
 
+echo "== 5b. Resize glides (test/glide_e2e.clj): with :resize-ms a resized window is drawn on the way"
+echo "   to its new slot, easing out, while the slot is the new one at once; :resize-ms 0 shows it at once"
+run_in_env sh -c 'SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval "(load-file \"test/glide_e2e.clj\")"'
+
 echo "== 6. Session regressions (private D-Bus, headless)"
 run_in_env test/session_repro.sh
 

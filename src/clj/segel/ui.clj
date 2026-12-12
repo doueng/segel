@@ -4,28 +4,51 @@
   Covers every visual surface Dusk + Hyprland groupbar draw:
     1. Tab group bars: glass pills like the panes, the active one tinted brighter
     2. Notification toasts (top-right stack, max 5, critical error border)
-    3. OSD popup (volume / mic / brightness progress pill)
+    3. OSD popup (volume / mic / brightness progress pill, bottom centre)
     4. Command Palette / Launcher (Cmd+Space) & Clipboard FTS5 picker (Cmd+Ctrl+V)
     5. Which-Key Leader Hint panel (Alt+Space ...)
-    6. Window & Token Hints (Cmd+F / Cmd+Y)"
+    6. Window & Token Hints (Cmd+F / Cmd+Y)
+
+  Every colour, size, radius, padding and alpha comes from the design
+  tokens (default-tokens, which a config replaces with set-tokens!), named
+  by role: no surface has numbers of its own."
   (:require [clojure.string :as str]))
 
-(def theme
-  {:primary            "#cba6f7"
-   :on-primary         "#11111b"
-   :surface            "#1e1e2e"
-   :on-surface         "#cdd6f4"
-   :surface-variant    "#313244"
-   :on-surface-variant "#a3b4eb"
-   :outline            "#4c4f69"
-   :error              "#f38ba8"
-   ;; Tabs are glass (T440): these tints go over the blurred backdrop.
-   :tab-active-bg      "#89b4fa"
-   :tab-active-fg      "#11111b"
-   :tab-inactive-bg    "#1e1e2e"
-   :tab-inactive-fg    "#cdd6f4"})
+(def default-tokens
+  "The look's design tokens, by role (Catppuccin Mocha, JetBrains Mono).
+  A config passes its own to set-tokens!; keys it leaves out keep these."
+  {:color {:bg "#1e1e2e" :bg-deep "#11111b" :raised "#313244" :outline "#45475a"
+           :text "#cdd6f4" :text-dim "#a6adc8" :text-faint "#6c7086"
+           :accent "#cba6f7" :current "#89b4fa"
+           :danger "#f38ba8" :warn "#f9e2af" :ok "#a6e3a1"}
+   ;; Logical px; :sm is the terminal's size.
+   :font {:size {:xs 11 :sm 12.5 :md 14 :lg 18 :display 36}}
+   :space {:1 2 :2 4 :3 6 :4 8 :6 12 :8 16 :tab 6 :card 12 :overlay 12}
+   :radius {:lg 11 :md 7 :sm 4}
+   :glass {:card {:alpha 0.85} :solid {:alpha 0.95} :wash {:alpha 0.25} :tint {:alpha 0.16}
+           :lens {:pill {:bezel 6 :refraction 2 :sharp 0}}}
+   :border {:card 1 :focus 2}})
 
-(def radius 11.7)
+(defn- deep-merge [a b]
+  (if (and (map? a) (map? b)) (merge-with deep-merge a b) b))
+
+(defonce ^:private tokens* (atom default-tokens))
+
+(defn set-tokens!
+  "Use the design tokens M (the shape of default-tokens, as in
+  ~/.config/design/tokens.edn) over the defaults; nil restores them. The next
+  scene sync draws with them."
+  [m]
+  (reset! tokens* (deep-merge default-tokens (or m {}))))
+
+(defn tokens [] @tokens*)
+
+(defn- tok [& path] (get-in @tokens* path))
+(defn- color [role] (tok :color role))
+(defn- size [step] (tok :font :size step))
+(defn- space [step] (tok :space step))
+(defn- rad [step] (tok :radius step))
+(defn- alpha [material] (tok :glass material :alpha))
 
 (defn hex-alpha
   "Append 2-digit hex alpha (0.0..1.0) to a #RRGGBB string."
@@ -69,13 +92,9 @@
 ;; ---------------------------- UI tree builders ----------------------------
 
 (def tab-gap
-  "Logical px between two tab pills."
+  "Logical px between two tab pills (the :tab space token's default; the
+  layout keeps the same distance above the window)."
   6)
-
-(def tab-glass
-  "A tab pill's glass: set-visuals!'s parameters (rim, tint, blur) with a
-  lens band and shift that fit a bar 18 px high, and no sharp backdrop."
-  {:bezel 6 :refraction 2 :sharp 0})
 
 (defn- tab-bars-nodes
   "Each tab bar as a row of glass pills (T440): the panes' glass under a
@@ -86,7 +105,7 @@
   [tab-bars windows]
   (for [{:keys [x y w h members active]} tab-bars
         :let [n (max 1 (count members))
-              gap tab-gap
+              gap (space :tab)
               ;; Fractional, so the last pill ends at the window's edge.
               pill-w (max 20 (/ (double (- w (* gap (dec n)))) n))]]
     {:kind :row
@@ -104,21 +123,35 @@
          ;; The panes' glass and rim, its lens narrowed to the pill: the
          ;; default 24 px band would fill it and refract the sharp backdrop
          ;; into speckles.
-         :blur tab-glass
-         :bg (if act? (hex-alpha (:tab-active-bg theme) 0.85) (hex-alpha (:tab-inactive-bg theme) 0.25))
+         :blur (tok :glass :lens :pill)
+         ;; The active tab is where you are (:current); the others a glass wash.
+         :bg (if act? (hex-alpha (color :current) (alpha :card)) (hex-alpha (color :bg) (alpha :wash)))
          ;; No border: the rim is the glass's own light catch, as on the panes.
          :click-id (+ 10000 mid)
          :children [{:kind :text
                      :text title
-                     :font-size 11
+                     :font-size (size :xs)
                      :bold true
-                     :color (if act? (:tab-active-fg theme) (:tab-inactive-fg theme))}]}))}))
+                     :color (if act? (color :bg-deep) (color :text))}]}))}))
 
-(defn- notifications-node [notifs vw]
+(defn- card
+  "A card on glass: the large radius, a 1 px outline and the card material
+  (MATERIAL :solid for what must be read at once)."
+  ([m] (card m :card))
+  ([m material]
+   (merge {:radius (rad :lg) :border (tok :border :card) :blur true
+           :bg (hex-alpha (color :bg) (alpha material))
+           :border-color (color :outline)}
+          m)))
+
+(def notification-width 360)
+
+(defn- notifications-node [notifs vw top]
   (when (seq notifs)
     {:kind :column
      :position :absolute
-     :left (- vw 374) :top 12 :width 360 :gap 8
+     :left (- vw notification-width (space :overlay)) :top top
+     :width notification-width :gap (space :4)
      :children
      (vec
       (for [{:keys [id summary body urgency]} (take 5 notifs)
@@ -129,37 +162,59 @@
                    (concat
                     (map-indexed
                      (fn [i line]
-                       {:kind :text
-                        :width :full
-                        :text line
-                        :font-size (if (and (zero? i) (seq body-lines)) 14 13)
-                        :bold (boolean (and (zero? i) (or (seq body-lines) (= 1 (count sum-lines)))))
-                        :color (:on-surface theme)})
+                       ;; The first line names the notification: bold and a step up.
+                       (let [title? (and (zero? i) (or (seq body-lines) (= 1 (count sum-lines))))]
+                         {:kind :text
+                          :width :full
+                          :text line
+                          :font-size (if title? (size :md) (size :sm))
+                          :bold (boolean title?)
+                          :color (color :text)}))
                      sum-lines)
                     (for [line body-lines]
-                      {:kind :text :width :full :text line :font-size 12 :color (:on-surface-variant theme)})))]]
-        {:kind :column
-         :width :full :padding [10 12] :gap 4 :radius radius :border 1 :shadow :md :blur true
-         :bg (hex-alpha (:surface theme) 0.78)
-         :border-color (if (= urgency 2) (:error theme) (:outline theme))
-         :click-id (+ 20000 id)
-         :children line-nodes}))}))
+                      {:kind :text :width :full :text line :font-size (size :sm) :color (color :text-dim)})))]]
+        (card {:kind :column
+               :width :full :padding (space :card) :gap (space :2) :shadow :md
+               :border-color (if (= urgency 2) (color :danger) (color :outline))
+               :click-id (+ 20000 id)
+               :children line-nodes})))}))
 
-(defn- osd-node [osd vw]
+(def banner-height
+  "The config-error banner's logical height: one line of :sm text in its padding."
+  36)
+
+(def osd-size
+  "The OSD pill's logical width and height."
+  [270 46])
+
+(defn- osd-node
+  "The volume or brightness pill, at the bottom centre: clear of the
+  notifications in the top-right corner and of the tab bars along the top.
+  While the palette or the leader card has the bottom centre (BOTTOM-BUSY?),
+  it goes to the top centre, under the config-error banner when one shows
+  (BANNER?), unless the output is too narrow to keep it beside the
+  notifications."
+  [osd vw vh top banner? bottom-busy?]
   (when-let [{:keys [label percent muted?]} osd]
-    (let [pct (long (min 100 (max 0 (or percent 0))))]
-      {:kind :row
-       :position :absolute
-       :left (- vw 284) :top 12 :width 270 :height 46 :padding [0 14] :gap 12
-       :align :center :radius radius :border 1 :shadow :md :blur true
-       :bg (hex-alpha (:surface theme) 0.72)
-       :border-color (:outline theme)
-       :children
-       [{:kind :text :text (or label "Vol") :width 42 :font-size 12 :bold true :color (:primary theme)}
-        {:kind :progress :grow true :height 6
-         :value (if muted? 0.0 (/ (double pct) 100.0))
-         :fill (:primary theme) :track (:surface-variant theme)}
-        {:kind :text :text (if muted? "Off" (str pct "%")) :width 38 :font-size 12 :color (:on-surface theme)}]})))
+    (let [pct (long (min 100 (max 0 (or percent 0))))
+          [w h] osd-size
+          edge (space :overlay)
+          left (quot (- vw w) 2)
+          beside? (<= (+ left w edge) (- vw notification-width edge))
+          top (if (and bottom-busy? beside?)
+                (if banner? (max top (+ edge banner-height (space :4))) top)
+                (- vh h (* 2 edge)))]
+      (card {:kind :row
+             :width w :height h :padding [0 (space :card)] :gap (space :card)
+             :align :center :shadow :md
+             :position :absolute
+             :left left :top top
+             :children
+             [{:kind :text :text (or label "Vol") :width 42 :font-size (size :sm) :bold true :color (color :accent)}
+              {:kind :progress :grow true :height 6
+               :value (if muted? 0.0 (/ (double pct) 100.0))
+               :fill (color :accent) :track (color :raised)}
+              {:kind :text :text (if muted? "Off" (str pct "%")) :width 38 :font-size (size :sm) :color (color :text)}]}))))
 
 (defn- launcher-node [launcher vw vh]
   (when-let [{:keys [query matches selected prompt free]} launcher]
@@ -172,32 +227,30 @@
           card-h (+ (if (and free (empty? visible)) 56 78) (* 34 (count visible)))
           left (quot (- vw card-w) 2)
           top (max 24 (- vh card-h 24))]
-      {:kind :column
-       :position :absolute
-       :left left :top top :width card-w :padding 12 :gap 6
-       :radius radius :border 1 :shadow :lg :blur true
-       :bg (hex-alpha (:surface theme) 0.88)
-       :border-color (:outline theme)
-       :children
-       (into
-        [{:kind :input
-          :width :full :height 32 :padding [0 12] :radius 7.8
-          :bg (hex-alpha (:surface-variant theme) 0.85)
-          :text (if (str/blank? query) (or prompt "Search...") (str query "_"))
-          :font-size 14
-          :color (if (str/blank? query) (:on-surface-variant theme) (:on-surface theme))}]
-        (for [[i {:keys [label keys source]}] visible
-              :let [chosen? (= i selected)
-                    fg (if chosen? (:on-primary theme) (:on-surface theme))
-                    dim (if chosen? (:on-primary theme) (:on-surface-variant theme))]]
-          {:kind :row
-           :width :full :height 28 :padding [0 12] :gap 12 :radius 7.8 :align :center
-           :bg (if chosen? (:primary theme) "#00000000")
-           :click-id (+ 30000 i)
-           :children (vec (keep identity
-                                [{:kind :text :grow true :text (or label "") :font-size 12 :color fg}
-                                 (when keys {:kind :text :width 110 :text keys :font-size 11 :color dim})
-                                 (when source {:kind :text :width 64 :text source :font-size 10 :color dim})]))}))})))
+      (card {:kind :column
+             :position :absolute
+             :left left :top top :width card-w :padding (space :card) :gap (space :3)
+             :shadow :lg
+             :children
+             (into
+              [{:kind :input
+                :width :full :height 32 :padding [0 (space :card)] :radius (rad :md)
+                :bg (hex-alpha (color :raised) (alpha :card))
+                :text (if (str/blank? query) (or prompt "Search...") (str query "_"))
+                :font-size (size :md)
+                :color (if (str/blank? query) (color :text-dim) (color :text))}]
+              (for [[i {:keys [label keys source]}] visible
+                    :let [chosen? (= i selected)
+                          fg (if chosen? (color :bg-deep) (color :text))
+                          dim (if chosen? (color :bg-deep) (color :text-dim))]]
+                {:kind :row
+                 :width :full :height 28 :padding [0 (space :card)] :gap (space :card) :radius (rad :md) :align :center
+                 :bg (if chosen? (color :accent) "#00000000")
+                 :click-id (+ 30000 i)
+                 :children (vec (keep identity
+                                      [{:kind :text :grow true :text (or label "") :font-size (size :sm) :color fg}
+                                       (when keys {:kind :text :width 110 :text keys :font-size (size :xs) :color dim})
+                                       (when source {:kind :text :width 64 :text source :font-size (size :xs) :color dim})]))}))}))))
 
 (defn- leader-panel-node [leader-info vw vh]
   (when-let [{:keys [title rows]} leader-info]
@@ -206,19 +259,18 @@
             card-h (+ 58 (* 24 (count rows)))
             left (quot (- vw card-w) 2)
             top (max 24 (- vh card-h 24))]
-        {:kind :column
-         :position :absolute
-         :left left :top top :width card-w :padding [10 14] :gap 4
-         :radius radius :border 1 :shadow :lg :blur true
-         :bg (hex-alpha (:surface theme) 0.92)
-         :border-color (:outline theme)
-         :children
-         (-> [{:kind :text :text (or title "Leader") :font-size 13 :bold true :color (:on-surface-variant theme)}]
-             (into (for [[k label] rows]
-                     {:kind :row :height 22 :gap 12 :align :center
-                      :children [{:kind :text :width 44 :text k :font-size 13 :bold true :color (:primary theme)}
-                                 {:kind :text :text label :font-size 13 :color (:on-surface theme)}]}))
-             (conj {:kind :text :text "Esc  Cancel" :font-size 11 :color (:on-surface-variant theme)}))}))))
+        (card {:kind :column
+               :position :absolute
+               :left left :top top :width card-w :padding (space :card) :gap (space :2)
+               :shadow :lg
+               :children
+               (-> [{:kind :text :text (or title "Leader") :font-size (size :sm) :bold true :color (color :text-dim)}]
+                   (into (for [[k label] rows]
+                           {:kind :row :height 22 :gap (space :card) :align :center
+                            :children [{:kind :text :width 44 :text k :font-size (size :sm) :bold true :color (color :accent)}
+                                       {:kind :text :text label :font-size (size :sm) :color (color :text)}]}))
+                   (conj {:kind :text :text "Esc  Cancel" :font-size (size :xs) :color (color :text-faint)}))}
+              :solid)))))
 
 (defn token-hint-nodes
   "Tiny fingers' look for one token at X Y (its first cell) of W by H, CW a
@@ -232,17 +284,17 @@
         n (count label)
         k (min (count typed) n)]
     [{:kind :box :position :absolute :left x :top y :width (max (or w 0) (* n cw)) :height h
-      :radius 2 :bg (hex-alpha (:primary theme) 0.16)}
+      :radius (rad :sm) :bg (hex-alpha (color :accent) (alpha :tint))}
      {:kind :row :position :absolute
       :left x :top y :width (long (Math/ceil (* n cw))) :height h :align :center
-      :radius 2 :bg (hex-alpha (:primary theme) 0.94)
+      :radius (rad :sm) :bg (hex-alpha (color :accent) (alpha :solid))
       :click-id (+ 50000 idx)
       :children (vec (keep identity
                            [(when (pos? k)
                               {:kind :text :text (subs label 0 k) :font-size (/ cw 0.6) :bold true
-                               :color (hex-alpha (:on-primary theme) 0.45)})
+                               :color (hex-alpha (color :bg-deep) 0.45)})
                             {:kind :text :text (subs label k) :font-size (/ cw 0.6) :bold true
-                             :color (:on-primary theme)}]))}]))
+                             :color (color :bg-deep)}]))}]))
 
 (defn- winhints-nodes [hints]
   (when-let [{:keys [targets typed style]} hints]
@@ -253,23 +305,34 @@
          [{:kind :column
            :position :absolute
            :left x :top y :width w :height h :align :center :justify :center
-           :radius radius :border 2 :border-color (:primary theme)
-           :bg (hex-alpha (:surface theme) 0.25)
+           :radius (rad :lg) :border (tok :border :focus) :border-color (color :accent)
+           :bg (hex-alpha (color :bg) (alpha :wash))
            :click-id (if id (+ 40000 id) (+ 50000 idx))
            :children
-           [{:kind :row :padding [8 18] :radius radius :border 1 :shadow :lg
-             :bg (hex-alpha (:surface theme) 0.92) :border-color (:outline theme)
-             :children [{:kind :text :text label :font-size 36 :bold true :color (:primary theme)}]}]}]))
+           [(card {:kind :row :padding [(space :4) (space :8)] :shadow :lg :blur false
+                   :children [{:kind :text :text label :font-size (size :display) :bold true :color (color :accent)}]}
+                  :solid)]}]))
      (range)
      (filter (fn [{:keys [label x]}] (and x (str/starts-with? label typed))) targets))))
 
 (defn- error-banner-node [err-msg vw]
   (when (and err-msg (not (str/blank? err-msg)))
-    {:kind :row
-     :position :absolute
-     :left (quot (- vw 680) 2) :top 12 :width 680 :padding [8 14] :radius 8 :border 1
-     :bg (hex-alpha (:surface theme) 0.95) :border-color (:error theme)
-     :children [{:kind :text :text (str "segel config error: " err-msg) :font-size 12 :bold true :color (:error theme)}]}))
+    (card {:kind :row
+           :position :absolute
+           :left (quot (- vw 680) 2) :top (space :overlay) :width 680 :height banner-height
+           :padding [0 (space :card)] :align :center
+           :blur false :border-color (color :danger)
+           :children [{:kind :text :text (str "segel config error: " err-msg) :font-size (size :sm) :bold true :color (color :danger)}]}
+          :solid)))
+
+(defn- top-clear
+  "Where an overlay spanning X0..X1 along the top of the screen starts: the
+  overlay edge, or under the tab bars there, so it covers no tab's label."
+  [tab-bars x0 x1]
+  (reduce max (space :overlay)
+          (for [{:keys [x y w h]} tab-bars
+                :when (and (< y (* 4 (space :overlay))) (< x x1) (< x0 (+ x w)))]
+            (+ y h (space :4)))))
 
 (defn build-ui-tree
   "Assemble the single unified declarative UI tree for the current frame.
@@ -278,8 +341,8 @@
   (let [children (vec (concat
                        (tab-bars-nodes tab-bars windows)
                        (keep identity
-                             [(notifications-node notifications vw)
-                              (osd-node osd vw)
+                             [(notifications-node notifications vw (top-clear tab-bars (- vw notification-width (space :overlay)) vw))
+                              (osd-node osd vw vh (top-clear tab-bars (quot (- vw (first osd-size)) 2) (quot (+ vw (first osd-size)) 2)) (not (str/blank? error-msg)) (boolean (or launcher (seq (:rows leader-panel)))))
                               (leader-panel-node leader-panel vw vh)
                               (launcher-node launcher vw vh)
                               (error-banner-node error-msg vw)])

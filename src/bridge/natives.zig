@@ -376,8 +376,10 @@ fn windowsRawF(args: []Value) E!Value {
 }
 
 /// (scene-windows): the layout on screen now, as [{:id :x :y :w :h :floating
-/// :fullscreen :drawn-w :drawn-h}], where drawn is the size the client drew its
-/// window at (its xdg geometry, else its buffer).
+/// :fullscreen :drawn-w :drawn-h :shown}], where drawn is the size the client drew its
+/// window at (its xdg geometry, else its buffer), and shown is where this
+/// frame draws it, [x y w h] logical: the slot, or on the way there while a
+/// resize glides (set-visuals! :resize-ms).
 /// What the person sees, for tests that compare it with the pure model.
 fn sceneWindowsF(args: []Value) E!Value {
     try arity(args, 0, "scene-windows");
@@ -405,6 +407,10 @@ fn sceneWindowsF(args: []Value) E!Value {
             try kwV("fullscreen"), if (pw.fullscreen) Value.true else Value.false,
             try kwV("drawn-w"),    Value.makeFix(dw),
             try kwV("drawn-h"),    Value.makeFix(dh),
+            try kwV("shown"),      try api.coll.vectorFrom(&.{
+                Value.makeFix(@intFromFloat(@round(pw.draw.x))), Value.makeFix(@intFromFloat(@round(pw.draw.y))),
+                Value.makeFix(@intFromFloat(@round(pw.draw.w))), Value.makeFix(@intFromFloat(@round(pw.draw.h))),
+            }),
         }, false);
         n += 1;
     }
@@ -1093,6 +1099,9 @@ fn setVisualsF(args: []Value) E!Value {
     if (glass_v != .nil) comp.scene.glass_enabled = asBool(glass_v);
     const layers_v = try mapGet(m, "glass-layers");
     if (layers_v != .nil) comp.scene.glass_layers = asBool(layers_v);
+    // :resize-ms glides window and pane resizes over that many ms; 0 is instant.
+    const motion_v = try mapGet(m, "resize-ms");
+    if (motion_v != .nil) comp.scene.motion_ms = @intCast(std.math.clamp(try asInt(motion_v, "set-visuals!"), 0, 1000));
     comp.gpu.glass.invalidateAll();
     comp.scheduleAllOutputs();
     return .nil;
