@@ -66,6 +66,20 @@
            :formats (:formats pl)
            :modifiers (map :modifier (:data in))})))))
 
+(defn video-cmd
+  "A shell command that plays a looping H.264 clip with mpv --vo=dmabuf-wayland
+  --hwdec=vaapi (NV12 dma-bufs in a subsurface), or nil without mpv, ffmpeg or
+  a V4L2 decoder. VKMS_VIDEO_CMD overrides it."
+  [tmp]
+  (or (System/getenv "VKMS_VIDEO_CMD")
+      (when (and (fs/exists? "/dev/video0") (fs/which "guix"))
+        (let [clip (str tmp "/clip.mp4")
+              ff (p/shell {:out :string :err :string :continue true}
+                          "guix" "shell" "ffmpeg" "--" "ffmpeg" "-y" "-loglevel" "error" "-f" "lavfi"
+                          "-i" "testsrc2=size=1280x720:rate=30:duration=4" "-c:v" "libx264" "-pix_fmt" "yuv420p" clip)]
+          (when (zero? (:exit ff))
+            (str "exec guix shell mpv -- mpv --no-config --really-quiet --vo=dmabuf-wayland --hwdec=vaapi --loop=inf " clip))))))
+
 (let [card (vkms-card)]
   (when-not card
     (skip! (str "no vkms card. It needs a kernel with CONFIG_DRM_VKMS=m; then load it with: " load-hint)))
@@ -100,7 +114,8 @@
                "DBUS_SESSION_BUS_ADDRESS" (str "unix:path=" tmp "/no-bus")
                "SEGEL_DMABUF_CLIENT" client
                "VKMS_OVERLAY" (if (and overlay? (not cursor?)) "1" "0")
-               "VKMS_PRIMARY_MODIFIERS" (some->> primary-mods (map #(format "0x%x" %)) (str/join ","))}
+               "VKMS_PRIMARY_MODIFIERS" (some->> primary-mods (map #(format "0x%x" %)) (str/join ","))
+               "VKMS_VIDEO_CMD" (video-cmd tmp)}
           res @(p/process [segel "--drm-eval" "(load-file \"test/vkms_e2e.clj\")"]
                           {:out :inherit :err :inherit
                            :env (merge (apply dissoc (into {} (System/getenv)) outer-session-vars)

@@ -7,9 +7,11 @@
        vkms), and the client reallocates in it.
     2. Direct scanout: the client's dma-buf goes on the primary plane with no
        composition, frame after frame.
-    3. Overlay plane: with no cursor plane (vkms.enable_cursor=0, as on the
+       3. Overlay plane: with no cursor plane (vkms.enable_cursor=0, as on the
        Apple DCP), the client's dma-buf cursor goes on the overlay plane and
-       the window stays directly scanned out. Only when VKMS_OVERLAY=1."
+       the window stays directly scanned out. Only when VKMS_OVERLAY=1.
+    4. Video plane (T477): an NV12 video subsurface (VKMS_VIDEO_CMD, mpv
+       --vo=dmabuf-wayland) goes on the overlay plane, its frames plane-only."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
@@ -85,7 +87,29 @@
             (when (< (counter :overlay-frames) (+ o0 10))
               (fail! "the cursor did not go on the overlay plane (overlay-frames went from" o0 "to" (str (counter :overlay-frames) ")"))))))
 
-      (println "PASS vkms DRM E2E" (pr-str (select-keys (core/perf) [:frames :direct-scanout :dmabuf-feedback :overlay-frames])))
+      ;; 4. A video subsurface (T477): mpv --vo=dmabuf-wayland hands its NV12
+      ;; dma-buf to segel in a subsurface, which goes on the overlay plane with
+      ;; the rest composed on the primary; its frames then update only the plane.
+      (if-let [cmd (and overlay? (not-empty (System/getenv "VKMS_VIDEO_CMD")))]
+        (do (p/destroy-tree proc)
+            (when-not (pump-until! #(empty? (vm/windows)) 5000) (fail! "the dmabuf client did not go away"))
+            (let [vlog (str (fs/create-temp-file {:prefix "segel-video-" :suffix ".log"}))
+                  video (p/process ["bash" "-c" cmd] {:extra-env env :out (java.io.File. vlog) :err (java.io.File. vlog)})]
+              (try
+                (when-not (pump-until! #(= 1 (count (vm/windows))) 15000)
+                  (fail! "the video player did not map; its output:" (slurp vlog)))
+                (grows! :video-plane 20 10000 "the NV12 video subsurface did not go on the overlay plane")
+                ;; Video-only frames are plane updates: no composed frame each.
+                (let [f0 (counter :frames) v0 (counter :video-plane) d0 (counter :direct-scanout)]
+                  (pump-until! (constantly false) 2000)
+                  (println "INFO video: frames" (- (counter :frames) f0) "on the plane" (- (counter :video-plane) v0)
+                           "plane-only" (- (counter :direct-scanout) d0) "rejected" (counter :video-plane-rejected))
+                  (when (< (- (counter :direct-scanout) d0) 10)
+                    (fail! "the video's frames were composed, not plane-only updates")))
+                (finally (p/destroy-tree video)))))
+        (println "SKIPPED video plane: no overlay plane or no VKMS_VIDEO_CMD (test/vkms_e2e.bb sets it when mpv and an H.264 decoder are there)"))
+
+      (println "PASS vkms DRM E2E" (pr-str (select-keys (core/perf) [:frames :direct-scanout :dmabuf-feedback :overlay-frames :video-plane :video-plane-rejected])))
       (finally
         (p/destroy-tree proc)))))
 

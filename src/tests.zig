@@ -5,6 +5,10 @@ const router_mod = @import("input/router.zig");
 const ui_mod = @import("render/ui.zig");
 const scene_mod = @import("render/scene.zig");
 const emoji_mod = @import("render/emoji.zig");
+
+test {
+    _ = @import("render/plane.zig");
+}
 const touchpad = @import("input/touchpad.zig");
 
 const Router = router_mod.Router;

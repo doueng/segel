@@ -24,6 +24,7 @@ const ui = @import("ui.zig");
 const scene_mod = @import("scene.zig");
 const glass_mod = @import("glass.zig");
 const clip_mod = @import("clip.zig");
+const plane = @import("plane.zig");
 const Box = clip_mod.Box;
 const Clip = clip_mod.Clip;
 
@@ -49,6 +50,8 @@ const Frame = struct {
     logical_w: i32,
     logical_h: i32,
     scale: f32,
+    /// The video subsurface on the overlay plane: not composed (render/plane.zig).
+    skip: ?*c.wlr_surface = null,
 };
 
 /// Something drawn on glass this frame (a window, popup, layer or card).
@@ -480,6 +483,48 @@ fn subRect(it: SurfaceTree.Item, ox: f32, oy: f32, scale: f32) scene_mod.FRect {
     return scene_mod.popupRect(ox, oy, it.sx, it.sy, it.surf.*.current.width, it.surf.*.current.height, scale);
 }
 
+/// The buffer a surface shows, unwrapped from wlroots' client buffer as
+/// wlr_scene does, so DRM/KMS imports the underlying dma-buf directly.
+fn sourceBuffer(cb: *c.wlr_client_buffer) *c.wlr_buffer {
+    return if (cb.*.source != null and cb.*.source.*.n_locks > 0) cb.*.source.? else &cb.*.base;
+}
+
+/// How a composed frame went: committed, failed, or the overlay plane's
+/// configuration was refused by the test-only commit (nothing committed).
+const GlesResult = enum { ok, failed, rejected };
+
+/// What the overlay plane shows, or should (render/plane.zig).
+const VideoPlane = struct {
+    /// The video surface on the plane, null when the plane shows none.
+    surf: ?*c.wlr_surface = null,
+    dst: Box = .{},
+    /// The overlay layer holds a buffer (a video or a cursor), which the next
+    /// commit that does not use it must take off the plane.
+    layer_busy: bool = false,
+    /// plane.configKey of the configuration a test-only commit refused.
+    rejected: u64 = 0,
+    /// The video committed a buffer the plane does not show yet.
+    dirty: bool = false,
+};
+
+/// A video subsurface that may go on the overlay plane this frame.
+const VideoCand = struct { surf: *c.wlr_surface, buf: *c.wlr_buffer, dst: Box, src: plane.FBox, key: u64 };
+
+/// SURF's buffer when it is a dma-buf in a format the planes convert, with
+/// no transform and a colour representation the planes match.
+fn videoBuffer(surf: *c.wlr_surface) ?struct { buf: *c.wlr_buffer, attrs: c.wlr_dmabuf_attributes } {
+    const cb = surf.buffer orelse return null;
+    const buf = sourceBuffer(cb);
+    var attrs: c.wlr_dmabuf_attributes = undefined;
+    if (!c.wlr_buffer_get_dmabuf(buf, &attrs)) return null;
+    if (!plane.isVideoFormat(attrs.format)) return null;
+    if (surf.*.current.transform != c.WL_OUTPUT_TRANSFORM_NORMAL) return null;
+    if (c.wlr_color_representation_v1_get_surface_state(surf)) |cr| {
+        if (!plane.planeColourMatches(cr.*.coefficients, cr.*.range)) return null;
+    }
+    return .{ .buf = buf, .attrs = attrs };
+}
+
 /// Add SURF's texture to PASS at physical RECT (the fallback renderer).
 fn addSurfaceTexture(pass: *c.wlr_render_pass, surf: *c.wlr_surface, rect: scene_mod.FRect, opacity: f32) void {
     const tex = c.wlr_surface_get_texture(surf) orelse return;
@@ -594,6 +639,8 @@ pub const GpuRenderer = struct {
     ring_stale: bool = true,
     cursor_marks: [cursor_slots]CursorMark = @splat(.{}),
     cursor_n: usize = 0,
+    /// The video on the display's overlay plane (T477).
+    video: VideoPlane = .{},
     timer: GpuTimer = .{},
     fence: FenceWait = .{},
     /// set-damage-check!: compare every composed frame with a full redraw.
@@ -618,6 +665,101 @@ pub const GpuRenderer = struct {
             std.heap.page_allocator.free(buf);
             self.wp_rgb = null;
         }
+    }
+
+    /// SURF committed: true when it is the video on the overlay plane, whose
+    /// new buffer needs only a plane update, not a composed frame.
+    pub fn videoCommitted(self: *GpuRenderer, surf: *c.wlr_surface) bool {
+        if (self.video.surf != surf) return false;
+        self.video.dirty = true;
+        return true;
+    }
+
+    /// SURF is going away: the plane must not name it. The layer keeps its
+    /// buffer locked until the next commit takes it off.
+    pub fn forgetSurface(self: *GpuRenderer, surf: *c.wlr_surface) void {
+        if (self.video.surf == surf) self.video.surf = null;
+    }
+
+    /// The topmost window's video subsurface when nothing composed would show
+    /// above it, so it can go on the overlay plane; null to compose as before.
+    fn findVideo(self: *const GpuRenderer, fr: Frame) ?VideoCand {
+        if (fr.lookup.overlay_layer == null or !c.wlr_output_is_drm(fr.output)) return null;
+        const scene = fr.scene;
+        const scale = fr.scale;
+        const out = Box{ .w = fr.phys_w, .h = fr.phys_h };
+        var i: usize = scene.active_len;
+        while (i > 0) {
+            i -= 1;
+            const pw = scene.active_wins[i];
+            const surf = fr.lookup.get_surface(fr.lookup.ctx, pw.win_id) orelse continue;
+            const tree = SurfaceTree.of(surf);
+            var k: usize = tree.len;
+            while (k > 0) {
+                k -= 1;
+                const it = tree.items[k];
+                const vb = videoBuffer(it.surf) orelse continue;
+                // The topmost video decides: composed or on the plane.
+                const db = drawnBox(pw, scale);
+                const slot = Box{ .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale), .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale), .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale), .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale) };
+                // Fading or gliding (a resize animation): composed until it settles.
+                if (pw.opacity < 0.999 or !std.meta.eql(db, slot)) return null;
+                const pl = surfacePlacement(surf, pw, @floatFromInt(db.x), @floatFromInt(db.y), @floatFromInt(db.w), @floatFromInt(db.h), scale);
+                const r = subRect(it, pl.x, pl.y, scale);
+                const dst = Box.around(r.x, r.y, r.w, r.h);
+                if (pl.clip and !std.meta.eql(dst.intersect(slot), dst)) return null;
+                var above: plane.Above = .{};
+                for (tree.items[k + 1 .. tree.len]) |o| {
+                    const orr = subRect(o, pl.x, pl.y, scale);
+                    above.add(Box.around(orr.x, orr.y, orr.w, orr.h));
+                }
+                if (k < tree.below) above.add(Box.around(pl.x, pl.y, pl.w, pl.h));
+                if (scene.glassy(pw)) above.addRim(db, scale);
+                for (scene.active_wins[i + 1 .. scene.active_len]) |o| above.add(drawnBox(o, scale));
+                var popups: PopupList = .{};
+                popups.collect(scene, scale, fr.lookup, fr.phys_w, fr.phys_h);
+                for (popups.items[0..popups.len]) |pd| above.add(Box.around(pd.rect.x, pd.rect.y, pd.rect.w, pd.rect.h));
+                for (scene.ui_tree.quads[0..scene.ui_tree.quads_len]) |q| {
+                    const pad = if (q.shadow_sigma > 0.5) q.shadow_sigma * 2.5 else 0.0;
+                    above.add(Box.around((q.x - pad) * scale, (q.y - pad) * scale, (q.w + 2 * pad) * scale, (q.h + 2 * pad) * scale));
+                }
+                for (scene.ui_tree.runs[0..scene.ui_tree.runs_len]) |run| above.add(Box.around(run.x * scale, run.y * scale, run.w * scale, run.h * scale));
+                for (self.cursor_marks[0..self.cursor_n]) |m| above.add(m.box);
+                if (above.meets(dst)) return null;
+                var sb: c.wlr_fbox = undefined;
+                c.wlr_surface_get_buffer_source_box(it.surf, &sb);
+                if (sb.width <= 0 or sb.height <= 0) sb = .{ .x = 0, .y = 0, .width = @floatFromInt(vb.buf.width), .height = @floatFromInt(vb.buf.height) };
+                const cut = plane.cropToOutput(dst, .{ .x = sb.x, .y = sb.y, .w = sb.width, .h = sb.height }, out) orelse return null;
+                return .{
+                    .surf = it.surf,
+                    .buf = vb.buf,
+                    .dst = cut.dst,
+                    .src = cut.src,
+                    .key = plane.configKey(vb.buf.width, vb.buf.height, vb.attrs.format, vb.attrs.modifier, cut.dst),
+                };
+            }
+        }
+        return null;
+    }
+
+    /// The overlay layer showing V, or nothing (V null), in LS.
+    fn videoLayer(ls: *c.wlr_output_layer_state, layer: *c.wlr_output_layer, v: ?VideoCand) void {
+        ls.* = .{
+            .layer = layer,
+            .buffer = if (v) |x| x.buf else null,
+            .src_box = if (v) |x| .{ .x = x.src.x, .y = x.src.y, .width = x.src.w, .height = x.src.h } else .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+            .dst_box = if (v) |x| .{ .x = x.dst.x, .y = x.dst.y, .width = x.dst.w, .height = x.dst.h } else .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+            .damage = null,
+            .accepted = false,
+        };
+    }
+
+    /// A commit put V on the plane (or, V null, took the plane's buffer off).
+    fn noteVideo(self: *GpuRenderer, v: ?VideoCand) void {
+        self.video.surf = if (v) |x| x.surf else null;
+        self.video.dst = if (v) |x| x.dst else .{};
+        self.video.layer_busy = v != null;
+        self.video.dirty = false;
     }
 
     pub fn requestScreenshot(self: *GpuRenderer, path: []const u8) void {
@@ -868,12 +1010,35 @@ pub const GpuRenderer = struct {
         // after every commit, so committing an unchanged frame would keep
         // segel drawing at the refresh rate for ever; idle means no work.
         self.trackCursor(output, scene);
-        const damaged = scene.full_damage or (scene.damage.w > 0 and scene.damage.h > 0);
         const forced = self.force_frame;
         self.force_frame = false;
-        if (!damaged and self.pending_screenshot_len == 0 and !forced) return true;
         const logical_w: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(phys_w)) / scale));
         const logical_h: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(phys_h)) / scale));
+
+        // A video subsurface on the overlay plane (render/plane.zig). Never
+        // for a screenshot or a screencopy client, which read the composed
+        // frame, nor while the damage check compares composed frames.
+        const video: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check) null else self.findVideo(.{
+            .output = output,
+            .scene = scene,
+            .lookup = lookup,
+            .target_fbo = 0,
+            .phys_w = phys_w,
+            .phys_h = phys_h,
+            .logical_w = logical_w,
+            .logical_h = logical_h,
+            .scale = scale,
+        });
+        // The plane takes a video, drops it or moves it: the composed frame
+        // under it changes (the video is drawn into it or left out).
+        const now_surf: ?*c.wlr_surface = if (video) |v| v.surf else null;
+        const now_dst: Box = if (video) |v| v.dst else .{};
+        if (now_surf != self.video.surf or !std.meta.eql(now_dst, self.video.dst)) {
+            if (now_surf != null or self.video.surf != null) scene.markFullDamage();
+        }
+        const damaged = scene.full_damage or (scene.damage.w > 0 and scene.damage.h > 0);
+        const plane_due = (video != null and self.video.dirty) or (video == null and self.video.layer_busy);
+        if (!damaged and !plane_due and self.pending_screenshot_len == 0 and !forced) return true;
 
         var state: c.wlr_output_state = undefined;
         c.wlr_output_state_init(&state);
@@ -889,7 +1054,8 @@ pub const GpuRenderer = struct {
             if (layerUp(lookup)) break :blk null;
             break :blk surf;
         };
-        updateScanoutFeedback(wlr_renderer, output, scene, lookup, scanout_surf);
+        updateScanoutFeedback(wlr_renderer, output, scene, lookup, scanout_surf orelse now_surf);
+        var layer_state: c.wlr_output_layer_state = undefined;
 
         if (scanout_surf) |surf| {
             if (output.attach_render_locks == 0) {
@@ -920,10 +1086,17 @@ pub const GpuRenderer = struct {
 
                     const sw_cursor = findSoftwareCursor(output);
                     if (sw_cursor == null and c.wlr_output_is_direct_scanout_allowed(output)) {
+                        if (self.video.layer_busy) {
+                            if (lookup.overlay_layer) |layer| {
+                                videoLayer(&layer_state, layer, null);
+                                c.wlr_output_state_set_layers(&state, &layer_state, 1);
+                            }
+                        }
                         if (c.wlr_output_test_state(output, &state)) {
                             applyDamageToOutputState(&state, scene, phys_w, phys_h);
                             c.wlr_presentation_surface_scanned_out_on_output(surf, output);
                             if (commitConsumed(output, &state, scene)) {
+                                self.noteVideo(null);
                                 self.ring_stale = true;
                                 const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                 scene.perf.recordFrame(dt_us, true);
@@ -941,7 +1114,7 @@ pub const GpuRenderer = struct {
                                         cbuf.*.source.?
                                     else
                                         &cbuf.*.base;
-                                    var layer_state = c.wlr_output_layer_state{
+                                    layer_state = c.wlr_output_layer_state{
                                         .layer = layer,
                                         .buffer = c_base,
                                         .src_box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
@@ -959,6 +1132,8 @@ pub const GpuRenderer = struct {
                                         applyDamageToOutputState(&state, scene, phys_w, phys_h);
                                         c.wlr_presentation_surface_scanned_out_on_output(surf, output);
                                         if (commitConsumed(output, &state, scene)) {
+                                            self.noteVideo(null);
+                                            self.video.layer_busy = true;
                                             self.ring_stale = true;
                                             const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                             scene.perf.overlay_frames += 1;
@@ -977,16 +1152,74 @@ pub const GpuRenderer = struct {
             }
         }
 
-        // 2. Custom AGX GLES 2/3 path (direct FBO access inside wlroots' EGL context).
+        // 2. The video on the overlay plane, the rest composed on the primary.
+        //    A test-only commit decides; a refused configuration is composed
+        //    from then on (plane.configKey).
+        if (video) |v| plane_path: {
+            const layer = lookup.overlay_layer orelse break :plane_path;
+            if (v.key == self.video.rejected) break :plane_path;
+            // Explicit sync: the plane must not show the buffer before the
+            // client's GPU has finished it, and layers carry no fence. Keep
+            // showing the last one and look again next refresh.
+            if (acquireOf(v.surf)) |a| {
+                var done = false;
+                if (!c.wlr_drm_syncobj_timeline_check(a.timeline, a.point, 0, &done) or !done) {
+                    c.wlr_output_schedule_frame(output);
+                    return false;
+                }
+            }
+            videoLayer(&layer_state, layer, v);
+            if (!damaged and self.pending_screenshot_len == 0 and !forced) {
+                // Only the video changed: a plane update, nothing composed.
+                c.wlr_output_state_set_layers(&state, &layer_state, 1);
+                if (c.wlr_output_test_state(output, &state) and layer_state.accepted) {
+                    c.wlr_presentation_surface_scanned_out_on_output(v.surf, output);
+                    if (commitConsumed(output, &state, scene)) {
+                        self.noteVideo(v);
+                        scene.perf.video_plane_frames += 1;
+                        const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
+                        scene.perf.recordFrame(dt_us, true);
+                        return true;
+                    }
+                }
+            } else if (c.wlr_renderer_is_gles2(wlr_renderer)) {
+                switch (self.renderGles(wlr_renderer, output, &state, scene, phys_w, phys_h, logical_w, logical_h, scale, lookup, &layer_state, v.surf)) {
+                    .ok => {
+                        self.noteVideo(v);
+                        scene.perf.video_plane_frames += 1;
+                        const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
+                        scene.perf.recordFrame(dt_us, false);
+                        return true;
+                    },
+                    .failed => break :plane_path,
+                    .rejected => {},
+                }
+            } else break :plane_path;
+            // Refused: compose the video as before, this configuration for good.
+            self.video.rejected = v.key;
+            scene.perf.video_plane_rejected += 1;
+            scene.markFullDamage();
+            c.wlr_output_state_finish(&state);
+            c.wlr_output_state_init(&state);
+        }
+
+        // 3. Custom AGX GLES 2/3 path (direct FBO access inside wlroots' EGL context),
+        //    taking a video or cursor buffer off the overlay plane when it held one.
         if (c.wlr_renderer_is_gles2(wlr_renderer)) {
-            if (self.renderGles(wlr_renderer, output, &state, scene, phys_w, phys_h, logical_w, logical_h, scale, lookup)) {
+            const clear: ?*c.wlr_output_layer_state = if (self.video.layer_busy) blk: {
+                const layer = lookup.overlay_layer orelse break :blk null;
+                videoLayer(&layer_state, layer, null);
+                break :blk &layer_state;
+            } else null;
+            if (self.renderGles(wlr_renderer, output, &state, scene, phys_w, phys_h, logical_w, logical_h, scale, lookup, clear, null) == .ok) {
+                if (clear != null) self.noteVideo(null);
                 const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                 scene.perf.recordFrame(dt_us, false);
                 return true;
             }
         }
 
-        // 3. Pixman / software fallback path (guarantees headless tests run everywhere).
+        // 4. Pixman / software fallback path (guarantees headless tests run everywhere).
         self.ring_stale = true;
         const ok = self.renderFallbackPass(output, &state, scene, phys_w, phys_h, scale, lookup);
         const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
@@ -1006,12 +1239,16 @@ pub const GpuRenderer = struct {
         logical_h: i32,
         scale: f32,
         lookup: WindowTexLookup,
-    ) bool {
-        if (!c.wlr_output_configure_primary_swapchain(output, state, &output.swapchain)) return false;
-        const buf = c.wlr_swapchain_acquire(output.swapchain) orelse return false;
+        /// The overlay layer this commit sets: a video (SKIP, left out of the
+        /// composed frame) or an empty layer that takes a buffer off the plane.
+        layer: ?*c.wlr_output_layer_state,
+        skip: ?*c.wlr_surface,
+    ) GlesResult {
+        if (!c.wlr_output_configure_primary_swapchain(output, state, &output.swapchain)) return .failed;
+        const buf = c.wlr_swapchain_acquire(output.swapchain) orelse return .failed;
         defer c.wlr_buffer_unlock(buf);
 
-        const egl = c.wlr_gles2_renderer_get_egl(wlr_renderer) orelse return false;
+        const egl = c.wlr_gles2_renderer_get_egl(wlr_renderer) orelse return .failed;
         const egl_disp = c.wlr_egl_get_display(egl);
         const egl_ctx = c.wlr_egl_get_context(egl);
         const prev_disp = c.eglGetCurrentDisplay();
@@ -1019,7 +1256,7 @@ pub const GpuRenderer = struct {
         const prev_read = c.eglGetCurrentSurface(c.EGL_READ);
         const prev_ctx = c.eglGetCurrentContext();
 
-        if (c.eglMakeCurrent(egl_disp, c.EGL_NO_SURFACE, c.EGL_NO_SURFACE, egl_ctx) == c.EGL_FALSE) return false;
+        if (c.eglMakeCurrent(egl_disp, c.EGL_NO_SURFACE, c.EGL_NO_SURFACE, egl_ctx) == c.EGL_FALSE) return .failed;
         defer {
             if (prev_disp != c.EGL_NO_DISPLAY and prev_ctx != c.EGL_NO_CONTEXT) {
                 _ = c.eglMakeCurrent(prev_disp, prev_draw, prev_read, prev_ctx);
@@ -1028,11 +1265,11 @@ pub const GpuRenderer = struct {
             }
         }
 
-        if (!self.ensureGlesInit()) return false;
+        if (!self.ensureGlesInit()) return .failed;
         self.uploadWallpaperIfNeeded();
 
         const target_fbo = c.wlr_gles2_renderer_get_buffer_fbo(wlr_renderer, buf);
-        if (target_fbo == 0) return false;
+        if (target_fbo == 0) return .failed;
 
         self.timer.poll(&scene.perf);
         self.fence.init(egl_disp);
@@ -1050,6 +1287,7 @@ pub const GpuRenderer = struct {
             .logical_w = logical_w,
             .logical_h = logical_h,
             .scale = scale,
+            .skip = skip,
         };
 
         // What this frame must repaint: the scene's damage, the cursor's old
@@ -1079,7 +1317,14 @@ pub const GpuRenderer = struct {
         c.wlr_output_state_set_buffer(state, buf);
         applyDamageToOutputState(state, scene, phys_w, phys_h);
         markTextured(output, scene, scale, lookup);
-        return commitConsumed(output, state, scene);
+        if (layer) |ls| {
+            c.wlr_output_state_set_layers(state, ls, 1);
+            if (ls.buffer != null) {
+                if (!c.wlr_output_test_state(output, state) or !ls.accepted) return .rejected;
+                if (skip) |s| c.wlr_presentation_surface_scanned_out_on_output(s, output);
+            }
+        }
+        return if (commitConsumed(output, state, scene)) .ok else .failed;
     }
 
     /// Commit STATE with the scene's damage consumed first. wlroots runs
@@ -1363,9 +1608,13 @@ pub const GpuRenderer = struct {
             const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, surf.*.current.buffer_width, surf.*.current.buffer_height);
 
             const tree = SurfaceTree.of(surf);
-            for (tree.underneath()) |it| self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
+            for (tree.underneath()) |it| {
+                if (it.surf != fr.skip) self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
+            }
             self.drawTexturedQuadUv(prog, attribs.target, attribs.tex, proj, pl.x, pl.y, pl.w, pl.h, pradius, pborder, pw.border_col, pw.opacity, attribs.has_alpha, uv);
-            for (tree.over()) |it| self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
+            for (tree.over()) |it| {
+                if (it.surf != fr.skip) self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
+            }
             if (pl.clip) clip.apply();
             if (glass_src) |gs| {
                 self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);

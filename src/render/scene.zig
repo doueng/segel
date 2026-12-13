@@ -210,6 +210,10 @@ pub const PerfStats = struct {
     /// GPU waits for a client's explicit-sync acquire point before sampling its buffer (T420).
     acquire_waits: u64 = 0,
     overlay_frames: u64 = 0,
+    /// Frames that showed a video on the overlay plane (T477, render/plane.zig),
+    /// and plane configurations a test-only commit refused.
+    video_plane_frames: u64 = 0,
+    video_plane_rejected: u64 = 0,
     partial_damage_frames: u64 = 0,
     full_damage_frames: u64 = 0,
     /// Glass under segel's own cards (launcher, OSD, notifications): live

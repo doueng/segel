@@ -1174,6 +1174,8 @@ fn perfF(args: []Value) E!Value {
         try kwV("dmabuf-feedback"), Value.makeFix(@intCast(p.dmabuf_feedback_sent)),
         try kwV("acquire-waits"),   Value.makeFix(@intCast(p.acquire_waits)),
         try kwV("overlay-frames"),  Value.makeFix(@intCast(p.overlay_frames)),
+        try kwV("video-plane"),     Value.makeFix(@intCast(p.video_plane_frames)),
+        try kwV("video-plane-rejected"), Value.makeFix(@intCast(p.video_plane_rejected)),
         try kwV("partial-damage"),  Value.makeFix(@intCast(p.partial_damage_frames)),
         try kwV("full-damage"),     Value.makeFix(@intCast(p.full_damage_frames)),
         try kwV("wp-cpu-bytes"),    Value.makeFix(@intCast(comp.gpu.wallpaperCpuBytes())),

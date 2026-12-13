@@ -656,6 +656,10 @@ pub const Compositor = struct {
         if (drm_fd >= 0 and renderer.*.features.timeline) {
             _ = c.wlr_linux_drm_syncobj_manager_v1_create(display, 1, drm_fd);
         }
+        // wp_color_representation_v1: a video says its YCbCr coefficients and
+        // range, and only BT.709 limited (or unset) goes on the overlay plane,
+        // whose conversion is fixed at that (render/plane.zig).
+        _ = c.wlr_color_representation_manager_v1_create_with_renderer(display, 1, renderer);
 
         // Output layout + XDG output
         const ol = c.wlr_output_layout_create(display) orelse return error.OutputLayoutFailed;
@@ -3165,6 +3169,15 @@ pub const Compositor = struct {
 
     fn onSubCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const slot: *SubsurfaceSlot = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
+        // The video on the overlay plane: a new buffer for the plane, nothing
+        // composed (render/plane.zig). The renderer recomposes if its size or
+        // place changed.
+        if (slot.sub) |sub| {
+            if (slot.comp.gpu.videoCommitted(sub.surface)) {
+                slot.comp.scheduleAllOutputs();
+                return;
+            }
+        }
         slot.comp.scene.markFullDamage();
         slot.comp.scheduleAllOutputs();
     }
@@ -3172,12 +3185,14 @@ pub const Compositor = struct {
     fn onSubUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const slot: *SubsurfaceSlot = @fieldParentPtr("l_unmap", @as(*c.wl_listener, @ptrCast(listener)));
         const sub = slot.sub orelse return;
+        slot.comp.gpu.forgetSurface(sub.surface);
         leaveAllOutputs(sub.surface);
     }
 
     fn onSubDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const slot: *SubsurfaceSlot = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
         const comp = slot.comp;
+        if (slot.sub) |sub| comp.gpu.forgetSurface(sub.surface);
         removeListener(&slot.l_commit);
         removeListener(&slot.l_unmap);
         removeListener(&slot.l_destroy);
