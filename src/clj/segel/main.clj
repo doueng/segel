@@ -270,7 +270,7 @@
 
 (defn close-overlays! []
   (finish-ipc-reply! nil)
-  (swap! ui-state assoc :launcher nil :winhints nil :leader-panel nil)
+  (swap! ui-state assoc :launcher nil :winhints nil :leader-panel nil :hud nil)
   (core/set-overlay-grab! false)
   (core/set-leader-active! nil)
   (sync-scene!))
@@ -306,11 +306,91 @@
                        :prompt prompt
                        :free (boolean (:free opts))
                        :on-pick (:on-pick opts)}
-            :winhints nil :leader-panel nil
+            :winhints nil :leader-panel nil :hud nil
             :ipc-reply (:ipc-reply opts))
      (core/set-overlay-grab! true)
      (sync-scene!)
      :open)))
+
+;; ---------------------------- HUD ----------------------------
+;; A glanceable panel whose rows a feed process pushes (T462). segel only
+;; draws it and runs the feed while it shows: hidden, nothing runs.
+
+(defonce ^:private hud-session
+  ;; :gen counts the openings, so a feed from an earlier one stops; :data is
+  ;; the last data shown, kept across closes so the next open draws at once.
+  (atom {:gen 0 :open? false :opts nil :data nil}))
+
+(defn- merge-hud-data
+  "OLD with NEW over it, a section replacing the one with its :id in place
+  (or added at the end), so a feed may push some sections at a time."
+  [old new]
+  (let [secs (reduce (fn [acc s]
+                       (if-let [i (first (keep-indexed (fn [i o] (when (= (:id o) (:id s)) i)) acc))]
+                         (assoc acc i s)
+                         (conj acc s)))
+                     (vec (:sections old)) (:sections new))]
+    (assoc (merge old (dissoc new :sections)) :sections secs)))
+
+(defn hud-open?
+  "Whether the HUD shows: opened and not since closed, by its keys or by any
+  close of the overlays (another overlay opening, a config error)."
+  []
+  (boolean (and (:open? @hud-session) (:hud @ui-state))))
+
+(defn hud-update!
+  "Show DATA ({:title :note :sections [{:id :title :rows [...]}] :keys
+  [[key label]]}, merged over what shows) when the HUD from opening GEN is
+  still open. True while it is, so the feed keeps going; false otherwise, its
+  cue to exit."
+  [gen data]
+  (let [{g :gen} @hud-session]
+    (if (and (hud-open?) (= g gen))
+      (let [d (merge-hud-data (:data @hud-session) data)]
+        (swap! hud-session assoc :data d)
+        (swap! ui-state assoc :hud d)
+        (sync-scene!)
+        true)
+      false)))
+
+(defn close-hud! []
+  (let [[old _] (swap-vals! hud-session assoc :open? false)]
+    (when (:open? old) (close-overlays!))))
+
+(defn open-hud!
+  "Open the HUD: OPTS {:title :feed argv :chord :on-key}. It draws the last
+  data at once and starts the feed with --gen N appended; the feed pushes
+  with hud-update! until that answers false. OPTS' :chord (the chord bound to
+  it) or Esc closes it, any other key goes to :on-key."
+  [opts]
+  (close-overlays!)
+  (let [{:keys [gen]} (swap! hud-session (fn [s] (assoc s :gen (inc (:gen s)) :open? true :opts opts)))
+        data (merge {:title (or (:title opts) "HUD") :sections []}
+                    (:data @hud-session)
+                    (when-not (:data @hud-session) {:note "gathering…"}))]
+    (swap! ui-state assoc :hud data :launcher nil :winhints nil :leader-panel nil)
+    (core/set-overlay-grab! true)
+    (sync-scene!)
+    (when-let [feed (seq (:feed opts))]
+      (apply defaults/spawn! (concat feed ["--gen" (str gen)])))
+    gen))
+
+(defn toggle-hud!
+  "Open the HUD with OPTS, or close it when it shows."
+  [opts]
+  (if (hud-open?) (close-hud!) (open-hud! opts)))
+
+(defn- chord-of? [chord {:keys [keycode ctrl? shift? alt? super?]}]
+  (when chord
+    (let [{:keys [mods] kc :keycode} (try (keys/parse-chord chord) (catch Exception _ nil))]
+      (and kc (= kc keycode)
+           (= mods (cond-> 0 shift? (bit-or 1) ctrl? (bit-or 2) alt? (bit-or 4) super? (bit-or 8)))))))
+
+(defn- handle-hud-key! [{:keys [key char] :as k}]
+  (let [{:keys [chord on-key]} (:opts @hud-session)]
+    (cond
+      (or (= key "escape") (chord-of? chord k)) (close-hud!)
+      (and on-key (or char key)) (on-key (str/lower-case (or char key))))))
 
 (defn open-clipboard! []
   (let [entries (mapv (fn [e]
@@ -338,7 +418,7 @@
                              :typed ""
                              :style (:style opts)
                              :on-pick (:on-pick opts)}
-                  :launcher nil :leader-panel nil
+                  :launcher nil :leader-panel nil :hud nil
                   :ipc-reply (:ipc-reply opts))
            (core/set-overlay-grab! true)
            (sync-scene!)
@@ -423,6 +503,13 @@
     (and (>= click-id 40000) (< click-id 50000))
     (do (close-overlays!)
         (focus! (- click-id 40000)))
+    ;; HUD key chip: 60000 + index, as if its key were pressed
+    (>= click-id 60000)
+    (let [[k] (get (:keys (:hud @ui-state)) (- click-id 60000))
+          k (some-> k str str/lower-case)
+          {:keys [on-key]} (:opts @hud-session)]
+      (cond (#{"esc" "escape"} k) (close-hud!)
+            (and k on-key) (on-key k)))
     ;; Token/index hint click: 50000 + filtered index
     (>= click-id 50000)
     (let [{:keys [targets typed on-pick]} (:winhints @ui-state)
@@ -667,7 +754,8 @@
         (when (:pressed? k)
           (cond
             (:launcher @ui-state) (handle-launcher-key! k)
-            (:winhints @ui-state) (handle-winhints-key! k))))
+            (:winhints @ui-state) (handle-winhints-key! k)
+            (:hud @ui-state) (handle-hud-key! k))))
 
       :ui-click
       (handle-ui-click! id)

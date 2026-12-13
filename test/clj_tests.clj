@@ -237,6 +237,30 @@
       (is (= "#cdd6f4" (:color (last (:children pill)))) "tokens left out keep their defaults"))
     (finally (ui/set-tokens! nil))))
 
+(deftest hud-panel-test
+  ;; T462: the HUD is one glass panel in the middle, its rows in fixed
+  ;; columns (a missing meter or note keeps its slot) and coloured by tone.
+  (let [hud {:title "System" :note "now"
+             :sections [{:id :a :title "Power"
+                         :rows [{:label "Draw" :value "12 W" :meter 0.4 :tone :warn :note "discharging"}
+                                {:label "Cap" :value "off"}]}]
+             :keys [["C" "Cap"] ["Esc" "Close"]]}
+        tree (ui/build-ui-tree {:hud hud} [1600 1000])
+        panel (first (:children tree))
+        [_ section keys-row] (:children panel)
+        [_ full bare] (:children section)
+        widths #(mapv :width (:children %))
+        tokens (ui/tokens)]
+    (is (= 1 (count (:children tree))) "one panel")
+    (is (= 800 (+ (:left panel) (/ (:width panel) 2))) "centred across")
+    (is (< 0 (:top panel) 500) "in the upper middle")
+    (is (:blur panel) "on glass")
+    (is (= (widths full) (widths bare)) "a row without meter or note keeps their columns")
+    (is (= (get-in tokens [:color :warn]) (:color (second (:children full)))) "a :warn value in the warn colour")
+    (is (= (get-in tokens [:color :text]) (:color (second (:children bare)))) "no tone, the text colour")
+    (is (= [60000 60001] (mapv :click-id (:children keys-row))) "each key chip clicks as its key"))
+  (is (nil? (ui/build-ui-tree {:hud nil} [1600 1000])) "no HUD, no tree"))
+
 (deftest token-hints-sit-on-their-cells-test
   ;; T272: tiny fingers label a token in place, in the terminal's size.
   (let [tree (ui/build-ui-tree

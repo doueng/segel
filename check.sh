@@ -34,6 +34,10 @@
 #  13b. Tab titles stay in their pills (test/tabbar_e2e.bb): titles far longer than a
 #      pill, with wide CJK and combining characters, end in an ellipsis inside it and
 #      draw nothing over the next pill, whose label stays whole
+#  13c. The HUD (test/hud_e2e.bb): open-hud! draws at once and starts its feed with
+#      --gen N, hud-update! takes the open generation's pushes (a section in place) and
+#      answers false to an older one or after a close; Esc, its chord or another
+#      overlay closes it, other keys go to :on-key
 #  14. segel under netem (test/netem): Hegel properties drive a headless segel through an
 #      impaired link to its Wayland and control sockets, 2 cases each, plus every repro.
 #      SEGEL_NETEM_CASES=N runs N cases per property instead (a long run)
@@ -294,6 +298,9 @@ run_in_env env SEGEL_BIN=build/segel snabb test/emoji_e2e.bb
 
 echo "== 13b. Tab titles stay inside their pills, ending in an ellipsis (headless)"
 run_in_env env SEGEL_BIN=build/segel snabb test/tabbar_e2e.bb
+
+echo "== 13c. The HUD: pushes per opening, closes on Esc, its chord or another overlay (headless)"
+run_in_env env SEGEL_BIN=build/segel snabb test/hud_e2e.bb
 
 echo "== 14. segel under netem (Hegel properties, every repro; SEGEL_NETEM_CASES=N for a long run)"
 if ! command -v uv >/dev/null || ! command -v python3 >/dev/null; then

@@ -8,6 +8,7 @@
     4. Command Palette / Launcher (Cmd+Space) & Clipboard FTS5 picker (Cmd+Ctrl+V)
     5. Which-Key Leader Hint panel (Alt+Space ...)
     6. Window & Token Hints (Cmd+F / Cmd+Y)
+    7. The HUD: a glass panel of sections a feed pushes (segel.main/open-hud!)
 
   Every colour, size, radius, padding and alpha comes from the design
   tokens (default-tokens, which a config replaces with set-tokens!), named
@@ -273,6 +274,72 @@
                    (conj {:kind :text :text "Esc  Cancel" :font-size (size :xs) :color (color :text-faint)}))}
               :solid)))))
 
+(def hud-width
+  "The System HUD panel's logical width."
+  640)
+
+(defn- hud-height
+  "About how tall the HUD panel draws HUD, for centring it: the header, each
+  section's title and rows, the keys line and the gaps and padding between."
+  [{:keys [sections keys]}]
+  (+ (* 2 (space :overlay)) 26
+     (reduce + (for [{:keys [rows]} sections] (+ (space :6) 18 (* 22 (count rows)))))
+     (if (seq keys) (+ (space :6) 24) 0)))
+
+(defn- tone-color [tone fallback]
+  (if (#{:ok :warn :danger} tone) (color tone) fallback))
+
+(defn- hud-row [{:keys [label value meter tone note]}]
+  {:kind :row :width :full :height 22 :gap (space :card) :align :center
+   :children
+   ;; Fixed columns, a missing meter or note an empty slot, so every row's
+   ;; meter and note line up.
+   [{:kind :text :width 110 :text (str label) :font-size (size :sm) :color (color :text-dim)}
+    {:kind :text :grow true :text (str value) :font-size (size :sm) :bold (boolean tone)
+     :color (tone-color tone (color :text))}
+    (if meter
+      {:kind :progress :width 100 :height 6
+       :value (max 0.0 (min 1.0 (double meter)))
+       :fill (tone-color tone (color :accent)) :track (hex-alpha (color :outline) (alpha :card))}
+      {:kind :box :width 100 :height 6})
+    {:kind :text :width 170 :text (str note) :font-size (size :xs) :color (color :text-dim)}]})
+
+(defn- hud-key-chip [i [k label]]
+  {:kind :row :height 24 :gap (space :3) :align :center :click-id (+ 60000 i)
+   :children [{:kind :row :height 20 :padding [0 (space :4)] :radius 10.0 :align :center :justify :center
+               :blur (tok :glass :lens :pill) :bg (hex-alpha (color :raised) (alpha :card))
+               :children [{:kind :text :text (str k) :font-size (size :xs) :bold true :color (color :accent)}]}
+              {:kind :text :text (str label) :font-size (size :xs) :color (color :text-dim)}]})
+
+(defn hud-node
+  "The System HUD (T462): one Liquid Glass panel in the middle of the
+  screen, on the panes' glass and rim at the :pane alpha as the greeter's
+  panel is, holding HUD's sections of rows (label, value in its :tone's
+  colour, an optional meter and note) and a line of key chips. Its data is
+  whatever the HUD's feed pushed; segel.main keeps it."
+  [hud vw vh]
+  (when-let [{:keys [title note sections keys]} hud]
+    (let [w (min hud-width (- vw (* 2 (space :overlay))))
+          h (hud-height hud)]
+      {:kind :column
+       :position :absolute
+       :left (quot (- vw w) 2) :top (max (space :overlay) (quot (- vh h) 2))
+       :width w :padding (space :overlay) :gap (space :6)
+       :radius (* 2 (rad :lg)) :blur true :shadow :lg
+       :bg (hex-alpha (color :bg) (alpha :pane))
+       :border (tok :border :card) :border-color (hex-alpha (color :outline) 0.6)
+       :children
+       (-> [{:kind :row :width :full :height 26 :align :center :gap (space :card)
+             :children [{:kind :text :grow true :text (or title "System") :font-size (size :lg) :bold true :color (color :text)}
+                        {:kind :text :text (str note) :font-size (size :xs) :color (color :text-dim)}]}]
+           (into (for [{:keys [title rows]} sections]
+                   {:kind :column :width :full :gap 0
+                    :children (into [{:kind :text :height 18 :text (str title) :font-size (size :xs) :bold true :color (color :accent)}]
+                                    (map hud-row rows))}))
+           (cond-> (seq keys)
+             (conj {:kind :row :width :full :height 24 :gap (space :8) :align :center
+                    :children (vec (map-indexed hud-key-chip keys))})))})))
+
 (defn token-hint-nodes
   "Tiny fingers' look for one token at X Y (its first cell) of W by H, CW a
   cell's width, all logical: a faint wash of the accent over the token, and
@@ -338,12 +405,13 @@
 (defn build-ui-tree
   "Assemble the single unified declarative UI tree for the current frame.
   Returns nil when no UI element is visible (so direct scanout can engage!)."
-  [{:keys [tab-bars windows notifications osd launcher leader-panel winhints error-msg]} [vw vh]]
+  [{:keys [tab-bars windows notifications osd launcher leader-panel winhints error-msg hud]} [vw vh]]
   (let [children (vec (concat
                        (tab-bars-nodes tab-bars windows)
                        (keep identity
                              [(notifications-node notifications vw (top-clear tab-bars (- vw notification-width (space :overlay)) vw))
                               (osd-node osd vw vh (top-clear tab-bars (quot (- vw (first osd-size)) 2) (quot (+ vw (first osd-size)) 2)) (not (str/blank? error-msg)) (boolean (or launcher (seq (:rows leader-panel)))))
+                              (hud-node hud vw vh)
                               (leader-panel-node leader-panel vw vh)
                               (launcher-node launcher vw vh)
                               (error-banner-node error-msg vw)])
