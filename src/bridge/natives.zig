@@ -507,16 +507,18 @@ fn initialConfigureF(args: []Value) E!Value {
 fn preconfigureF(args: []Value) E!Value {
     try arity(args, 1, "preconfigure!");
     var n: i64 = 0;
+    var sent = false;
     var seq = try api.seq.seq(args[0]);
     while (seq != .nil) {
         const item = try api.seq.first(seq);
         const id: u64 = @intCast(@max(0, try asInt(try mapGet(item, "id"), "preconfigure!")));
         const w: i32 = @intCast(std.math.clamp(try asInt(try mapGet(item, "w"), "preconfigure!"), 0, 16384));
         const h: i32 = @intCast(std.math.clamp(try asInt(try mapGet(item, "h"), "preconfigure!"), 0, 16384));
-        comp.preconfigure(id, w, h, asBool(try mapGet(item, "fullscreen")));
+        if (comp.preconfigure(id, w, h, asBool(try mapGet(item, "fullscreen")))) sent = true;
         n += 1;
         seq = try api.seq.next(seq);
     }
+    if (sent) comp.flushClients();
     return Value.makeFix(n);
 }
 
@@ -1058,8 +1060,8 @@ fn commitUiF(args: []Value) E!Value {
     if (scale) |s| {
         if (before) |b| damageUi(b, s);
         if (uiBounds(&comp.scene.ui_tree)) |b| damageUi(b, s);
-        comp.scheduleDamaged();
-    } else {
+        if (!comp.scene.has_pending) comp.scheduleDamaged();
+    } else if (!comp.scene.has_pending) {
         comp.scheduleAllOutputs();
     }
     return Value.makeFix(@intCast(comp.scene.ui_tree.quads_len));

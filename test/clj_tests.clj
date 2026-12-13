@@ -92,6 +92,51 @@
               ws (into {} (map (juxt :id identity)) (:windows (state/solve-active st4)))]
           (is (>= (:h (ws 2)) 300)))))))
 
+(deftest rex-per-tab-layouts-atomic-switch-test
+  (testing "Per-tab :tab-layouts preconfigure each tab at its own rect and switch atomically on focus-window"
+    (let [st (-> (fx/rules-state)
+                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "1 shell"})
+                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "2 varv"})
+                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "varv list"})
+                 (state/map-window {:id 4 :class "dev.engstrand.RexPane" :title "3 split-l"})
+                 (state/map-window {:id 5 :class "dev.engstrand.RexPane" :title "split-r"})
+                 (state/reconcile-rex-tabs
+                  {:workspace 1 :tabs [1 2 4] :active 2 :tiled [3] :hidden [5]
+                   :below {:window 3 :px 200} :focus 2
+                   :tab-layouts {1 {:tiled []}
+                                 2 {:tiled [3] :below {:window 3 :px 200}}
+                                 4 {:tiled [5]}}}))
+          vis2 (into {} (map (juxt :id identity)) (:windows (state/solve-active st)))
+          hid2 (into {} (map (juxt :id identity)) (state/hidden-placements st))]
+      ;; Tab 2 is active with its Tern pair (2 over 3); hidden Tab 1 keeps FULL height,
+      ;; and hidden Tab 4 keeps its split widths!
+      (is (= #{2 3} (set (keys vis2))))
+      (is (= #{1 4 5} (set (keys hid2))))
+      (is (> (:h (hid2 1)) (:h (vis2 2))) "single tab 1 stays full height while pair tab 2 is active")
+      (is (< (:w (hid2 4)) (:w (hid2 1))) "split tab 4 left pane keeps split width")
+      (is (= (:h (hid2 4)) (:h (hid2 1))) "split tab 4 left keeps full tab height")
+      (is (> (:h (hid2 5)) (:h (hid2 4))) "split tab 4 right pane fills workspace height beside the tab bar")
+      ;; Switching to Tab 1 via focus-window alone hides Tab 2's bottom pane atomically,
+      ;; with ZERO height change for Tab 1 (matches its hidden-placement!).
+      (let [st1 (state/focus-window st 1)
+            vis1 (into {} (map (juxt :id identity)) (:windows (state/solve-active st1)))
+            hid1 (into {} (map (juxt :id identity)) (state/hidden-placements st1))]
+        (is (= #{1} (set (keys vis1))) "Tab 2's pair bottom pane disappears atomically")
+        (is (= (select-keys (hid2 1) [:w :h]) (select-keys (vis1 1) [:w :h])) "Tab 1 needs zero resize")
+        (is (= (select-keys (vis2 2) [:w :h]) (select-keys (hid1 2) [:w :h])) "Tab 2 stays at pair height while hidden")
+        (is (= (select-keys (vis2 3) [:w :h]) (select-keys (hid1 3) [:w :h])) "Tab 2's bottom pane stays preconfigured"))
+      ;; Focusing a hidden split pane (5) activates Tab 4 atomically and focuses 5!
+      (let [st4 (state/focus-window st 5)
+            vis4 (into {} (map (juxt :id identity)) (:windows (state/solve-active st4)))]
+        (is (= 5 (:focused st4)) "hidden secondary pane of another tab can take focus directly")
+        (is (= #{4 5} (set (keys vis4))) "Tab 4's full split layout activates atomically")
+        (is (= (select-keys (hid2 4) [:w :h]) (select-keys (vis4 4) [:w :h])) "Tab 4 left needs zero resize")
+        (is (= (select-keys (hid2 5) [:w :h]) (select-keys (vis4 5) [:w :h])) "Tab 4 right needs zero resize"))
+      ;; Unmapping a pair bottom pane cleans :ws-rex-tabs cleanly.
+      (let [st-u (state/unmap-window st 3)
+            st-u2 (state/focus-window (state/focus-window st-u 1) 2)]
+        (is (= #{2} (set (map :id (:windows (state/solve-active st-u2))))))))))
+
 (deftest window-rules-and-focus-invariants-test
   (testing "IntelliJ goes to workspace 4, varv-popup floats centered with 1px #4c4f69 border"
     (let [st (-> (fx/rules-state)

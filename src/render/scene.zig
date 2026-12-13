@@ -509,6 +509,12 @@ pub const Scene = struct {
         return self.has_pending and placedIn(self.pending_wins[0..self.pending_len], win_id);
     }
 
+    /// True when WIN_ID is in the target layout (pending if waiting, else active).
+    pub fn willBePlaced(self: *const Scene, win_id: u64) bool {
+        if (self.has_pending) return placedIn(self.pending_wins[0..self.pending_len], win_id);
+        return placedIn(self.active_wins[0..self.active_len], win_id);
+    }
+
     /// Milliseconds until the waiting layout must flip, or null.
     pub fn msUntilDeadline(self: *const Scene, now_ms: i64) ?i64 {
         if (!self.has_pending) return null;

@@ -25,6 +25,7 @@
     :ws-order (into {} (for [i (range 1 11)] [i []]))
     :ws-trees {}         ;; optional explicit declarative tree per workspace (e.g., Rex tabs!)
     :ws-hidden {}        ;; ws -> #{win-id} explicitly hidden (e.g., inactive Rex tab panes)
+    :ws-rex-tabs {}      ;; ws -> {:tabs [w ...] :layouts {w {:tiled [...] :below ...}}} for atomic tab switches
     :ws-focus {}         ;; ws -> last focused win id
     :focus-history {}    ;; ws -> win ids in the order they had focus, most recent last
     :ws-fullscreen {}    ;; ws -> win id or nil
@@ -138,6 +139,64 @@
         ws (get-in st' [:windows id :ws])]
     (some #(when (= id (:id %)) %) (:windows (solve-ws st' ws)))))
 
+(defn- build-rex-tree
+  "Build the declarative layout tree for a Rex tab group TABS with ACTIVE
+  showing, plus ACTIVE's own TILED splits and optional BELOW Tern pair."
+  [tabs active tiled below]
+  (let [tab-node (when (seq tabs) [:tabs {:id :rex-tabs :active active :always-bar true} tabs])
+        pair (when (and tab-node (some #{(:window below)} tiled)) below)
+        tiled' (if pair (vec (remove #{(:window pair)} tiled)) tiled)
+        top (cond
+              (and tab-node (seq tiled'))
+              [:hsplit {:ratio 0.55} tab-node [:dwindle tiled']]
+              tab-node tab-node
+              (seq tiled') [:dwindle tiled']
+              :else nil)]
+    (if pair
+      [:vsplit {:bottom-px (max 40 (long (:px pair 200)))} top [:win (:window pair)]]
+      top)))
+
+(defn- activate-rex-tab
+  "Update workspace WS's :ws-trees and :ws-hidden in ST to show TAB-PRIMARY
+  with its own splits and Tern pair from :ws-rex-tabs, atomically."
+  [st ws tab-primary]
+  (if-let [{:keys [tabs layouts]} (get-in st [:ws-rex-tabs ws])]
+    (let [{:keys [tiled below]} (get layouts tab-primary)
+          tiled (vec (or tiled []))
+          hidden (set (mapcat :tiled (vals (dissoc layouts tab-primary))))
+          tree (build-rex-tree tabs tab-primary tiled below)]
+      (if tree
+        (-> st
+            (assoc-in [:ws-trees ws] tree)
+            (assoc-in [:ws-hidden ws] hidden))
+        st))
+    st))
+
+(defn- rex-tab-owner
+  "When ID belongs to a tab in workspace WS's :ws-rex-tabs (either as a tab's
+  primary window or as one of its :tiled/:below panes), returns that tab's
+  primary window id; nil otherwise."
+  [st ws id]
+  (when-let [{:keys [tabs layouts]} (get-in st [:ws-rex-tabs ws])]
+    (if (some #{id} tabs)
+      id
+      (some (fn [[tab {:keys [tiled]}]]
+              (when (some #{id} tiled) tab))
+            layouts))))
+
+(defn- prune-rex-tabs
+  "Remove window ID from a workspace's :ws-rex-tabs metadata."
+  [rt id]
+  (when rt
+    (let [tabs (vec (remove #{id} (:tabs rt)))
+          layouts (into {}
+                        (for [t tabs
+                              :let [{:keys [tiled below]} (get-in rt [:layouts t])
+                                    tiled' (vec (remove #{id} tiled))
+                                    below' (when (and below (not= id (:window below))) below)]]
+                          [t (cond-> {:tiled tiled'} below' (assoc :below below'))]))]
+      (when (seq tabs) {:tabs tabs :layouts layouts}))))
+
 (defn- placements-with-tabs
   "SOLVED's window rects plus one for every tab member that does not show,
   at its tab group's rect: switching tabs then needs no resize."
@@ -151,6 +210,25 @@
                 :when (not (contains? by-id m))]
             (assoc r :id m)))))
 
+(defn- ws-all-placements
+  "Window rects for workspace WS: the active layout plus, for Rex tab groups
+  with per-tab layouts, every inactive tab solved at its own split/pair layout
+  so switching between single, split, and Tern-pair tabs never resizes any pane."
+  [st ws]
+  (let [solved (solve-ws st ws)]
+    (if-let [{:keys [tabs layouts]} (get-in st [:ws-rex-tabs ws])]
+      (let [base (vec (:windows solved))
+            seen (atom (set (map :id base)))
+            extra (vec (for [t tabs
+                             :when (not (@seen t))
+                             :let [tab-ids (into #{t} (:tiled (get layouts t)))
+                                   st' (activate-rex-tab st ws t)]
+                             r (:windows (solve-ws st' ws))
+                             :when (and (contains? tab-ids (:id r)) (not (@seen (:id r))))]
+                         (do (swap! seen conj (:id r)) r)))]
+        (into base extra))
+      (placements-with-tabs solved))))
+
 (defn hidden-placements
   "Rects for every window that does not show now but will once its workspace
   or tab does, so segel can size it ahead and a switch shows it at once."
@@ -159,14 +237,14 @@
         shown (set (map :id (:windows (solve-active st))))
         wss (set (keep :ws (vals (:windows st))))]
     (vec (for [ws wss
-               r (placements-with-tabs (solve-ws st ws))
+               r (ws-all-placements st ws)
                :when (not (and (= ws active) (contains? shown (:id r))))]
            (select-keys r [:id :w :h :fullscreen])))))
 
 (defn layout-key
   "What hidden-placements depends on (titles excluded: they change often)."
   [st]
-  [(:output st) (:opts st) (:ws-order st) (:ws-trees st) (:ws-hidden st) (:ws-fullscreen st)
+  [(:output st) (:opts st) (:ws-order st) (:ws-trees st) (:ws-hidden st) (:ws-rex-tabs st) (:ws-fullscreen st)
    (into {} (map (fn [[id w]] [id (select-keys w [:ws :floating :w :h :center])])) (:windows st))])
 
 (defn- pick-focus
@@ -299,6 +377,7 @@
                  (update-in [:ws-order ws] #(vec (remove #{id} %)))
                  (update-in [:ws-trees ws] #(prune-tree % id))
                  (update-in [:ws-hidden ws] #(disj (or % #{}) id))
+                 (update-in [:ws-rex-tabs ws] #(prune-rex-tabs % id))
                  (update :ws-fullscreen #(if (= (get % ws) id) (dissoc % ws) %))
                  (forget-focus ws id))
           new-focus (if (= (:focused st) id)
@@ -330,40 +409,45 @@
     st))
 
 (defn focus-window
-  "Focus ID, showing its workspace and tab. A pane Rex hides explicitly keeps
-  hidden and does not take the focus: the keys would go to a window that does
-  not show (Rex shows it by reconciling it)."
+  "Focus ID, showing its workspace and tab. If ID belongs to a Rex tab in
+  :ws-rex-tabs (including a currently hidden split or Tern-pair pane),
+  atomically activates that tab's full layout. Otherwise a pane Rex hides
+  explicitly keeps hidden and does not take the focus."
   [st id]
-  (if-let [w (when-not (get-in st [:ws-hidden (get-in st [:windows id :ws]) id])
-               (get-in st [:windows id]))]
-    (let [ws (:ws w)
-          ;; If ID is inside a :tabs node on WS, automatically activate that tab!
-          activate-in-tree
-          (fn rec [node]
-            (when node
-              (case (first node)
-                :tabs (let [[_ m xs] node]
-                        (if (some #{id} xs)
-                          [:tabs (assoc m :active id) xs]
-                          node))
-                (:hsplit :vsplit)
-                (let [[tag m a b] node] [tag m (rec a) (rec b)])
-                node)))]
-      (let [st' (-> st
+  (let [w0 (get-in st [:windows id])
+        ws (:ws w0)
+        tab-owner (when w0 (rex-tab-owner st ws id))]
+    (if-let [w (when (and w0 (or tab-owner (not (get-in st [:ws-hidden ws id])))) w0)]
+      (let [;; If ID is inside a :tabs node on WS, automatically activate that tab!
+            activate-in-tree
+            (fn rec [node]
+              (when node
+                (case (first node)
+                  :tabs (let [[_ m xs] node]
+                          (if (some #{id} xs)
+                            [:tabs (assoc m :active id) xs]
+                            node))
+                  (:hsplit :vsplit)
+                  (let [[tag m a b] node] [tag m (rec a) (rec b)])
+                  node)))
+            st' (-> st
                     (assoc :last-ws (if (= ws (:active-ws st)) (:last-ws st) (:active-ws st)))
                     (assoc :active-ws ws)
                     (assoc :focused id)
                     (note-focus ws id)
                     (assoc-in [:windows id :urgent] false)
-                    (update-in [:ws-trees ws] activate-in-tree))
+                    (as-> s
+                      (if tab-owner
+                        (activate-rex-tab s ws tab-owner)
+                        (update-in s [:ws-trees ws] activate-in-tree))))
             fs (get-in st' [:ws-fullscreen ws])]
         ;; A window focused under another's fullscreen would take the keys
         ;; unseen: that fullscreen ends instead.
         (if (and fs (not= fs id)
                  (not-any? #(= id (:id %)) (:windows (solve-active st'))))
           (update st' :ws-fullscreen dissoc ws)
-          st')))
-    st))
+          st'))
+      st)))
 
 (defn switch-workspace [st ws]
   (let [ws (max 1 (min 10 (long ws)))]
@@ -387,6 +471,7 @@
                        (update-in [:ws-order old-ws] #(vec (remove #{id} %)))
                        (update-in [:ws-trees old-ws] #(prune-tree % id))
                        (update-in [:ws-hidden old-ws] #(disj (or % #{}) id))
+                       (update-in [:ws-rex-tabs old-ws] #(prune-rex-tabs % id))
                        ;; Its fullscreen stays behind, else it covers the old workspace.
                        (update :ws-fullscreen #(if (= (get % old-ws) id) (dissoc % old-ws) %))
                        (forget-focus old-ws id)
@@ -470,41 +555,52 @@
 
 (defn reconcile-rex-tabs
   "First-class declarative Rex tab-group reconciliation (replaces 555 LOC of brygga.hypr!).
-  Given {:workspace ws :tabs [w1 w2 ...] :active w1 :tiled [w4 w5] :hidden [w6] :focus w1},
+  Given {:workspace ws :tabs [w1 w2 ...] :active w1 :tiled [w4 w5] :hidden [w6] :focus w1
+         :tab-layouts {w1 {:tiled [...] :below {:window w :px h}} ...}},
   produces an exact declarative layout tree with zero directional hacks or hidden workspaces.
+  When :tab-layouts is provided, segel knows each tab's splits and Tern pairs ahead of time
+  so hidden-placements sizes every tab at its own final rect and focus-window switches tabs
+  atomically with zero intermediate layouts or resizes.
   :below {:window w :px h} (T415): tiled window w is the bottom pane of a
   Tern pair, stacked under the tab group, h logical px high, with the gap
   between them, so each shows as its own glass pane."
-  [st {:keys [workspace tabs active tiled hidden focus ours? raise? below] :or {ours? true}}]
+  [st {:keys [workspace tabs active tiled hidden focus ours? raise? below tab-layouts] :or {ours? true}}]
   (let [ws (or workspace (:active-ws st))
         valid? #(contains? (:windows st) %)
         ;; Each window goes in one place: a tab, else tiled, else hidden.
         tabs (vec (distinct (filter valid? tabs)))
-        tiled (vec (distinct (remove (set tabs) (filter valid? tiled))))
-        hidden (vec (distinct (remove (set (concat tabs tiled)) (filter valid? hidden))))
+        tab-set (set tabs)
+        norm-layouts (when (and (map? tab-layouts) (seq tabs))
+                       (into {}
+                             (for [t tabs
+                                   :let [{t-tiled :tiled t-below :below} (get tab-layouts t)
+                                         ts (vec (distinct (remove tab-set (filter valid? t-tiled))))
+                                         tb (when (and t-below (some #{(:window t-below)} ts)) t-below)]]
+                               [t (cond-> {:tiled ts} tb (assoc :below tb))])))
         active (if (some #{active} tabs) active (first tabs))
-        tab-node (when (seq tabs) [:tabs {:id :rex-tabs :active active :always-bar true} tabs])
-        pair (when (and tab-node (some #{(:window below)} tiled)) below)
-        tiled (if pair (vec (remove #{(:window pair)} tiled)) tiled)
-        top (cond
-              (and tab-node (seq tiled))
-              [:hsplit {:ratio 0.55} tab-node [:dwindle tiled]]
-              tab-node tab-node
-              (seq tiled) [:dwindle tiled]
-              :else nil)
-        tree (if pair
-               [:vsplit {:bottom-px (max 40 (long (:px pair 200)))} top [:win (:window pair)]]
-               top)
-        tiled (if pair (conj tiled (:window pair)) tiled)
+        tiled (vec (distinct (remove tab-set (filter valid? (if norm-layouts
+                                                              (get-in norm-layouts [active :tiled])
+                                                              tiled)))))
+        below (if norm-layouts (get-in norm-layouts [active :below]) below)
+        hidden (vec (distinct (remove (set (concat tabs tiled))
+                                      (filter valid? (if norm-layouts
+                                                       (concat hidden (mapcat :tiled (vals (dissoc norm-layouts active))))
+                                                       hidden)))))
+        tree (build-rex-tree tabs active tiled below)
         all-ids (into (into tabs tiled) hidden)
         st (reduce (fn [s id] (move-to-workspace s id ws)) st all-ids)
         st (if tree
              (-> st
                  (assoc-in [:ws-trees ws] tree)
-                 (assoc-in [:ws-hidden ws] (set hidden)))
+                 (assoc-in [:ws-hidden ws] (set hidden))
+                 (as-> s
+                   (if norm-layouts
+                     (assoc-in s [:ws-rex-tabs ws] {:tabs tabs :layouts norm-layouts})
+                     (update s :ws-rex-tabs dissoc ws))))
              (-> st
                  (update :ws-trees dissoc ws)
-                 (update :ws-hidden dissoc ws)))]
+                 (update :ws-hidden dissoc ws)
+                 (update :ws-rex-tabs dissoc ws)))]
     (cond
       (and focus (valid? focus) (or raise? (and ours? (= ws (:active-ws st)))))
       (focus-window st focus)

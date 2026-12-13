@@ -145,6 +145,12 @@ pub const Window = struct {
     drawn: [6]i32 = @splat(0),
     /// Serial of the last size configure segel sent, to know whether one is in flight.
     last_serial: u32 = 0,
+    /// Deferred preconfigure size for a window currently still visible while a
+    /// layout barrier is pending to hide it; applied on flip in syncSuspendedStates.
+    preconfig_w: i32 = 0,
+    preconfig_h: i32 = 0,
+    preconfig_fs: bool = false,
+    has_preconfig: bool = false,
     /// Initial commit seen, initial configure not sent yet (Clojure sizes it).
     awaiting_initial: bool = false,
     created_ms: i64 = 0,
@@ -1198,9 +1204,21 @@ pub const Compositor = struct {
         var opens = false;
         for (placed) |pw| {
             const win = self.getWindowById(pw.win_id) orelse continue;
+            win.has_preconfig = false;
             const tl = win.toplevel orelse continue;
-            if (win.mapped and win.shown_us == 0) opens = true;
+            const surf = tl.*.base.*.surface;
+            const placeholder = surf.*.current.buffer_width <= 1 and surf.*.current.buffer_height <= 1 and pw.w > 1 and pw.h > 1;
+            if (win.mapped and win.shown_us == 0 and !placeholder) opens = true;
             setTiledState(tl, pw.floating, pw.fullscreen);
+            // Unsuspend any window about to show BEFORE arming the barrier so a
+            // suspended client (e.g. brygga-panes) draws and acks immediately
+            // instead of stalling until barrier_timeout_ms.
+            var resume_serial: u32 = 0;
+            const was_suspended = tl.*.scheduled.suspended;
+            if (was_suspended and tl.*.base.*.initialized) {
+                resume_serial = c.wlr_xdg_toplevel_set_suspended(tl, false);
+                if (resume_serial != 0) win.last_serial = resume_serial;
+            }
             if (pw.w > 0 and pw.h > 0 and (pw.w != win.last_w or pw.h != win.last_h)) {
                 const serial = c.wlr_xdg_toplevel_set_size(tl, pw.w, pw.h);
                 win.last_w = pw.w;
@@ -1213,8 +1231,18 @@ pub const Compositor = struct {
             } else if (win.mapped and win.configureInFlight() and win.sizeDiffers(pw.w, pw.h) and b_len < limits.barrier_slots_max) {
                 // Sized while hidden (preconfigure) and not drawn yet: wait for it
                 // like a fresh resize instead of showing its old buffer.
-                barriers[b_len] = .{ .win_id = pw.win_id, .serial = win.last_serial, .acked = false };
+                const wait_serial = if (resume_serial != 0) resume_serial else win.last_serial;
+                barriers[b_len] = .{ .win_id = pw.win_id, .serial = wait_serial, .acked = false };
                 b_len += 1;
+            } else if (was_suspended and win.mapped and resume_serial != 0 and b_len < limits.barrier_slots_max) {
+                // Atomic resume sync: wait for a 1x1 suspend placeholder or a
+                // RexPane window (which acks/commits in 0.05-2 ms) before flipping,
+                // so neither a blank frame nor stale hidden text ever flashes.
+                const is_rex_pane = std.mem.eql(u8, win.appIdSlice(), "dev.engstrand.RexPane");
+                if (placeholder or is_rex_pane) {
+                    barriers[b_len] = .{ .win_id = pw.win_id, .serial = resume_serial, .acked = false };
+                    b_len += 1;
+                }
             }
         }
         if (self.display) |d| c.wl_display_flush_clients(d);
@@ -1229,8 +1257,8 @@ pub const Compositor = struct {
             self.scene.perf.last_flip_wait_us = 0;
             self.syncSuspendedStates();
             self.replaceReactivePopups();
+            self.scheduleAllOutputs();
         }
-        self.scheduleAllOutputs();
     }
 
     /// Tell mapped windows whether they are hidden (xdg-shell v6 SUSPENDED) so
@@ -1243,6 +1271,17 @@ pub const Compositor = struct {
             const tl = w.toplevel orelse continue;
             if (!tl.*.base.*.initialized) continue;
             const want_suspended = !self.scene.isPlaced(w.id);
+            if (want_suspended and w.has_preconfig) {
+                w.has_preconfig = false;
+                if (w.preconfig_w != w.last_w or w.preconfig_h != w.last_h) {
+                    setTiledState(tl, false, w.preconfig_fs);
+                    const serial = c.wlr_xdg_toplevel_set_size(tl, w.preconfig_w, w.preconfig_h);
+                    w.last_w = w.preconfig_w;
+                    w.last_h = w.preconfig_h;
+                    if (serial != 0) w.last_serial = serial;
+                    sent = true;
+                }
+            }
             if (tl.*.scheduled.suspended != want_suspended) {
                 _ = c.wlr_xdg_toplevel_set_suspended(tl, want_suspended);
                 sent = true;
@@ -1253,21 +1292,35 @@ pub const Compositor = struct {
         }
     }
 
+    pub fn flushClients(self: *Compositor) void {
+        if (self.display) |d| c.wl_display_flush_clients(d);
+    }
+
     /// Size windows that do not show now (other workspaces, inactive Rex tabs)
     /// to where they will show, so switching to them needs no resize and no
-    /// wait. Windows that show are commitLayout's.
-    pub fn preconfigure(self: *Compositor, id: u64, w: i32, h: i32, fullscreen: bool) void {
-        if (w <= 0 or h <= 0) return;
-        if (self.scene.isPlaced(id)) return;
-        const win = self.getWindowById(id) orelse return;
-        if (!win.mapped) return;
-        const tl = win.toplevel orelse return;
-        if (w == win.last_w and h == win.last_h) return;
+    /// wait. Windows that show are commitLayout's; a window still on screen
+    /// only until a pending barrier flips is deferred to syncSuspendedStates.
+    pub fn preconfigure(self: *Compositor, id: u64, w: i32, h: i32, fullscreen: bool) bool {
+        if (w <= 0 or h <= 0) return false;
+        if (self.scene.willBePlaced(id)) return false;
+        const win = self.getWindowById(id) orelse return false;
+        if (!win.mapped) return false;
+        const tl = win.toplevel orelse return false;
+        if (self.scene.isPlaced(id)) {
+            win.preconfig_w = w;
+            win.preconfig_h = h;
+            win.preconfig_fs = fullscreen;
+            win.has_preconfig = true;
+            return false;
+        }
+        win.has_preconfig = false;
+        if (w == win.last_w and h == win.last_h) return false;
         setTiledState(tl, false, fullscreen);
         const serial = c.wlr_xdg_toplevel_set_size(tl, w, h);
         win.last_w = w;
         win.last_h = h;
         if (serial != 0) win.last_serial = serial;
+        return true;
     }
 
     /// Schedule the tiled and fullscreen states only when they change: wlroots
