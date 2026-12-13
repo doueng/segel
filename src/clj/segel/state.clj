@@ -203,12 +203,40 @@
   (let [n (:name rule)]
     (update st :rules (fn [rs] (conj (vec (remove #(= n (:name %)) rs)) rule)))))
 
+(defn snapshot
+  "What a restarted segel needs to put the windows back: the active workspace
+  and each window's class, title, workspace and float, in workspace order."
+  [st]
+  {:active-ws (:active-ws st)
+   :windows (vec (for [ws (sort (keys (:ws-order st)))
+                       id (get-in st [:ws-order ws])
+                       :let [w (get-in st [:windows id])]
+                       :when w]
+                   (select-keys w [:class :title :ws :floating])))})
+
+(defn take-restore
+  "[slot rest]: the first slot of RESTORE (a snapshot's :windows) for a
+  window of CLASS and TITLE, else the first for CLASS, and RESTORE without
+  it; [nil RESTORE] when none is for CLASS."
+  [restore class title]
+  (let [restore (vec restore)
+        at (fn [ok?] (first (keep-indexed (fn [i r] (when (ok? r) i)) restore)))
+        i (or (at #(and (= class (:class %)) (= title (:title %))))
+              (at #(= class (:class %))))]
+    (if i
+      [(nth restore i) (into (subvec restore 0 i) (subvec restore (inc i)))]
+      [nil restore])))
+
 (defn map-window
-  "Add a newly mapped window, applying window rules (workspace, floating, border)."
+  "Add a newly mapped window, applying window rules (workspace, floating,
+  border). A window a restarted segel expects (:restore) goes back where it
+  was, over a rule's workspace and float."
   [st {:keys [id class title tag]}]
-  (let [rule (match-rule (:rules st) {:class class :title title :tag tag})
-        ws (or (:workspace rule) (:active-ws st))
-        floating? (boolean (:float rule))
+  (let [[slot restore] (take-restore (:restore st) (or class "") (or title ""))
+        st (if slot (assoc st :restore restore) st)
+        rule (match-rule (:rules st) {:class class :title title :tag tag})
+        ws (or (:ws slot) (:workspace rule) (:active-ws st))
+        floating? (boolean (if slot (:floating slot) (:float rule)))
         win {:id id
              :class (or class "")
              :title (or title "")

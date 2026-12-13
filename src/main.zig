@@ -14,6 +14,9 @@
 //!                             into the running segel, live (docs/upgrade.html)
 //!   segel restart             restart the running segel in place: the login stays
 //!                             (segel-session starts the newest segel)
+//!   segel --build-info        {:core ID :clj ID}: two builds with one :core differ
+//!                             only in Clojure, which segel reload applies live;
+//!                             a running segel answers (segel.main/build-info)
 //!   segel --greeter CONFIG    the login screen greetd runs (segel.greeter); with
 //!                             --headless or --nested for tests
 const std = @import("std");
@@ -25,6 +28,7 @@ const comp_mod = @import("hal/compositor.zig");
 const natives = @import("bridge/natives.zig");
 const ipc = @import("bridge/ipc.zig");
 const db = @import("bridge/db.zig");
+const build_info = @import("build_info");
 
 const libs = [_]snabb.Lib{
     .{ .name = "segel.layout", .src = @embedFile("clj/segel/layout.clj") },
@@ -106,20 +110,22 @@ fn runReload(args: []const [:0]const u8) !void {
     var failed = false;
     var form: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
     defer form.deinit();
-    for (libs) |l| {
+    var srcs: [libs.len]snabb.Lib = libs;
+    if (args.len >= 2) for (&srcs) |*l| {
+        var pbuf: [1024]u8 = undefined;
+        const path = try std.fmt.bufPrint(&pbuf, "{s}/segel/{s}.clj", .{ args[1], l.name["segel.".len..] });
+        l.src = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, std.heap.page_allocator, .unlimited) catch |e| {
+            std.debug.print("segel reload: cannot read {s}: {s}\n", .{ path, @errorName(e) });
+            std.process.exit(1);
+        };
+    };
+    for (srcs) |l| {
         form.clearRetainingCapacity();
         const w = &form.writer;
         try w.writeAll("(segel.main/reload-ns! ");
         try std.json.Stringify.encodeJsonString(l.name, .{}, w);
         try w.writeAll(" ");
-        if (args.len >= 2) {
-            const base = l.name["segel.".len..];
-            try w.writeAll("(slurp ");
-            var pbuf: [1024]u8 = undefined;
-            const path = try std.fmt.bufPrint(&pbuf, "{s}/segel/{s}.clj", .{ args[1], base });
-            try std.json.Stringify.encodeJsonString(path, .{}, w);
-            try w.writeAll(")");
-        } else try std.json.Stringify.encodeJsonString(l.src, .{}, w);
+        try std.json.Stringify.encodeJsonString(l.src, .{}, w);
         try w.writeAll(")");
         const r = ipc.ctlRequest(sock, form.written(), &reply) catch |e| {
             std.debug.print("segel reload: cannot reach segel at {s}: {s}\n", .{ sock, @errorName(e) });
@@ -128,9 +134,46 @@ fn runReload(args: []const [:0]const u8) !void {
         if (!std.mem.eql(u8, r, ":ok")) failed = true;
         std.debug.print("{s}: {s}\n", .{ l.name, r });
     }
-    const r = try ipc.ctlRequest(sock, "(segel.main/after-reload!)", &reply);
+    // A reload that failed part way runs a mix: its id matches no build.
+    var id_buf: [32]u8 = undefined;
+    var after_buf: [96]u8 = undefined;
+    const after = try std.fmt.bufPrint(&after_buf, "(segel.main/after-reload! \"{s}{s}\")", .{
+        if (failed) "partial-" else "",
+        cljId(&srcs, &id_buf),
+    });
+    const r = try ipc.ctlRequest(sock, after, &reply);
     std.debug.print("config and scene: {s}\n", .{r});
     if (failed) std.process.exit(1);
+}
+
+/// The id of segel's Clojure sources LS: 16 hex digits of SHA-256 over each
+/// namespace's name and source, in load order.
+fn cljId(ls: []const snabb.Lib, out: *[32]u8) []const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for (ls) |l| {
+        h.update(l.name);
+        h.update(&.{0});
+        h.update(l.src);
+        h.update(&.{0});
+    }
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    out[0..16].* = std.fmt.bytesToHex(d[0..8].*, .lower);
+    return out[0..16];
+}
+
+/// {:core ID :clj ID} of this binary (segel --build-info).
+fn buildInfo(out: []u8) []const u8 {
+    var id_buf: [32]u8 = undefined;
+    return std.fmt.bufPrint(out, "{{:core \"{s}\" :clj \"{s}\"}}", .{ build_info.core_id, cljId(&libs, &id_buf) }) catch unreachable;
+}
+
+/// Tells the Clojure side which build it runs: (segel.main/build-info).
+fn setBuild() void {
+    var info_buf: [96]u8 = undefined;
+    var form_buf: [160]u8 = undefined;
+    const form = std.fmt.bufPrint(&form_buf, "(reset! segel.main/build {s})", .{buildInfo(&info_buf)}) catch return;
+    _ = evalStr(form) catch {};
 }
 
 fn entry(args: []const [:0]const u8) anyerror!void {
@@ -140,6 +183,11 @@ fn entry(args: []const [:0]const u8) anyerror!void {
         return ipc.runCtlClient(sock, args[1]);
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "reload")) return runReload(args);
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "--build-info")) {
+        var buf: [96]u8 = undefined;
+        std.debug.print("{s}\n", .{buildInfo(&buf)});
+        return;
+    }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "restart")) {
         const sock = sys.getenv("SEGEL_SOCKET") orelse "/tmp/segel.sock";
         return ipc.runCtlClient(sock, "(segel.main/restart!)");
@@ -162,6 +210,7 @@ fn entry(args: []const [:0]const u8) anyerror!void {
             db.closeDb();
             natives.comp.deinit();
         }
+        setBuild();
         _ = try evalStr("(segel.main/init-runtime!)");
         _ = try evalStr(args[1]);
         return;
@@ -207,6 +256,7 @@ fn entry(args: []const [:0]const u8) anyerror!void {
         if (form.len > 0) _ = evalStr(form) catch {};
     }
 
+    setBuild();
     _ = try evalStr("(segel.main/main)");
     // (segel.main/restart!): segel-session starts segel again, the login stays.
     if (try evalStr("@segel.main/restart-requested") == .true) {

@@ -573,20 +573,86 @@
     (catch Exception e
       {:error (str ns-name ": " (or (ex-message e) (str e)))})))
 
+;; Which build this segel runs: {:core id :clj id}, set at start from the
+;; binary (segel --build-info) and :clj again by each segel reload.
+(defonce build (atom {}))
+
+(defn build-info [] @build)
+
 (defn after-reload!
   "After segel reload: init.clj again (over the new defaults), and the whole
-  scene redrawn by the new code."
-  []
-  (let [r (reload-config!)]
-    (resync!)
-    r))
+  scene redrawn by the new code. CLJ is the id of the sources it loaded."
+  ([] (after-reload! nil))
+  ([clj]
+   (when clj (swap! build assoc :clj clj))
+   (let [r (reload-config!)]
+     (resync!)
+     r)))
 
 (defonce restart-requested (atom false))
 
+;; ---------------------------- restore after a restart ----------------------------
+;; segel keeps restore.edn beside segel.db: where every window is (state/snapshot),
+;; written when that changes, so a crash leaves it too. A segel that
+;; segel-session started again (SEGEL_RESTARTED) reads it: windows whose
+;; programs come back (Rex panes via mux-terminal, Chrome via relaunch-on-restart!)
+;; go back to their workspaces, as long as they map within restore-ms.
+
+(def restore-ms 120000)
+
+(defn- restore-path []
+  (str (fs/parent (state-db-path)) "/restore.edn"))
+
+(defonce ^:private saved-snapshot (atom nil))
+
+(defn save-snapshot!
+  "Writes restore.edn when the windows moved since the last write."
+  []
+  ;; Windows still expected back stay in it, so a restart or crash before
+  ;; they return keeps them.
+  (let [s (update (state/snapshot @wm) :windows into (:restore @wm))]
+    (when (not= s @saved-snapshot)
+      (reset! saved-snapshot s)
+      (try (spit (restore-path) (pr-str s))
+           (catch Exception _ nil)))))
+
+;; Window class -> argv that brings that program's windows back after a
+;; restart, for programs nothing else restarts. init.clj sets it.
+(defonce relaunch (atom {}))
+
+(defn relaunch-on-restart!
+  "After a restart, start ARGV once for each CLASS -> ARGV of M that had a
+  window, e.g. {\"google-chrome\" [\"chrome\" \"--restore-last-session\"]}."
+  [m]
+  (reset! relaunch m)
+  :ok)
+
+(defn restore-session!
+  "In a restarted segel: the windows of restore.edn, which the segel before
+  it wrote this login, go back as they map, the workspace that was
+  active is again, and relaunch-on-restart!'s programs start. Returns the
+  classes it relaunched."
+  []
+  (let [now (System/currentTimeMillis)
+        s (try (read-string (slurp (restore-path))) (catch Exception _ nil))]
+    (when (map? s)
+      (swap! wm assoc :restore (vec (:windows s)) :restore-until (+ now restore-ms))
+      (when-let [ws (:active-ws s)] (switch-workspace! ws))
+      (vec (for [cls (distinct (map :class (:windows s)))
+                 :let [argv (get @relaunch cls)]
+                 :when (seq argv)]
+             (do (apply defaults/spawn! argv) cls))))))
+
+(defn- expire-restore! []
+  (when (some-> (:restore-until @wm) (< (System/currentTimeMillis)))
+    (swap! wm dissoc :restore :restore-until)))
+
 (defn restart!
   "Ends segel so its login session starts it again (segel-session): a new
-  segel binary takes over, and windows close but you stay logged in."
+  segel binary takes over, and windows close but you stay logged in; the
+  restarted segel puts them back as their programs return (restore-session!)."
   []
+  (save-snapshot!)
   (reset! restart-requested true)
   (core/quit!)
   :restarting)
@@ -790,6 +856,7 @@
       (core/load-wallpaper! wp)))
   (reload-config!)
   ;; segel-session started this segel again: say why.
+  (when (System/getenv "SEGEL_RESTARTED") (restore-session!))
   (case (System/getenv "SEGEL_RESTARTED")
     "upgrade" (notify! "segel restarted" "A new segel build took over; you are still logged in." :timeout-ms 5000)
     "crash" (notify! "segel restarted after a crash" "You are still logged in. The log is in ~/.local/state/segel/session.log." :urgency 2 :timeout-ms 15000)
@@ -817,5 +884,7 @@
             (sync-scene!)))
         ;; Poll config hot-reload every ~0.5 s (30 ticks)
         (when (zero? (mod tick 30))
-          (maybe-hot-reload!))
+          (maybe-hot-reload!)
+          (save-snapshot!)
+          (expire-restore!))
         (recur (inc tick))))))

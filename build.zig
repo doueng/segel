@@ -97,10 +97,28 @@ pub fn build(b: *std.Build) void {
     // A non-native target gets no RUNPATH from the library paths (Guix's own
     // Zig is patched to add one; the release Zig 0.17 is not), so a package
     // build names them: -Drpath=dir:dir:...
-    if (b.option([]const u8, "rpath", "Colon-separated RUNPATH directories")) |rpath| {
+    const rpath_opt = b.option([]const u8, "rpath", "Colon-separated RUNPATH directories");
+    if (rpath_opt) |rpath| {
         var dirs = std.mem.tokenizeScalar(u8, rpath, ':');
         while (dirs.next()) |dir| mod.addRPath(.{ .cwd_relative = dir });
     }
+
+    // The core id names everything compiled into segel's executable except its
+    // own Clojure (src/clj), which segel reload can swap into a running segel:
+    // two builds with one core id differ only there (segel --build-info). A
+    // step that always runs hashes each tree's files by their relative paths,
+    // so a checkout and its Guix store copy get the same id. The libraries'
+    // directories (-Drpath, the inputs' store paths in a Guix build) count too.
+    const core_id = b.addSystemCommand(&.{ "sh", "-c", core_id_sh, "_" });
+    core_id.has_side_effects = true;
+    const core_id_zig = core_id.addOutputFileArg("build_info.zig");
+    core_id.addArgs(&.{
+        rpath_opt orelse "",
+        treeArg(b, b.root, "src protocols build.zig build.zig.zon"),
+        treeArg(b, snabb_dep.builder.root, "runtime build.zig build.zig.zon"),
+        treeArg(b, virke.builder.root, "src build.zig build.zig.zon"),
+    });
+    mod.addAnonymousImport("build_info", .{ .root_source_file = core_id_zig });
 
     const exe = b.addExecutable(.{
         .name = "segel",
@@ -178,6 +196,24 @@ const system_libs = [_][]const u8{
     "libdrm",
     "dbus-1",
 };
+
+/// DIR:PATHS for core_id_sh.
+fn treeArg(b: *std.Build, root: std.Build.Cache.Path, paths: []const u8) []const u8 {
+    return b.fmt("{s}:{s}", .{ root.toString(b.allocator) catch @panic("OOM"), paths });
+}
+
+/// $1 the output .zig, $2 the library directories, then DIR:PATHS per
+/// tree: SHA-256 over $2 and the sorted relative paths and contents of the
+/// files under each DIR's PATHS (but not src/clj or build caches), its first
+/// 16 hex digits as core_id.
+const core_id_sh =
+    \\out=$1; libs=$2; shift 2
+    \\id=$({ printf '%s\n' "$libs"; for t in "$@"; do
+    \\  d=${t%%:*}; (cd "${d:-.}" && find ${t#*:} -type f ! -path 'src/clj/*' ! -path '*/.zig-cache/*' ! -path '*/zig-out/*' 2>/dev/null |
+    \\     LC_ALL=C sort | while IFS= read -r f; do printf '%s ' "$f"; sha256sum < "$f"; done)
+    \\done; } | sha256sum | cut -c1-16)
+    \\printf 'pub const core_id = "%s";\n' "$id" > "$out"
+;
 
 fn linkSystemLibs(mod: *std.Build.Module) void {
     for (system_libs) |lib| {

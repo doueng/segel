@@ -493,6 +493,45 @@
       (is (= {1 true 2 nil} (glass-of st)))
       (is (= {1 nil} (glass-of (assoc-in st [:ws-fullscreen 1] 1)))))))
 
+(deftest restore-after-restart-test
+  (let [before (-> (state/initial-state)
+                   (state/map-window {:id 1 :class "google-chrome" :title "Mail"})
+                   (state/map-window {:id 2 :class "google-chrome" :title "Docs"})
+                   (state/map-window {:id 3 :class "ghostty" :title "sh"})
+                   (state/move-to-workspace 2 4)
+                   (state/move-to-workspace 3 6)
+                   (state/switch-workspace 4))
+        snap (state/snapshot before)
+        ws-of (fn [st] (into {} (map (fn [[id w]] [id (:ws w)])) (:windows st)))]
+    (testing "a snapshot names each window's class, title, workspace and the active workspace"
+      (is (= 4 (:active-ws snap)))
+      (is (= #{["google-chrome" "Mail" 1] ["google-chrome" "Docs" 4] ["ghostty" "sh" 6]}
+             (set (map (juxt :class :title :ws) (:windows snap))))))
+    (testing "windows mapping again go back by class and title, whatever order they come in"
+      (let [st (-> (state/initial-state)
+                   (assoc :restore (:windows snap))
+                   (state/map-window {:id 10 :class "ghostty" :title "sh"})
+                   (state/map-window {:id 11 :class "google-chrome" :title "Docs"})
+                   (state/map-window {:id 12 :class "google-chrome" :title "Mail"}))]
+        (is (= {10 6 11 4 12 1} (ws-of st)))
+        (is (empty? (:restore st)))))
+    (testing "a title that changed still finds its class's slot; a class with none left opens as usual"
+      (let [st (-> (state/initial-state)
+                   (assoc :restore (:windows snap))
+                   (state/map-window {:id 10 :class "google-chrome" :title "New Tab"})
+                   (state/map-window {:id 11 :class "google-chrome" :title "New Tab"})
+                   (state/map-window {:id 12 :class "google-chrome" :title "New Tab"})
+                   (state/map-window {:id 13 :class "foot" :title "x"}))]
+        (is (= {10 1 11 4 12 1 13 1} (ws-of st)))
+        (is (= ["ghostty"] (map :class (:restore st))))))
+    (testing "a restored slot wins over a rule's workspace"
+      (let [st (-> (state/initial-state)
+                   (state/set-rule {:name "g" :class #"ghostty" :workspace 2})
+                   (assoc :restore (:windows snap))
+                   (state/map-window {:id 10 :class "ghostty" :title "sh"})
+                   (state/map-window {:id 11 :class "ghostty" :title "sh"}))]
+        (is (= {10 6 11 2} (ws-of st)))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))
     (System/exit 1)))
