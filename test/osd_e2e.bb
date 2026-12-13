@@ -8,7 +8,8 @@
 ;; working) and presses each key's action. After each press the
 ;; OSD's percent and mute state must equal `wpctl get-volume
 ;; @DEFAULT_AUDIO_SINK@` (or the fake backlight) and the expected level,
-;; clamped to 0-100%, Off when muted, in one pill with one progress bar.
+;; clamped to 0-100%, Off when muted, in one pill with one progress bar,
+;; labelled by an icon for the level (🔇 🔈 🔉 🔊 for volume, 🔅 🔆 for brightness).
 ;; Saves the last frame as $OSD_OUT/osd.ppm when OSD_OUT is set.
 ;;
 ;; Usage: SEGEL_BIN=build/segel [SEGEL_INIT=path/to/init.clj] bb test/osd_e2e.bb
@@ -215,7 +216,11 @@
                (format "%-22s OSD equals the backlight (%s/420)" k (str/trim backlight))))
       (gate! (= {:percent want-pct :muted? want-muted} shown)
              (format "%-22s OSD %s, expected %d%%%s" k (pr-str shown) want-pct (if want-muted " muted" "")))
-      (gate! (= (if volume? "Vol" "Bri") (:label osd)) (str k " labels the pill " (:label osd)))
+      (gate! (= (if volume?
+                  (cond (or want-muted (zero? want-pct)) "🔇" (<= want-pct 33) "🔈" (<= want-pct 66) "🔉" :else "🔊")
+                  (if (<= want-pct 50) "🔅" "🔆"))
+                (:label osd))
+             (format "%-22s labels the pill %s" k (:label osd)))
       (gate! (= 1 bars) (format "%-22s one pill with one progress bar (%d)" k bars))
       (gate! (some #{(if want-muted "Off" (str want-pct "%"))} texts)
              (format "%-22s pill reads %s" k (if want-muted "Off" (str want-pct "%")))))

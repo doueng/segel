@@ -439,13 +439,18 @@
       (is (= 25 (levels/backlight-percent d)))
       (is (nil? (levels/backlight-percent (str d "/missing"))))
       (babashka.fs/delete-tree d)))
+  (testing "the label is an icon for the level: muted or 0, up to a third, two thirds, above"
+    (is (= ["🔇" "🔇" "🔈" "🔈" "🔉" "🔉" "🔊" "🔊" "🔊"]
+           (map (fn [[p m]] (levels/volume-icon p m))
+                [[55 true] [0 false] [1 false] [33 false] [34 false] [66 false] [67 false] [100 false] [150 false]])))
+    (is (= ["🔅" "🔅" "🔆" "🔆"] (map levels/brightness-icon [0 50 51 100]))))
   (testing "the OSD pill shows the level, Off when muted, bar clamped"
     (let [texts #(vec (keep (fn [n] (when (= :text (:kind n)) (:text n)))
                             (tree-seq map? :children (ui/build-ui-tree {:osd %} [1600 1000]))))
           bar #(some (fn [n] (when (= :progress (:kind n)) (:value n)))
                      (tree-seq map? :children (ui/build-ui-tree {:osd %} [1600 1000])))]
-      (is (= ["Vol" "55%"] (texts {:label "Vol" :percent 55 :muted? false})))
-      (is (= ["Vol" "Off"] (texts {:label "Vol" :percent 55 :muted? true})))
+      (is (= ["🔉" "55%"] (texts {:label "🔉" :percent 55 :muted? false})))
+      (is (= ["🔇" "Off"] (texts {:label "🔇" :percent 55 :muted? true})))
       (is (= 0.0 (bar {:label "Vol" :percent 55 :muted? true})))
       (is (= 1.0 (bar {:label "Vol" :percent 150 :muted? false}))))))
 

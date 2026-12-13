@@ -49,6 +49,21 @@
                (clamp-percent (Math/round (/ (* 100.0 cur) mx))))))
          (try (sort (map str (fs/list-dir dir))) (catch Exception _ nil)))))
 
+(defn volume-icon
+  "The OSD's volume icon for PERCENT: muted (or at 0) 🔇, then 🔈 up to a
+  third, 🔉 up to two thirds and 🔊 above."
+  [percent muted?]
+  (let [pct (or (clamp-percent percent) 0)]
+    (cond (or muted? (zero? pct)) "🔇"
+          (<= pct 33) "🔈"
+          (<= pct 66) "🔉"
+          :else "🔊")))
+
+(defn brightness-icon
+  "The OSD's brightness icon for PERCENT: 🔅 up to half, 🔆 above."
+  [percent]
+  (if (<= (or (clamp-percent percent) 0) 50) "🔅" "🔆"))
+
 (defn sink-volume []
   (parse-wpctl-volume (run "wpctl" "get-volume" "@DEFAULT_AUDIO_SINK@")))
 
@@ -59,7 +74,7 @@
   [show & args]
   (apply run "wpctl" args)
   (when-let [{:keys [percent muted?] :as level} (sink-volume)]
-    (show "Vol" percent muted?)
+    (show (volume-icon percent muted?) percent muted?)
     level))
 
 (defn volume-up! [show]
@@ -77,7 +92,7 @@
   [show step]
   (when-let [pct (or (parse-brightnessctl (run "brightnessctl" "-m" "set" step))
                      (backlight-percent))]
-    (show "Bri" pct false)
+    (show (brightness-icon pct) pct false)
     pct))
 
 (defn brightness-up! [show] (brightness! show (str "+" brightness-step)))

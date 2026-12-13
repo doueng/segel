@@ -212,7 +212,7 @@
              :position :absolute
              :left left :top top
              :children
-             [{:kind :text :text (or label "Vol") :width 42 :font-size (size :sm) :bold true :color (color :accent)}
+             [{:kind :text :text (or label "🔊") :width 18 :font-size (size :md) :color (color :accent)}
               {:kind :progress :grow true :height 6
                :value (if muted? 0.0 (/ (double pct) 100.0))
                :fill (color :accent) :track (color :raised)}
