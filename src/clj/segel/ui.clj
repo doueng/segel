@@ -25,7 +25,8 @@
    :font {:size {:xs 11 :sm 12.5 :md 14 :lg 18 :display 36}}
    :space {:1 2 :2 4 :3 6 :4 8 :6 12 :8 16 :tab 6 :card 12 :overlay 12}
    :radius {:lg 11 :md 7 :sm 4}
-   :glass {:card {:alpha 0.85} :solid {:alpha 0.95} :wash {:alpha 0.25} :tint {:alpha 0.16}
+   :glass {:pane {:alpha 0.55 :bezel 24 :refraction 11 :sharp 0.6 :tint-alpha 0.12 :levels 2}
+           :card {:alpha 0.85} :solid {:alpha 0.95} :wash {:alpha 0.25} :tint {:alpha 0.16}
            :lens {:pill {:bezel 6 :refraction 2 :sharp 0}}}
    :border {:card 1 :focus 2}})
 

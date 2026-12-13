@@ -1,5 +1,5 @@
-;; segel --greeter CONFIG: the login screen greetd runs (design B: an ivory
-;; calling card over a still from Kind Hearts and Coronets). It speaks greetd's IPC
+;; segel --greeter CONFIG: the login screen greetd runs (Liquid Glass over the
+;; desktop's wallpaper, drawn from the design tokens). It speaks greetd's IPC
 ;; (create_session, post_auth_message_response, start_session,
 ;; cancel_session) and exits once greetd has the session to start.
 ;;
@@ -23,7 +23,8 @@
             [clojure.edn :as edn]
             [clojure.string :as str]
             [segel.core :as core]
-            [segel.keys :as keys]))
+            [segel.keys :as keys]
+            [segel.ui :as ui]))
 
 (def max-input
   "Longest password or user name accepted, in characters."
@@ -82,8 +83,8 @@
      :session (if failed? (mod (inc idx) (count sessions)) idx)
      :message (when failed?
                 {:kind :error
-                 :text (str (:session last) " ended after " (max 1 (quot ran 1000)) " s, so "
-                            (:name (nth sessions (mod (inc idx) (count sessions)))) " is chosen")})
+                 :text (str (:session last) " ended in " (max 1 (quot ran 1000)) " s; now "
+                            (:name (nth sessions (mod (inc idx) (count sessions)))))})
      :confirm nil
      :status {}}))
 
@@ -223,22 +224,18 @@
      fx]))
 
 ;; -------------------------------------------------------------------- view
-;; Design B, Kind Hearts and Coronets: a frosted ivory calling card, black
-;; type in a Garamond, lower left on the lawn of the 1949 still, so the
-;; castle and the man who means to inherit it stay in view. Black and white
-;; throughout; claret is the one colour, for what needs attention.
+;; Liquid Glass, as the desktop is (T370 after T403, T440 and T447): the
+;; desktop's wallpaper, and over it one translucent glass panel in the
+;; centre and glass pills around the edges, on the panes' glass and rim.
+;; Every colour, size, radius and alpha is a design token (segel.ui/tokens,
+;; which the config's :tokens file sets), by the role it has on the desktop:
+;; :accent where you are typing, :danger an error, :warn Caps Lock.
 
-;; The greys are the still's own: ink its shadows (#212121), rule its
-;; mid-tones (#5e5e5e-#9b9b9b), paper its highlights (#c9c9c9) lifted to a
-;; card, a touch warm, as paper is. Claret complements them.
-(def ink "#1b1b1a")
-(def ink-soft "#474644")
-(def rule "#8c8b87")
-(def rule-faint "#8c8b8780")
-(def paper "#eeede9")
-(def paper-glass "#eeede9d9")
-(def well "#ffffff80")
-(def claret "#7b1d2a")
+(defn- tok [& path] (get-in (ui/tokens) path))
+(defn- color [role] (tok :color role))
+(defn- size [step] (tok :font :size step))
+(defn- alpha [material] (tok :glass material :alpha))
+(defn- glaze [role material] (ui/hex-alpha (color role) (alpha material)))
 
 (def ^:private days ["måndag" "tisdag" "onsdag" "torsdag" "fredag" "lördag" "söndag"])
 (def ^:private months ["januari" "februari" "mars" "april" "maj" "juni" "juli"
@@ -256,52 +253,65 @@
 (defn- greeting [hour]
   (cond (< hour 5) "God natt." (< hour 10) "God morgon." (< hour 18) "God dag." :else "God kväll."))
 
-(defn- engraved
-  "S in capitals spaced with thin spaces, as a name is engraved on a card."
-  [s]
-  (str/join "\u2009" (map str (str/upper-case s))))
-
-(defn- pill [children]
-  {:kind :row :height 32 :padding [0 14] :gap 14 :align :center :radius 2 :border 1 :blur true
-   :bg paper-glass :border-color ink :children children})
-
 (defn- txt [s & {:as o}]
-  (merge {:kind :text :text s :font-size 17 :color ink} o))
+  (merge {:kind :text :text s :font-size (size :md) :color (color :text)} o))
 
-(defn- chip [s warn?]
-  {:kind :row :height 28 :padding [0 12] :align :center :radius 2 :border (if warn? 1 0)
-   :bg (if warn? claret well) :border-color claret
-   :children [(txt s :font-size 15 :color (if warn? paper ink) :bold warn?)]})
+(def ^:private pill-h 32)
+
+(defn- pill
+  "A glass pill as a tab is (T440): fully round, the pill lens, a light wash."
+  [children]
+  {:kind :row :height pill-h :padding [0 16] :gap 10 :align :center :radius (/ pill-h 2.0)
+   :blur (tok :glass :lens :pill) :bg (glaze :bg :wash) :children children})
+
+(defn- chip
+  "A solid pill that must be read at once, filled with ROLE's colour."
+  [s role]
+  {:kind :row :height 28 :padding [0 14] :align :center :radius 14 :bg (glaze role :solid)
+   :children [(txt s :font-size (size :sm) :bold true :color (color :bg-deep))]})
 
 (defn- round-button [label id armed?]
-  {:kind :row :width (if armed? 132 44) :height 44 :radius 2 :border 1 :align :center :justify :center
-   :blur (not armed?) :bg (if armed? claret paper-glass) :border-color (if armed? claret ink) :click-id id
-   :children [(txt label :font-size (if armed? 15 20) :color (if armed? paper ink) :bold armed?)]})
+  {:kind :row :width (if armed? 132 44) :height 44 :radius 22 :align :center :justify :center
+   :blur (not armed?) :bg (if armed? (glaze :danger :solid) (glaze :bg :wash)) :click-id id
+   :children [(txt label :font-size (if armed? (size :md) (size :lg)) :bold armed?
+                   :color (if armed? (color :bg-deep) (color :text)))]})
 
-(defn- line-field
-  "A field written on the card as on a ruled line: TEXT in a lighter well
-  over a 2 px rule, ink when focused, claret on an error, faint
-  otherwise; a hairline caret after the text when CARET?, END at the right."
-  [text {:keys [focused? error? caret? end]}]
-  {:kind :column :width :full
-   :children [{:kind :row :width :full :height 44 :padding [0 8 0 14] :gap 3 :align :center
-               :bg well
-               :children (cond-> [(txt text :font-size 23)]
-                           caret? (conj {:kind :box :width 1.25 :height 24 :bg (if error? claret ink)})
-                           true (conj {:kind :box :grow true :height 1})
-                           end (conj end))}
-              {:kind :box :width :full :height 2
-               :bg (cond error? claret focused? ink :else rule-faint)}]})
+(def field-h 44)
+
+(defn- glass-field
+  "A field as a glass pill (after W589's ruled line): TEXT on a raised wash,
+  its rim the :accent focus border when FOCUSED?, :danger on an ERROR?, the
+  :warn while Caps Lock is on, the card outline otherwise; a caret after
+  the text when CARET?, END at the right."
+  [text {:keys [focused? error? warn? caret? end]}]
+  {:kind :row :width :full :height field-h :padding [0 6 0 20] :gap 3 :align :center
+   :radius (/ field-h 2.0) :blur (tok :glass :lens :pill) :bg (glaze :raised :card)
+   :border (if (or focused? error? warn?) (tok :border :focus) (tok :border :card))
+   :border-color (cond error? (color :danger) warn? (color :warn) focused? (color :accent) :else (color :outline))
+   :children (cond-> [(txt text :font-size (size :lg))]
+               caret? (conj {:kind :box :width 2 :height 22 :radius 1
+                             :bg (if error? (color :danger) (color :accent))})
+               true (conj {:kind :box :grow true :height 1})
+               end (conj end))})
+
+(defn- go-button
+  "The round → at the end of the password pill: :accent once there is
+  something to send."
+  [ready?]
+  {:kind :row :width 32 :height 32 :radius 16 :align :center :justify :center
+   :bg (if ready? (color :accent) (glaze :outline :solid))
+   :children [(txt "→" :font-size (size :lg) :bold true
+                   :color (if ready? (color :bg-deep) (color :text-dim)))]})
 
 (def card-w
-  "The card's width, logical px."
-  420)
+  "The panel's width, logical px."
+  400)
 
 (defn card-box
-  "[left top-limit bottom] of the card on a VW x VH output: it stands on the
-  lawn in the lower left corner, its bottom edge BOTTOM, never above TOP-LIMIT."
-  [[_vw vh]]
-  [26 70 (- vh 22)])
+  "[left top-limit bottom] of the panel on a VW x VH output: centred across,
+  its bottom edge BOTTOM a little below the middle, never above TOP-LIMIT."
+  [[vw vh]]
+  [(quot (- vw card-w) 2) 70 (+ (quot vh 2) 170)])
 
 (defn view
   "The UI tree for ST on a VW x VH logical output."
@@ -312,56 +322,60 @@
         editing-user? (and (= :typing phase) (= :user focus))
         busy? (#{:authenticating :starting :cancelling :done} phase)
         error? (= :error (:kind message))
-        ;; Spaced with thin spaces, as the engraved name is.
-        dots (str/join "\u2009" (repeat (min (count password) 24) "•"))
+        dots (str/join "\u2009" (repeat (min (count password) 20) "●"))
         secret-text (if (and prompt (not (:secret? prompt))) password dots)
         sess (get sessions session)
-        others (remove #(= % sess) sessions)]
+        others (remove #(= % sess) sessions)
+        avatar 72]
     {:kind :box :width vw :height vh
      :children
-     [{:kind :row :position :absolute :left 26 :top 14
-       :children [(assoc (pill [(txt (str date " ·")) (txt (or time "") :bold true)]) :gap 6)]}
-      {:kind :row :position :absolute :left (- vw 26 470) :top 14 :width 470 :justify :end
+     [{:kind :row :position :absolute :left 16 :top 14
+       :children [(assoc (pill [(txt date :color (color :text-dim)) (txt (or time "") :bold true)]) :gap 8)]}
+      {:kind :row :position :absolute :left (- vw 16 470) :top 14 :width 470 :justify :end
        ;; No pill at all without Wi-Fi or a battery, rather than an empty one.
        :children (if (or wifi battery)
                    [(pill (cond-> []
                             wifi (conj (txt (str "Wi-Fi " (:ssid wifi))))
                             battery (conj (txt (str (when (:charging? battery) "⚡") (:pct battery) " %")))))]
                    [])}
-      ;; The card hangs from its bottom edge, so a message or a chip grows it upwards.
+      ;; The panel hangs from its bottom edge, so a message or a chip grows it upwards.
       {:kind :column :position :absolute :left card-left :top card-top :width card-w
        :height (- card-bottom card-top) :justify :end
        :children
-       [{:kind :column :width :full :padding 7 :radius 2 :border 1 :shadow 12 :blur true
-         :bg paper-glass :border-color ink
+       [{:kind :column :width :full :padding [28 28 22 28] :gap 14 :align :center
+         ;; The panes' glass (:blur true: their lens and rim) at their alpha.
+         :radius (* 2 (tok :radius :lg)) :blur true :shadow :lg
+         :bg (glaze :bg :pane)
          :children
-         [{:kind :column :width :full :padding [20 28 18 28] :gap 10 :align :center
-           :radius 1 :border 1 :border-color rule
-           :children
-           (cond-> [(if editing-user?
-                      (line-field user {:focused? true :caret? true})
-                      (txt (engraved user) :font-size 27 :color ink :click-id 4))
-                    (txt (or (:text prompt) (greeting (or hour 12))) :font-size 18 :color ink-soft)
-                    (line-field secret-text
-                                {:focused? (= :password focus) :error? error?
-                                 :caret? (not (or busy? editing-user?))
-                                 :end (txt "→" :font-size 22
-                                           :color (if (and (seq password) (not busy?)) ink rule))})
-                    (when message
-                      (txt (:text message) :font-size 16 :bold error? :color (if error? claret ink-soft)))
-                    {:kind :row :gap 10 :justify :center
-                     :children (cond-> []
-                                 caps? (conj (chip "⇪ Caps Lock is on" true))
-                                 layout (conj (chip layout false)))}]
-             sess (conj {:kind :row :gap 6 :align :center :click-id 1
-                         :children [(txt "Session:" :font-size 16 :color ink-soft)
-                                    (txt (str (:name sess) " ▾") :font-size 16 :bold true)
-                                    (txt (if (seq others) (str "· fallback: " (str/join ", " (map :name others))) "")
-                                         :font-size 16 :color ink-soft)]}))}]}]}
-      ;; Bottom centre: the card has the lower left corner.
-      {:kind :row :position :absolute :left 0 :top (- vh 22 32) :width vw :justify :center
-       :children [(pill [(txt "Ctrl+Alt+F2: text login" :font-size 15)])]}
-      {:kind :row :position :absolute :left (- vw 26 280) :top (- vh 20 44) :width 280 :gap 10 :justify :end
+         (cond-> [{:kind :row :width avatar :height avatar :radius (/ avatar 2.0) :align :center :justify :center
+                   :bg (color :accent) :click-id 4
+                   :children [(txt (str/upper-case (subs (str user " ") 0 1)) :font-size (size :display)
+                                   :bold true :color (color :bg-deep))]}
+                  (if editing-user?
+                    (glass-field user {:focused? true :caret? true})
+                    (txt user :font-size (size :lg) :bold true :click-id 4))
+                  ;; An info message (Checking…) takes the greeting's line.
+                  (txt (or (:text prompt) (when (and message (not error?)) (:text message)) (greeting (or hour 12)))
+                       :color (color :text-dim))
+                  (glass-field secret-text
+                               {:focused? (and (= :password focus) (not editing-user?)) :error? error? :warn? caps?
+                                :caret? (not (or busy? editing-user?))
+                                :end (go-button (and (seq password) (not busy?)))})]
+           ;; One status line, so the panel keeps its height: an error, else
+           ;; Caps Lock, else the keyboard layout.
+           true (conj {:kind :row :height 28 :justify :center
+                       :children [(cond error? (chip (:text message) :danger)
+                                        caps? (chip "⇪ Caps Lock is on" :warn)
+                                        :else (assoc (pill [(txt (or layout "") :font-size (size :sm) :color (color :text-dim))])
+                                                     :height 28 :radius 14))]})
+           sess (conj {:kind :row :gap 6 :align :center :click-id 1
+                       :children [(txt "Session" :font-size (size :sm) :color (color :text-dim))
+                                  (txt (str (:name sess) " ▾") :font-size (size :sm) :bold true)
+                                  (txt (if (seq others) (str "· fallback " (str/join ", " (map :name others))) "")
+                                       :font-size (size :sm) :color (color :text-dim))]}))}]}
+      {:kind :row :position :absolute :left 0 :top (- vh 22 pill-h) :width vw :justify :center
+       :children [(pill [(txt "Ctrl+Alt+F2: text login" :font-size (size :sm) :color (color :text-dim))])]}
+      {:kind :row :position :absolute :left (- vw 16 280) :top (- vh 16 44) :width 280 :gap 10 :justify :end
        :children [(round-button (if (= :reboot (:action confirm)) "Restart?" "↻") 3 (= :reboot (:action confirm)))
                   (round-button (if (= :poweroff (:action confirm)) "Shut down?" "⏻") 2 (= :poweroff (:action confirm)))]}]}))
 
@@ -376,6 +390,7 @@
           :session-order ["segel" "sway"]
           :state-dir nil
           :wallpaper nil
+          :tokens nil
           :battery "/sys/class/power_supply/macsmc-battery"
           :wifi-command nil
           :poweroff ["loginctl" "poweroff"]
@@ -479,10 +494,28 @@
   (when-let [cmd (:wifi-command @cfg)]
     (core/spawn-detached! ["sh" "-c" (str cmd " > " (wifi-file) ".tmp && mv " (wifi-file) ".tmp " (wifi-file))])))
 
+(defn read-tokens
+  "The design tokens in the EDN file at PATH (desktop/configs/design/tokens.edn's
+  shape), or nil when there is none or it does not read: segel's own then."
+  [path]
+  (when path (try (edn/read-string (slurp path)) (catch Exception _ nil))))
+
+(defn- apply-tokens!
+  "Draw with the design tokens M, the panes' glass included, as the desktop's
+  init.clj does."
+  [m]
+  (ui/set-tokens! m)
+  (let [pane (get-in (ui/tokens) [:glass :pane])]
+    (core/set-visuals! (cond-> {:blur true :glass true}
+                         pane (assoc :glass-bezel (:bezel pane) :glass-refraction (:refraction pane)
+                                     :glass-sharp (:sharp pane) :glass-tint-alpha (:tint-alpha pane)
+                                     :glass-blur (:levels pane))))))
+
 (defn init!
-  "Set up the greeter for config map C: wallpaper, keyboard grab, greetd, state."
+  "Set up the greeter for config map C: tokens, wallpaper, keyboard grab, greetd, state."
   [c]
   (reset! cfg c)
+  (apply-tokens! (read-tokens (:tokens c)))
   (when-let [wp (:wallpaper c)] (core/load-wallpaper! wp))
   (core/set-overlay-grab! true)
   (core/greetd-connect!)

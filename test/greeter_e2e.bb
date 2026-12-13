@@ -46,7 +46,7 @@
 
 ;; ------------------------------------------------------------------ setup
 
-(defn make-dir [{:keys [last]}]
+(defn make-dir [{:keys [last tokens]}]
   (let [d (str (fs/create-temp-dir {:prefix "segel-greeter-e2e-"}))]
     (doseq [s ["run" "sessions" "state" "bat"]] (fs/create-dirs (str d "/" s)))
     (fs/set-posix-file-permissions (str d "/run") "rwx------")
@@ -55,12 +55,14 @@
     (spit (str d "/bat/capacity") "82\n")
     (spit (str d "/bat/status") "Discharging\n")
     (when last (spit (str d "/state/last.edn") (pr-str last)))
+    (when tokens (spit (str d "/tokens.edn") (pr-str tokens)))
     (spit (str d "/greeter.edn")
           (pr-str (cond-> {:user "engstrand" :sessions-dir (str d "/sessions") :state-dir (str d "/state")
                            :battery (str d "/bat")
                            :wifi-command "printf 'yes:Skärgården:61\\n'"
                            :poweroff ["touch" (str d "/poweroff")] :reboot ["touch" (str d "/reboot")]}
-                    wallpaper (assoc :wallpaper wallpaper))))
+                    wallpaper (assoc :wallpaper wallpaper)
+                    tokens (assoc :tokens (str d "/tokens.edn")))))
     d))
 
 (defn start-greetd [d env]
@@ -107,9 +109,9 @@
 (defn type! [d s] (wl d "wtype" "-d" "1" "--" s))
 (defn key! [d k] (wl d "wtype" "-k" k))
 
-;; The card in logical px: segel.greeter/card-box's lower left corner of the
-;; 1600x1000 output, tall enough for the card with a message and a chip.
-(def card "26,540 420x438")
+;; The panel in logical px: segel.greeter/card-box, centred on the 1600x1000
+;; output with its bottom at 670, tall enough for a message and a chip.
+(def card "600,230 400x440")
 
 (defn region-bytes [d geom]
   (let [f (str d "/region.ppm")]
@@ -147,8 +149,9 @@
 (defn exits? [{:keys [proc]} ms]
   (let [r (deref proc ms nil)] (when r (:exit r))))
 
-;; segel.greeter/claret, the one colour on the card.
-(def claret [123 29 42])
+;; The :danger and :warn tokens: an error, and the Caps Lock chip.
+(def danger [243 139 168])
+(def warn [249 226 175])
 
 ;; -------------------------------------------------------------- scenarios
 
@@ -156,7 +159,7 @@
 (def startup
   (with-greeter {}
     (fn [d g]
-      (def card-ink (count-color d card claret))
+      (def card-ink (count-color d card danger))
       (type! d "wrongpass")
       (key! d "Return")
       (check! (wait-until 3000 #(some #{{:type "cancel_session"}} (requests d)))
@@ -167,7 +170,7 @@
                  (requests d))
               "greetd got create_session, the typed password, cancel_session")
       (check! (nil? (exits? g 200)) "the greeter stays up after a wrong password")
-      (check! (> (count-color d card claret) (+ card-ink 1500)) "the card shows the error in claret")
+      (check! (> (count-color d card danger) (+ card-ink 1500)) "the panel shows the error in :danger")
       (type! d "hunter2")
       (key! d "Return")
       (check! (= 0 (exits? g 5000)) "the right password ends the greeter with exit 0")
@@ -184,9 +187,9 @@
 (println "greeter: Caps Lock, long input, Escape and Ctrl+U")
 (with-greeter {}
   (fn [d g]
-    (let [before (count-color d card claret)]
+    (let [before (count-color d card warn)]
       (wl d "wtype" "-M" "capslock" "-d" "1" "--" "abc")
-      (check! (wait-until 2000 #(> (count-color d card claret) (+ before 2000)))
+      (check! (wait-until 2000 #(> (count-color d card warn) (+ before 2000)))
               "the Caps Lock chip shows while Caps Lock is on")
       (key! d "Escape")
       (type! d (apply str (repeat 300 "x")))
@@ -240,16 +243,26 @@
     (check! (= ["sway"] (:cmd (last (requests d))))
             "…and it is the fallback session, sway")))
 
+(println "greeter: the config's design tokens")
+(with-greeter {:tokens {:color {:danger "#00ff00"}}}
+  (fn [d g]
+    (let [green [0 255 0]
+          before (count-color d card green)]
+      (type! d "wrongpass")
+      (key! d "Return")
+      (check! (wait-until 3000 #(> (count-color d card green) (+ before 1500)))
+              "an error is drawn in the :danger of the config's :tokens file"))))
+
 (println "greeter: greetd restarts")
 (with-greeter {}
   (fn [d g]
-    (def card-ink (count-color d card claret))
+    (def card-ink (count-color d card danger))
     (type! d "hunter2")
     (p/destroy-tree (:greetd g))
     (deref (:greetd g) 3000 nil)
     (let [greetd2 (start-greetd d {})]
       (try
-        (check! (wait-until 4000 #(> (count-color d card claret) (+ card-ink 1500)))
+        (check! (wait-until 4000 #(> (count-color d card danger) (+ card-ink 1500)))
                 "the card says greetd went away")
         (Thread/sleep 1500)
         (type! d "hunter2")
