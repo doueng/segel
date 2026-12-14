@@ -69,16 +69,17 @@
 (defn video-cmd
   "A shell command that plays a looping H.264 clip with mpv --vo=dmabuf-wayland
   --hwdec=vaapi (NV12 dma-bufs in a subsurface), or nil without mpv, ffmpeg or
-  a V4L2 decoder. VKMS_VIDEO_CMD overrides it."
+  a V4L2 decoder. Unscaled, since vkms planes cannot scale (the DCP's can).
+  VKMS_VIDEO_CMD overrides it."
   [tmp]
   (or (System/getenv "VKMS_VIDEO_CMD")
       (when (and (fs/exists? "/dev/video0") (fs/which "guix"))
         (let [clip (str tmp "/clip.mp4")
               ff (p/shell {:out :string :err :string :continue true}
                           "guix" "shell" "ffmpeg" "--" "ffmpeg" "-y" "-loglevel" "error" "-f" "lavfi"
-                          "-i" "testsrc2=size=1280x720:rate=30:duration=4" "-c:v" "libx264" "-pix_fmt" "yuv420p" clip)]
+                          "-i" "testsrc2=size=640x352:rate=30:duration=4" "-c:v" "libx264" "-pix_fmt" "yuv420p" clip)]
           (when (zero? (:exit ff))
-            (str "exec guix shell mpv -- mpv --no-config --really-quiet --vo=dmabuf-wayland --hwdec=vaapi --loop=inf " clip))))))
+            (str "exec guix shell mpv -- mpv --no-config --really-quiet --vo=dmabuf-wayland --hwdec=vaapi --video-unscaled=yes --loop=inf " clip))))))
 
 (let [card (vkms-card)]
   (when-not card

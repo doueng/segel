@@ -579,7 +579,7 @@ pub const Compositor = struct {
         self.greetd_src = null;
         self.dbus.next_id = 1;
         self.mode = mode;
-        c.wlr_log_init(c.WLR_ERROR, null);
+        c.wlr_log_init(if (sys.getenv("SEGEL_WLR_DEBUG") != null) c.WLR_DEBUG else c.WLR_ERROR, null);
         self.gpu.init();
 
         const kw_path = sys.getenv("RODER_SOCKET") orelse "/run/roder.sock";
@@ -592,6 +592,11 @@ pub const Compositor = struct {
         const loop = c.wl_display_get_event_loop(display) orelse return error.EventLoopFailed;
         self.event_loop = loop;
 
+        // Output layers (the video and cursor on the overlay plane, render/plane.zig)
+        // go through libliftoff, which wlroots 0.20 uses only when asked; without it
+        // no layer is ever accepted. WLR_DRM_FORCE_LIBLIFTOFF=0 in the environment
+        // keeps wlroots' plain atomic interface.
+        _ = c.setenv("WLR_DRM_FORCE_LIBLIFTOFF", "1", 0);
         const backend = switch (mode) {
             .headless => c.wlr_headless_backend_create(loop),
             .nested => c.wlr_wl_backend_create(loop, null),
@@ -3167,14 +3172,31 @@ pub const Compositor = struct {
         }
     }
 
+    /// SURF's last commit carried no buffer, damage, region, transform,
+    /// scale, viewport or offset, and SURF has no subsurfaces whose place it
+    /// could have applied: nothing on screen changed.
+    fn inertCommit(surf: *c.wlr_surface) bool {
+        const visible: u32 = ~@as(u32, c.WLR_SURFACE_STATE_FRAME_CALLBACK_LIST | c.WLR_SURFACE_STATE_INPUT_REGION);
+        if (surf.current.committed & visible != 0) return false;
+        return c.wl_list_empty(&surf.current.subsurfaces_above) != 0 and c.wl_list_empty(&surf.current.subsurfaces_below) != 0;
+    }
+
     fn onSubCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const slot: *SubsurfaceSlot = @fieldParentPtr("l_commit", @as(*c.wl_listener, @ptrCast(listener)));
         // The video on the overlay plane: a new buffer for the plane, nothing
         // composed (render/plane.zig). The renderer recomposes if its size or
         // place changed.
         if (slot.sub) |sub| {
+            // scheduleDamaged, not scheduleAllOutputs: that repaints everything.
             if (slot.comp.gpu.videoCommitted(sub.surface)) {
-                slot.comp.scheduleAllOutputs();
+                slot.comp.scheduleDamaged();
+                return;
+            }
+            // A commit that changes nothing drawn (mpv commits its empty OSD
+            // subsurface above the video every frame): its frame callbacks
+            // want a frame, not a repaint, so the video stays plane-only.
+            if (inertCommit(sub.surface)) {
+                slot.comp.scheduleDamaged();
                 return;
             }
         }

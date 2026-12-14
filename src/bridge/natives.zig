@@ -1128,6 +1128,16 @@ fn setDamageCheckF(args: []Value) E!Value {
     return .nil;
 }
 
+/// (set-video-plane! on?): whether a video subsurface may go on the overlay
+/// plane (T477, render/plane.zig); off composes every video as before, for
+/// comparing the two (test/video_power.bb). On by default.
+fn setVideoPlaneF(args: []Value) E!Value {
+    try arity(args, 1, "set-video-plane!");
+    comp.gpu.video_plane_off = !asBool(args[0]);
+    comp.scheduleAllOutputs();
+    return .nil;
+}
+
 /// Reset the GPU-time ring, so perf's :gpu-p50-us and :gpu-p99-us cover
 /// only frames from now on.
 fn resetGpuTimesF(args: []Value) E!Value {
@@ -1249,6 +1259,7 @@ pub fn define() !void {
     try defN(n, "output-size", outputSizeF);
     try defN(n, "render-now!", renderNowF);
     try defN(n, "set-damage-check!", setDamageCheckF);
+    try defN(n, "set-video-plane!", setVideoPlaneF);
     try defN(n, "reset-gpu-times!", resetGpuTimesF);
     try defN(n, "set-lid!", setLidF);
     try defN(n, "outputs", outputsF);

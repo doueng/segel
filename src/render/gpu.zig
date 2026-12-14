@@ -489,9 +489,20 @@ fn sourceBuffer(cb: *c.wlr_client_buffer) *c.wlr_buffer {
     return if (cb.*.source != null and cb.*.source.*.n_locks > 0) cb.*.source.? else &cb.*.base;
 }
 
-/// How a composed frame went: committed, failed, or the overlay plane's
-/// configuration was refused by the test-only commit (nothing committed).
-const GlesResult = enum { ok, failed, rejected };
+/// How a composed frame went: committed, failed, the overlay plane's
+/// configuration refused by the test-only commit (nothing committed), or
+/// committed without the layer on a plane (dropped: that frame lacks it).
+const GlesResult = enum { ok, failed, rejected, dropped };
+
+/// wlroots 0.20's DRM backend fills wlr_output_layer_state.accepted only on a
+/// real commit (backend/drm/libliftoff.c, connector_update_layers_feedback),
+/// never on a test-only one, though wlr_output_layer.h says both. A passing
+/// test says only that KMS takes the configuration; whether the layer got a
+/// plane is known after the commit. A false here means that frame went out
+/// without the layer, so the caller composes it from the next frame on.
+fn layerShown(ls: *const c.wlr_output_layer_state) bool {
+    return ls.accepted;
+}
 
 /// What the overlay plane shows, or should (render/plane.zig).
 const VideoPlane = struct {
@@ -506,6 +517,12 @@ const VideoPlane = struct {
     /// The video committed a buffer the plane does not show yet.
     dirty: bool = false,
 };
+
+/// SEGEL_PLANE_DEBUG=1: say why no video goes on the plane (null).
+fn planeWhy(why: []const u8) ?VideoCand {
+    if (sys.getenv("SEGEL_PLANE_DEBUG") != null) std.debug.print("segel plane: {s}\n", .{why});
+    return null;
+}
 
 /// A video subsurface that may go on the overlay plane this frame.
 const VideoCand = struct { surf: *c.wlr_surface, buf: *c.wlr_buffer, dst: Box, src: plane.FBox, key: u64 };
@@ -641,10 +658,15 @@ pub const GpuRenderer = struct {
     cursor_n: usize = 0,
     /// The video on the display's overlay plane (T477).
     video: VideoPlane = .{},
+    /// The cursor buffer a commit could not put on the overlay plane
+    /// (layerShown): composed rather than offered again.
+    cursor_refused: ?*c.wlr_buffer = null,
     timer: GpuTimer = .{},
     fence: FenceWait = .{},
     /// set-damage-check!: compare every composed frame with a full redraw.
     damage_check: bool = false,
+    /// set-video-plane! false: compose every video (comparisons).
+    video_plane_off: bool = false,
     check_buf: []u8 = &.{},
 
     // Last captured screenshot buffer (RGBA8) when requested by headless E2E or user.
@@ -684,7 +706,7 @@ pub const GpuRenderer = struct {
     /// The topmost window's video subsurface when nothing composed would show
     /// above it, so it can go on the overlay plane; null to compose as before.
     fn findVideo(self: *const GpuRenderer, fr: Frame) ?VideoCand {
-        if (fr.lookup.overlay_layer == null or !c.wlr_output_is_drm(fr.output)) return null;
+        if (fr.lookup.overlay_layer == null or !c.wlr_output_is_drm(fr.output)) return planeWhy("no layer or not drm");
         const scene = fr.scene;
         const scale = fr.scale;
         const out = Box{ .w = fr.phys_w, .h = fr.phys_h };
@@ -703,7 +725,7 @@ pub const GpuRenderer = struct {
                 const db = drawnBox(pw, scale);
                 const slot = Box{ .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale), .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale), .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale), .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale) };
                 // Fading or gliding (a resize animation): composed until it settles.
-                if (pw.opacity < 0.999 or !std.meta.eql(db, slot)) return null;
+                if (pw.opacity < 0.999 or !std.meta.eql(db, slot)) return planeWhy("fading or moving");
                 const pl = surfacePlacement(surf, pw, @floatFromInt(db.x), @floatFromInt(db.y), @floatFromInt(db.w), @floatFromInt(db.h), scale);
                 const r = subRect(it, pl.x, pl.y, scale);
                 const dst = Box.around(r.x, r.y, r.w, r.h);
@@ -725,7 +747,7 @@ pub const GpuRenderer = struct {
                 }
                 for (scene.ui_tree.runs[0..scene.ui_tree.runs_len]) |run| above.add(Box.around(run.x * scale, run.y * scale, run.w * scale, run.h * scale));
                 for (self.cursor_marks[0..self.cursor_n]) |m| above.add(m.box);
-                if (above.meets(dst)) return null;
+                if (above.meets(dst)) return planeWhy("covered");
                 var sb: c.wlr_fbox = undefined;
                 c.wlr_surface_get_buffer_source_box(it.surf, &sb);
                 if (sb.width <= 0 or sb.height <= 0) sb = .{ .x = 0, .y = 0, .width = @floatFromInt(vb.buf.width), .height = @floatFromInt(vb.buf.height) };
@@ -760,6 +782,19 @@ pub const GpuRenderer = struct {
         self.video.dst = if (v) |x| x.dst else .{};
         self.video.layer_busy = v != null;
         self.video.dirty = false;
+    }
+
+    /// A commit went out with V's layer but no plane for it (layerShown):
+    /// that frame lacked the video. Compose this configuration from the next
+    /// frame on, as a refused test would have, and take the layer off then.
+    fn videoDropped(self: *GpuRenderer, v: VideoCand, output: *c.wlr_output, scene: *scene_mod.Scene) void {
+        _ = planeWhy("committed but not on a plane");
+        self.noteVideo(null);
+        self.video.layer_busy = true;
+        self.video.rejected = v.key;
+        scene.perf.video_plane_rejected += 1;
+        scene.markFullDamage();
+        c.wlr_output_schedule_frame(output);
     }
 
     pub fn requestScreenshot(self: *GpuRenderer, path: []const u8) void {
@@ -1018,7 +1053,7 @@ pub const GpuRenderer = struct {
         // A video subsurface on the overlay plane (render/plane.zig). Never
         // for a screenshot or a screencopy client, which read the composed
         // frame, nor while the damage check compares composed frames.
-        const video: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check) null else self.findVideo(.{
+        const video: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check or self.video_plane_off) null else self.findVideo(.{
             .output = output,
             .scene = scene,
             .lookup = lookup,
@@ -1128,13 +1163,21 @@ pub const GpuRenderer = struct {
                                         .accepted = false,
                                     };
                                     c.wlr_output_state_set_layers(&state, &layer_state, 1);
-                                    if (c.wlr_output_test_state(output, &state) and layer_state.accepted) {
+                                    if (c_base != self.cursor_refused and c.wlr_output_test_state(output, &state)) {
                                         applyDamageToOutputState(&state, scene, phys_w, phys_h);
                                         c.wlr_presentation_surface_scanned_out_on_output(surf, output);
                                         if (commitConsumed(output, &state, scene)) {
                                             self.noteVideo(null);
                                             self.video.layer_busy = true;
                                             self.ring_stale = true;
+                                            if (!layerShown(&layer_state)) {
+                                                // No plane for it after all: this frame lacked the
+                                                // cursor; compose it from the next one.
+                                                self.cursor_refused = c_base;
+                                                scene.markFullDamage();
+                                                c.wlr_output_schedule_frame(output);
+                                                return true;
+                                            }
                                             const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
                                             scene.perf.overlay_frames += 1;
                                             scene.perf.recordFrame(dt_us, true);
@@ -1157,6 +1200,7 @@ pub const GpuRenderer = struct {
         //    from then on (plane.configKey).
         if (video) |v| plane_path: {
             const layer = lookup.overlay_layer orelse break :plane_path;
+            if (sys.getenv("SEGEL_PLANE_DEBUG") != null) std.debug.print("segel plane: candidate {d}x{d} refused={} damaged={}\n", .{ v.dst.w, v.dst.h, v.key == self.video.rejected, damaged });
             if (v.key == self.video.rejected) break :plane_path;
             // Explicit sync: the plane must not show the buffer before the
             // client's GPU has finished it, and layers carry no fence. Keep
@@ -1172,9 +1216,13 @@ pub const GpuRenderer = struct {
             if (!damaged and self.pending_screenshot_len == 0 and !forced) {
                 // Only the video changed: a plane update, nothing composed.
                 c.wlr_output_state_set_layers(&state, &layer_state, 1);
-                if (c.wlr_output_test_state(output, &state) and layer_state.accepted) {
+                if (c.wlr_output_test_state(output, &state)) {
                     c.wlr_presentation_surface_scanned_out_on_output(v.surf, output);
                     if (commitConsumed(output, &state, scene)) {
+                        if (!layerShown(&layer_state)) {
+                            self.videoDropped(v, output, scene);
+                            return true;
+                        }
                         self.noteVideo(v);
                         scene.perf.video_plane_frames += 1;
                         const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
@@ -1191,7 +1239,14 @@ pub const GpuRenderer = struct {
                         scene.perf.recordFrame(dt_us, false);
                         return true;
                     },
-                    .failed => break :plane_path,
+                    .failed => {
+                        _ = planeWhy("composed frame failed");
+                        break :plane_path;
+                    },
+                    .dropped => {
+                        self.videoDropped(v, output, scene);
+                        return true;
+                    },
                     .rejected => {},
                 }
             } else break :plane_path;
@@ -1320,8 +1375,10 @@ pub const GpuRenderer = struct {
         if (layer) |ls| {
             c.wlr_output_state_set_layers(state, ls, 1);
             if (ls.buffer != null) {
-                if (!c.wlr_output_test_state(output, state) or !ls.accepted) return .rejected;
+                if (!c.wlr_output_test_state(output, state)) return .rejected;
                 if (skip) |s| c.wlr_presentation_surface_scanned_out_on_output(s, output);
+                if (!commitConsumed(output, state, scene)) return .failed;
+                return if (layerShown(ls)) .ok else .dropped;
             }
         }
         return if (commitConsumed(output, state, scene)) .ok else .failed;

@@ -71,8 +71,8 @@
       (grows! :direct-scanout 20 5000 "direct scanout did not engage for the fullscreen dma-buf window")
 
       ;; 3. The dma-buf cursor on the overlay plane, scanout kept.
-      (if-not overlay?
-        (println "SKIPPED overlay: vkms was loaded without enable_overlay=1 or with a cursor plane")
+      (if (or (not overlay?) (= "1" (System/getenv "VKMS_SKIP_CURSOR")))
+        (println "SKIPPED overlay: vkms was loaded without enable_overlay=1 or with a cursor plane, or VKMS_SKIP_CURSOR=1")
         (let [[w h] (core/output-size)]
           (core/inject-pointer! (/ w 2.0) (/ h 2.0))
           (when-not (pump-until! #(line #"^cursor set") 3000)
@@ -98,7 +98,7 @@
               (try
                 (when-not (pump-until! #(= 1 (count (vm/windows))) 15000)
                   (fail! "the video player did not map; its output:" (slurp vlog)))
-                (grows! :video-plane 20 10000 "the NV12 video subsurface did not go on the overlay plane")
+                (grows! :video-plane 20 10000 (str "the NV12 video subsurface did not go on the overlay plane; the player said: " (slurp vlog)))
                 ;; Video-only frames are plane updates: no composed frame each.
                 (let [f0 (counter :frames) v0 (counter :video-plane) d0 (counter :direct-scanout)]
                   (pump-until! (constantly false) 2000)
