@@ -212,6 +212,38 @@ fn acquireOf(surf: *c.wlr_surface) ?Acquire {
     return .{ .timeline = tl, .point = st.*.acquire_point };
 }
 
+/// The video's acquire point the plane waits for: a frame is scheduled when
+/// it signals, rather than every refresh until then.
+const AcquireWait = struct {
+    waiter: c.wlr_drm_syncobj_timeline_waiter = undefined,
+    armed: bool = false,
+    output: ?*c.wlr_output = null,
+
+    fn arm(self: *AcquireWait, a: Acquire, output: *c.wlr_output) void {
+        if (self.armed) return;
+        if (c.wlr_drm_syncobj_timeline_waiter_init(&self.waiter, a.timeline, a.point, 0, output.event_loop, ready)) {
+            self.armed = true;
+            self.output = output;
+        } else c.wlr_output_schedule_frame(output);
+    }
+
+    fn ready(w: [*c]c.wlr_drm_syncobj_timeline_waiter) callconv(.c) void {
+        const self: *AcquireWait = @fieldParentPtr("waiter", @as(*c.wlr_drm_syncobj_timeline_waiter, @ptrCast(w)));
+        c.wlr_drm_syncobj_timeline_waiter_finish(&self.waiter);
+        self.armed = false;
+        if (self.output) |o| c.wlr_output_schedule_frame(o);
+        self.output = null;
+    }
+
+    /// OUTPUT is going away: no frame for it.
+    fn outputGone(self: *AcquireWait, output: *c.wlr_output) void {
+        if (!self.armed or self.output != output) return;
+        c.wlr_drm_syncobj_timeline_waiter_finish(&self.waiter);
+        self.armed = false;
+        self.output = null;
+    }
+};
+
 /// Makes the GL stream wait for a client's acquire point before it samples
 /// the client's buffer, as wlroots' render pass does for wait_timeline.
 /// segel advertises linux-drm-syncobj-v1, so a Vulkan client (Mesa's WSI:
@@ -661,6 +693,7 @@ pub const GpuRenderer = struct {
     /// The cursor buffer a commit could not put on the overlay plane
     /// (layerShown): composed rather than offered again.
     cursor_refused: ?*c.wlr_buffer = null,
+    acquire: AcquireWait = .{},
     timer: GpuTimer = .{},
     fence: FenceWait = .{},
     /// set-damage-check!: compare every composed frame with a full redraw.
@@ -699,6 +732,11 @@ pub const GpuRenderer = struct {
 
     /// SURF is going away: the plane must not name it. The layer keeps its
     /// buffer locked until the next commit takes it off.
+    /// OUTPUT is being destroyed.
+    pub fn outputGone(self: *GpuRenderer, output: *c.wlr_output) void {
+        self.acquire.outputGone(output);
+    }
+
     pub fn forgetSurface(self: *GpuRenderer, surf: *c.wlr_surface) void {
         if (self.video.surf == surf) self.video.surf = null;
     }
@@ -737,6 +775,7 @@ pub const GpuRenderer = struct {
                 }
                 if (k < tree.below) above.add(Box.around(pl.x, pl.y, pl.w, pl.h));
                 if (scene.glassy(pw)) above.addRim(db, scale);
+                above.addCorners(db, pw.radius * scale);
                 for (scene.active_wins[i + 1 .. scene.active_len]) |o| above.add(drawnBox(o, scale));
                 var popups: PopupList = .{};
                 popups.collect(scene, scale, fr.lookup, fr.phys_w, fr.phys_h);
@@ -1204,11 +1243,11 @@ pub const GpuRenderer = struct {
             if (v.key == self.video.rejected) break :plane_path;
             // Explicit sync: the plane must not show the buffer before the
             // client's GPU has finished it, and layers carry no fence. Keep
-            // showing the last one and look again next refresh.
+            // showing the last one; a waiter asks for a frame once it signals.
             if (acquireOf(v.surf)) |a| {
                 var done = false;
                 if (!c.wlr_drm_syncobj_timeline_check(a.timeline, a.point, 0, &done) or !done) {
-                    c.wlr_output_schedule_frame(output);
+                    self.acquire.arm(a, output);
                     return false;
                 }
             }

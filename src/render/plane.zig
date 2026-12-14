@@ -78,6 +78,17 @@ pub const Above = struct {
         self.add(.{ .x = r.x + r.w - b, .y = r.y, .w = b, .h = r.h });
     }
 
+    /// R's four rounded corners of RADIUS physical px: the window's corner
+    /// mask cuts them, which the plane cannot.
+    pub fn addCorners(self: *Above, r: Box, radius: f32) void {
+        if (radius <= 0) return;
+        const s = @min(@as(i32, @intFromFloat(@ceil(radius))), @divTrunc(@min(r.w, r.h), 2));
+        self.add(.{ .x = r.x, .y = r.y, .w = s, .h = s });
+        self.add(.{ .x = r.x + r.w - s, .y = r.y, .w = s, .h = s });
+        self.add(.{ .x = r.x, .y = r.y + r.h - s, .w = s, .h = s });
+        self.add(.{ .x = r.x + r.w - s, .y = r.y + r.h - s, .w = s, .h = s });
+    }
+
     pub fn meets(self: *const Above, r: Box) bool {
         if (self.overflow) return true;
         for (self.boxes[0..self.len]) |b| {
@@ -131,4 +142,15 @@ test "anything above the video, or the glass rim, keeps it composed" {
     try std.testing.expect(!inner.meets(video));
     var full: Above = .{ .overflow = true };
     try std.testing.expect(full.meets(video));
+}
+
+test "a video in a rounded corner keeps it composed; letterboxed, it goes on the plane" {
+    const win = Box{ .x = 0, .y = 0, .w = 1000, .h = 800 };
+    var a: Above = .{};
+    a.addCorners(win, 16);
+    try std.testing.expect(a.meets(win));
+    try std.testing.expect(!a.meets(.{ .x = 0, .y = 120, .w = 1000, .h = 560 }));
+    var square: Above = .{};
+    square.addCorners(win, 0);
+    try std.testing.expect(!square.meets(win));
 }

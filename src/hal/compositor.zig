@@ -2303,6 +2303,7 @@ pub const Compositor = struct {
         removeListener(&slot.l_request_state);
         removeListener(&slot.l_destroy);
         removeListener(&slot.l_needs_frame);
+        if (slot.wlr_output) |o| slot.comp.gpu.outputGone(o);
         if (slot.overlay_layer) |layer| {
             c.wlr_output_layer_destroy(layer);
             slot.overlay_layer = null;
