@@ -98,6 +98,42 @@ pub fn insideRim(r: Box, scale: f32) Box {
     return .{ .x = r.x + b, .y = r.y + b, .w = r.w - 2 * b, .h = r.h - 2 * b };
 }
 
+/// State kept per output (its overlay plane), N outputs at most. Each output
+/// has its own overlay layer, and a layer keeps its buffer until a commit to
+/// that output sets it again, so one output's commit must not clear another's
+/// record. Past N outputs, `of` answers null: the caller composes that
+/// output's video and clears its layer every commit.
+pub fn PerOutput(comptime T: type, comptime n: usize) type {
+    return struct {
+        keys: [n]?*const anyopaque = @splat(null),
+        vals: [n]T = @splat(.{}),
+
+        /// KEY's state, taking a fresh slot for a new key; null when full.
+        pub fn of(self: *@This(), key: *const anyopaque) ?*T {
+            for (&self.keys, &self.vals) |k, *v| if (k == key) return v;
+            for (&self.keys, &self.vals) |*k, *v| if (k.* == null) {
+                k.* = key;
+                v.* = .{};
+                return v;
+            };
+            return null;
+        }
+
+        /// KEY is gone: its slot is free.
+        pub fn drop(self: *@This(), key: *const anyopaque) void {
+            for (&self.keys, &self.vals) |*k, *v| if (k.* == key) {
+                k.* = null;
+                v.* = .{};
+            };
+        }
+
+        /// Every slot in use, to update them all.
+        pub fn each(self: *@This()) []T {
+            return &self.vals;
+        }
+    };
+}
+
 /// What a test-only commit judged: the same key is not tried again after a
 /// rejection, so a configuration DCP refuses costs one extra test, not one
 /// per frame. Buffer size, format and modifier, and the size on screen.
@@ -160,4 +196,21 @@ test "a video in a rounded corner keeps it composed; letterboxed, it goes on the
     var square: Above = .{};
     square.addCorners(win, 0);
     try std.testing.expect(!square.meets(win));
+}
+
+test "each output keeps its own plane record, and a fifth is refused" {
+    const Rec = struct { busy: bool = false };
+    var per: PerOutput(Rec, 4) = .{};
+    var outs: [5]u8 = undefined;
+    per.of(&outs[0]).?.busy = true;
+    per.of(&outs[1]).?.busy = true;
+    // Output 0 clears its layer: output 1 still has to clear its own.
+    per.of(&outs[0]).?.busy = false;
+    try std.testing.expect(per.of(&outs[1]).?.busy);
+    _ = per.of(&outs[2]).?;
+    _ = per.of(&outs[3]).?;
+    try std.testing.expect(per.of(&outs[4]) == null);
+    // A gone output frees its slot, and a new one starts clean.
+    per.drop(&outs[1]);
+    try std.testing.expect(!per.of(&outs[4]).?.busy);
 }

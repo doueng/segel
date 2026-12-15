@@ -536,7 +536,9 @@ fn layerShown(ls: *const c.wlr_output_layer_state) bool {
     return ls.accepted;
 }
 
-/// What the overlay plane shows, or should (render/plane.zig).
+/// What one output's overlay plane shows, or should (render/plane.zig).
+/// Each output has its own overlay layer, and wlroots keeps a layer's buffer
+/// until a commit to that output sets the layer again, so this is per output.
 const VideoPlane = struct {
     /// The video surface on the plane, null when the plane shows none.
     surf: ?*c.wlr_surface = null,
@@ -549,6 +551,12 @@ const VideoPlane = struct {
     /// The video committed a buffer the plane does not show yet.
     dirty: bool = false,
 };
+
+/// Outputs with their own plane state (plane.PerOutput).
+const max_planes = 4;
+
+/// Where self.video points outside renderOutput: nothing reads it there.
+var no_plane: VideoPlane = .{};
 
 /// SEGEL_PLANE_DEBUG=1: say why no video goes on the plane (null).
 fn planeWhy(why: []const u8) ?VideoCand {
@@ -689,7 +697,11 @@ pub const GpuRenderer = struct {
     cursor_marks: [cursor_slots]CursorMark = @splat(.{}),
     cursor_n: usize = 0,
     /// The video on the display's overlay plane (T477).
-    video: VideoPlane = .{},
+    /// The overlay plane state per output; video is the output being drawn.
+    planes: plane.PerOutput(VideoPlane, max_planes) = .{},
+    /// planeFor past max_planes outputs: no video, layer always cleared.
+    overflow: VideoPlane = .{},
+    video: *VideoPlane = &no_plane,
     /// The cursor buffer a commit could not put on the overlay plane
     /// (layerShown): composed rather than offered again.
     cursor_refused: ?*c.wlr_buffer = null,
@@ -725,20 +737,35 @@ pub const GpuRenderer = struct {
     /// SURF committed: true when it is the video on the overlay plane, whose
     /// new buffer needs only a plane update, not a composed frame.
     pub fn videoCommitted(self: *GpuRenderer, surf: *c.wlr_surface) bool {
-        if (self.video.surf != surf) return false;
-        self.video.dirty = true;
-        return true;
+        var on_plane = false;
+        for (self.planes.each()) |*p| {
+            if (p.surf != surf) continue;
+            p.dirty = true;
+            on_plane = true;
+        }
+        return on_plane;
     }
 
-    /// SURF is going away: the plane must not name it. The layer keeps its
-    /// buffer locked until the next commit takes it off.
-    /// OUTPUT is being destroyed.
+    /// OUTPUT's plane state, taking a free slot for a new output.
+    /// Past max_planes outputs: no video, and its layer cleared each commit.
+    fn planeFor(self: *GpuRenderer, output: *c.wlr_output) *VideoPlane {
+        if (self.planes.of(output)) |p| return p;
+        self.overflow = .{ .layer_busy = true };
+        return &self.overflow;
+    }
+
+    /// OUTPUT is being destroyed: its slot is free again.
     pub fn outputGone(self: *GpuRenderer, output: *c.wlr_output) void {
         self.acquire.outputGone(output);
+        self.planes.drop(output);
     }
 
+    /// SURF is going away: no plane may name it. Each layer keeps its
+    /// buffer locked until that output's next commit takes it off.
     pub fn forgetSurface(self: *GpuRenderer, surf: *c.wlr_surface) void {
-        if (self.video.surf == surf) self.video.surf = null;
+        for (self.planes.each()) |*p| if (p.surf == surf) {
+            p.surf = null;
+        };
     }
 
     /// The topmost window's video subsurface when nothing composed would show
@@ -1077,6 +1104,8 @@ pub const GpuRenderer = struct {
         defer z.end();
         defer trace.frame();
         const t0 = sys.nanoTimestamp();
+        self.video = self.planeFor(output);
+        defer self.video = &no_plane;
 
         const phys_w: i32 = output.width;
         const phys_h: i32 = output.height;
@@ -1093,7 +1122,7 @@ pub const GpuRenderer = struct {
         // A video subsurface on the overlay plane (render/plane.zig). Never
         // for a screenshot or a screencopy client, which read the composed
         // frame, nor while the damage check compares composed frames.
-        const found: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check or self.video_plane_off) null else self.findVideo(.{
+        const found: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check or self.video_plane_off or self.video == &self.overflow) null else self.findVideo(.{
             .output = output,
             .scene = scene,
             .lookup = lookup,
