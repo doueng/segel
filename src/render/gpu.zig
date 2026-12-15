@@ -1093,7 +1093,7 @@ pub const GpuRenderer = struct {
         // A video subsurface on the overlay plane (render/plane.zig). Never
         // for a screenshot or a screencopy client, which read the composed
         // frame, nor while the damage check compares composed frames.
-        const video: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check or self.video_plane_off) null else self.findVideo(.{
+        const found: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check or self.video_plane_off) null else self.findVideo(.{
             .output = output,
             .scene = scene,
             .lookup = lookup,
@@ -1104,6 +1104,10 @@ pub const GpuRenderer = struct {
             .logical_h = logical_h,
             .scale = scale,
         });
+        // A configuration KMS refused is composed like any surface, not
+        // offered again; treating it as the plane's video would repaint the
+        // whole output every refresh (now_surf never matches video.surf).
+        const video: ?VideoCand = if (found) |v| (if (v.key == self.video.rejected) planeWhy("refused before") else v) else null;
         // The plane takes a video, drops it or moves it: the composed frame
         // under it changes (the video is drawn into it or left out).
         const now_surf: ?*c.wlr_surface = if (video) |v| v.surf else null;
