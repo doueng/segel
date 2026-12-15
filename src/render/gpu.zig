@@ -774,7 +774,6 @@ pub const GpuRenderer = struct {
                     above.add(Box.around(orr.x, orr.y, orr.w, orr.h));
                 }
                 if (k < tree.below) above.add(Box.around(pl.x, pl.y, pl.w, pl.h));
-                if (scene.glassy(pw)) above.addRim(db, scale);
                 above.addCorners(db, pw.radius * scale);
                 for (scene.active_wins[i + 1 .. scene.active_len]) |o| above.add(drawnBox(o, scale));
                 var popups: PopupList = .{};
@@ -786,11 +785,13 @@ pub const GpuRenderer = struct {
                 }
                 for (scene.ui_tree.runs[0..scene.ui_tree.runs_len]) |run| above.add(Box.around(run.x * scale, run.y * scale, run.w * scale, run.h * scale));
                 for (self.cursor_marks[0..self.cursor_n]) |m| above.add(m.box);
-                if (above.meets(dst)) return planeWhy("covered");
                 var sb: c.wlr_fbox = undefined;
                 c.wlr_surface_get_buffer_source_box(it.surf, &sb);
                 if (sb.width <= 0 or sb.height <= 0) sb = .{ .x = 0, .y = 0, .width = @floatFromInt(vb.buf.width), .height = @floatFromInt(vb.buf.height) };
-                const cut = plane.cropToOutput(dst, .{ .x = sb.x, .y = sb.y, .w = sb.width, .h = sb.height }, out) orelse return null;
+                // On screen, and inside a glass window's rim (plane.insideRim).
+                const vis = if (scene.glassy(pw)) out.intersect(plane.insideRim(db, scale)) else out;
+                const cut = plane.cropToOutput(dst, .{ .x = sb.x, .y = sb.y, .w = sb.width, .h = sb.height }, vis) orelse return null;
+                if (above.meets(cut.dst)) return planeWhy("covered");
                 return .{
                     .surf = it.surf,
                     .buf = vb.buf,

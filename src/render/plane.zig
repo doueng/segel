@@ -67,17 +67,6 @@ pub const Above = struct {
         self.len += 1;
     }
 
-    /// The glass rim along R: a 1 px line with a 3 px inward feather
-    /// (render/glass.zig), drawn over the window's own pixels.
-    pub fn addRim(self: *Above, r: Box, scale: f32) void {
-        const px: i32 = @intFromFloat(@ceil(4.0 * scale));
-        const b = @min(px, @divTrunc(@min(r.w, r.h), 2));
-        self.add(.{ .x = r.x, .y = r.y, .w = r.w, .h = b });
-        self.add(.{ .x = r.x, .y = r.y + r.h - b, .w = r.w, .h = b });
-        self.add(.{ .x = r.x, .y = r.y, .w = b, .h = r.h });
-        self.add(.{ .x = r.x + r.w - b, .y = r.y, .w = b, .h = r.h });
-    }
-
     /// R's four rounded corners of RADIUS physical px: the window's corner
     /// mask cuts them, which the plane cannot.
     pub fn addCorners(self: *Above, r: Box, radius: f32) void {
@@ -97,6 +86,17 @@ pub const Above = struct {
         return false;
     }
 };
+
+/// R inside its glass rim: a 1 px line with a 3 px inward feather
+/// (render/glass.zig), drawn over the window's own pixels. A video on the
+/// plane is cropped to this, so the rim's few pixels at the window's edge
+/// show the window under the video, not the video, and the rest goes on the
+/// plane (a video filling a tiled window's width touches the rim).
+pub fn insideRim(r: Box, scale: f32) Box {
+    const px: i32 = @intFromFloat(@ceil(4.0 * scale));
+    const b = @min(px, @divTrunc(@min(r.w, r.h), 2));
+    return .{ .x = r.x + b, .y = r.y + b, .w = r.w - 2 * b, .h = r.h - 2 * b };
+}
 
 /// What a test-only commit judged: the same key is not tried again after a
 /// rejection, so a configuration DCP refuses costs one extra test, not one
@@ -129,19 +129,26 @@ test "a video hanging off the output is cropped with its source" {
     try std.testing.expect(cropToOutput(.{ .x = 3000, .y = 0, .w = 10, .h = 10 }, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, out) == null);
 }
 
-test "anything above the video, or the glass rim, keeps it composed" {
+test "anything above the video keeps it composed" {
     var a: Above = .{};
     const video = Box{ .x = 100, .y = 100, .w = 800, .h = 450 };
     try std.testing.expect(!a.meets(video));
     a.add(.{ .x = 0, .y = 0, .w = 50, .h = 50 });
     try std.testing.expect(!a.meets(video));
-    a.addRim(.{ .x = 100, .y = 100, .w = 1000, .h = 600 }, 1.6);
+    a.add(.{ .x = 850, .y = 500, .w = 100, .h = 100 });
     try std.testing.expect(a.meets(video));
-    var inner: Above = .{};
-    inner.addRim(.{ .x = 0, .y = 0, .w = 1000, .h = 700 }, 1.6);
-    try std.testing.expect(!inner.meets(video));
     var full: Above = .{ .overflow = true };
     try std.testing.expect(full.meets(video));
+}
+
+test "a video touching the glass rim is cropped inside it, its source with it" {
+    const win = Box{ .x = 0, .y = 0, .w = 1000, .h = 800 };
+    const inner = insideRim(win, 1.6);
+    try std.testing.expectEqual(Box{ .x = 7, .y = 7, .w = 986, .h = 786 }, inner);
+    const cut = cropToOutput(.{ .x = 0, .y = 118, .w = 1000, .h = 563 }, .{ .x = 0, .y = 0, .w = 1920, .h = 1080 }, inner).?;
+    try std.testing.expectEqual(Box{ .x = 7, .y = 118, .w = 986, .h = 563 }, cut.dst);
+    try std.testing.expectApproxEqAbs(@as(f64, 7 * 1.92), cut.src.x, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 986 * 1.92), cut.src.w, 1e-9);
 }
 
 test "a video in a rounded corner keeps it composed; letterboxed, it goes on the plane" {

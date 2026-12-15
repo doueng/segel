@@ -5,13 +5,14 @@
 ;; screen) it plays mpv --vo=dmabuf-wayland, lets it settle, then samples for
 ;; SECONDS: segel's composed frames, plane frames and GPU time per composed
 ;; frame (perf), the SMC's total system and heatpipe (SoC) power, and mpv's
-;; dropped frames. Prints a table and writes EDN to OUT.
+;; dropped frames (40 s clips, so the sample never spans a loop, which resets
+;; mpv's counter). Prints a table and writes EDN to OUT.
 ;;
 ;;   bb test/video_power.bb [OUT] [SECONDS]
 ;;
 ;; Needs the session's segel (SEGEL_SOCKET, WAYLAND_DISPLAY) and plays on
 ;; the screen. VIDEO_POWER_CLIPS=1080 limits the clips; VIDEO_POWER_MODES=fs
-;; the modes.
+;; the modes; VIDEO_POWER_REPEAT=N alternates off and on N times.
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[clojure.edn :as edn]
@@ -35,20 +36,21 @@
 
 (def hwmon
   "label -> input file of the SMC's power sensors (microwatts)."
-  (into {} (for [d (fs/glob "/sys/class/hwmon" "hwmon*")
+  (into {} (for [d (map fs/real-path (fs/list-dir "/sys/class/hwmon"))
                  :when (= "macsmc_hwmon" (str/trim (slurp (str d "/name"))))
-                 l (fs/glob d "power*_label")]
+                 l (fs/list-dir d)
+                 :when (re-matches #"power\d+_label" (str (fs/file-name l)))]
              [(str/trim (slurp (str l))) (str/replace (str l) "_label" "_input")])))
 
 (defn watts [label]
   (when-let [f (hwmon label)] (/ (parse-long (str/trim (slurp f))) 1e6)))
 
 (defn clip! [dir h]
-  (let [w ({1080 1920 2160 3840} h) f (str dir "/clip-" h ".mp4")]
+  (let [w ({1080 1920 2160 3840} h) f (str dir "/clip40-" h ".mp4")]
     (when-not (fs/exists? f)
       (println "encoding" f)
       (p/shell "guix" "shell" "ffmpeg" "--" "ffmpeg" "-y" "-loglevel" "error" "-f" "lavfi"
-               "-i" (str "testsrc2=size=" w "x" h ":rate=30:duration=20")
+               "-i" (str "testsrc2=size=" w "x" h ":rate=30:duration=40")
                "-c:v" "libx264" "-preset" "veryfast" "-pix_fmt" "yuv420p" f))
     f))
 
@@ -65,9 +67,15 @@
         proc (p/process {:env env :out :string :err :string}
                         "guix" "shell" "mpv" "--" "mpv" "--no-config" "--really-quiet" "--vo=dmabuf-wayland"
                         "--hwdec=vaapi" "--loop=inf" "--no-audio" (str "--input-ipc-server=" sock)
-                        (str "--fs=" (if (= mode :fs) "yes" "no")) file)]
+                        file)]
     (try
-      (Thread/sleep 6000)
+      ;; segel tiles mpv's early --fs request; full screen it by hand.
+      (Thread/sleep 3000)
+      (when (= mode :fs)
+        (ctl '(when-let [id (some #(when (= "mpv" (:class %)) (:id %)) (segel.main/windows))]
+                (swap! segel.main/wm segel.state/set-fullscreen id true)
+                (segel.main/sync-scene!))))
+      (Thread/sleep 4000)
       (ctl '(segel.core/reset-gpu-times!))
       (let [p0 (perf) d0 (mpv-prop sock "frame-drop-count") t0 (System/nanoTime)
             samples (loop [acc [] n (* 2 seconds)]
@@ -77,10 +85,12 @@
             p1 (perf) d1 (mpv-prop sock "frame-drop-count")
             dt (/ (- (System/nanoTime) t0) 1e9)
             avg (fn [i] (let [xs (keep #(nth % i) samples)] (when (seq xs) (/ (reduce + xs) (count xs)))))
-            composed (- (:gpu-frames p1) (:gpu-frames p0))]
+            plane-frames (- (:video-plane p1 0) (:video-plane p0 0))
+            ;; :frames counts every commit; the plane's own are not composed.
+            composed (- (:frames p1) (:frames p0) plane-frames)]
         {:clip (fs/file-name file) :mode mode :plane plane? :seconds dt
          :composed-per-s (/ composed dt)
-         :plane-per-s (/ (- (:video-plane p1 0) (:video-plane p0 0)) dt)
+         :plane-per-s (/ plane-frames dt)
          :refused (- (:video-plane-rejected p1 0) (:video-plane-rejected p0 0))
          :gpu-p50-us (:gpu-p50-us p1)
          :gpu-busy-pct (/ (* composed (:gpu-p50-us p1 0)) (* dt 1e4))
@@ -95,7 +105,8 @@
 (let [dir (str (fs/create-dirs "/tmp/video-power"))
       heights (if (= "1080" (System/getenv "VIDEO_POWER_CLIPS")) [1080] [1080 2160])
       modes (case (System/getenv "VIDEO_POWER_MODES") "fs" [:fs] "tiled" [:tiled] [:tiled :fs])
-      rows (vec (for [h heights :let [f (clip! dir h)] m modes plane? [false true]]
+      repeat (parse-long (or (System/getenv "VIDEO_POWER_REPEAT") "1"))
+      rows (vec (for [h heights :let [f (clip! dir h)] m modes _ (range repeat) plane? [false true]]
                   (let [r (measure f m plane?)] (prn r) r)))]
   (spit out (with-out-str (clojure.pprint/pprint rows)))
   (println (format "%-14s %-6s %-6s %9s %9s %8s %8s %8s %8s %7s" "clip" "mode" "plane" "composed/s" "plane/s" "gpu-p50" "gpu%" "system W" "SoC W" "dropped"))
