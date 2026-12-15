@@ -92,6 +92,54 @@
               ws (into {} (map (juxt :id identity)) (:windows (state/solve-active st4)))]
           (is (>= (:h (ws 2)) 300)))))))
 
+(deftest rex-tab-open-and-close-are-one-step-test
+  (testing "T440: a pane window the hub has not placed waits hidden, then shows as its tab at once"
+    (let [base (-> (fx/rules-state)
+                   (state/set-rule {:name "brygga-await" :class #"^dev\.engstrand\.RexPane$" :title #"^brygga-slot " :await-place true})
+                   (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "1 a"})
+                   (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "2 b"})
+                   (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2] :active 1 :focus 1
+                                              :tab-layouts {1 {:tiled []} 2 {:tiled []}}
+                                              :labels {1 "1 a" 2 "2 b"}}))
+          st (state/map-window base {:id 3 :class "dev.engstrand.RexPane" :title "brygga-slot 77" :at 1000})]
+      (is (= [1] (mapv :id (:windows (state/solve-active st)))) "not tiled beside the tabs")
+      (is (= 1 (:focused st)) "nor focused")
+      (is (= (select-keys (first (:windows (state/solve-active base))) [:x :y :w :h])
+             (select-keys (state/predict-window base {:id 3 :class "dev.engstrand.RexPane" :title "brygga-slot 77"}) [:x :y :w :h]))
+          "it draws its first frame at the tab group's size")
+      ;; A reconcile made before the hub knew it keeps it waiting.
+      (let [st' (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 2 :focus 2 :tab-layouts {1 {:tiled []} 2 {:tiled []}}})]
+        (is (= [2] (mapv :id (:windows (state/solve-active st'))))))
+      (let [st' (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2 3] :active 3 :focus 3
+                                              :tab-layouts {1 {:tiled []} 2 {:tiled []} 3 {:tiled []}}
+                                              :labels {1 "1 a" 2 "2 b" 3 "3 ~"}})]
+        (is (= [3] (mapv :id (:windows (state/solve-active st')))))
+        (is (= [1 2 3] (:members (first (:tab-bars (state/solve-active st'))))))
+        (is (empty? (:awaiting st'))))
+      ;; No hub: it shows after the wait.
+      (is (= [1 3] (mapv :id (:windows (state/solve-active (state/release-awaiting st 2600 1500))))))
+      (is (= [1] (mapv :id (:windows (state/solve-active (state/release-awaiting st 2000 1500))))))))
+  (testing "T440: a spec without an active tab (sent as the active one closed) shows its right neighbour"
+    (let [st (-> (fx/rules-state)
+                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "1 a"})
+                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "2 b"})
+                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "3 c"})
+                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 2 :focus 2
+                                            :tab-layouts {1 {:tiled []} 2 {:tiled []} 3 {:tiled []}}}))
+          st' (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 3] :hidden [2] :active nil :focus nil
+                                            :tab-layouts {1 {:tiled []} 3 {:tiled []}}
+                                            :labels {1 "1 a" 3 "2 c"}})]
+      (is (= [3] (mapv :id (:windows (state/solve-active st')))))
+      (is (= 3 (:focused st')))
+      (is (= {1 "1 a" 3 "2 c"} (get-in st' [:ws-tab-labels 1])) "the bar's numbers change with it")
+      ;; Its window going later changes nothing that shows.
+      (is (= [3] (mapv :id (:windows (state/solve-active (state/unmap-window st' 2))))))))
+  (testing "T440: heir is the right neighbour, else the left"
+    (is (= 3 (state/heir [1 2 3] 2 [1 3])))
+    (is (= 2 (state/heir [1 2 3] 3 [1 2])))
+    (is (= 1 (state/heir [1 2 3] 1 [1 3])))
+    (is (= 4 (state/heir [1 2 3] 9 [4])))))
+
 (deftest rex-per-tab-layouts-atomic-switch-test
   (testing "Per-tab :tab-layouts preconfigure each tab at its own rect and switch atomically on focus-window"
     (let [st (-> (fx/rules-state)

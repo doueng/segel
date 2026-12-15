@@ -65,10 +65,14 @@
   (let [st @wm
         solved (state/solve-active st)
         ui-s @ui-state
+        ;; The Rex tab bar reads the labels of the reconcile that set its
+        ;; tabs, so its members, active tab and numbers change together.
+        labels (apply merge (vals (:ws-tab-labels st)))
         tree (ui/build-ui-tree
               (assoc ui-s
                      :tab-bars (:tab-bars solved)
-                     :windows (:windows st))
+                     :windows (reduce-kv (fn [ws id l] (if (contains? ws id) (assoc-in ws [id :title] l) ws))
+                                         (:windows st) (or labels {})))
               (:output st))
         prev @last-sync
         lkey (state/layout-key st)]
@@ -94,6 +98,17 @@
 (defn active-workspace [] (:active-ws @wm))
 (defn focused [] (:focused @wm))
 (defn perf [] (core/perf))
+
+(def await-place-ms
+  "How long a window an :await-place rule holds waits for a reconcile
+  before it shows anyway."
+  1500)
+
+(defn- release-awaiting! []
+  (when (seq (:awaiting @wm))
+    (let [before @wm]
+      (swap! wm state/release-awaiting (System/currentTimeMillis) await-place-ms)
+      (when-not (identical? before @wm) (sync-scene!)))))
 
 (defn- broadcast-focus-if-changed! [prev]
   (let [cur (:focused @wm)]
@@ -740,7 +755,7 @@
 
       :window-map
       (let [prev (:focused @wm)]
-        (swap! wm state/map-window {:id id :class text :title extra})
+        (swap! wm state/map-window {:id id :class text :title extra :at (System/currentTimeMillis)})
         (sync-scene!)
         (core/ipc-broadcast! (str (pr-str {:event :window-map :id id :class text :title extra}) "\n"))
         (broadcast-focus-if-changed! prev))
@@ -886,5 +901,6 @@
         (when (zero? (mod tick 30))
           (maybe-hot-reload!)
           (save-snapshot!)
-          (expire-restore!))
+          (expire-restore!)
+          (release-awaiting!))
         (recur (inc tick))))))

@@ -2255,6 +2255,8 @@ pub const Compositor = struct {
         self.scene.perf.recordFrameStart(nowUs());
         // A resize glide draws every frame until it settles.
         const gliding = self.scene.tickMotion(nowMs());
+        // Tab pills springing to their places (T440) draw every frame too.
+        const springing = self.scene.tickUi(nowMs(), slot.scale);
         self.auditFrame();
         self.fullDamageIfShared();
         self.gpu.force_frame = slot.copy_wanted;
@@ -2270,7 +2272,7 @@ pub const Compositor = struct {
         });
         self.sendFrameDoneAll();
         self.syncPresence();
-        if (gliding) {
+        if (gliding or springing) {
             self.own_schedule = true;
             c.wlr_output_schedule_frame(out);
             self.own_schedule = false;

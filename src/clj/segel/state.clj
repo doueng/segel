@@ -26,6 +26,8 @@
     :ws-trees {}         ;; optional explicit declarative tree per workspace (e.g., Rex tabs!)
     :ws-hidden {}        ;; ws -> #{win-id} explicitly hidden (e.g., inactive Rex tab panes)
     :ws-rex-tabs {}      ;; ws -> {:tabs [w ...] :layouts {w {:tiled [...] :below ...}}} for atomic tab switches
+    :ws-tab-labels {}    ;; ws -> {w label}: the Rex tab bar's labels, from the reconcile that set its tabs
+    :awaiting {}         ;; win id -> ms it mapped: held hidden until a reconcile places it (:await-place)
     :ws-focus {}         ;; ws -> last focused win id
     :focus-history {}    ;; ws -> win ids in the order they had focus, most recent last
     :ws-fullscreen {}    ;; ws -> win id or nil
@@ -136,8 +138,14 @@
   without a resize. Nil when it will not show (explicitly hidden)."
   [st {:keys [id] :as w}]
   (let [st' (map-window st w)
-        ws (get-in st' [:windows id :ws])]
-    (some #(when (= id (:id %)) %) (:windows (solve-ws st' ws)))))
+        ws (get-in st' [:windows id :ws])
+        solved (solve-ws st' ws)]
+    (or (some #(when (= id (:id %)) %) (:windows solved))
+        ;; One that waits for the hub will most likely be a new tab: the
+        ;; tab group's rect, so it draws its first frame at that size.
+        (when (contains? (:awaiting st') id)
+          (when-let [bar (some #(when (= :rex-tabs (:id %)) %) (:tab-bars solved))]
+            (some #(when (= (:active bar) (:id %)) (assoc % :id id)) (:windows solved)))))))
 
 (defn- build-rex-tree
   "Build the declarative layout tree for a Rex tab group TABS with ACTIVE
@@ -163,7 +171,11 @@
   (if-let [{:keys [tabs layouts]} (get-in st [:ws-rex-tabs ws])]
     (let [{:keys [tiled below]} (get layouts tab-primary)
           tiled (vec (or tiled []))
-          hidden (set (mapcat :tiled (vals (dissoc layouts tab-primary))))
+          ;; The other tabs' panes, and what was hidden for other reasons
+          ;; (a window waiting for its place, one about to close, T440).
+          ours (into (set tabs) (mapcat :tiled (vals layouts)))
+          hidden (into (set (mapcat :tiled (vals (dissoc layouts tab-primary))))
+                       (remove ours (get-in st [:ws-hidden ws])))
           tree (build-rex-tree tabs tab-primary tiled below)]
       (if tree
         (-> st
@@ -308,8 +320,11 @@
 (defn map-window
   "Add a newly mapped window, applying window rules (workspace, floating,
   border). A window a restarted segel expects (:restore) goes back where it
-  was, over a rule's workspace and float."
-  [st {:keys [id class title tag]}]
+  was, over a rule's workspace and float. One a rule says to :await-place
+  (a Rex pane window the hub has not placed yet, T440) maps hidden and
+  without the focus until a reconcile names it or release-awaiting lets it
+  show: tiled beside the tab group for a frame first, it would flicker."
+  [st {:keys [id class title tag at]}]
   (let [[slot restore] (take-restore (:restore st) (or class "") (or title ""))
         st (if slot (assoc st :restore restore) st)
         rule (match-rule (:rules st) {:class class :title title :tag tag})
@@ -329,10 +344,14 @@
              ;; true, false or a map of this window's own glass parameters.
              :glass (:glass rule false)
              :urgent false}
-        st (-> st
-               (assoc-in [:windows id] win)
-               (update-in [:ws-order ws] (fnil conj []) id))]
+        await? (and (:await-place rule) (not floating?))
+        st (cond-> (-> st
+                       (assoc-in [:windows id] win)
+                       (update-in [:ws-order ws] (fnil conj []) id))
+             await? (-> (update-in [:ws-hidden ws] (fnil conj #{}) id)
+                        (assoc-in [:awaiting id] (or at 0))))]
     (cond
+      await? st
       (and (= ws (:active-ws st)) (not (:no-focus rule)))
       ;; A window opened over a fullscreen one would take the keys unseen: the
       ;; fullscreen ends, as when focusing a window under it.
@@ -343,6 +362,22 @@
       (and (= ws (:active-ws st)) (nil? (:focused st)))
       (-> st (assoc :focused id) (note-focus ws id))
       :else st)))
+
+(defn heir
+  "The tab that shows once ACTIVE goes from OLD, the tab order it was in,
+  leaving the tabs NEW: ACTIVE when it stays, else its nearest neighbour on
+  the right that stays, else on the left (Rex's Tabs: close, T438), else
+  NEW's first."
+  [old active new]
+  (let [stays (set new)
+        old (vec old)
+        i (or (first (keep-indexed (fn [i x] (when (= x active) i)) old)) -1)]
+    (cond
+      (stays active) active
+      (neg? i) (first new)
+      :else (or (some stays (subvec old (inc i)))
+                (some stays (reverse (subvec old 0 i)))
+                (first new)))))
 
 (defn- prune-tree
   "Remove window ID from an explicit declarative layout tree."
@@ -355,7 +390,7 @@
       :tabs (let [[_ m xs] tree
                   xs' (vec (remove #(= % id) xs))]
               (when (seq xs')
-                [:tabs (if (= (:active m) id) (assoc m :active (first xs')) m) xs']))
+                [:tabs (if (= (:active m) id) (assoc m :active (heir xs (:active m) xs')) m) xs']))
       (:hsplit :vsplit)
       (let [[tag m a b] tree
             a' (prune-tree a id)
@@ -379,6 +414,8 @@
                  (update-in [:ws-hidden ws] #(disj (or % #{}) id))
                  (update-in [:ws-rex-tabs ws] #(prune-rex-tabs % id))
                  (update :ws-fullscreen #(if (= (get % ws) id) (dissoc % ws) %))
+                 (update :awaiting dissoc id)
+                 (update-in [:ws-tab-labels ws] dissoc id)
                  (forget-focus ws id))
           new-focus (if (= (:focused st) id)
                       (pick-focus st (:active-ws st))
@@ -387,6 +424,21 @@
           (assoc :focused new-focus)
           (cond-> new-focus (note-focus (:active-ws st) new-focus))))
     st))
+
+(defn release-awaiting
+  "Show the windows that waited for a reconcile longer than MS (at NOW):
+  the hub that would place them is gone or late, and a window must not stay
+  unseen."
+  [st now ms]
+  (let [late (keep (fn [[id at]] (when (>= (- now at) ms) id)) (:awaiting st))]
+    (if (empty? late)
+      st
+      (reduce (fn [s id]
+                (let [ws (get-in s [:windows id :ws])]
+                  (-> s
+                      (update :awaiting dissoc id)
+                      (update-in [:ws-hidden ws] #(disj (or % #{}) id)))))
+              st late))))
 
 (defn update-title [st id title]
   (if (contains? (:windows st) id)
@@ -564,9 +616,17 @@
   :below {:window w :px h} (T415): tiled window w is the bottom pane of a
   Tern pair, stacked under the tab group, h logical px high, with the gap
   between them, so each shows as its own glass pane."
-  [st {:keys [workspace tabs active tiled hidden focus ours? raise? below tab-layouts] :or {ours? true}}]
+  [st {:keys [workspace tabs active tiled hidden focus ours? raise? below tab-layouts labels] :or {ours? true}}]
   (let [ws (or workspace (:active-ws st))
         valid? #(contains? (:windows st) %)
+        ;; What shows now, so a spec without a valid :active (sent while
+        ;; Rex's view still had the closed tab) keeps it, or its heir.
+        shown-tab (some (fn [[_ m xs]] (when (map? m) (:active m)))
+                        (filter #(and (vector? %) (= :tabs (first %)))
+                                (tree-seq vector? seq (get-in st [:ws-trees ws]))))
+        old-tabs (or (get-in st [:ws-rex-tabs ws :tabs])
+                     (some (fn [n] (when (and (vector? n) (= :tabs (first n))) (nth n 2)))
+                           (tree-seq vector? seq (get-in st [:ws-trees ws]))))
         ;; Each window goes in one place: a tab, else tiled, else hidden.
         tabs (vec (distinct (filter valid? tabs)))
         tab-set (set tabs)
@@ -577,7 +637,9 @@
                                          ts (vec (distinct (remove tab-set (filter valid? t-tiled))))
                                          tb (when (and t-below (some #{(:window t-below)} ts)) t-below)]]
                                [t (cond-> {:tiled ts} tb (assoc :below tb))])))
-        active (if (some #{active} tabs) active (first tabs))
+        active (cond (some #{active} tabs) active
+                     shown-tab (heir old-tabs shown-tab tabs)
+                     :else (first tabs))
         tiled (vec (distinct (remove tab-set (filter valid? (if norm-layouts
                                                               (get-in norm-layouts [active :tiled])
                                                               tiled)))))
@@ -589,17 +651,24 @@
         tree (build-rex-tree tabs active tiled below)
         all-ids (into (into tabs tiled) hidden)
         st (reduce (fn [s id] (move-to-workspace s id ws)) st all-ids)
+        ;; Windows still waiting for their place stay hidden: this spec
+        ;; was made before the hub knew them.
+        st (update st :awaiting #(apply dissoc % all-ids))
+        waiting (set (filter #(= ws (get-in st [:windows % :ws])) (keys (:awaiting st))))
+        st (if (and (map? labels) (seq tabs))
+             (assoc-in st [:ws-tab-labels ws] (into {} (for [t tabs :let [l (get labels t)] :when (string? l)] [t l])))
+             (update st :ws-tab-labels dissoc ws))
         st (if tree
              (-> st
                  (assoc-in [:ws-trees ws] tree)
-                 (assoc-in [:ws-hidden ws] (set hidden))
+                 (assoc-in [:ws-hidden ws] (into (set hidden) waiting))
                  (as-> s
                    (if norm-layouts
                      (assoc-in s [:ws-rex-tabs ws] {:tabs tabs :layouts norm-layouts})
                      (update s :ws-rex-tabs dissoc ws))))
              (-> st
                  (update :ws-trees dissoc ws)
-                 (update :ws-hidden dissoc ws)
+                 (update :ws-hidden #(if (seq waiting) (assoc % ws waiting) (dissoc % ws)))
                  (update :ws-rex-tabs dissoc ws)))]
     (cond
       (and focus (valid? focus) (or raise? (and ours? (= ws (:active-ws st)))))

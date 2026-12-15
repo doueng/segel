@@ -968,6 +968,8 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
 
     const click_v = try mapGet(m, "click-id");
     if (click_v != .nil) node.click_id = @intCast(@max(0, try asInt(click_v, "commit-ui!")));
+    const anim_v = try mapGet(m, "anim-id");
+    if (anim_v != .nil) node.anim_id = @intCast(@max(0, try asInt(anim_v, "commit-ui!")));
 
     const idx = tree.addNode(parent, node) catch return;
 
@@ -1032,6 +1034,8 @@ fn commitUiF(args: []Value) E!Value {
     try arity(args, 1, "commit-ui!");
     // Only what the old and the new tree cover changes on screen.
     const before = uiBounds(&comp.scene.ui_tree);
+    // Where each tab pill is drawn now, mid-spring too (T440).
+    comp.scene.ui_motion.capture(&comp.scene.ui_tree);
     comp.scene.ui_tree.reset();
     if (args[0] != .nil) {
         try buildUiNode(&comp.scene.ui_tree, -1, args[0], 0);
@@ -1050,6 +1054,8 @@ fn commitUiF(args: []Value) E!Value {
         if (comp.gpu.atlas.ft_lib != null) comp.scene.ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
         comp.scene.ui_tree.solve(lw, lh);
     }
+    // Pills that moved spring from where they were (drawn so already).
+    comp.scene.ui_motion.start(&comp.scene.ui_tree);
     var scale: ?f32 = null;
     for (comp.outputs) |slot| {
         if (slot.used and slot.wlr_output != null) {
@@ -1104,6 +1110,9 @@ fn setVisualsF(args: []Value) E!Value {
     // :resize-ms glides window and pane resizes over that many ms; 0 is instant.
     const motion_v = try mapGet(m, "resize-ms");
     if (motion_v != .nil) comp.scene.motion_ms = @intCast(std.math.clamp(try asInt(motion_v, "set-visuals!"), 0, 1000));
+    // :tab-ms springs tab pills to their new places (T440); 0 is instant.
+    const tab_v = try mapGet(m, "tab-ms");
+    if (tab_v != .nil) comp.scene.ui_motion.ms = @intCast(std.math.clamp(try asInt(tab_v, "set-visuals!"), 0, 1000));
     comp.gpu.glass.invalidateAll();
     comp.scheduleAllOutputs();
     return .nil;

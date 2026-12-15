@@ -181,6 +181,95 @@ test "a resize glides from where the window was drawn to its new slot, easing ou
     try std.testing.expectEqual(@as(f32, 788), sc.active_wins[0].draw.w);
 }
 
+const motion_mod = @import("render/ui_motion.zig");
+
+test "the tab spring goes a little past its end and settles there (T440)" {
+    try std.testing.expectEqual(@as(f32, 0), motion_mod.spring(0));
+    try std.testing.expectEqual(@as(f32, 1), motion_mod.spring(1));
+    var peak: f32 = 0;
+    var i: usize = 0;
+    while (i <= 100) : (i += 1) peak = @max(peak, motion_mod.spring(@as(f32, @floatFromInt(i)) / 100));
+    // A bubble: over by a few percent, never a wobble.
+    try std.testing.expect(peak > 1.02 and peak < 1.09);
+    try std.testing.expect(@abs(motion_mod.spring(0.95) - 1) < 0.01);
+}
+
+var motion_tree: ui_mod.UiTree = .{};
+
+/// TREE holding one pill per (id, x, w): a quad and a label run each.
+fn setPills(tree: *ui_mod.UiTree, ps: []const [3]f32) void {
+    tree.reset();
+    for (ps) |p| {
+        const id: u32 = @intFromFloat(p[0]);
+        tree.quads[tree.quads_len] = .{ .x = p[1], .y = 0, .w = p[2], .h = 18, .radius = 9, .border_w = 0, .fill = .{ .a = 1 }, .border = .{}, .shadow_sigma = 0, .blur = true };
+        tree.runs[tree.runs_len] = .{ .x = p[1] + 9, .y = 0, .w = p[2] - 18, .h = 18, .text_off = 0, .text_len = 0, .font_size = 11, .color = .{ .a = 1 }, .align_h = .center, .bold = true };
+        tree.groups[tree.groups_len] = .{ .id = id, .x = p[1], .y = 0, .w = p[2], .h = 18, .q0 = tree.quads_len, .q1 = tree.quads_len + 1, .r0 = tree.runs_len, .r1 = tree.runs_len + 1 };
+        tree.quads_len += 1;
+        tree.runs_len += 1;
+        tree.groups_len += 1;
+    }
+}
+
+test "tab pills spring to their new places, a new one grows in, a closed one shrinks out (T440)" {
+    var m = motion_mod.UiMotion{ .ms = 200 };
+    const t = &motion_tree;
+    setPills(t, &.{ .{ 1, 0, 297 }, .{ 2, 303, 297 }, .{ 3, 606, 297 } });
+    m.capture(t);
+    m.start(t);
+    try std.testing.expect(!m.active());
+    // Tab 2 closes: 1 and 3 grow, 3 moves left.
+    m.capture(t);
+    setPills(t, &.{ .{ 1, 0, 447 }, .{ 3, 453, 447 } });
+    m.start(t);
+    try std.testing.expect(m.active());
+    // The first frame still shows them where they were, and under them
+    // tab 2's ghost (drawn first).
+    try std.testing.expectEqual(@as(usize, 3), t.quads_len);
+    try std.testing.expectEqual(@as(f32, 297), t.quads[1].w);
+    try std.testing.expectEqual(@as(f32, 606), t.quads[2].x);
+    try std.testing.expectEqual(@as(f32, 303), t.quads[0].x);
+    _ = m.apply(t, 1000);
+    _ = m.apply(t, 1080);
+    try std.testing.expect(t.quads[1].w > 297 and t.quads[2].x < 606);
+    // The ghost is smaller than it was, at the same centre.
+    try std.testing.expect(t.quads[0].w < 297 and @abs(t.quads[0].x + t.quads[0].w / 2 - 451.5) < 0.5);
+    // The label stays centred on its pill.
+    try std.testing.expect(@abs(t.runs[1].x + t.runs[1].w / 2 - (t.quads[2].x + t.quads[2].w / 2)) < 0.5);
+    _ = m.apply(t, 1200);
+    try std.testing.expect(!m.active());
+    try std.testing.expectEqual(@as(usize, 2), t.quads_len);
+    try std.testing.expectEqual(@as(f32, 447), t.quads[0].w);
+    try std.testing.expectEqual(@as(f32, 453), t.quads[1].x);
+    // A new tab grows from a small round pill at its centre.
+    m.capture(t);
+    setPills(t, &.{ .{ 1, 0, 297 }, .{ 3, 303, 297 }, .{ 4, 606, 297 } });
+    m.start(t);
+    try std.testing.expectEqual(@as(f32, 9), t.quads[2].w);
+    // Its label waits: a 9 px pill has no room for it.
+    try std.testing.expectEqual(@as(f32, 0), t.runs[2].w);
+    try std.testing.expectEqual(@as(f32, 0), t.runs[2].color.a);
+    _ = m.apply(t, 2000);
+    _ = m.apply(t, 2200);
+    try std.testing.expectEqual(@as(f32, 297), t.quads[2].w);
+    try std.testing.expect(!m.active());
+}
+
+test "tab pills do not move with :tab-ms 0 or when the bar is another (T440)" {
+    var m = motion_mod.UiMotion{ .ms = 0 };
+    const t = &motion_tree;
+    setPills(t, &.{ .{ 1, 0, 297 }, .{ 2, 303, 297 } });
+    m.capture(t);
+    setPills(t, &.{ .{ 1, 0, 600 } });
+    m.start(t);
+    try std.testing.expect(!m.active());
+    // Another workspace's bar: no pill in both, so it shows at once.
+    m.ms = 200;
+    m.capture(t);
+    setPills(t, &.{ .{ 7, 0, 297 }, .{ 8, 303, 297 } });
+    m.start(t);
+    try std.testing.expect(!m.active());
+}
+
 test "easeOut runs from 0 to 1, fast first" {
     try std.testing.expectEqual(@as(f32, 0), scene_mod.easeOut(0));
     try std.testing.expectEqual(@as(f32, 1), scene_mod.easeOut(1));

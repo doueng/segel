@@ -130,6 +130,8 @@
          :bg (if act? (hex-alpha (color :current) (alpha :card)) (hex-alpha (color :bg) (alpha :wash)))
          ;; No border: the rim is the glass's own light catch, as on the panes.
          :click-id (+ 10000 mid)
+         ;; Springs to its new place when tabs come and go (T440).
+         :anim-id (inc mid)
          :children [{:kind :text
                      :text title
                      :font-size (size :xs)

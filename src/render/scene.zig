@@ -5,6 +5,7 @@
 const std = @import("std");
 const limits = @import("../limits.zig");
 const ui = @import("ui.zig");
+const ui_motion = @import("ui_motion.zig");
 
 pub const Rect = struct {
     x: i32 = 0,
@@ -331,6 +332,8 @@ pub const Scene = struct {
 
     /// Built-in UI tree (wallpaper overlays, tabs, notifications, OSD, launcher, hints).
     ui_tree: ui.UiTree = .{},
+    /// Tab pills springing to their new rects (set-visuals! :tab-ms, T440).
+    ui_motion: ui_motion.UiMotion = .{},
 
     /// Global visual preferences (updated from Clojure config).
     blur_enabled: bool = true,
@@ -582,6 +585,21 @@ pub const Scene = struct {
         self.moving = any;
         self.motion_start_ms = 0;
         self.markFullDamage();
+    }
+
+    /// Advance the tab pills' spring to NOW_MS, damaging only what they
+    /// cover (SCALE: physical px per logical). True while they move, so the
+    /// output asks for another frame; idle, it costs nothing.
+    pub fn tickUi(self: *Scene, now_ms: i64, scale: f32) bool {
+        if (!self.ui_motion.active()) return false;
+        if (self.ui_motion.apply(&self.ui_tree, @max(now_ms, 1))) |b| {
+            const x0: i32 = @intFromFloat(@floor(b.x * scale) - 2);
+            const y0: i32 = @intFromFloat(@floor(b.y * scale) - 2);
+            const x1: i32 = @intFromFloat(@ceil((b.x + b.w) * scale) + 2);
+            const y1: i32 = @intFromFloat(@ceil((b.y + b.h) * scale) + 2);
+            self.addDamage(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
+        }
+        return self.ui_motion.active();
     }
 
     /// Advance a running glide to NOW_MS. True while it still runs, so the

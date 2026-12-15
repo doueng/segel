@@ -117,6 +117,8 @@ pub const Node = struct {
 
     // Click callback ID (0 = non-interactive)
     click_id: u32 = 0,
+    // A pill that springs when it moves (ui_motion.zig); 0 = none.
+    anim_id: u32 = 0,
 
     // Computed logical layout rect
     x: f32 = 0,
@@ -150,6 +152,20 @@ pub const TextRun = struct {
     color: Color,
     align_h: Align,
     bold: bool,
+};
+
+/// The quads [q0, q1) and text runs [r0, r1) one :anim-id node emitted,
+/// and its solved rect.
+pub const Group = struct {
+    id: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    q0: usize,
+    q1: usize,
+    r0: usize,
+    r1: usize,
 };
 
 pub const HitBox = struct {
@@ -199,12 +215,16 @@ pub const UiTree = struct {
     hits: [limits.ui_nodes_max]HitBox = undefined,
     hits_len: usize = 0,
 
+    groups: [32]Group = undefined,
+    groups_len: usize = 0,
+
     pub fn reset(self: *UiTree) void {
         self.nodes_len = 0;
         self.text_len = 0;
         self.quads_len = 0;
         self.runs_len = 0;
         self.hits_len = 0;
+        self.groups_len = 0;
     }
 
     pub fn internText(self: *UiTree, s: []const u8) struct { off: u32, len: u16 } {
@@ -398,6 +418,12 @@ pub const UiTree = struct {
     fn emitNode(self: *UiTree, idx: i16, depth: usize) void {
         if (idx < 0 or depth > 32) return;
         const n = &self.nodes[@intCast(idx)];
+        const q0 = self.quads_len;
+        const r0 = self.runs_len;
+        defer if (n.anim_id != 0 and self.groups_len < self.groups.len) {
+            self.groups[self.groups_len] = .{ .id = n.anim_id, .x = n.x, .y = n.y, .w = n.w, .h = n.h, .q0 = q0, .q1 = self.quads_len, .r0 = r0, .r1 = self.runs_len };
+            self.groups_len += 1;
+        };
 
         if (n.bg.a > 0.001 or n.border_w > 0.0 or n.shadow_sigma > 0.5 or n.blur) {
             if (self.quads_len < limits.ui_quads_max) {
@@ -495,6 +521,7 @@ pub const UiTree = struct {
         self.quads_len = 0;
         self.runs_len = 0;
         self.hits_len = 0;
+        self.groups_len = 0;
         if (self.nodes_len == 0) return;
         self.measureNode(0, vw, vh, 0);
         self.placeNode(0, 0, 0, 0);
