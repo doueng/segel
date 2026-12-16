@@ -25,6 +25,7 @@ const scene_mod = @import("scene.zig");
 const glass_mod = @import("glass.zig");
 const clip_mod = @import("clip.zig");
 const plane = @import("plane.zig");
+const snapshot_mod = @import("snapshot.zig");
 const Box = clip_mod.Box;
 const Clip = clip_mod.Clip;
 
@@ -639,6 +640,11 @@ const QuadProg = struct {
     u_border_col: c.GLint = -1,
     u_opacity: c.GLint = -1,
     u_has_alpha: c.GLint = -1,
+    // Dual-texture resize morph uniforms
+    u_old_tex: c.GLint = -1,
+    u_old_size: c.GLint = -1,
+    u_new_size: c.GLint = -1,
+    u_mix: c.GLint = -1,
     // UI SDF uniforms
     u_pad: c.GLint = -1,
     u_fill_col: c.GLint = -1,
@@ -678,9 +684,16 @@ pub const GpuRenderer = struct {
 
     p_win2d: QuadProg = .{},
     p_winext: QuadProg = .{},
+    p_morph2d: QuadProg = .{},
+    p_morphext: QuadProg = .{},
+    p_blit2d: QuadProg = .{},
+    p_blitext: QuadProg = .{},
     p_ui_sdf: QuadProg = .{},
     p_glyph: QuadProg = .{},
     p_glyph_color: QuadProg = .{},
+    /// Compositor-owned GPU snapshot pool for close ghosts, 1:1 resize morphs,
+    /// and workspace/tab crossfades.
+    snaps: snapshot_mod.SnapshotPool = .{},
 
 
     // Wallpaper texture (decoded once via libjpeg-turbo).
@@ -978,6 +991,10 @@ pub const GpuRenderer = struct {
             .u_border_col = c.glGetUniformLocation(p, "u_border_col"),
             .u_opacity = c.glGetUniformLocation(p, "u_opacity"),
             .u_has_alpha = c.glGetUniformLocation(p, "u_has_alpha"),
+            .u_old_tex = c.glGetUniformLocation(p, "u_old_tex"),
+            .u_old_size = c.glGetUniformLocation(p, "u_old_size"),
+            .u_new_size = c.glGetUniformLocation(p, "u_new_size"),
+            .u_mix = c.glGetUniformLocation(p, "u_mix"),
             .u_pad = c.glGetUniformLocation(p, "u_pad"),
             .u_fill_col = c.glGetUniformLocation(p, "u_fill_col"),
             .u_shadow_sigma = c.glGetUniformLocation(p, "u_shadow_sigma"),
@@ -995,12 +1012,115 @@ pub const GpuRenderer = struct {
 
         self.p_win2d = linkProgram(shaders.window_vert, shaders.window_2d_frag);
         self.p_winext = linkProgram(shaders.window_vert, shaders.window_ext_frag);
+        self.p_morph2d = linkProgram(shaders.window_vert, shaders.window_morph_2d_frag);
+        self.p_morphext = linkProgram(shaders.window_vert, shaders.window_morph_ext_frag);
+        self.p_blit2d = linkProgram(shaders.window_vert, shaders.blit_2d_frag);
+        self.p_blitext = linkProgram(shaders.window_vert, shaders.blit_ext_frag);
         self.p_ui_sdf = linkProgram(shaders.quad_vert, shaders.ui_sdf_frag);
         self.p_glyph = linkProgram(shaders.quad_vert, shaders.glyph_frag);
         self.p_glyph_color = linkProgram(shaders.quad_vert, shaders.color_glyph_frag);
 
         self.gles_ready = (self.p_win2d.prog != 0 and self.p_ui_sdf.prog != 0 and self.p_glyph.prog != 0);
         return self.gles_ready;
+    }
+
+    /// Latch a window's current GLES texture into a compositor-owned RGBA8 FBO
+    /// snapshot (<0.15 ms on Apple M1 AGX). Safe no-op on Pixman/headless without
+    /// GLES2 or when the surface currently has no texture.
+    pub fn latchWindow(
+        self: *GpuRenderer,
+        wlr_renderer: *c.wlr_renderer,
+        win_id: u64,
+        surf: *c.wlr_surface,
+        pw: scene_mod.PlacedWindow,
+        scale: f32,
+        kind: snapshot_mod.Kind,
+        dur_ms: u32,
+        hold_until_flip: bool,
+    ) void {
+        if (!c.wlr_renderer_is_gles2(wlr_renderer)) return;
+        const tex = c.wlr_surface_get_texture(surf) orelse return;
+        if (!c.wlr_texture_is_gles2(tex)) return;
+        const db = drawnBox(pw, scale);
+        if (db.w <= 1 or db.h <= 1) return;
+        // Skip capturing a 1x1 suspend placeholder.
+        if (surf.*.current.buffer_width <= 1 and surf.*.current.buffer_height <= 1) return;
+
+        const egl = c.wlr_gles2_renderer_get_egl(wlr_renderer) orelse return;
+        const egl_disp = c.wlr_egl_get_display(egl);
+        const egl_ctx = c.wlr_egl_get_context(egl);
+        const prev_disp = c.eglGetCurrentDisplay();
+        const prev_draw = c.eglGetCurrentSurface(c.EGL_DRAW);
+        const prev_read = c.eglGetCurrentSurface(c.EGL_READ);
+        const prev_ctx = c.eglGetCurrentContext();
+        if (c.eglMakeCurrent(egl_disp, c.EGL_NO_SURFACE, c.EGL_NO_SURFACE, egl_ctx) == c.EGL_FALSE) return;
+        defer {
+            if (prev_disp != c.EGL_NO_DISPLAY and prev_ctx != c.EGL_NO_CONTEXT) {
+                _ = c.eglMakeCurrent(prev_disp, prev_draw, prev_read, prev_ctx);
+            } else {
+                _ = c.eglMakeCurrent(egl_disp, c.EGL_NO_SURFACE, c.EGL_NO_SURFACE, c.EGL_NO_CONTEXT);
+            }
+        }
+        if (!self.ensureGlesInit()) return;
+
+        self.fence.init(egl_disp);
+        self.fence.before(surf);
+        var attribs: c.wlr_gles2_texture_attribs = undefined;
+        c.wlr_gles2_texture_get_attribs(tex, &attribs);
+        const prog = if (attribs.target == c.GL_TEXTURE_EXTERNAL_OES and self.p_blitext.prog != 0)
+            &self.p_blitext
+        else
+            &self.p_blit2d;
+        if (prog.prog == 0) return;
+
+        const slot = self.snaps.allocSlot(win_id, kind);
+        if (!snapshot_mod.SnapshotPool.ensureTarget(&slot.tex, &slot.fb, &slot.tex_w, &slot.tex_h, db.w, db.h)) return;
+
+        var src: c.wlr_fbox = undefined;
+        c.wlr_surface_get_buffer_source_box(surf, &src);
+        const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, surf.*.current.buffer_width, surf.*.current.buffer_height);
+
+        const fw: f32 = @floatFromInt(db.w);
+        const fh: f32 = @floatFromInt(db.h);
+        const proj = [4]f32{ 2.0 / fw, 2.0 / fh, -1.0, -1.0 };
+
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, slot.fb);
+        c.glViewport(0, 0, db.w, db.h);
+        c.glDisable(c.GL_SCISSOR_TEST);
+        c.glDisable(c.GL_BLEND);
+        c.glDisable(c.GL_DEPTH_TEST);
+        self.bindQuadVbo();
+        c.glUseProgram(prog.prog);
+        c.glUniform4fv(prog.u_proj, 1, &proj);
+        c.glUniform4f(prog.u_rect, 0.0, 0.0, fw, fh);
+        c.glUniform4f(prog.u_uv, uv[0], uv[1], uv[2], uv[3]);
+        c.glUniform1f(prog.u_has_alpha, if (attribs.has_alpha) 1.0 else 0.0);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(attribs.target, attribs.tex);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        c.glUniform1i(prog.u_tex, 0);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+        c.glFlush();
+
+        slot.active = true;
+        slot.kind = kind;
+        slot.win_id = win_id;
+        slot.cap_w = db.w;
+        slot.cap_h = db.h;
+        slot.has_alpha = attribs.has_alpha;
+        slot.rect = if (pw.draw.w > 0 and pw.draw.h > 0) pw.draw else pw.slot();
+        slot.radius = if (pw.fullscreen) 0.0 else pw.radius;
+        slot.opacity = pw.opacity;
+        slot.glass = pw.glass;
+        slot.glass_over = pw.glass_over;
+        slot.start_ms = 0;
+        slot.dur_ms = dur_ms;
+        slot.t = 0.0;
+        slot.new_ready = false;
+        slot.hold_until_flip = hold_until_flip;
     }
 
     fn bindQuadVbo(self: *GpuRenderer) void {
@@ -1131,8 +1251,8 @@ pub const GpuRenderer = struct {
 
         // A video subsurface on the overlay plane (render/plane.zig). Never
         // for a screenshot or a screencopy client, which read the composed
-        // frame, nor while the damage check compares composed frames.
-        const found: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check or self.video_plane_off or self.video == &self.overflow) null else self.findVideo(.{
+        // frame, nor while the damage check compares composed frames or snapshots animate.
+        const found: ?VideoCand = if (forced or self.pending_screenshot_len > 0 or self.damage_check or self.video_plane_off or self.video == &self.overflow or self.snaps.hasActive()) null else self.findVideo(.{
             .output = output,
             .scene = scene,
             .lookup = lookup,
@@ -1165,6 +1285,7 @@ pub const GpuRenderer = struct {
         // 1. Direct scanout fast path (+ hardware Overlay Plane 1 cursor offload
         //    via wlr_output_layer when libliftoff is present on Apple DCP).
         const scanout_surf: ?*c.wlr_surface = blk: {
+            if (self.snaps.hasActive()) break :blk null;
             const win_id = scene.directScanoutCandidate(logical_w, logical_h) orelse break :blk null;
             const surf = lookup.get_surface(lookup.ctx, win_id) orelse break :blk null;
             if (hasMappedPopup(surf)) break :blk null;
@@ -1580,6 +1701,9 @@ pub const GpuRenderer = struct {
             // Tiled windows only have the wallpaper behind them.
             plan.add(self, scene, .{ .key = pw.win_id, .rect = r, .radius = pw.radius * scale, .prm = pw.glass_over.apply(scene.glass), .opacity = pw.opacity, .live = pw.floating }, out_box, scale);
         }
+        for (self.snaps.slots) |s| {
+            if (s.active and s.kind == .close_ghost and s.glass) plan.needs_bg = true;
+        }
 
         var popups: PopupList = .{};
         popups.collect(scene, scale, fr.lookup, fr.phys_w, fr.phys_h);
@@ -1710,6 +1834,40 @@ pub const GpuRenderer = struct {
             clip.apply();
         }
 
+        // Closing window ghosts drawn UNDERNEATH active_wins so expanding
+        // neighbors glide cleanly over them (zero wallpaper hole on close).
+        for (self.snaps.slots) |s| {
+            if (!s.active or s.kind != .close_ghost or s.tex == 0) continue;
+            const k = scene_mod.easeOut(s.t);
+            const alpha = (1.0 - k) * s.opacity;
+            if (alpha <= 0.001) continue;
+            const sc: f32 = 1.0 - 0.06 * k;
+            const gw = s.rect.w * sc;
+            const gh = s.rect.h * sc;
+            const gx = s.rect.x + (s.rect.w - gw) * 0.5;
+            const gy = s.rect.y + (s.rect.h - gh) * 0.5;
+            const gbox = Box{
+                .x = scene_mod.toPhysical(gx, scale),
+                .y = scene_mod.toPhysical(gy, scale),
+                .w = scene_mod.toPhysical(gw, scale),
+                .h = scene_mod.toPhysical(gh, scale),
+            };
+            const pradius = s.radius * scale * sc;
+            if (s.glass and scene.glass_enabled and plan.needs_bg) {
+                const bg_src = self.glass.bgSource(phys_w, phys_h, self.wp_tex, wp_arr);
+                const prm = s.glass_over.apply(scene.glass);
+                self.glass.drawBackdrop(bg_src, clip, phys_w, phys_h, gbox, pradius, alpha, prm, scale);
+                self.bindQuadVbo();
+            }
+            self.drawTexturedQuad(&self.p_win2d, c.GL_TEXTURE_2D, s.tex, proj, @floatFromInt(gbox.x), @floatFromInt(gbox.y), @floatFromInt(gbox.w), @floatFromInt(gbox.h), pradius, 0, .{}, alpha, s.has_alpha);
+            if (s.glass and scene.glass_enabled and plan.needs_bg) {
+                const bg_src = self.glass.bgSource(phys_w, phys_h, self.wp_tex, wp_arr);
+                const prm = s.glass_over.apply(scene.glass);
+                self.glass.drawRim(bg_src, clip, phys_w, phys_h, gbox, pradius, alpha, prm, scale);
+                self.bindQuadVbo();
+            }
+        }
+
         // Visible Wayland windows with analytical SDF rounded corners + 1px borders.
         for (scene.active_wins[0..scene.active_len]) |pw| {
             const surf = fr.lookup.get_surface(fr.lookup.ctx, pw.win_id) orelse continue;
@@ -1744,6 +1902,54 @@ pub const GpuRenderer = struct {
             if (glass_src) |gs| self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
             if (glass_src != null) self.bindQuadVbo();
 
+            // Dual-texture 1:1 crossfade resize morph: both old snapshot and new
+            // buffer sample at exact 1:1 physical pixels anchored top-left inside
+            // the gliding rounded rect — zero text stretching and zero lag_backdrop gap.
+            var src: c.wlr_fbox = undefined;
+            c.wlr_surface_get_buffer_source_box(surf, &src);
+            const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, surf.*.current.buffer_width, surf.*.current.buffer_height);
+            const tree = SurfaceTree.of(surf);
+
+            if (self.snaps.findResizeMorph(pw.win_id)) |msnap| morph_blk: {
+                if (msnap.tex == 0 or tree.len > 0) break :morph_blk;
+                const mprog = if (attribs.target == c.GL_TEXTURE_EXTERNAL_OES and self.p_morphext.prog != 0)
+                    &self.p_morphext
+                else
+                    &self.p_morph2d;
+                if (mprog.prog == 0) break :morph_blk;
+                if (!pl.backdrop and !pl.clip) msnap.new_ready = true;
+                const mix_w: f32 = if (msnap.new_ready) scene_mod.easeOut(msnap.t) else 0.0;
+                const new_pw: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(@max(surf.*.current.width, 1)), scale));
+                const new_ph: f32 = @floatFromInt(scene_mod.toPhysical(@floatFromInt(@max(surf.*.current.height, 1)), scale));
+                self.drawMorphQuad(
+                    mprog,
+                    attribs.target,
+                    attribs.tex,
+                    msnap.tex,
+                    proj,
+                    px,
+                    py,
+                    pwidth,
+                    pheight,
+                    @floatFromInt(msnap.cap_w),
+                    @floatFromInt(msnap.cap_h),
+                    new_pw,
+                    new_ph,
+                    mix_w,
+                    pradius,
+                    pborder,
+                    pw.border_col,
+                    pw.opacity,
+                    attribs.has_alpha,
+                    uv,
+                );
+                if (glass_src) |gs| {
+                    self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
+                    self.bindQuadVbo();
+                }
+                continue;
+            }
+
             if (pl.clip) {
                 if (pl.backdrop and glass_src == null) {
                     self.drawUiQuad(proj, px, py, pwidth, pheight, 0, pradius, 0, lag_backdrop, .{}, 0);
@@ -1752,13 +1958,6 @@ pub const GpuRenderer = struct {
                 if (!clip.narrow(slot)) continue;
             }
 
-            // Only the wp_viewport source box: a client that rounds its buffer
-            // up (Chrome) would otherwise be squeezed into the window and blur.
-            var src: c.wlr_fbox = undefined;
-            c.wlr_surface_get_buffer_source_box(surf, &src);
-            const uv = scene_mod.sourceUv(src.x, src.y, src.width, src.height, surf.*.current.buffer_width, surf.*.current.buffer_height);
-
-            const tree = SurfaceTree.of(surf);
             for (tree.underneath()) |it| {
                 if (it.surf != fr.skip) self.drawSurfaceRect(proj, it.surf, subRect(it, pl.x, pl.y, scale), pw.opacity);
             }
@@ -1771,6 +1970,22 @@ pub const GpuRenderer = struct {
                 self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
                 self.bindQuadVbo();
             }
+        }
+
+        // Disjoint tab / workspace switch crossfade ghosts drawn OVER active_wins
+        // (and under the tab bar / popups) for exact linear mix(old, new, k).
+        for (self.snaps.slots) |s| {
+            if (!s.active or s.kind != .fade_ghost or s.tex == 0) continue;
+            const k = scene_mod.easeOut(s.t);
+            const alpha = (1.0 - k) * s.opacity;
+            if (alpha <= 0.001) continue;
+            const gbox = Box{
+                .x = scene_mod.toPhysical(s.rect.x, scale),
+                .y = scene_mod.toPhysical(s.rect.y, scale),
+                .w = scene_mod.toPhysical(s.rect.w, scale),
+                .h = scene_mod.toPhysical(s.rect.h, scale),
+            };
+            self.drawTexturedQuad(&self.p_win2d, c.GL_TEXTURE_2D, s.tex, proj, @floatFromInt(gbox.x), @floatFromInt(gbox.y), @floatFromInt(gbox.w), @floatFromInt(gbox.h), s.radius * scale, 0, .{}, alpha, s.has_alpha);
         }
 
         // Popups (menus, dropdowns) over every window, square and unclipped,
@@ -1971,6 +2186,65 @@ pub const GpuRenderer = struct {
         c.glTexParameteri(target, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
         c.glUniform1i(p.u_tex, 0);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    /// Dual-texture 1:1 physical-pixel crossfade morph inside the gliding SDF
+    /// rounded rect: old_tex and new_tex both sample anchored top-left at 1:1
+    /// resolution, eliminating text stretching and lag_backdrop flashes.
+    fn drawMorphQuad(
+        self: *GpuRenderer,
+        p: *const QuadProg,
+        target: c.GLenum,
+        new_tex: c.GLuint,
+        old_tex: c.GLuint,
+        proj: [4]f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        old_w: f32,
+        old_h: f32,
+        new_w: f32,
+        new_h: f32,
+        mix_w: f32,
+        radius: f32,
+        border_w: f32,
+        border_col: ui.Color,
+        opacity: f32,
+        has_alpha: bool,
+        uv: [4]f32,
+    ) void {
+        _ = self;
+        if (p.prog == 0 or w <= 0 or h <= 0) return;
+        c.glUseProgram(p.prog);
+        c.glUniform4fv(p.u_proj, 1, &proj);
+        c.glUniform4f(p.u_rect, x, y, w, h);
+        c.glUniform4f(p.u_uv, uv[0], uv[1], uv[2], uv[3]);
+        c.glUniform2f(p.u_size, w, h);
+        c.glUniform2f(p.u_old_size, @max(old_w, 1.0), @max(old_h, 1.0));
+        c.glUniform2f(p.u_new_size, @max(new_w, 1.0), @max(new_h, 1.0));
+        c.glUniform1f(p.u_mix, mix_w);
+        c.glUniform1f(p.u_radius, radius);
+        c.glUniform1f(p.u_border_w, border_w);
+        c.glUniform4f(p.u_border_col, border_col.r, border_col.g, border_col.b, border_col.a);
+        c.glUniform1f(p.u_opacity, opacity);
+        c.glUniform1f(p.u_has_alpha, if (has_alpha) 1.0 else 0.0);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(target, new_tex);
+        c.glTexParameteri(target, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(target, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(target, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(target, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        c.glUniform1i(p.u_tex, 0);
+        c.glActiveTexture(c.GL_TEXTURE1);
+        c.glBindTexture(c.GL_TEXTURE_2D, old_tex);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        c.glUniform1i(p.u_old_tex, 1);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+        c.glActiveTexture(c.GL_TEXTURE0);
     }
 
     fn drawUiQuad(

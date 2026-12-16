@@ -1142,6 +1142,7 @@ pub const Compositor = struct {
     /// Flip staged UI tree and deferred visual focus atomically with a layout
     /// barrier completion (or immediate layout commit).
     pub fn applyStagedTransaction(self: *Compositor) void {
+        self.gpu.snaps.onBarrierFlipped();
         if (self.has_staged_ui) {
             self.scene.ui_motion.capture(&self.scene.ui_tree);
             self.scene.ui_tree = self.staged_ui_tree;
@@ -1223,6 +1224,39 @@ pub const Compositor = struct {
     /// batch and arms the atomic configure-serial barrier across all resizing and
     /// resuming clients (never nuking neighbor barriers on window open).
     pub fn commitLayout(self: *Compositor, placed: []const scene_mod.PlacedWindow) void {
+        // Latch GPU snapshots BEFORE staging so resizing windows get 1:1 dual-texture
+        // crossfade morphs and disjoint workspace/tab switches crossfade seamlessly.
+        if (self.renderer) |r| {
+            const scale: f32 = if (self.client_scale > 0) self.client_scale else limits.m1_scale;
+            if (self.scene.motion_ms > 0 and self.scene.active_len > 0) {
+                var any_overlap = false;
+                for (self.scene.active_wins[0..self.scene.active_len]) |old_pw| {
+                    for (placed) |new_pw| {
+                        if (old_pw.win_id == new_pw.win_id) {
+                            any_overlap = true;
+                            if (old_pw.w != new_pw.w or old_pw.h != new_pw.h) {
+                                if (self.getWindowById(old_pw.win_id)) |win| {
+                                    if (win.toplevel) |tl| {
+                                        self.gpu.latchWindow(r, old_pw.win_id, tl.*.base.*.surface, old_pw, scale, .resize_morph, self.scene.motion_ms, false);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (!any_overlap and placed.len > 0) {
+                    const fade_ms = @min(self.scene.motion_ms, 90);
+                    for (self.scene.active_wins[0..self.scene.active_len]) |old_pw| {
+                        if (self.getWindowById(old_pw.win_id)) |win| {
+                            if (win.toplevel) |tl| {
+                                self.gpu.latchWindow(r, old_pw.win_id, tl.*.base.*.surface, old_pw, scale, .fade_ghost, fade_ms, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         var barriers: [limits.barrier_slots_max]scene_mod.BarrierEntry = undefined;
         var b_len: usize = 0;
 
@@ -2234,6 +2268,9 @@ pub const Compositor = struct {
         self.scene.perf.recordFrameStart(nowUs());
         // A resize glide draws every frame until it settles.
         const gliding = self.scene.tickMotion(nowMs());
+        // GPU snapshot morphs, close ghosts, and workspace/tab crossfades.
+        const snapping = self.gpu.snaps.tick(nowMs(), self.scene.has_pending);
+        if (snapping) self.scene.markFullDamage();
         // Tab pills springing to their places (T440) draw every frame too.
         const springing = self.scene.tickUi(nowMs(), slot.scale);
         self.auditFrame();
@@ -2251,7 +2288,7 @@ pub const Compositor = struct {
         });
         self.sendFrameDoneAll();
         self.syncPresence();
-        if (gliding or springing) {
+        if (gliding or springing or snapping) {
             self.own_schedule = true;
             c.wlr_output_schedule_frame(out);
             self.own_schedule = false;
@@ -3381,6 +3418,17 @@ pub const Compositor = struct {
 
     fn onWinUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const w: *Window = @fieldParentPtr("l_unmap", @as(*c.wl_listener, @ptrCast(listener)));
+        // Latch a GPU close-ghost before the surface unmaps so closing a window
+        // never punches a wallpaper hole while neighbors expand into its slot.
+        if (w.comp.renderer) |r| {
+            if (w.comp.scene.placed(w.id)) |pw| {
+                if (w.toplevel) |tl| {
+                    const scale: f32 = if (w.comp.client_scale > 0) w.comp.client_scale else limits.m1_scale;
+                    const dur: u32 = if (w.comp.scene.motion_ms > 0) @min(w.comp.scene.motion_ms, 120) else 0;
+                    w.comp.gpu.latchWindow(r, w.id, tl.*.base.*.surface, pw, scale, .close_ghost, dur, true);
+                }
+            }
+        }
         w.mapped = false;
         if (w.toplevel) |tl| {
             if (w.comp.scanout_feedback_surf == tl.*.base.*.surface) {
@@ -3485,6 +3533,15 @@ pub const Compositor = struct {
         const w: *Window = @fieldParentPtr("l_destroy", @as(*c.wl_listener, @ptrCast(listener)));
         const wid = w.id;
         const comp = w.comp;
+        if (comp.renderer) |r| {
+            if (comp.scene.placed(wid)) |pw| {
+                if (w.toplevel) |tl| {
+                    const scale: f32 = if (comp.client_scale > 0) comp.client_scale else limits.m1_scale;
+                    const dur: u32 = if (comp.scene.motion_ms > 0) @min(comp.scene.motion_ms, 120) else 0;
+                    comp.gpu.latchWindow(r, wid, tl.*.base.*.surface, pw, scale, .close_ghost, dur, true);
+                }
+            }
+        }
         if (w.toplevel) |tl| {
             if (comp.scanout_feedback_surf == tl.*.base.*.surface) {
                 comp.scanout_feedback_surf = null;

@@ -102,9 +102,66 @@
           (list 'defconst (with-meta 'quad_vert {:tag 'cstr}) (common "" "a_uv"))
           (list 'defconst (with-meta 'window_vert {:tag 'cstr}) (common "uniform vec4 u_uv;\n" "u_uv.xy + a_uv * u_uv.zw")))))
 
+(defcomptime def-window-morph-frag [sym ext?]
+  (let [src (str "#version 100\n"
+                 (when ext? "#extension GL_OES_EGL_image_external : require\n")
+                 "precision highp float;\n"
+                 "varying vec2 v_local;\n"
+                 "uniform " (if ext? "samplerExternalOES" "sampler2D") " u_tex;\n"
+                 "uniform sampler2D u_old_tex;\n"
+                 "uniform vec4 u_uv;\n"
+                 "uniform vec2 u_size;\n"
+                 "uniform vec2 u_old_size;\n"
+                 "uniform vec2 u_new_size;\n"
+                 "uniform float u_mix;\n"
+                 "uniform float u_radius;\n"
+                 "uniform float u_border_w;\n"
+                 "uniform vec4 u_border_col;\n"
+                 "uniform float u_opacity;\n"
+                 "uniform float u_has_alpha;\n\n"
+                 (glsl-sd-round-box) "\n"
+                 "void main() {\n"
+                 "    vec2 half_sz = u_size * 0.5;\n"
+                 "    float r = min(u_radius, min(half_sz.x, half_sz.y));\n"
+                 "    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n"
+                 "    float outer_a = 1.0 - smoothstep(-0.5, 0.5, d);\n"
+                 "    if (outer_a <= 0.001) discard;\n"
+                 "    vec2 old_uv = clamp(v_local / max(u_old_size, vec2(1.0)), vec2(0.0), vec2(1.0));\n"
+                 "    vec2 new_raw = clamp(v_local / max(u_new_size, vec2(1.0)), vec2(0.0), vec2(1.0));\n"
+                 "    vec2 new_uv = u_uv.xy + new_raw * u_uv.zw;\n"
+                 "    vec4 old_c = texture2D(u_old_tex, old_uv);\n"
+                 "    vec4 new_c = texture2D(u_tex, new_uv);\n"
+                 "    if (u_has_alpha < 0.5) { old_c.a = 1.0; new_c.a = 1.0; }\n"
+                 "    vec4 col = mix(old_c, new_c, clamp(u_mix, 0.0, 1.0));\n"
+                 "    if (u_border_w > 0.0) {\n"
+                 "        float inner_a = 1.0 - smoothstep(-0.5, 0.5, d + u_border_w);\n"
+                 "        col = mix(u_border_col, col, inner_a);\n"
+                 "    }\n"
+                 "    gl_FragColor = vec4(col.rgb * (outer_a * u_opacity), col.a * outer_a * u_opacity);\n"
+                 "}\n")]
+    (list 'defconst (with-meta sym {:tag 'cstr}) src)))
+
+(defcomptime def-blit-frag [sym ext?]
+  (let [src (str "#version 100\n"
+                 (when ext? "#extension GL_OES_EGL_image_external : require\n")
+                 "precision mediump float;\n"
+                 "varying vec2 v_uv;\n"
+                 "uniform " (if ext? "samplerExternalOES" "sampler2D") " u_tex;\n"
+                 "uniform float u_has_alpha;\n"
+                 "void main() {\n"
+                 "    vec4 c = texture2D(u_tex, v_uv);\n"
+                 "    if (u_has_alpha < 0.5) c.a = 1.0;\n"
+                 "    gl_FragColor = c;\n"
+                 "}\n")]
+    (list 'defconst (with-meta sym {:tag 'cstr}) src)))
+
 (comptime (def-quad-verts))
 (comptime (def-window-frag 'window_2d_frag false))
 (comptime (def-window-frag 'window_ext_frag true))
+(comptime (def-window-morph-frag 'window_morph_2d_frag false))
+(comptime (def-window-morph-frag 'window_morph_ext_frag true))
+(comptime (def-blit-frag 'blit_2d_frag false))
+(comptime (def-blit-frag 'blit_ext_frag true))
 (comptime (def-ui-sdf-frag))
 
 (defconst ^cstr color_glyph_frag "#version 100\nprecision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_atlas;\nuniform vec4 u_color;\nvoid main() {\n    vec4 t = texture2D(u_atlas, v_uv) * u_color.a;\n    if (t.a <= 0.001) discard;\n    gl_FragColor = t;\n}\n")

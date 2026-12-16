@@ -42,6 +42,13 @@ inline fn maget(a: anytype, idx: anytype) @typeInfo(@typeInfo(@TypeOf(a)).pointe
     }
     return a[@as(usize, @intCast(idx))];
 }
+/// A pointer to an array's element at idx (aget-ref), index checked as maget.
+inline fn magetp(a: anytype, idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+    if (comptime safe_mode) {
+        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+    }
+    return &a[@as(usize, @intCast(idx))];
+}
 /// A slice's element at idx: Malm's index check, under safe_mode only.
 inline fn msget(s: anytype, idx: anytype) @typeInfo(@TypeOf(s)).pointer.child {
     if (comptime safe_mode) {
@@ -55,6 +62,51 @@ inline fn msub(comptime T: type, s: []const T, lo: anytype, hi: anytype) []const
         if (mneg(lo) or mneg(hi) or lo > hi or hi > s.len) @panic("index out of bounds");
     }
     return s[@as(usize, @intCast(lo))..@as(usize, @intCast(hi))];
+}
+/// Struct invariants of everything *p holds, innermost first: what malm
+/// checks at calls and returns (malm.interp/check-deep-inv). A struct with
+/// an :invariant declares it as malm_inv.
+fn mcarries(comptime T: type) bool {
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (@hasDecl(T, "malm_inv")) return true;
+            inline for (s.field_types) |ft| if (comptime mcarries(ft)) return true;
+            return false;
+        },
+        .@"union" => |u| {
+            inline for (u.field_types) |ft| if (comptime mcarries(ft)) return true;
+            return false;
+        },
+        .array => |a| return mcarries(a.child),
+        .optional => |o| return mcarries(o.child),
+        .error_union => |e| return mcarries(e.payload),
+        else => return false,
+    }
+}
+fn mdeep(p: anytype) void {
+    const T = @TypeOf(p.*);
+    if (comptime !mcarries(T)) return;
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            inline for (s.field_names) |fname| mdeep(&@field(p.*, fname));
+            if (comptime @hasDecl(T, "malm_inv")) T.malm_inv(p);
+        },
+        .@"union" => switch (p.*) {
+            inline else => |*x| mdeep(x),
+        },
+        .array => for (p) |*x| mdeep(x),
+        .optional => if (p.*) |*x| mdeep(x),
+        .error_union => if (p.*) |*x| mdeep(x) else |_| {},
+        else => {},
+    }
+}
+fn mchk(v: anytype) @TypeOf(v) {
+    if (comptime safe_mode) mdeep(&v);
+    return v;
+}
+fn mchkp(p: anytype) @TypeOf(p) {
+    if (comptime safe_mode) mdeep(p);
+    return p;
 }
 inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) @TypeOf(a) {
     if (comptime safe_mode) {
@@ -70,4 +122,8 @@ pub const quad_vert: [:0]const u8 = "#version 100\nprecision highp float;\nattri
 pub const window_vert: [:0]const u8 = "#version 100\nprecision highp float;\nattribute vec2 a_pos;\nattribute vec2 a_uv;\nuniform vec4 u_proj;\nuniform vec4 u_rect;\nuniform vec4 u_uv;\nvarying vec2 v_uv;\nvarying vec2 v_local;\nvoid main() {\n    vec2 px = u_rect.xy + a_pos * u_rect.zw;\n    gl_Position = vec4(px.x * u_proj.x + u_proj.z, px.y * u_proj.y + u_proj.w, 0.0, 1.0);\n    v_uv = u_uv.xy + a_uv * u_uv.zw;\n    v_local = a_pos * u_rect.zw;\n}\n";
 pub const window_2d_frag: [:0]const u8 = "#version 100\nprecision highp float;\nvarying vec2 v_uv;\nvarying vec2 v_local;\nuniform sampler2D u_tex;\nuniform vec2 u_size;\nuniform float u_radius;\nuniform float u_border_w;\nuniform vec4 u_border_col;\nuniform float u_opacity;\nuniform float u_has_alpha;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 half_sz = u_size * 0.5;\n    float r = min(u_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n    float outer_a = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (outer_a <= 0.001) discard;\n    vec4 texel = texture2D(u_tex, v_uv);\n    if (u_has_alpha < 0.5) texel.a = 1.0;\n    vec4 col = texel;\n    if (u_border_w > 0.0) {\n        float inner_a = 1.0 - smoothstep(-0.5, 0.5, d + u_border_w);\n        col = mix(u_border_col, col, inner_a);\n    }\n    gl_FragColor = vec4(col.rgb * (outer_a * u_opacity), col.a * outer_a * u_opacity);\n}\n";
 pub const window_ext_frag: [:0]const u8 = "#version 100\n#extension GL_OES_EGL_image_external : require\nprecision highp float;\nvarying vec2 v_uv;\nvarying vec2 v_local;\nuniform samplerExternalOES u_tex;\nuniform vec2 u_size;\nuniform float u_radius;\nuniform float u_border_w;\nuniform vec4 u_border_col;\nuniform float u_opacity;\nuniform float u_has_alpha;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 half_sz = u_size * 0.5;\n    float r = min(u_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n    float outer_a = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (outer_a <= 0.001) discard;\n    vec4 texel = texture2D(u_tex, v_uv);\n    if (u_has_alpha < 0.5) texel.a = 1.0;\n    vec4 col = texel;\n    if (u_border_w > 0.0) {\n        float inner_a = 1.0 - smoothstep(-0.5, 0.5, d + u_border_w);\n        col = mix(u_border_col, col, inner_a);\n    }\n    gl_FragColor = vec4(col.rgb * (outer_a * u_opacity), col.a * outer_a * u_opacity);\n}\n";
+pub const window_morph_2d_frag: [:0]const u8 = "#version 100\nprecision highp float;\nvarying vec2 v_local;\nuniform sampler2D u_tex;\nuniform sampler2D u_old_tex;\nuniform vec4 u_uv;\nuniform vec2 u_size;\nuniform vec2 u_old_size;\nuniform vec2 u_new_size;\nuniform float u_mix;\nuniform float u_radius;\nuniform float u_border_w;\nuniform vec4 u_border_col;\nuniform float u_opacity;\nuniform float u_has_alpha;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 half_sz = u_size * 0.5;\n    float r = min(u_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n    float outer_a = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (outer_a <= 0.001) discard;\n    vec2 old_uv = clamp(v_local / max(u_old_size, vec2(1.0)), vec2(0.0), vec2(1.0));\n    vec2 new_raw = clamp(v_local / max(u_new_size, vec2(1.0)), vec2(0.0), vec2(1.0));\n    vec2 new_uv = u_uv.xy + new_raw * u_uv.zw;\n    vec4 old_c = texture2D(u_old_tex, old_uv);\n    vec4 new_c = texture2D(u_tex, new_uv);\n    if (u_has_alpha < 0.5) { old_c.a = 1.0; new_c.a = 1.0; }\n    vec4 col = mix(old_c, new_c, clamp(u_mix, 0.0, 1.0));\n    if (u_border_w > 0.0) {\n        float inner_a = 1.0 - smoothstep(-0.5, 0.5, d + u_border_w);\n        col = mix(u_border_col, col, inner_a);\n    }\n    gl_FragColor = vec4(col.rgb * (outer_a * u_opacity), col.a * outer_a * u_opacity);\n}\n";
+pub const window_morph_ext_frag: [:0]const u8 = "#version 100\n#extension GL_OES_EGL_image_external : require\nprecision highp float;\nvarying vec2 v_local;\nuniform samplerExternalOES u_tex;\nuniform sampler2D u_old_tex;\nuniform vec4 u_uv;\nuniform vec2 u_size;\nuniform vec2 u_old_size;\nuniform vec2 u_new_size;\nuniform float u_mix;\nuniform float u_radius;\nuniform float u_border_w;\nuniform vec4 u_border_col;\nuniform float u_opacity;\nuniform float u_has_alpha;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 half_sz = u_size * 0.5;\n    float r = min(u_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n    float outer_a = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (outer_a <= 0.001) discard;\n    vec2 old_uv = clamp(v_local / max(u_old_size, vec2(1.0)), vec2(0.0), vec2(1.0));\n    vec2 new_raw = clamp(v_local / max(u_new_size, vec2(1.0)), vec2(0.0), vec2(1.0));\n    vec2 new_uv = u_uv.xy + new_raw * u_uv.zw;\n    vec4 old_c = texture2D(u_old_tex, old_uv);\n    vec4 new_c = texture2D(u_tex, new_uv);\n    if (u_has_alpha < 0.5) { old_c.a = 1.0; new_c.a = 1.0; }\n    vec4 col = mix(old_c, new_c, clamp(u_mix, 0.0, 1.0));\n    if (u_border_w > 0.0) {\n        float inner_a = 1.0 - smoothstep(-0.5, 0.5, d + u_border_w);\n        col = mix(u_border_col, col, inner_a);\n    }\n    gl_FragColor = vec4(col.rgb * (outer_a * u_opacity), col.a * outer_a * u_opacity);\n}\n";
+pub const blit_2d_frag: [:0]const u8 = "#version 100\nprecision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_tex;\nuniform float u_has_alpha;\nvoid main() {\n    vec4 c = texture2D(u_tex, v_uv);\n    if (u_has_alpha < 0.5) c.a = 1.0;\n    gl_FragColor = c;\n}\n";
+pub const blit_ext_frag: [:0]const u8 = "#version 100\n#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nvarying vec2 v_uv;\nuniform samplerExternalOES u_tex;\nuniform float u_has_alpha;\nvoid main() {\n    vec4 c = texture2D(u_tex, v_uv);\n    if (u_has_alpha < 0.5) c.a = 1.0;\n    gl_FragColor = c;\n}\n";
 pub const ui_sdf_frag: [:0]const u8 = "#version 100\nprecision highp float;\nvarying vec2 v_local;\nuniform vec2 u_size;\nuniform vec2 u_pad;\nuniform float u_radius;\nuniform float u_border_w;\nuniform vec4 u_fill_col;\nuniform vec4 u_border_col;\nuniform float u_shadow_sigma;\nuniform vec4 u_shadow_col;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 box_sz = u_size - u_pad * 2.0;\n    vec2 half_sz = box_sz * 0.5;\n    vec2 center = u_size * 0.5;\n    float r = min(u_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - center, half_sz, r);\n\n    vec4 out_col = vec4(0.0);\n    if (u_shadow_sigma > 0.5 && d > -1.0) {\n        float s = exp(-max(d, 0.0) * max(d, 0.0) / (2.0 * u_shadow_sigma * u_shadow_sigma));\n        float sa = s * u_shadow_col.a;\n        out_col = vec4(u_shadow_col.rgb * sa, sa);\n    }\n\n    float fill_a = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (fill_a > 0.001) {\n        vec4 body = u_fill_col;\n        if (u_border_w > 0.0) {\n            float inner_a = 1.0 - smoothstep(-0.5, 0.5, d + u_border_w);\n            body = mix(u_border_col, body, inner_a);\n        }\n        float a = body.a * fill_a;\n        vec4 premul = vec4(body.rgb * a, a);\n        out_col = premul + out_col * (1.0 - a);\n    }\n\n    if (out_col.a <= 0.001) discard;\n    gl_FragColor = out_col;\n}\n";
