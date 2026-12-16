@@ -199,6 +199,7 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/render/clip.malm", "src/render/clip_malm.zig" },
     .{ "src/input/touchpad.malm", "src/input/touchpad_malm.zig" },
     .{ "src/hal/presence.malm", "src/hal/presence_malm.zig" },
+    .{ "src/ring.malm", "src/ring_malm.zig" },
 };
 
 const system_libs = [_][]const u8{

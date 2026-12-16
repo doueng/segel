@@ -493,14 +493,15 @@ const ring_mod = @import("ring.zig");
 const ipc_mod = @import("bridge/ipc.zig");
 
 test "event ring grows past its first size and keeps FIFO order" {
+    const a = std.testing.allocator;
     var r = ring_mod.Ring(u32, 4, 64){};
-    defer r.deinit();
+    defer r.deinit(a);
     var i: u32 = 0;
-    while (i < 3) : (i += 1) try std.testing.expect(r.push(i));
+    while (i < 3) : (i += 1) try std.testing.expect(r.push(i, a));
     try std.testing.expectEqual(@as(?u32, 0), r.pop());
     // Wrapped, then grown: 2 is at the head, 3..39 follow.
     i = 3;
-    while (i < 40) : (i += 1) try std.testing.expect(r.push(i));
+    while (i < 40) : (i += 1) try std.testing.expect(r.push(i, a));
     i = 1;
     while (i < 40) : (i += 1) try std.testing.expectEqual(@as(?u32, i), r.pop());
     try std.testing.expectEqual(@as(?u32, null), r.pop());
@@ -508,14 +509,120 @@ test "event ring grows past its first size and keeps FIFO order" {
 }
 
 test "event ring at its max refuses and counts, never overwrites" {
+    const a = std.testing.allocator;
     var r = ring_mod.Ring(u32, 2, 8){};
-    defer r.deinit();
+    defer r.deinit(a);
     var i: u32 = 0;
-    while (i < 8) : (i += 1) try std.testing.expect(r.push(i));
-    try std.testing.expect(!r.push(99));
+    while (i < 8) : (i += 1) try std.testing.expect(r.push(i, a));
+    try std.testing.expect(!r.push(99, a));
     try std.testing.expectEqual(@as(u64, 1), r.dropped);
     i = 0;
     while (i < 8) : (i += 1) try std.testing.expectEqual(@as(?u32, i), r.pop());
+}
+
+/// An allocator whose nth allocation fails when bit n % 64 of `fails` is
+/// set: two rings given two of these with the same bits run out of memory
+/// at the same steps.
+const FlakyAlloc = struct {
+    child: std.mem.Allocator,
+    fails: u64,
+    n: u32 = 0,
+
+    fn allocator(self: *FlakyAlloc) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FlakyAlloc = @ptrCast(@alignCast(ctx));
+        defer self.n +%= 1;
+        if ((self.fails >> @intCast(self.n % 64)) & 1 == 1) return null;
+        return self.child.rawAlloc(len, alignment, ra);
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *FlakyAlloc = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
+/// What a differential ring case reached, so a run that never got there
+/// fails instead of passing on nothing.
+const RingReach = struct { grew: usize = 0, full: usize = 0, oom: usize = 0, wrapped: usize = 0, drained: usize = 0 };
+
+/// One case: a policy drawn for it, then the same steps on the hand Zig
+/// ring R and the Malm one M, compared after every step.
+fn ringCase(comptime R: type, comptime M: type, comptime max: usize, rnd: std.Random, reach: *RingReach) !void {
+    // Swarm: per case, how often to push (5..95%), how long (2..2000
+    // steps), and whether allocations fail (half the cases: none; else
+    // each of the first 64 with a chance of 1/8 to all).
+    const push_pct = rnd.intRangeAtMost(u8, 5, 95);
+    const steps: usize = switch (rnd.uintLessThan(u8, 3)) {
+        0 => rnd.intRangeAtMost(usize, 2, 9),
+        1 => rnd.intRangeAtMost(usize, 10, 200),
+        else => rnd.intRangeAtMost(usize, 201, 2000),
+    };
+    const fails: u64 = switch (rnd.uintLessThan(u8, 4)) {
+        0, 1 => 0,
+        2 => rnd.int(u64) & rnd.int(u64) & rnd.int(u64),
+        else => rnd.int(u64),
+    };
+    errdefer std.debug.print("ring case {s}: push {d}%, {d} steps, fails 0x{x}\n", .{ @typeName(M), push_pct, steps, fails });
+    var fr = FlakyAlloc{ .child = std.testing.allocator, .fails = fails };
+    var fm = FlakyAlloc{ .child = std.testing.allocator, .fails = fails };
+    var r = R{};
+    var m = M{};
+    defer r.deinit(fr.allocator());
+    defer m.deinit(fm.allocator());
+    var next: u32 = 0;
+    for (0..steps) |_| {
+        if (rnd.uintLessThan(u8, 100) < push_pct) {
+            const cap = r.items.len;
+            const dropped = r.dropped;
+            const want = r.push(next, fr.allocator());
+            try std.testing.expectEqual(want, m.push(next, fm.allocator()));
+            if (r.items.len > cap and cap > 0) reach.grew += 1;
+            if (!want and cap == max) reach.full += 1;
+            if (!want and cap < max) reach.oom += 1;
+            if (want and r.head + r.count > r.items.len) reach.wrapped += 1;
+            try std.testing.expectEqual(dropped + @intFromBool(!want), r.dropped);
+            next += 1;
+        } else {
+            const had = r.count;
+            try std.testing.expectEqual(r.pop(), m.pop());
+            if (had == 1) reach.drained += 1;
+        }
+        try std.testing.expectEqual(r.count, m.count);
+        try std.testing.expectEqual(r.items.len, m.items.len);
+        try std.testing.expectEqual(r.dropped, m.dropped);
+        try std.testing.expect(m.items.len <= max);
+    }
+    // what is left comes out in the same order
+    while (r.pop()) |v| try std.testing.expectEqual(@as(?u32, v), m.pop());
+    try std.testing.expectEqual(@as(?u32, null), m.pop());
+}
+
+test "Malm-generated Ring behaves as the hand-written Zig it replaced" {
+    // Differential (T511): ring.malm against ring_ref.zig, the hand Zig
+    // with its allocator made a parameter. Each instance below runs 300
+    // cases of pushes and pops with allocations that fail at the same
+    // steps on both sides; results, count, capacity and dropped agree after
+    // every step, and the rest drains in the same order. The instances span
+    // the limits: one slot, initial = max, doubling that lands on max
+    // exactly and one that is cut short of 2x by max, and segel's own.
+    const ref = @import("ring_ref.zig");
+    var prng = std.Random.DefaultPrng.init(0x7511);
+    const rnd = prng.random();
+    var reach = RingReach{};
+    for (0..300) |_| {
+        try ringCase(ref.Ring(u32, 1, 1), ring_mod.Ring(u32, 1, 1), 1, rnd, &reach);
+        try ringCase(ref.Ring(u32, 3, 3), ring_mod.Ring(u32, 3, 3), 3, rnd, &reach);
+        try ringCase(ref.Ring(u32, 2, 16), ring_mod.Ring(u32, 2, 16), 16, rnd, &reach);
+        try ringCase(ref.Ring(u32, 3, 10), ring_mod.Ring(u32, 3, 10), 10, rnd, &reach);
+        try ringCase(ref.Ring(u32, limits.event_queue_initial, limits.event_queue_max), ring_mod.Ring(u32, limits.event_queue_initial, limits.event_queue_max), limits.event_queue_max, rnd, &reach);
+    }
+    try std.testing.expect(reach.grew > 0);
+    try std.testing.expect(reach.full > 0);
+    try std.testing.expect(reach.oom > 0);
+    try std.testing.expect(reach.wrapped > 0);
+    try std.testing.expect(reach.drained > 0);
 }
 
 test "ipc output queue takes a message whole or not at all" {

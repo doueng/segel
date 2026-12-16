@@ -1,0 +1,63 @@
+;; A FIFO ring that grows on the heap, doubling from `initial` up to `max`
+;; items. A push past `max` is refused and counted in `dropped`, never lost
+;; unseen; so is one the allocator has no memory for. Used for the
+;; compositor's event queue, which wlroots callbacks fill and the Clojure
+;; main fiber drains.
+;;
+;; Malm (T511): zig build malm regenerates ring_malm.zig from it, and
+;; check.sh fails when the two disagree. Ring is a Zig function of T,
+;; initial and max returning the ring's struct, as the hand Zig was
+;; (ring_ref.zig keeps it as the oracle of tests.zig's differential test).
+;; push and deinit are ^:alloc: they take the caller's allocator last.
+(defgeneric Ring [T ^usize initial ^usize max]
+  {:requires [(> initial 0) (<= initial max)]}
+
+  ;; items[head], items[head+1], ... (mod its length) are the queue, count
+  ;; of them; Zig code makes an empty ring as .{}
+  (defstruct Ring [^(buf T) items ^usize head ^usize count ^u64 dropped]
+    {:invariant [(<= count (len items))
+                 (<= (len items) max)
+                 (or (= (len items) 0) (< head (len items)))]
+     :defaults {:items (empty-buf T) :head 0 :count 0 :dropped 0}})
+
+  ;; Room for one more: initial items at first, then twice as many up to
+  ;; max, the queue copied to the front. False when at max or out of memory.
+  (defn- ^:alloc ^bool grow [^(&mut Ring) self]
+    (let [^usize old (len (. self :items))]
+      (if (>= old max)
+        false
+        (if-some [fresh (alloc T (if (= old 0) initial (min (* old 2) max)))]
+          (let-mut [items fresh]
+            (loop [^usize i 0] {:bound (- (. self :count) i)}
+              (if (< i (. self :count))
+                (do (set! (aget items i) (aget (. self :items) (rem (+ (. self :head) i) old)))
+                    (recur (+ i 1)))
+                true))
+            (free! (. self :items))
+            (set! (. self :items) items)
+            (set! (. self :head) 0)
+            true)
+          false))))
+
+  ;; Append item; false (and dropped counts it) when full.
+  (defn ^:alloc ^bool push [^(&mut Ring) self ^T item]
+    (if (and (= (. self :count) (len (. self :items))) (not (grow self)))
+      (do (set! (. self :dropped) (+ (. self :dropped) 1))
+          false)
+      (do (set! (aget (. self :items) (rem (+ (. self :head) (. self :count)) (len (. self :items)))) item)
+          (set! (. self :count) (+ (. self :count) 1))
+          true)))
+
+  ;; The oldest item, taken off the queue; nil when it is empty.
+  (defn ^(? T) pop [^(&mut Ring) self]
+    (if (= (. self :count) 0)
+      nil
+      (let [item (aget (. self :items) (. self :head))]
+        (set! (. self :head) (rem (+ (. self :head) 1) (len (. self :items))))
+        (set! (. self :count) (- (. self :count) 1))
+        (some item))))
+
+  ;; Gives the items back to the allocator: an empty ring again.
+  (defn ^:alloc ^void deinit [^(&mut Ring) self]
+    (free! (. self :items))
+    (set! self (Ring (empty-buf T) 0 0 0))))

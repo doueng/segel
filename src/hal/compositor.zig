@@ -111,7 +111,7 @@ pub const EventQueue = struct {
     dropped: u64 = 0,
 
     pub fn push(self: *EventQueue, ev: Event) void {
-        if (!self.ring.push(ev)) {
+        if (!self.ring.push(ev, std.heap.c_allocator)) {
             self.dropped += 1;
             if (self.dropped == 1) std.debug.print("segel: event queue full at {d}; dropping events\n", .{limits.event_queue_max});
         }
