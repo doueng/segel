@@ -130,6 +130,12 @@ pub fn main(init: std.process.Init) !u8 {
     try k.setup();
     try h.run("router/keystroke", .{ .max_allocs = 0 }, k, Keys.key);
     // 3 panels (a few glass windows: few, large boxes) and 12 (many, small).
+    // Compare Malm with Zig on insn/op, which is exact run to run. Cycles are
+    // not: glass-cut-12-zig runs at ~2063 or ~2170 cycles/op (692 or 727 ns at
+    // 3 GHz), flipping between runs of one binary (within one under load),
+    // with or without ASLR, so neither a rebuild's code alignment nor the
+    // timer. The fast gate (zig build perf) fails only on instructions;
+    // cycles warn past 10%, so this 5% step can't flake it (T515).
     inline for (.{ 3, 12 }) |panels| {
         const name = std.fmt.comptimePrint("clip/glass-cut-{d}", .{panels});
         var cut_malm: Cut(api.clip, panels) = .{};
