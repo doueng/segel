@@ -321,6 +321,13 @@ class KernelNetem:
         sh(*self.ns, 'ip', 'addr', 'add', '10.77.0.2/24', 'dev', 'vn1')
         sh(*self.ns, 'ip', 'link', 'set', 'vn1', 'up')
         sh(*self.ns, 'ip', 'link', 'set', 'lo', 'up')
+        # Linux backs a lost segment's retransmission off up to 120 s, so a
+        # reply crawling through 30% loss at 64 kbit stayed stuck for 30 s
+        # after heal(). Capped at 1 s (kernels from 6.15), a healed link
+        # resumes within a second, as the reply properties expect.
+        for pre in ([], self.ns):
+            subprocess.run(pre + ['sh', '-c', 'echo 1000 > /proc/sys/net/ipv4/tcp_rto_max_ms'],
+                           capture_output=True)
         self.profile = None
         self.set_profile(profile)
         here = os.path.dirname(os.path.abspath(__file__))

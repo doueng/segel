@@ -133,19 +133,6 @@ def test_ipc_under_netem(tc):
 
 # -- focused IPC properties: one knob each, so Hegel shrinks to a threshold ----
 
-def read_all(s, timeout):
-    s.settimeout(timeout)
-    out = b''
-    try:
-        while True:
-            d = s.recv(65536)
-            if not d:
-                return out, True
-            out += d
-    except (socket.timeout, OSError):
-        return out, False
-
-
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)
 def test_ipc_replies_arrive_whole(tc):
     """A ctl reply of n characters arrives whole, newline-terminated, to a
@@ -159,9 +146,9 @@ def test_ipc_replies_arrive_whole(tc):
         s.connect(w.ipc_shaped)
         s.sendall(f'(apply str (repeat {n} "y"))\n'.encode())
         s.shutdown(socket.SHUT_WR)
-        out, eof = read_all(s, 20)
+        out = w.read_reply(s, 20)
         s.close()
-        tc.note(f'got {len(out)} of {n + 3} bytes, eof {eof}')
+        tc.note(f'got {len(out)} of {n + 3} bytes')
         assert out == b'"' + b'y' * n + b'"\n', f'reply of {n} chars arrived as {len(out)} bytes'
         w.probe('reply')
     finally:
@@ -204,7 +191,7 @@ def test_ipc_burst_is_served(tc):
             s.sendall(b'(segel.main/focused)\n' * r + (b'(count "' + b'z' * 700 + b'")\n') * long_frac)
             s.shutdown(socket.SHUT_WR)
             socks.append(s)
-        got = [read_all(s, 4)[0].count(b'\n') for s in socks]
+        got = [w.read_reply(s, 4).count(b'\n') for s in socks]
         for s in socks:
             s.close()
         w.ipc_shaper.heal()

@@ -40,6 +40,25 @@ class InvariantBroken(AssertionError):
     pass
 
 
+def read_to_eof(s, timeout):
+    """Bytes read from s until EOF or timeout seconds in all, and whether
+    EOF came."""
+    end = time.monotonic() + timeout
+    out = b''
+    try:
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return out, False
+            s.settimeout(left)
+            d = s.recv(1 << 20)
+            if not d:
+                return out, True
+            out += d
+    except (socket.timeout, OSError):
+        return out, False
+
+
 def malformed_bytes(kind, rng):
     """Bytes to send right after a valid get_registry, by kind."""
     if kind == 'truncated_header':
@@ -401,20 +420,26 @@ class World:
         s.sendall(f'(apply str (repeat {n} "y"))\n'.encode())
         s.shutdown(socket.SHUT_WR)
         time.sleep(read_delay_ms / 1000.0)
-        s.settimeout(10)
-        out = b''
-        try:
-            while True:
-                d = s.recv(1 << 20)
-                if not d:
-                    break
-                out += d
-        except (socket.timeout, OSError):
-            pass
+        out = self.read_reply(s, 10)
         s.close()
         if out != b'"' + b'y' * n + b'"\n':
             raise InvariantBroken(f'a {n}-char ctl reply arrived as {len(out)} of {n + 3} bytes'
                                   f'{"" if out.endswith(b"\n") else ", no final newline"}')
+
+    def read_reply(self, s, timeout):
+        """Read s to EOF. Real TCP at 30% loss backs off its retransmissions
+        past any fixed deadline (a 402-char reply took 14.7 s in 1 of 25
+        tries), so a reply still incomplete after timeout gets the link healed
+        and 30 s more, then the profile back: a reply segel cut short never
+        completes, one the link only slowed always does."""
+        out, eof = read_to_eof(s, timeout)
+        if not eof:
+            profile = self.ipc_shaper.profile
+            self.ipc_shaper.heal()
+            more, eof = read_to_eof(s, 30)
+            out += more
+            self.ipc_shaper.set_profile(profile)
+        return out
 
     def do_subscriber_overflow(self, n, read_delay_ms):
         """A subscriber with a 1 KB receive buffer sleeps through n events.
