@@ -155,6 +155,85 @@
                  "}\n")]
     (list 'defconst (with-meta sym {:tag 'cstr}) src)))
 
+(defcomptime def-term-shaders []
+  (let [bg-v (str "#version 100\n"
+                  "precision highp float;\n"
+                  "attribute vec2 a_pos;\n"
+                  "attribute vec4 a_col;\n"
+                  "uniform vec4 u_proj;\n"
+                  "uniform vec4 u_clip_rect;\n"
+                  "varying vec2 v_local;\n"
+                  "varying vec4 v_col;\n"
+                  "void main() {\n"
+                  "    gl_Position = vec4(a_pos.x * u_proj.x + u_proj.z, a_pos.y * u_proj.y + u_proj.w, 0.0, 1.0);\n"
+                  "    v_local = a_pos - u_clip_rect.xy;\n"
+                  "    v_col = a_col;\n"
+                  "}\n")
+        bg-f (str "#version 100\n"
+                  "precision highp float;\n"
+                  "varying vec2 v_local;\n"
+                  "varying vec4 v_col;\n"
+                  "uniform vec4 u_clip_rect;\n"
+                  "uniform float u_clip_radius;\n\n"
+                  (glsl-sd-round-box) "\n"
+                  "void main() {\n"
+                  "    vec2 half_sz = u_clip_rect.zw * 0.5;\n"
+                  "    float r = min(u_clip_radius, min(half_sz.x, half_sz.y));\n"
+                  "    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n"
+                  "    float mask = 1.0 - smoothstep(-0.5, 0.5, d);\n"
+                  "    float a = v_col.a * mask;\n"
+                  "    if (a <= 0.001) discard;\n"
+                  "    gl_FragColor = vec4(v_col.rgb * a, a);\n"
+                  "}\n")
+        gl-v (str "#version 100\n"
+                  "precision highp float;\n"
+                  "attribute vec2 a_pos;\n"
+                  "attribute vec2 a_uv;\n"
+                  "attribute vec4 a_col;\n"
+                  "uniform vec4 u_proj;\n"
+                  "uniform vec4 u_clip_rect;\n"
+                  "varying vec2 v_local;\n"
+                  "varying vec2 v_uv;\n"
+                  "varying vec4 v_col;\n"
+                  "void main() {\n"
+                  "    gl_Position = vec4(a_pos.x * u_proj.x + u_proj.z, a_pos.y * u_proj.y + u_proj.w, 0.0, 1.0);\n"
+                  "    v_local = a_pos - u_clip_rect.xy;\n"
+                  "    v_uv = a_uv;\n"
+                  "    v_col = a_col;\n"
+                  "}\n")
+        gl-f (str "#version 100\n"
+                  "precision highp float;\n"
+                  "varying vec2 v_local;\n"
+                  "varying vec2 v_uv;\n"
+                  "varying vec4 v_col;\n"
+                  "uniform vec4 u_clip_rect;\n"
+                  "uniform float u_clip_radius;\n"
+                  "uniform sampler2D u_atlas;\n"
+                  "uniform float u_is_color;\n\n"
+                  (glsl-sd-round-box) "\n"
+                  "void main() {\n"
+                  "    vec2 half_sz = u_clip_rect.zw * 0.5;\n"
+                  "    float r = min(u_clip_radius, min(half_sz.x, half_sz.y));\n"
+                  "    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n"
+                  "    float mask = 1.0 - smoothstep(-0.5, 0.5, d);\n"
+                  "    if (mask <= 0.001) discard;\n"
+                  "    if (u_is_color > 0.5) {\n"
+                  "        vec4 t = texture2D(u_atlas, v_uv) * (v_col.a * mask);\n"
+                  "        if (t.a <= 0.001) discard;\n"
+                  "        gl_FragColor = t;\n"
+                  "    } else {\n"
+                  "        float cov = texture2D(u_atlas, v_uv).a;\n"
+                  "        float a = cov * v_col.a * mask;\n"
+                  "        if (a <= 0.001) discard;\n"
+                  "        gl_FragColor = vec4(v_col.rgb * a, a);\n"
+                  "    }\n"
+                  "}\n")]
+    (list 'do
+          (list 'defconst (with-meta 'term_bg_vert {:tag 'cstr}) bg-v)
+          (list 'defconst (with-meta 'term_bg_frag {:tag 'cstr}) bg-f)
+          (list 'defconst (with-meta 'term_glyph_vert {:tag 'cstr}) gl-v)
+          (list 'defconst (with-meta 'term_glyph_frag {:tag 'cstr}) gl-f))))
+
 (comptime (def-quad-verts))
 (comptime (def-window-frag 'window_2d_frag false))
 (comptime (def-window-frag 'window_ext_frag true))
@@ -163,6 +242,7 @@
 (comptime (def-blit-frag 'blit_2d_frag false))
 (comptime (def-blit-frag 'blit_ext_frag true))
 (comptime (def-ui-sdf-frag))
+(comptime (def-term-shaders))
 
 (defconst ^cstr color_glyph_frag "#version 100\nprecision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_atlas;\nuniform vec4 u_color;\nvoid main() {\n    vec4 t = texture2D(u_atlas, v_uv) * u_color.a;\n    if (t.a <= 0.001) discard;\n    gl_FragColor = t;\n}\n")
 

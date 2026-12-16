@@ -1847,3 +1847,62 @@ test "Malm-generated router routes as the hand-written Zig it replaced" {
         std.debug.print("  bindings, leader nodes, app routes full: {any}\n  paired release, hold ended by a modifier, 64-byte class route: {any}\n", .{ fulls, paths });
     }
 }
+
+test "SGTG v1 TermGrid ABI layout, double-buffered snapshot read, and row bg coalescing" {
+    const tg = @import("render/termgrid.zig");
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(tg.TermCell));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(tg.TermGridHeader));
+    try std.testing.expectEqual(@as(usize, 128), @offsetOf(tg.TermGridShm, "buf"));
+
+    try std.testing.expectEqualStrings("slot-42", tg.parseSlotName("brygga-slot slot-42").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), tg.parseSlotName("other title"));
+    try std.testing.expectEqual(@as(?[]const u8, null), tg.parseSlotName("brygga-slot ../escape"));
+
+    // Allocate TermGridShm on page_allocator so we don't blow test stack (~1 MiB).
+    const shm = try std.heap.page_allocator.create(tg.TermGridShm);
+    defer std.heap.page_allocator.destroy(shm);
+    @memset(std.mem.asBytes(shm), 0);
+
+    // Uninitialized header returns null.
+    try std.testing.expect(tg.readSnapshot(shm) == null);
+
+    shm.hdr.magic = tg.MAGIC;
+    shm.hdr.version = tg.VERSION;
+    shm.hdr.cell_w = 10;
+    shm.hdr.cell_h = 20;
+    shm.hdr.font_px = 15;
+    shm.hdr.buf_cols[1] = 4;
+    shm.hdr.buf_rows[1] = 2;
+    shm.hdr.buf_flags[1] = tg.FLAG_READY | tg.FLAG_OPAQUE | tg.FLAG_CURSOR_VIS;
+    shm.hdr.buf_cursor_x[1] = 2;
+    shm.hdr.buf_cursor_y[1] = 1;
+    shm.buf[1][0] = .{ .cp = 'H', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x112233FF, .attrs = tg.ATTR_BG_CUSTOM };
+    shm.buf[1][1] = .{ .cp = 'i', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x112233FF, .attrs = tg.ATTR_BG_CUSTOM };
+    shm.buf[1][2] = .{ .cp = '!', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x445566FF, .attrs = tg.ATTR_BG_CUSTOM };
+    shm.buf[1][3] = .{ .cp = ' ', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x000000FF, .attrs = 0 };
+    @atomicStore(u32, &shm.hdr.active_buf, 1, .release);
+    @atomicStore(u64, &shm.hdr.gen, 1, .release);
+
+    const snap = tg.readSnapshot(shm).?;
+    try std.testing.expect(snap.isReady());
+    try std.testing.expect(snap.isOpaque());
+    try std.testing.expect(snap.cursorVisible());
+    try std.testing.expectEqual(@as(u16, 4), snap.cols);
+    try std.testing.expectEqual(@as(u16, 2), snap.rows);
+    try std.testing.expectEqual(@as(u32, 'H'), snap.cells[0].cp);
+
+    var runs: [8]tg.BgRun = undefined;
+    const nruns = tg.coalesceRowBg(snap.cells[0..4], &runs);
+    try std.testing.expectEqual(@as(usize, 2), nruns);
+    try std.testing.expectEqual(@as(u16, 0), runs[0].x0);
+    try std.testing.expectEqual(@as(u16, 2), runs[0].x1);
+    try std.testing.expectEqual(@as(u32, 0x112233FF), runs[0].rgba);
+    try std.testing.expectEqual(@as(u16, 2), runs[1].x0);
+    try std.testing.expectEqual(@as(u16, 3), runs[1].x1);
+    try std.testing.expectEqual(@as(u32, 0x445566FF), runs[1].rgba);
+
+    // FLAG_HAS_IMAGES forces graceful fallback to Wayland surface.
+    shm.hdr.buf_flags[1] |= tg.FLAG_HAS_IMAGES;
+    const img_snap = tg.readSnapshot(shm).?;
+    try std.testing.expect(!img_snap.isReady());
+}

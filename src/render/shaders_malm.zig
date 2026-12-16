@@ -2,119 +2,119 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const safe_mode = builtin.mode == .debug or builtin.mode == .safe;
-fn rt(comptime T: type, v: T) T {
-    var x: T = v;
-    _ = &x;
-    return x;
+fn rt(comptime m__T: type, m__v: m__T) m__T {
+    var m__x: m__T = m__v;
+    _ = &m__x;
+    return m__x;
 }
-fn mneg(v: anytype) bool {
-    if (comptime @typeInfo(@TypeOf(v)).int.signedness == .signed) return v < 0;
+fn mneg(m__v: anytype) bool {
+    if (comptime @typeInfo(@TypeOf(m__v)).int.signedness == .signed) return m__v < 0;
     return false;
 }
 /// Malm's rem is total apart from a zero divisor: a signed divisor of -1
 /// gives 0. Zig's @rem(MIN, -1) is LLVM srem's undefined case, which
 /// ReleaseSafe does not check (T500: it printed garbage or hung).
-fn mrem(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    if (comptime @typeInfo(@TypeOf(a)).int.signedness == .signed) {
-        if (b == -1) return 0;
+fn mrem(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    if (comptime @typeInfo(@TypeOf(m__a)).int.signedness == .signed) {
+        if (m__b == -1) return 0;
     }
-    return @rem(a, b);
+    return @rem(m__a, m__b);
 }
-fn mshl(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshl(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a << @as(std.math.Log2Int(T), @intCast(b));
+    return m__a << @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-fn mshr(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshr(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a >> @as(std.math.Log2Int(T), @intCast(b));
+    return m__a >> @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-inline fn maget(a: anytype, idx: anytype) @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+inline fn maget(m__a: anytype, m__idx: anytype) @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    return a[@as(usize, @intCast(idx))];
+    return m__a[@as(usize, @intCast(m__idx))];
 }
 /// A pointer to an array's element at idx (aget-ref), index checked as maget.
-inline fn magetp(a: anytype, idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+inline fn magetp(m__a: anytype, m__idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    return &a[@as(usize, @intCast(idx))];
+    return &m__a[@as(usize, @intCast(m__idx))];
 }
 /// A slice's element at idx: Malm's index check, under safe_mode only.
-inline fn msget(s: anytype, idx: anytype) @typeInfo(@TypeOf(s)).pointer.child {
+inline fn msget(m__s: anytype, m__idx: anytype) @typeInfo(@TypeOf(m__s)).pointer.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= s.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(idx))];
+    return m__s[@as(usize, @intCast(m__idx))];
 }
 /// Elements lo up to hi of s: lo <= hi <= s.len, checked under safe_mode.
-inline fn msub(comptime T: type, s: []const T, lo: anytype, hi: anytype) []const T {
+inline fn msub(comptime m__T: type, m__s: []const m__T, m__lo: anytype, m__hi: anytype) []const m__T {
     if (comptime safe_mode) {
-        if (mneg(lo) or mneg(hi) or lo > hi or hi > s.len) @panic("index out of bounds");
+        if (mneg(m__lo) or mneg(m__hi) or m__lo > m__hi or m__hi > m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(lo))..@as(usize, @intCast(hi))];
+    return m__s[@as(usize, @intCast(m__lo))..@as(usize, @intCast(m__hi))];
 }
 /// Struct invariants of everything *p holds, innermost first: what malm
 /// checks at calls and returns (malm.interp/check-deep-inv). A struct with
 /// an :invariant declares it as malm_inv.
-fn mcarries(comptime T: type) bool {
-    switch (@typeInfo(T)) {
-        .@"struct" => |s| {
-            if (@hasDecl(T, "malm_inv")) return true;
-            inline for (s.field_types) |ft| if (comptime mcarries(ft)) return true;
+fn mcarries(comptime m__T: type) bool {
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            if (@hasDecl(m__T, "malm_inv")) return true;
+            inline for (m__s.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
             return false;
         },
-        .@"union" => |u| {
-            inline for (u.field_types) |ft| if (comptime mcarries(ft)) return true;
+        .@"union" => |m__u| {
+            inline for (m__u.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
             return false;
         },
-        .array => |a| return mcarries(a.child),
-        .optional => |o| return mcarries(o.child),
-        .error_union => |e| return mcarries(e.payload),
+        .array => |m__a| return mcarries(m__a.child),
+        .optional => |m__o| return mcarries(m__o.child),
+        .error_union => |m__e| return mcarries(m__e.payload),
         else => return false,
     }
 }
-fn mdeep(p: anytype) void {
-    const T = @TypeOf(p.*);
-    if (comptime !mcarries(T)) return;
-    switch (@typeInfo(T)) {
-        .@"struct" => |s| {
-            inline for (s.field_names) |fname| mdeep(&@field(p.*, fname));
-            if (comptime @hasDecl(T, "malm_inv")) T.malm_inv(p);
+fn mdeep(m__p: anytype) void {
+    const m__T = @TypeOf(m__p.*);
+    if (comptime !mcarries(m__T)) return;
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            inline for (m__s.field_names) |m__fname| mdeep(&@field(m__p.*, m__fname));
+            if (comptime @hasDecl(m__T, "malm_inv")) m__T.malm_inv(m__p);
         },
-        .@"union" => switch (p.*) {
-            inline else => |*x| mdeep(x),
+        .@"union" => switch (m__p.*) {
+            inline else => |*m__x| mdeep(m__x),
         },
-        .array => for (p) |*x| mdeep(x),
-        .optional => if (p.*) |*x| mdeep(x),
-        .error_union => if (p.*) |*x| mdeep(x) else |_| {},
+        .array => for (m__p) |*m__x| mdeep(m__x),
+        .optional => if (m__p.*) |*m__x| mdeep(m__x),
+        .error_union => if (m__p.*) |*m__x| mdeep(m__x) else |_| {},
         else => {},
     }
 }
-fn mchk(v: anytype) @TypeOf(v) {
-    if (comptime safe_mode) mdeep(&v);
-    return v;
+fn mchk(m__v: anytype) @TypeOf(m__v) {
+    if (comptime safe_mode) mdeep(&m__v);
+    return m__v;
 }
-fn mchkp(p: anytype) @TypeOf(p) {
-    if (comptime safe_mode) mdeep(p);
-    return p;
+fn mchkp(m__p: anytype) @TypeOf(m__p) {
+    if (comptime safe_mode) mdeep(m__p);
+    return m__p;
 }
-inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) @TypeOf(a) {
+inline fn maset(m__a: anytype, m__idx: anytype, m__v: @typeInfo(@TypeOf(m__a)).array.child) @TypeOf(m__a) {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    var out_a = a;
-    out_a[@as(usize, @intCast(idx))] = v;
-    return out_a;
+    var m__out_a = m__a;
+    m__out_a[@as(usize, @intCast(m__idx))] = m__v;
+    return m__out_a;
 }
 pub const color_glyph_frag: [:0]const u8 = "#version 100\nprecision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_atlas;\nuniform vec4 u_color;\nvoid main() {\n    vec4 t = texture2D(u_atlas, v_uv) * u_color.a;\n    if (t.a <= 0.001) discard;\n    gl_FragColor = t;\n}\n";
 pub const glyph_frag: [:0]const u8 = "#version 100\nprecision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_atlas;\nuniform vec4 u_color;\nvoid main() {\n    float cov = texture2D(u_atlas, v_uv).a;\n    float a = cov * u_color.a;\n    if (a <= 0.001) discard;\n    gl_FragColor = vec4(u_color.rgb * a, a);\n}\n";
@@ -127,3 +127,7 @@ pub const window_morph_ext_frag: [:0]const u8 = "#version 100\n#extension GL_OES
 pub const blit_2d_frag: [:0]const u8 = "#version 100\nprecision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_tex;\nuniform float u_has_alpha;\nvoid main() {\n    vec4 c = texture2D(u_tex, v_uv);\n    if (u_has_alpha < 0.5) c.a = 1.0;\n    gl_FragColor = c;\n}\n";
 pub const blit_ext_frag: [:0]const u8 = "#version 100\n#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nvarying vec2 v_uv;\nuniform samplerExternalOES u_tex;\nuniform float u_has_alpha;\nvoid main() {\n    vec4 c = texture2D(u_tex, v_uv);\n    if (u_has_alpha < 0.5) c.a = 1.0;\n    gl_FragColor = c;\n}\n";
 pub const ui_sdf_frag: [:0]const u8 = "#version 100\nprecision highp float;\nvarying vec2 v_local;\nuniform vec2 u_size;\nuniform vec2 u_pad;\nuniform float u_radius;\nuniform float u_border_w;\nuniform vec4 u_fill_col;\nuniform vec4 u_border_col;\nuniform float u_shadow_sigma;\nuniform vec4 u_shadow_col;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 box_sz = u_size - u_pad * 2.0;\n    vec2 half_sz = box_sz * 0.5;\n    vec2 center = u_size * 0.5;\n    float r = min(u_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - center, half_sz, r);\n\n    vec4 out_col = vec4(0.0);\n    if (u_shadow_sigma > 0.5 && d > -1.0) {\n        float s = exp(-max(d, 0.0) * max(d, 0.0) / (2.0 * u_shadow_sigma * u_shadow_sigma));\n        float sa = s * u_shadow_col.a;\n        out_col = vec4(u_shadow_col.rgb * sa, sa);\n    }\n\n    float fill_a = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (fill_a > 0.001) {\n        vec4 body = u_fill_col;\n        if (u_border_w > 0.0) {\n            float inner_a = 1.0 - smoothstep(-0.5, 0.5, d + u_border_w);\n            body = mix(u_border_col, body, inner_a);\n        }\n        float a = body.a * fill_a;\n        vec4 premul = vec4(body.rgb * a, a);\n        out_col = premul + out_col * (1.0 - a);\n    }\n\n    if (out_col.a <= 0.001) discard;\n    gl_FragColor = out_col;\n}\n";
+pub const term_bg_vert: [:0]const u8 = "#version 100\nprecision highp float;\nattribute vec2 a_pos;\nattribute vec4 a_col;\nuniform vec4 u_proj;\nuniform vec4 u_clip_rect;\nvarying vec2 v_local;\nvarying vec4 v_col;\nvoid main() {\n    gl_Position = vec4(a_pos.x * u_proj.x + u_proj.z, a_pos.y * u_proj.y + u_proj.w, 0.0, 1.0);\n    v_local = a_pos - u_clip_rect.xy;\n    v_col = a_col;\n}\n";
+pub const term_bg_frag: [:0]const u8 = "#version 100\nprecision highp float;\nvarying vec2 v_local;\nvarying vec4 v_col;\nuniform vec4 u_clip_rect;\nuniform float u_clip_radius;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 half_sz = u_clip_rect.zw * 0.5;\n    float r = min(u_clip_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n    float mask = 1.0 - smoothstep(-0.5, 0.5, d);\n    float a = v_col.a * mask;\n    if (a <= 0.001) discard;\n    gl_FragColor = vec4(v_col.rgb * a, a);\n}\n";
+pub const term_glyph_vert: [:0]const u8 = "#version 100\nprecision highp float;\nattribute vec2 a_pos;\nattribute vec2 a_uv;\nattribute vec4 a_col;\nuniform vec4 u_proj;\nuniform vec4 u_clip_rect;\nvarying vec2 v_local;\nvarying vec2 v_uv;\nvarying vec4 v_col;\nvoid main() {\n    gl_Position = vec4(a_pos.x * u_proj.x + u_proj.z, a_pos.y * u_proj.y + u_proj.w, 0.0, 1.0);\n    v_local = a_pos - u_clip_rect.xy;\n    v_uv = a_uv;\n    v_col = a_col;\n}\n";
+pub const term_glyph_frag: [:0]const u8 = "#version 100\nprecision highp float;\nvarying vec2 v_local;\nvarying vec2 v_uv;\nvarying vec4 v_col;\nuniform vec4 u_clip_rect;\nuniform float u_clip_radius;\nuniform sampler2D u_atlas;\nuniform float u_is_color;\n\nfloat sdRoundBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nvoid main() {\n    vec2 half_sz = u_clip_rect.zw * 0.5;\n    float r = min(u_clip_radius, min(half_sz.x, half_sz.y));\n    float d = sdRoundBox(v_local - half_sz, half_sz, r);\n    float mask = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (mask <= 0.001) discard;\n    if (u_is_color > 0.5) {\n        vec4 t = texture2D(u_atlas, v_uv) * (v_col.a * mask);\n        if (t.a <= 0.001) discard;\n        gl_FragColor = t;\n    } else {\n        float cov = texture2D(u_atlas, v_uv).a;\n        float a = cov * v_col.a * mask;\n        if (a <= 0.001) discard;\n        gl_FragColor = vec4(v_col.rgb * a, a);\n    }\n}\n";

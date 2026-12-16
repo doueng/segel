@@ -736,6 +736,7 @@ pub const Compositor = struct {
         @memcpy(self.socket_name_buf[0..sn], sock_s[0..sn]);
         self.socket_name_buf[sn] = 0;
         self.socket_name_len = sn;
+        self.gpu.termgrid.init(self.socket_name_buf[0..sn]);
 
         if (!c.wlr_backend_start(backend)) return error.BackendStartFailed;
 
@@ -3493,10 +3494,11 @@ pub const Compositor = struct {
             // A new buffer size or geometry moves the buffer in its slot and
             // uncovers or covers the backdrop beside it (scene.placeBuffer),
             // which the surface's damage (its new extent only) misses:
-            // repaint the whole slot.
+            // repaint the whole slot. Also repaint whole slot if SGTG grid updated.
+            const grid_updated = w.comp.gpu.termgrid.checkUpdated(@intCast(w.id));
             const g = tl.base.*.geometry;
             const drawn = [6]i32{ surf.*.current.width, surf.*.current.height, g.x, g.y, g.width, g.height };
-            if (!std.mem.eql(i32, &drawn, &w.drawn)) {
+            if (grid_updated or !std.mem.eql(i32, &drawn, &w.drawn)) {
                 w.drawn = drawn;
                 const slot = scene_mod.Rect{
                     .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale) - pad,
@@ -3547,6 +3549,7 @@ pub const Compositor = struct {
                 comp.scanout_feedback_surf = null;
             }
         }
+        comp.gpu.termgrid.remove(@intCast(wid));
         removeListener(&w.l_map);
         removeListener(&w.l_unmap);
         removeListener(&w.l_commit);
@@ -3570,6 +3573,7 @@ pub const Compositor = struct {
     fn onWinSetTitle(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
         const w: *Window = @fieldParentPtr("l_set_title", @as(*c.wl_listener, @ptrCast(listener)));
         if (w.toplevel) |tl| Window.copyStr(&w.title, &w.title_len, tl.title);
+        w.comp.gpu.termgrid.bindTag(@intCast(w.id), w.titleSlice());
         w.comp.ftlUpdate(w);
         var ev = Event{ .kind = .window_title, .id = w.id };
         ev.setText(w.titleSlice());
@@ -3607,6 +3611,7 @@ pub const Compositor = struct {
         const raw = ev.toplevel.*.base.*.data orelse return;
         const w: *Window = @ptrCast(@alignCast(raw));
         Window.copyStr(&w.tag, &w.tag_len, ev.tag);
+        self.gpu.termgrid.bindTag(@intCast(w.id), w.tagSlice());
         var qev = Event{ .kind = .window_tag, .id = w.id };
         qev.setText(w.tagSlice());
         self.events.push(qev);

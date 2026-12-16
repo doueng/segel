@@ -13,3 +13,7 @@ pub const blit_ext_frag = m.blit_ext_frag;
 pub const ui_sdf_frag = m.ui_sdf_frag;
 pub const color_glyph_frag = m.color_glyph_frag;
 pub const glyph_frag = m.glyph_frag;
+pub const term_bg_vert = m.term_bg_vert;
+pub const term_bg_frag = m.term_bg_frag;
+pub const term_glyph_vert = m.term_glyph_vert;
+pub const term_glyph_frag = m.term_glyph_frag;
