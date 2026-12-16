@@ -1,0 +1,58 @@
+;; Direct non-blocking client for roder (/run/roder.sock) (Wave 4).
+;; Migrated from src/hal/roder.zig (64 LOC): deduplicates consecutive focus
+;; classes in pure Malm and uses defer + zig-import "sys" for non-blocking
+;; AF_UNIX socket writes.
+(zig-import "sys" :as sys)
+
+(defarray PathBuf 128 u8)
+(defarray ClassBuf 64 u8)
+
+(defstruct RoderClient [^PathBuf sock-path-buf ^usize sock-path-len
+                        ^ClassBuf last-class ^usize last-class-len
+                        ^u64 pushes-ok ^u64 pushes-err]
+  {:defaults {:sock-path-buf (array-repeat PathBuf 0u8) :sock-path-len 0usize
+              :last-class (array-repeat ClassBuf 0u8) :last-class-len 0usize
+              :pushes-ok 0u64 :pushes-err 0u64}
+   :methods {:init roder-init :pushFocus roder-push-focus}})
+
+(defn ^RoderClient roder-init [^(slice u8) path]
+  (let [n (min (len path) 128usize)]
+    (let-mut [k (RoderClient (array-repeat PathBuf 0u8) n
+                             (array-repeat ClassBuf 0u8) 0usize 0u64 0u64)]
+      (loop [^usize i 0usize] {:bound (- n i)}
+        (if (< i n)
+          (do (set! (aget (. k :sock-path-buf) i) (aget path i))
+              (recur (+ i 1usize)))
+          false))
+      k)))
+
+(defn- ^bool same-last-class [^(& RoderClient) self ^(slice u8) cls ^usize clen]
+  (if (not= clen (. self :last-class-len))
+    false
+    (loop [^usize i 0usize] {:bound (- clen i)}
+      (if (< i clen)
+        (if (not= (aget (. self :last-class) i) (aget cls i))
+          false
+          (recur (+ i 1usize)))
+        true))))
+
+(defn ^void roder-push-focus [^(&mut RoderClient) self ^(slice u8) class-name]
+  (if (= (. self :sock-path-len) 0usize)
+    false
+    (let [^(slice u8) cls (if (= (len class-name) 0usize) "none" class-name)
+          clen (min (len cls) 64usize)]
+      (if (same-last-class self cls clen)
+        false
+        (do
+          (loop [^usize i 0usize] {:bound (- clen i)}
+            (if (< i clen)
+              (do (set! (aget (. self :last-class) i) (aget cls i))
+                  (recur (+ i 1usize)))
+              false))
+          (set! (. self :last-class-len) clen)
+          (let [ok (zig-expr bool "blk_rf: { const posix = std.posix; const fd = sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0) catch break :blk_rf false; defer sys.close(fd); var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) }; const plen = ($0).sock_path_len; if (plen >= addr.path.len) break :blk_rf true; @memcpy(addr.path[0..plen], ($0).sock_path_buf[0..plen]); sys.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch break :blk_rf false; var msg: [96]u8 = undefined; const line = std.fmt.bufPrint(&msg, \"focus {s}\\n\", .{($1)[0..$2]}) catch break :blk_rf true; _ = sys.send(fd, line) catch break :blk_rf false; break :blk_rf true; }"
+                             (addr-mut self) cls clen)]
+            (if ok
+              (set! (. self :pushes-ok) (+ (. self :pushes-ok) 1u64))
+              (set! (. self :pushes-err) (+ (. self :pushes-err) 1u64)))
+            false))))))

@@ -24,6 +24,7 @@ const greetd_mod = @import("../bridge/greetd.zig");
 const ring_mod = @import("../ring.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
 const presence = @import("presence.zig");
+const wl_hooks = @import("wl_hooks_malm.zig");
 
 pub const BackendMode = enum {
     auto,
@@ -1659,21 +1660,8 @@ pub const Compositor = struct {
         self.applyOutputRoles();
     }
 
-    /// xdg_system_bell_v1.ring: the window it came from (or none) is marked
-    /// urgent, as a bell character in a terminal does on sway.
-    fn onBellRing(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
-        const self: *Compositor = @fieldParentPtr("l_bell_ring", @as(*c.wl_listener, @ptrCast(listener)));
-        const ev: *c.wlr_xdg_system_bell_v1_ring_event = @ptrCast(@alignCast(data orelse return));
-        const surf = ev.surface orelse return;
-        const root = c.wlr_surface_get_root_surface(surf) orelse surf;
-        for (&self.windows) |*w| {
-            if (!w.used) continue;
-            const tl = w.toplevel orelse continue;
-            if (tl.*.base.*.surface != root) continue;
-            if (w.id != self.focused_win_id) self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 0 });
-            return;
-        }
-    }
+    /// xdg_system_bell_v1.ring: generated via Phase-2 defwl-listener in src/hal/wl_hooks.malm.
+    const onBellRing = wl_hooks.onBellRing;
 
     // ------------------------------------------------ foreign toplevels (T399)
 
@@ -1742,23 +1730,10 @@ pub const Compositor = struct {
         w.ftl_outputs = 0;
     }
 
-    /// A taskbar click: as an activation from the person's input, which
-    /// segel.main answers by focusing the window (its workspace too).
-    fn onFtlActivate(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
-        const w: *Window = @fieldParentPtr("l_ftl_activate", @as(*c.wl_listener, @ptrCast(listener)));
-        w.comp.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 1 });
-    }
-
-    fn onFtlClose(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
-        const w: *Window = @fieldParentPtr("l_ftl_close", @as(*c.wl_listener, @ptrCast(listener)));
-        if (w.toplevel) |tl| c.wlr_xdg_toplevel_send_close(tl);
-    }
-
-    fn onFtlFullscreen(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
-        const w: *Window = @fieldParentPtr("l_ftl_fullscreen", @as(*c.wl_listener, @ptrCast(listener)));
-        const ev: *c.wlr_foreign_toplevel_handle_v1_fullscreen_event = @ptrCast(@alignCast(data orelse return));
-        w.comp.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = if (ev.fullscreen) 1 else 0 });
-    }
+    /// Foreign-toplevel listeners generated via Phase-2 defwl-listener in src/hal/wl_hooks.malm.
+    const onFtlActivate = wl_hooks.onFtlActivate;
+    const onFtlClose = wl_hooks.onFtlClose;
+    const onFtlFullscreen = wl_hooks.onFtlFullscreen;
 
     // ---------------------------------------------- pointer constraints (T399)
 
