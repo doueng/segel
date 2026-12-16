@@ -27,6 +27,7 @@ const clip_mod = @import("clip.zig");
 const plane = @import("plane.zig");
 const snapshot_mod = @import("snapshot.zig");
 const termgrid_mod = @import("termgrid.zig");
+const audit_mod = @import("audit.zig");
 const Box = clip_mod.Box;
 const Clip = clip_mod.Clip;
 
@@ -703,6 +704,8 @@ pub const GpuRenderer = struct {
     snaps: snapshot_mod.SnapshotPool = .{},
     /// Compositor-direct lock-free shared-memory terminal cell-grid pool (SGTG v1).
     termgrid: termgrid_mod.TermGridPool = .{},
+    /// Compositor-internal flicker & pixel audit oracle (SEGEL_FRAME_AUDIT=1).
+    audit: audit_mod.FrameAudit = .{},
 
 
     // Wallpaper texture (decoded once via libjpeg-turbo).
@@ -755,6 +758,7 @@ pub const GpuRenderer = struct {
 
     pub fn init(self: *GpuRenderer) void {
         self.atlas.init();
+        self.audit.init();
         self.initialized = true;
     }
 
@@ -1947,6 +1951,7 @@ pub const GpuRenderer = struct {
             // from brygga-panes' lock-free shared-memory grid with zero dma-bufs
             // and 0ms instant resume. Falls through cleanly when HAS_IMAGES is set.
             if (self.termgrid.snapshotFor(@intCast(pw.win_id))) |gsnap| {
+                self.audit.grid_frames += 1;
                 const glass_src = self.glassSource(fr, plan, pw.win_id, clip);
                 if (glass_src) |gs| self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
                 if (glass_src != null) self.bindQuadVbo();
@@ -2113,6 +2118,17 @@ pub const GpuRenderer = struct {
 
         // Built-in FreeType glyph atlas text runs.
         self.drawUiTextRuns(scene, proj, scale);
+
+        // Compositor-internal frame-audit oracle (zero overhead when disabled).
+        if (self.audit.enabled) {
+            self.audit.recordSceneFrame(scene, self.activeGhostArea(), fr.logical_w, fr.logical_h, @intCast(@divTrunc(sys.nanoTimestamp(), 1_000_000)));
+            for (scene.active_wins[0..scene.active_len]) |pw| {
+                if (self.audit.isNewlyVisible(pw.win_id) and self.termgrid.isKnownSlot(@intCast(pw.win_id))) {
+                    self.auditPanePixelsGles(drawnBox(pw, scale), phys_w, phys_h);
+                }
+            }
+            self.audit.commitVisibleIds(scene.active_wins[0..scene.active_len]);
+        }
 
         // Software cursors (required on Apple Silicon DCP which has no hardware cursor plane).
         self.drawSoftwareCursors(fr.output, proj);
@@ -2598,6 +2614,70 @@ pub const GpuRenderer = struct {
         self.bindQuadVbo();
     }
 
+    fn activeGhostArea(self: *const GpuRenderer) i64 {
+        var area: i64 = 0;
+        for (self.snaps.slots) |s| {
+            if (!s.active or (s.kind != .close_ghost and s.kind != .fade_ghost)) continue;
+            area += @as(i64, @intFromFloat(@max(s.rect.w, 0.0))) * @as(i64, @intFromFloat(@max(s.rect.h, 0.0)));
+        }
+        return area;
+    }
+
+    fn auditPanePixelsGles(self: *GpuRenderer, box: Box, phys_w: i32, phys_h: i32) void {
+        if (box.w < 120 or box.h < 80) return;
+        // Read the top-left 320x120 physical pixel band (covers rows 0..4 and
+        // cols 0..32 where a fresh shell prompt/cursor lives) in a single
+        // glReadPixels call; if every pixel in that band AND a 3x3 coarse grid
+        // across the rest of the pane is identical, flag a blank pane.
+        const x0 = @max(box.x + 8, 0);
+        const y0 = @max(box.y + 8, 0);
+        const rw = @min(@min(box.w - 16, 320), phys_w - x0);
+        const rh = @min(@min(box.h - 16, 120), phys_h - y0);
+        if (rw <= 8 or rh <= 8) return;
+
+        var buf: [320 * 120 * 4]u8 = undefined;
+        c.glReadPixels(x0, y0, rw, rh, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &buf);
+
+        const first_r: i32 = buf[0];
+        const first_g: i32 = buf[1];
+        const first_b: i32 = buf[2];
+        const npix: usize = @intCast(rw * rh);
+        var varied = false;
+        var i: usize = 1;
+        while (i < npix) : (i += 1) {
+            const o = i * 4;
+            const d = @abs(@as(i32, buf[o + 0]) - first_r) +
+                @abs(@as(i32, buf[o + 1]) - first_g) +
+                @abs(@as(i32, buf[o + 2]) - first_b);
+            if (d > 8) {
+                varied = true;
+                break;
+            }
+        }
+        if (!varied) {
+            // Also check 3x3 across full pane (in case content is centered/bottom-aligned).
+            const fx1 = @min(box.x + box.w - 20, phys_w - 1);
+            const fy1 = @min(box.y + box.h - 20, phys_h - 1);
+            if (fx1 > x0 + 10 and fy1 > y0 + 10) {
+                var gy: i32 = 0;
+                while (gy < 3 and !varied) : (gy += 1) {
+                    const py = y0 + @divTrunc((fy1 - y0) * gy, 2);
+                    var gx: i32 = 0;
+                    while (gx < 3 and !varied) : (gx += 1) {
+                        const px = x0 + @divTrunc((fx1 - x0) * gx, 2);
+                        var rgba: [4]u8 = .{ 0, 0, 0, 0 };
+                        c.glReadPixels(px, py, 1, 1, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &rgba);
+                        const d = @abs(@as(i32, rgba[0]) - first_r) +
+                            @abs(@as(i32, rgba[1]) - first_g) +
+                            @abs(@as(i32, rgba[2]) - first_b);
+                        if (d > 8) varied = true;
+                    }
+                }
+            }
+        }
+        if (!varied) self.audit.recordBlankPane();
+    }
+
     fn drawUiQuad(
         self: *GpuRenderer,
         proj: [4]f32,
@@ -2797,7 +2877,6 @@ pub const GpuRenderer = struct {
         scale: f32,
         lookup: WindowTexLookup,
     ) bool {
-        _ = self;
         const pass = c.wlr_output_begin_render_pass(output, state, null) orelse return false;
 
         // Clear background.
@@ -2901,6 +2980,12 @@ pub const GpuRenderer = struct {
         }
 
         c.wlr_output_add_software_cursors_to_render_pass(output, pass, null);
+        if (self.audit.enabled) {
+            const lw: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(phys_w)) / @max(scale, 0.25)));
+            const lh: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(phys_h)) / @max(scale, 0.25)));
+            self.audit.recordSceneFrame(scene, self.activeGhostArea(), lw, lh, @intCast(@divTrunc(sys.nanoTimestamp(), 1_000_000)));
+            self.audit.commitVisibleIds(scene.active_wins[0..scene.active_len]);
+        }
         if (!c.wlr_render_pass_submit(pass)) return false;
         applyDamageToOutputState(state, scene, phys_w, phys_h);
         markTextured(output, scene, scale, lookup);

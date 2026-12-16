@@ -367,4 +367,14 @@ pub const TermGridPool = struct {
     pub fn hasReadyGrid(self: *TermGridPool, win_id: u32) bool {
         return self.snapshotFor(win_id) != null;
     }
+
+    /// True if `win_id` was tagged as a brygga-panes terminal slot (regardless of
+    /// whether SGTG rendering is active or dmabuf fallback is in use).
+    pub fn isKnownSlot(self: *const TermGridPool, win_id: u32) bool {
+        if (win_id == 0) return false;
+        for (self.entries) |e| {
+            if (e.active and e.win_id == win_id) return true;
+        }
+        return false;
+    }
 };

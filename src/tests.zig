@@ -1906,3 +1906,66 @@ test "SGTG v1 TermGrid ABI layout, double-buffered snapshot read, and row bg coa
     const img_snap = tg.readSnapshot(shm).?;
     try std.testing.expect(!img_snap.isReady());
 }
+
+test "FrameAudit detects ui-desync, wallpaper hole, and A->B->A reversals and stays zero when clean" {
+    const audit_mod = @import("render/audit.zig");
+    var audit = audit_mod.FrameAudit{ .enabled = true };
+    var sc = scene_mod.Scene{};
+
+    // Clean 2-window tiled layout with aligned active indicator on win 1.
+    const two = [_]scene_mod.PlacedWindow{
+        .{ .win_id = 1, .x = 0, .y = 20, .w = 800, .h = 980 },
+        .{ .win_id = 2, .x = 800, .y = 20, .w = 800, .h = 980 },
+    };
+    sc.stageLayout(&two, &.{}, 0);
+    const q_base = std.mem.zeroes(ui_mod.Quad);
+    sc.ui_tree.quads[0] = q_base;
+    sc.ui_tree.quads[0].x = 10;
+    sc.ui_tree.quads[0].w = 100;
+    sc.ui_tree.quads[0].h = 18;
+    sc.ui_tree.quads[0].anim_id = 1;
+    sc.ui_tree.quads[0].opacity = 1.0;
+    sc.ui_tree.quads[1] = q_base;
+    sc.ui_tree.quads[1].x = 10;
+    sc.ui_tree.quads[1].w = 100;
+    sc.ui_tree.quads[1].h = 18;
+    sc.ui_tree.quads[1].anim_id = 101;
+    sc.ui_tree.quads[1].opacity = 1.0;
+    sc.ui_tree.quads[2] = q_base;
+    sc.ui_tree.quads[2].x = 115;
+    sc.ui_tree.quads[2].w = 100;
+    sc.ui_tree.quads[2].h = 18;
+    sc.ui_tree.quads[2].anim_id = 102;
+    sc.ui_tree.quads[2].opacity = 1.0;
+    sc.ui_tree.quads_len = 3;
+    audit.recordSceneFrame(&sc, 0, 1600, 1000, 1000);
+    try std.testing.expectEqual(@as(u64, 0), audit.ui_desync_frames);
+    try std.testing.expectEqual(@as(u64, 0), audit.hole_frames);
+    try std.testing.expectEqual(@as(u64, 0), audit.reversal_frames);
+
+    // Move indicator onto win 99 (not in active_wins) -> ui_desync_frames increments.
+    sc.ui_tree.quads[2].anim_id = 199;
+    sc.ui_tree.quads[0].x = 115;
+    audit.recordSceneFrame(&sc, 0, 1600, 1000, 1016);
+    try std.testing.expectEqual(@as(u64, 1), audit.ui_desync_frames);
+
+    // Fix indicator back to win 1.
+    sc.ui_tree.quads[0].x = 10;
+    // Close win 2 WITHOUT a close-ghost and without expanding win 1 -> wallpaper hole detected!
+    const hole_one = [_]scene_mod.PlacedWindow{
+        .{ .win_id = 1, .x = 0, .y = 20, .w = 800, .h = 980 },
+    };
+    sc.stageLayout(&hole_one, &.{}, 0);
+    audit.recordSceneFrame(&sc, 0, 1600, 1000, 1032);
+    try std.testing.expectEqual(@as(u64, 1), audit.hole_frames);
+
+    // Rapid bounce back to two within 250ms (A -> B -> A) -> reversal detected!
+    sc.stageLayout(&two, &.{}, 0);
+    audit.recordSceneFrame(&sc, 0, 1600, 1000, 1048);
+    try std.testing.expectEqual(@as(u64, 1), audit.reversal_frames);
+
+    // Close win 2 WITH a close-ghost covering its old rect (800*980) -> zero hole!
+    sc.stageLayout(&hole_one, &.{}, 0);
+    audit.recordSceneFrame(&sc, 800 * 980, 1600, 1000, 1500);
+    try std.testing.expectEqual(@as(u64, 1), audit.hole_frames);
+}

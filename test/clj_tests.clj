@@ -630,6 +630,24 @@
                    (state/map-window {:id 11 :class "ghostty" :title "sh"}))]
         (is (= {10 6 11 2} (ws-of st)))))))
 
+(deftest pre-map-toplevel-tag-and-await-place-test
+  (testing "update-tag before map-window persists via :pending-tags and triggers :tag await-place rule"
+    (let [st (-> (fx/rules-state)
+                 (state/set-rule {:name "brygga-await-tag"
+                                  :class #"^dev\.engstrand\.RexPane$"
+                                  :tag #"^brygga-slot "
+                                  :await-place true})
+                 (state/update-tag 42 "brygga-slot s-7")
+                 (state/map-window {:id 42 :class "dev.engstrand.RexPane" :title "zsh"}))]
+      (is (= "brygga-slot s-7" (get-in st [:windows 42 :tag])))
+      (is (nil? (get-in st [:pending-tags 42])))
+      (is (contains? (:awaiting st) 42))
+      (is (empty? (:windows (state/solve-active st))))
+      ;; Reconciling places the window and clears :awaiting.
+      (let [st2 (state/reconcile-rex-tabs st {:workspace 1 :tabs [42] :active 42 :tiled [] :hidden [] :focus 42 :ours? true})]
+        (is (not (contains? (:awaiting st2) 42)))
+        (is (= [42] (mapv :id (:windows (state/solve-active st2)))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))
     (System/exit 1)))

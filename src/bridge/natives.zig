@@ -1061,6 +1061,40 @@ fn setDamageCheckF(args: []Value) E!Value {
     return .nil;
 }
 
+/// (set-frame-audit! on?): enable/disable compositor-internal flicker & pixel oracle.
+fn setFrameAuditF(args: []Value) E!Value {
+    try arity(args, 1, "set-frame-audit!");
+    comp.gpu.audit.enabled = asBool(args[0]);
+    return .nil;
+}
+
+/// (reset-frame-audit!): zero all frame-audit counters while keeping enabled state.
+fn resetFrameAuditF(args: []Value) E!Value {
+    try arity(args, 0, "reset-frame-audit!");
+    comp.gpu.audit.reset(comp.scene.perf.mismatch_frames, comp.scene.perf.gap_frames);
+    return .nil;
+}
+
+/// (frame-audit): return flicker & invariant oracle counters.
+fn frameAuditF(args: []Value) E!Value {
+    try arity(args, 0, "frame-audit");
+    const a = &comp.gpu.audit;
+    const p = &comp.scene.perf;
+    const dm = p.mismatch_frames -| a.base_mismatch_frames;
+    const dg = p.gap_frames -| a.base_gap_frames;
+    return api.coll.mapFromKvs(&.{
+        try kwV("enabled"),         if (a.enabled) Value.true else Value.false,
+        try kwV("frames-audited"),  Value.makeFix(@intCast(a.frames_audited)),
+        try kwV("ui-desync"),       Value.makeFix(@intCast(a.ui_desync_frames)),
+        try kwV("blank-pane"),      Value.makeFix(@intCast(a.blank_pane_frames)),
+        try kwV("hole"),            Value.makeFix(@intCast(a.hole_frames)),
+        try kwV("reversal"),        Value.makeFix(@intCast(a.reversal_frames)),
+        try kwV("grid-frames"),     Value.makeFix(@intCast(a.grid_frames)),
+        try kwV("mismatch-frames"), Value.makeFix(@intCast(dm)),
+        try kwV("gap-frames"),      Value.makeFix(@intCast(dg)),
+    }, false);
+}
+
 /// (set-video-plane! on?): whether a video subsurface may go on the overlay
 /// plane (T477, render/plane.zig); off composes every video as before, for
 /// comparing the two (test/video_power.bb). On by default.
@@ -1192,6 +1226,9 @@ pub fn define() !void {
     try defN(n, "output-size", outputSizeF);
     try defN(n, "render-now!", renderNowF);
     try defN(n, "set-damage-check!", setDamageCheckF);
+    try defN(n, "set-frame-audit!", setFrameAuditF);
+    try defN(n, "reset-frame-audit!", resetFrameAuditF);
+    try defN(n, "frame-audit", frameAuditF);
     try defN(n, "set-video-plane!", setVideoPlaneF);
     try defN(n, "reset-gpu-times!", resetGpuTimesF);
     try defN(n, "set-lid!", setLidF);
