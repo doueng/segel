@@ -106,7 +106,7 @@ pub const LeaderNode = struct {
     action_id: u32 = 0,
 };
 pub const AppRoute = struct {
-    class_buf: A_ClassBuf_1 = @splat(0),
+    class_buf: ClassBuf = @splat(0),
     class_len: u8 = 0,
     mods: u8 = 0,
     keycode: u32 = 0,
@@ -132,123 +132,123 @@ pub const RemapSend = struct {
     keycode: u32,
 };
 pub const Router = struct {
-    bindings: A_Bindings_2 = @splat(.{ .id = 0, .mods = 0, .keycode = 0, .kind = .press, .locked = false, .repeating = false }),
+    bindings: Bindings = @splat(.{ .id = 0, .mods = 0, .keycode = 0, .kind = .press, .locked = false, .repeating = false }),
     bindings_len: usize = 0,
-    leader_nodes: A_LeaderNodes_3 = @splat(.{ .id = 0, .parent_id = 0, .mods = 0, .keycode = 0, .allow_alt_held = true, .kind = .root, .action_id = 0 }),
+    leader_nodes: LeaderNodes = @splat(.{ .id = 0, .parent_id = 0, .mods = 0, .keycode = 0, .allow_alt_held = true, .kind = .root, .action_id = 0 }),
     leader_nodes_len: usize = 0,
-    app_routes: A_AppRoutes_4 = @splat(.{ .class_buf = @splat(0), .class_len = 0, .mods = 0, .keycode = 0, .kind = .pass, .out_mods = 0, .out_keycode = 0, .leader_root = 0, .action_id = 0 }),
+    app_routes: AppRoutes = @splat(.{ .class_buf = @splat(0), .class_len = 0, .mods = 0, .keycode = 0, .kind = .pass, .out_mods = 0, .out_keycode = 0, .leader_root = 0, .action_id = 0 }),
     app_routes_len: usize = 0,
-    holds: A_Holds_5 = @splat(.{ .active = false, .binding_id = 0, .trigger_keycode = 0, .trigger_mods = 0 }),
+    holds: Holds = @splat(.{ .active = false, .binding_id = 0, .trigger_keycode = 0, .trigger_mods = 0 }),
     active_leader: ?u16 = null,
     overlay_grab: bool = false,
     session_locked: bool = false,
-    consumed: A_KeySet_6 = @splat(0),
-    forwarded: A_KeySet_6 = @splat(0),
+    consumed: KeySet = @splat(0),
+    forwarded: KeySet = @splat(0),
 
-    pub const clearBindings = m_clear_bindings_9;
+    pub const clearBindings = m_clear_bindings_3;
 
-    pub const addBinding = m_add_binding_10;
+    pub const addBinding = m_add_binding_4;
 
-    pub const addLeaderNode = m_add_leader_node_11;
+    pub const addLeaderNode = m_add_leader_node_5;
 
-    pub const addAppRoute = m_add_app_route_12;
+    pub const addAppRoute = m_add_app_route_6;
 
-    pub const activeHoldCount = m_active_hold_count_13;
+    pub const activeHoldCount = m_active_hold_count_7;
 
-    pub const drainActiveHold = m_drain_active_hold_14;
+    pub const drainActiveHold = m_drain_active_hold_8;
 
-    pub const processInhibited = m_process_inhibited_29;
+    pub const processInhibited = m_process_inhibited_23;
 
-    pub const process = m_process_28;
+    pub const process = m_process_22;
 };
-const A_ClassBuf_1 = [64]u8;
-const A_Bindings_2 = [512]Binding;
-const A_LeaderNodes_3 = [256]LeaderNode;
-const A_AppRoutes_4 = [64]AppRoute;
-const A_Holds_5 = [8]ActiveHold;
-const A_KeySet_6 = [12]u64;
-fn m_mod_bit_for_keycode_7(keycode_30: u32) u8 {
-    if (((keycode_30 == rt(u32, 42)) or (keycode_30 == rt(u32, 54)))) { return rt(u8, 1); } else { if (((keycode_30 == rt(u32, 29)) or (keycode_30 == rt(u32, 97)))) { return rt(u8, 2); } else { if (((keycode_30 == rt(u32, 56)) or (keycode_30 == rt(u32, 100)))) { return rt(u8, 4); } else { if (((keycode_30 == rt(u32, 125)) or (keycode_30 == rt(u32, 126)))) { return rt(u8, 8); } else { return rt(u8, 0); } } } }
+pub const ClassBuf = [64]u8;
+pub const Bindings = [512]Binding;
+pub const LeaderNodes = [256]LeaderNode;
+pub const AppRoutes = [64]AppRoute;
+pub const Holds = [8]ActiveHold;
+pub const KeySet = [12]u64;
+fn m_mod_bit_for_keycode_1(keycode_24: u32) u8 {
+    if (((keycode_24 == rt(u32, 42)) or (keycode_24 == rt(u32, 54)))) { return rt(u8, 1); } else { if (((keycode_24 == rt(u32, 29)) or (keycode_24 == rt(u32, 97)))) { return rt(u8, 2); } else { if (((keycode_24 == rt(u32, 56)) or (keycode_24 == rt(u32, 100)))) { return rt(u8, 4); } else { if (((keycode_24 == rt(u32, 125)) or (keycode_24 == rt(u32, 126)))) { return rt(u8, 8); } else { return rt(u8, 0); } } } }
 }
-fn m_is_modifier_keycode_8(keycode_32: u32) bool {
-    return (m_mod_bit_for_keycode_7(keycode_32) != rt(u8, 0));
+fn m_is_modifier_keycode_2(keycode_26: u32) bool {
+    return (m_mod_bit_for_keycode_1(keycode_26) != rt(u8, 0));
 }
-fn m_clear_bindings_9(r_34: *Router) void {
-    _ = blk1: { { const vblk2: usize = rt(usize, 0); r_34.*.bindings_len = vblk2; } { const vblk3: usize = rt(usize, 0); r_34.*.leader_nodes_len = vblk3; } { const vblk4: usize = rt(usize, 0); r_34.*.app_routes_len = vblk4; } break :blk1 blk5: { const vblk5: ?u16 = @as(?u16, null); r_34.*.active_leader = vblk5; break :blk5 vblk5; }; };
+fn m_clear_bindings_3(r_28: *Router) void {
+    _ = blk1: { { const vblk2: usize = rt(usize, 0); r_28.*.bindings_len = vblk2; } { const vblk3: usize = rt(usize, 0); r_28.*.leader_nodes_len = vblk3; } { const vblk4: usize = rt(usize, 0); r_28.*.app_routes_len = vblk4; } break :blk1 blk5: { const vblk5: ?u16 = @as(?u16, null); r_28.*.active_leader = vblk5; break :blk5 vblk5; }; };
 }
-fn m_add_binding_10(r_36: *Router, b_37: Binding) RouterError!void {
-    if (((r_36.*).bindings_len >= @as(usize, ((r_36.*).bindings).len))) { return @as(RouterError!void, RouterError.BindingsFull); } else { { const iblk6_1: usize = (r_36.*).bindings_len; const vblk6: Binding = b_37; if (comptime safe_mode) { if (mneg(iblk6_1) or iblk6_1 >= 512) @panic("index out of bounds"); } r_36.*.bindings[@as(usize, @intCast(iblk6_1))] = vblk6; } { const vblk7: usize = ((r_36.*).bindings_len + rt(usize, 1)); r_36.*.bindings_len = vblk7; } return @as(RouterError!void, {}); }
+fn m_add_binding_4(r_30: *Router, b_31: Binding) RouterError!void {
+    if (((r_30.*).bindings_len >= @as(usize, ((r_30.*).bindings).len))) { return @as(RouterError!void, RouterError.BindingsFull); } else { { const iblk6_1: usize = (r_30.*).bindings_len; const vblk6: Binding = b_31; if (comptime safe_mode) { if (mneg(iblk6_1) or iblk6_1 >= 512) @panic("index out of bounds"); } r_30.*.bindings[@as(usize, @intCast(iblk6_1))] = vblk6; } { const vblk7: usize = ((r_30.*).bindings_len + rt(usize, 1)); r_30.*.bindings_len = vblk7; } return @as(RouterError!void, {}); }
 }
-fn m_add_leader_node_11(r_39: *Router, node_40: LeaderNode) RouterError!void {
-    if (((r_39.*).leader_nodes_len >= @as(usize, ((r_39.*).leader_nodes).len))) { return @as(RouterError!void, RouterError.LeaderNodesFull); } else { { const iblk8_1: usize = (r_39.*).leader_nodes_len; const vblk8: LeaderNode = node_40; if (comptime safe_mode) { if (mneg(iblk8_1) or iblk8_1 >= 256) @panic("index out of bounds"); } r_39.*.leader_nodes[@as(usize, @intCast(iblk8_1))] = vblk8; } { const vblk9: usize = ((r_39.*).leader_nodes_len + rt(usize, 1)); r_39.*.leader_nodes_len = vblk9; } return @as(RouterError!void, {}); }
+fn m_add_leader_node_5(r_33: *Router, node_34: LeaderNode) RouterError!void {
+    if (((r_33.*).leader_nodes_len >= @as(usize, ((r_33.*).leader_nodes).len))) { return @as(RouterError!void, RouterError.LeaderNodesFull); } else { { const iblk8_1: usize = (r_33.*).leader_nodes_len; const vblk8: LeaderNode = node_34; if (comptime safe_mode) { if (mneg(iblk8_1) or iblk8_1 >= 256) @panic("index out of bounds"); } r_33.*.leader_nodes[@as(usize, @intCast(iblk8_1))] = vblk8; } { const vblk9: usize = ((r_33.*).leader_nodes_len + rt(usize, 1)); r_33.*.leader_nodes_len = vblk9; } return @as(RouterError!void, {}); }
 }
-fn m_add_app_route_12(r_42: *Router, class_name_43: []const u8, mods_44: u8, keycode_45: u32, kind_46: AppRouteKind, out_mods_47: u8, out_keycode_48: u32, leader_root_49: u16, action_id_50: u32) RouterError!void {
-    if (((r_42.*).app_routes_len >= @as(usize, ((r_42.*).app_routes).len))) { return @as(RouterError!void, RouterError.AppRoutesFull); } else { { const n_52: usize = @min(@as(usize, (class_name_43).len), rt(usize, 64)); { var route_53: AppRoute = AppRoute{ .class_buf = @as(A_ClassBuf_1, @splat(rt(u8, 0))), .class_len = @as(u8, @intCast(n_52)), .mods = mods_44, .keycode = keycode_45, .kind = kind_46, .out_mods = out_mods_47, .out_keycode = out_keycode_48, .leader_root = leader_root_49, .action_id = action_id_50 }; _ = &route_53; _ = blk10: { { var i_54: usize = rt(usize, 0); _ = &i_54; var _bd55: usize = if (comptime safe_mode) (n_52 - i_54) else 0; _ = &_bd55; if (comptime safe_mode) { if (mneg(_bd55)) @panic("loop bound exceeded"); } lp55: while (true) { if ((i_54 < n_52)) { { const iblk11_1: usize = i_54; const vblk11: u8 = msget(class_name_43, i_54); if (comptime safe_mode) { if (mneg(iblk11_1) or iblk11_1 >= 64) @panic("index out of bounds"); } route_53.class_buf[@as(usize, @intCast(iblk11_1))] = vblk11; } { const t55_0 = (i_54 + rt(usize, 1)); i_54 = t55_0; if (comptime safe_mode) { const _nb55 = (n_52 - i_54); if (mneg(_nb55) or _nb55 >= _bd55) @panic("loop bound exceeded"); _bd55 = _nb55; } continue :lp55; } } else { break :blk10 n_52; } } } }; { const iblk12_1: usize = (r_42.*).app_routes_len; const vblk12: AppRoute = route_53; if (comptime safe_mode) { if (mneg(iblk12_1) or iblk12_1 >= 64) @panic("index out of bounds"); } r_42.*.app_routes[@as(usize, @intCast(iblk12_1))] = vblk12; } { const vblk13: usize = ((r_42.*).app_routes_len + rt(usize, 1)); r_42.*.app_routes_len = vblk13; } return @as(RouterError!void, {}); } } }
+fn m_add_app_route_6(r_36: *Router, class_name_37: []const u8, mods_38: u8, keycode_39: u32, kind_40: AppRouteKind, out_mods_41: u8, out_keycode_42: u32, leader_root_43: u16, action_id_44: u32) RouterError!void {
+    if (((r_36.*).app_routes_len >= @as(usize, ((r_36.*).app_routes).len))) { return @as(RouterError!void, RouterError.AppRoutesFull); } else { { const n_46: usize = @min(@as(usize, (class_name_37).len), rt(usize, 64)); { var route_47: AppRoute = AppRoute{ .class_buf = @as(ClassBuf, @splat(rt(u8, 0))), .class_len = @as(u8, @intCast(n_46)), .mods = mods_38, .keycode = keycode_39, .kind = kind_40, .out_mods = out_mods_41, .out_keycode = out_keycode_42, .leader_root = leader_root_43, .action_id = action_id_44 }; _ = &route_47; _ = blk10: { { var i_48: usize = rt(usize, 0); _ = &i_48; var _bd49: usize = if (comptime safe_mode) (n_46 - i_48) else 0; _ = &_bd49; if (comptime safe_mode) { if (mneg(_bd49)) @panic("loop bound exceeded"); } lp49: while (true) { if ((i_48 < n_46)) { { const iblk11_1: usize = i_48; const vblk11: u8 = msget(class_name_37, i_48); if (comptime safe_mode) { if (mneg(iblk11_1) or iblk11_1 >= 64) @panic("index out of bounds"); } route_47.class_buf[@as(usize, @intCast(iblk11_1))] = vblk11; } { const t49_0 = (i_48 + rt(usize, 1)); i_48 = t49_0; if (comptime safe_mode) { const _nb49 = (n_46 - i_48); if (mneg(_nb49) or _nb49 >= _bd49) @panic("loop bound exceeded"); _bd49 = _nb49; } continue :lp49; } } else { break :blk10 n_46; } } } }; { const iblk12_1: usize = (r_36.*).app_routes_len; const vblk12: AppRoute = route_47; if (comptime safe_mode) { if (mneg(iblk12_1) or iblk12_1 >= 64) @panic("index out of bounds"); } r_36.*.app_routes[@as(usize, @intCast(iblk12_1))] = vblk12; } { const vblk13: usize = ((r_36.*).app_routes_len + rt(usize, 1)); r_36.*.app_routes_len = vblk13; } return @as(RouterError!void, {}); } } }
 }
-fn m_active_hold_count_13(r_56: Router) usize {
-    { var i_58: usize = rt(usize, 0); _ = &i_58; var n_59: usize = rt(usize, 0); _ = &n_59; var _bd60: usize = if (comptime safe_mode) (@as(usize, ((r_56).holds).len) - i_58) else 0; _ = &_bd60; if (comptime safe_mode) { if (mneg(_bd60)) @panic("loop bound exceeded"); } lp60: while (true) { if ((i_58 < @as(usize, ((r_56).holds).len))) { { const t60_0 = (i_58 + rt(usize, 1)); const t60_1 = (if ((maget(&((r_56).holds), i_58)).active) (n_59 + rt(usize, 1)) else n_59); i_58 = t60_0; n_59 = t60_1; if (comptime safe_mode) { const _nb60 = (@as(usize, ((r_56).holds).len) - i_58); if (mneg(_nb60) or _nb60 >= _bd60) @panic("loop bound exceeded"); _bd60 = _nb60; } continue :lp60; } } else { return n_59; } } }
+fn m_active_hold_count_7(r_50: Router) usize {
+    { var i_52: usize = rt(usize, 0); _ = &i_52; var n_53: usize = rt(usize, 0); _ = &n_53; var _bd54: usize = if (comptime safe_mode) (@as(usize, ((r_50).holds).len) - i_52) else 0; _ = &_bd54; if (comptime safe_mode) { if (mneg(_bd54)) @panic("loop bound exceeded"); } lp54: while (true) { if ((i_52 < @as(usize, ((r_50).holds).len))) { { const t54_0 = (i_52 + rt(usize, 1)); const t54_1 = (if ((maget(&((r_50).holds), i_52)).active) (n_53 + rt(usize, 1)) else n_53); i_52 = t54_0; n_53 = t54_1; if (comptime safe_mode) { const _nb54 = (@as(usize, ((r_50).holds).len) - i_52); if (mneg(_nb54) or _nb54 >= _bd54) @panic("loop bound exceeded"); _bd54 = _nb54; } continue :lp54; } } else { return n_53; } } }
 }
-fn m_drain_active_hold_14(r_61: *Router) ?u32 {
-    { var i_63: usize = rt(usize, 0); _ = &i_63; var _bd64: usize = if (comptime safe_mode) (@as(usize, ((r_61.*).holds).len) - i_63) else 0; _ = &_bd64; if (comptime safe_mode) { if (mneg(_bd64)) @panic("loop bound exceeded"); } lp64: while (true) { if ((i_63 < @as(usize, ((r_61.*).holds).len))) { if ((maget(&((r_61.*).holds), i_63)).active) { { const iblk14_1: usize = i_63; const vblk14: bool = rt(bool, false); if (comptime safe_mode) { if (mneg(iblk14_1) or iblk14_1 >= 8) @panic("index out of bounds"); } r_61.*.holds[@as(usize, @intCast(iblk14_1))].active = vblk14; } return @as(?u32, (maget(&((r_61.*).holds), i_63)).binding_id); } else { { const t64_0 = (i_63 + rt(usize, 1)); i_63 = t64_0; if (comptime safe_mode) { const _nb64 = (@as(usize, ((r_61.*).holds).len) - i_63); if (mneg(_nb64) or _nb64 >= _bd64) @panic("loop bound exceeded"); _bd64 = _nb64; } continue :lp64; } } } else { return @as(?u32, null); } } }
+fn m_drain_active_hold_8(r_55: *Router) ?u32 {
+    { var i_57: usize = rt(usize, 0); _ = &i_57; var _bd58: usize = if (comptime safe_mode) (@as(usize, ((r_55.*).holds).len) - i_57) else 0; _ = &_bd58; if (comptime safe_mode) { if (mneg(_bd58)) @panic("loop bound exceeded"); } lp58: while (true) { if ((i_57 < @as(usize, ((r_55.*).holds).len))) { if ((maget(&((r_55.*).holds), i_57)).active) { { const iblk14_1: usize = i_57; const vblk14: bool = rt(bool, false); if (comptime safe_mode) { if (mneg(iblk14_1) or iblk14_1 >= 8) @panic("index out of bounds"); } r_55.*.holds[@as(usize, @intCast(iblk14_1))].active = vblk14; } return @as(?u32, (maget(&((r_55.*).holds), i_57)).binding_id); } else { { const t58_0 = (i_57 + rt(usize, 1)); i_57 = t58_0; if (comptime safe_mode) { const _nb58 = (@as(usize, ((r_55.*).holds).len) - i_57); if (mneg(_nb58) or _nb58 >= _bd58) @panic("loop bound exceeded"); _bd58 = _nb58; } continue :lp58; } } } else { return @as(?u32, null); } } }
 }
-fn m_check_escape_hatch_15(mods_65: u8, keycode_66: u32, pressed_67: bool) ?Decision {
-    { const ctrl_alt_69: u8 = (rt(u8, 2) | rt(u8, 4)); const shift_70: bool = ((mods_65 & rt(u8, 1)) != rt(u8, 0)); if ((!pressed_67 or ((mods_65 & ctrl_alt_69) != ctrl_alt_69))) { return @as(?Decision, null); } else { if (((keycode_66 >= rt(u32, 59)) and (keycode_66 <= rt(u32, 64)))) { return @as(?Decision, Decision{ .vt_switch = @as(u8, @intCast(((keycode_66 - rt(u32, 59)) + rt(u32, 1)))) }); } else { if (((keycode_66 == rt(u32, 14)) and shift_70)) { return @as(?Decision, @as(Decision, .emergency_exit)); } else { if (((keycode_66 == rt(u32, 19)) and shift_70)) { return @as(?Decision, @as(Decision, .emergency_reload)); } else { return @as(?Decision, null); } } } } }
+fn m_check_escape_hatch_9(mods_59: u8, keycode_60: u32, pressed_61: bool) ?Decision {
+    { const ctrl_alt_63: u8 = (rt(u8, 2) | rt(u8, 4)); const shift_64: bool = ((mods_59 & rt(u8, 1)) != rt(u8, 0)); if ((!pressed_61 or ((mods_59 & ctrl_alt_63) != ctrl_alt_63))) { return @as(?Decision, null); } else { if (((keycode_60 >= rt(u32, 59)) and (keycode_60 <= rt(u32, 64)))) { return @as(?Decision, Decision{ .vt_switch = @as(u8, @intCast(((keycode_60 - rt(u32, 59)) + rt(u32, 1)))) }); } else { if (((keycode_60 == rt(u32, 14)) and shift_64)) { return @as(?Decision, @as(Decision, .emergency_exit)); } else { if (((keycode_60 == rt(u32, 19)) and shift_64)) { return @as(?Decision, @as(Decision, .emergency_reload)); } else { return @as(?Decision, null); } } } } }
 }
-fn m_check_hold_release_16(r_71: *Router, keycode_72: u32) ?u32 {
-    { const rel_mod_74: u8 = m_mod_bit_for_keycode_7(keycode_72); { var i_75: usize = rt(usize, 0); _ = &i_75; var _bd76: usize = if (comptime safe_mode) (@as(usize, ((r_71.*).holds).len) - i_75) else 0; _ = &_bd76; if (comptime safe_mode) { if (mneg(_bd76)) @panic("loop bound exceeded"); } lp76: while (true) { if ((i_75 < @as(usize, ((r_71.*).holds).len))) { { const h_77: ActiveHold = maget(&((r_71.*).holds), i_75); if (((h_77).active and ((keycode_72 == (h_77).trigger_keycode) or ((rel_mod_74 != rt(u8, 0)) and (((h_77).trigger_mods & rel_mod_74) != rt(u8, 0)))))) { { const iblk15_1: usize = i_75; const vblk15: bool = rt(bool, false); if (comptime safe_mode) { if (mneg(iblk15_1) or iblk15_1 >= 8) @panic("index out of bounds"); } r_71.*.holds[@as(usize, @intCast(iblk15_1))].active = vblk15; } return @as(?u32, (h_77).binding_id); } else { { const t76_0 = (i_75 + rt(usize, 1)); i_75 = t76_0; if (comptime safe_mode) { const _nb76 = (@as(usize, ((r_71.*).holds).len) - i_75); if (mneg(_nb76) or _nb76 >= _bd76) @panic("loop bound exceeded"); _bd76 = _nb76; } continue :lp76; } } } } else { return @as(?u32, null); } } } }
+fn m_check_hold_release_10(r_65: *Router, keycode_66: u32) ?u32 {
+    { const rel_mod_68: u8 = m_mod_bit_for_keycode_1(keycode_66); { var i_69: usize = rt(usize, 0); _ = &i_69; var _bd70: usize = if (comptime safe_mode) (@as(usize, ((r_65.*).holds).len) - i_69) else 0; _ = &_bd70; if (comptime safe_mode) { if (mneg(_bd70)) @panic("loop bound exceeded"); } lp70: while (true) { if ((i_69 < @as(usize, ((r_65.*).holds).len))) { { const h_71: ActiveHold = maget(&((r_65.*).holds), i_69); if (((h_71).active and ((keycode_66 == (h_71).trigger_keycode) or ((rel_mod_68 != rt(u8, 0)) and (((h_71).trigger_mods & rel_mod_68) != rt(u8, 0)))))) { { const iblk15_1: usize = i_69; const vblk15: bool = rt(bool, false); if (comptime safe_mode) { if (mneg(iblk15_1) or iblk15_1 >= 8) @panic("index out of bounds"); } r_65.*.holds[@as(usize, @intCast(iblk15_1))].active = vblk15; } return @as(?u32, (h_71).binding_id); } else { { const t70_0 = (i_69 + rt(usize, 1)); i_69 = t70_0; if (comptime safe_mode) { const _nb70 = (@as(usize, ((r_65.*).holds).len) - i_69); if (mneg(_nb70) or _nb70 >= _bd70) @panic("loop bound exceeded"); _bd70 = _nb70; } continue :lp70; } } } } else { return @as(?u32, null); } } } }
 }
-fn m_has_hold_for_key_17(r_78: *Router, keycode_79: u32) bool {
-    { var i_81: usize = rt(usize, 0); _ = &i_81; var _bd82: usize = if (comptime safe_mode) (@as(usize, ((r_78.*).holds).len) - i_81) else 0; _ = &_bd82; if (comptime safe_mode) { if (mneg(_bd82)) @panic("loop bound exceeded"); } lp82: while (true) { if ((i_81 < @as(usize, ((r_78.*).holds).len))) { if (((maget(&((r_78.*).holds), i_81)).active and ((maget(&((r_78.*).holds), i_81)).trigger_keycode == keycode_79))) { return rt(bool, true); } else { { const t82_0 = (i_81 + rt(usize, 1)); i_81 = t82_0; if (comptime safe_mode) { const _nb82 = (@as(usize, ((r_78.*).holds).len) - i_81); if (mneg(_nb82) or _nb82 >= _bd82) @panic("loop bound exceeded"); _bd82 = _nb82; } continue :lp82; } } } else { return rt(bool, false); } } }
+fn m_has_hold_for_key_11(r_72: *Router, keycode_73: u32) bool {
+    { var i_75: usize = rt(usize, 0); _ = &i_75; var _bd76: usize = if (comptime safe_mode) (@as(usize, ((r_72.*).holds).len) - i_75) else 0; _ = &_bd76; if (comptime safe_mode) { if (mneg(_bd76)) @panic("loop bound exceeded"); } lp76: while (true) { if ((i_75 < @as(usize, ((r_72.*).holds).len))) { if (((maget(&((r_72.*).holds), i_75)).active and ((maget(&((r_72.*).holds), i_75)).trigger_keycode == keycode_73))) { return rt(bool, true); } else { { const t76_0 = (i_75 + rt(usize, 1)); i_75 = t76_0; if (comptime safe_mode) { const _nb76 = (@as(usize, ((r_72.*).holds).len) - i_75); if (mneg(_nb76) or _nb76 >= _bd76) @panic("loop bound exceeded"); _bd76 = _nb76; } continue :lp76; } } } else { return rt(bool, false); } } }
 }
-fn m_record_hold_18(r_83: *Router, b_84: Binding) bool {
-    { var i_86: usize = rt(usize, 0); _ = &i_86; var _bd87: usize = if (comptime safe_mode) (@as(usize, ((r_83.*).holds).len) - i_86) else 0; _ = &_bd87; if (comptime safe_mode) { if (mneg(_bd87)) @panic("loop bound exceeded"); } lp87: while (true) { if ((i_86 < @as(usize, ((r_83.*).holds).len))) { if ((maget(&((r_83.*).holds), i_86)).active) { { const t87_0 = (i_86 + rt(usize, 1)); i_86 = t87_0; if (comptime safe_mode) { const _nb87 = (@as(usize, ((r_83.*).holds).len) - i_86); if (mneg(_nb87) or _nb87 >= _bd87) @panic("loop bound exceeded"); _bd87 = _nb87; } continue :lp87; } } else { { const iblk16_1: usize = i_86; const vblk16: ActiveHold = ActiveHold{ .active = rt(bool, true), .binding_id = (b_84).id, .trigger_keycode = (b_84).keycode, .trigger_mods = (b_84).mods }; if (comptime safe_mode) { if (mneg(iblk16_1) or iblk16_1 >= 8) @panic("index out of bounds"); } r_83.*.holds[@as(usize, @intCast(iblk16_1))] = vblk16; } return rt(bool, true); } } else { return rt(bool, false); } } }
+fn m_record_hold_12(r_77: *Router, b_78: Binding) bool {
+    { var i_80: usize = rt(usize, 0); _ = &i_80; var _bd81: usize = if (comptime safe_mode) (@as(usize, ((r_77.*).holds).len) - i_80) else 0; _ = &_bd81; if (comptime safe_mode) { if (mneg(_bd81)) @panic("loop bound exceeded"); } lp81: while (true) { if ((i_80 < @as(usize, ((r_77.*).holds).len))) { if ((maget(&((r_77.*).holds), i_80)).active) { { const t81_0 = (i_80 + rt(usize, 1)); i_80 = t81_0; if (comptime safe_mode) { const _nb81 = (@as(usize, ((r_77.*).holds).len) - i_80); if (mneg(_nb81) or _nb81 >= _bd81) @panic("loop bound exceeded"); _bd81 = _nb81; } continue :lp81; } } else { { const iblk16_1: usize = i_80; const vblk16: ActiveHold = ActiveHold{ .active = rt(bool, true), .binding_id = (b_78).id, .trigger_keycode = (b_78).keycode, .trigger_mods = (b_78).mods }; if (comptime safe_mode) { if (mneg(iblk16_1) or iblk16_1 >= 8) @panic("index out of bounds"); } r_77.*.holds[@as(usize, @intCast(iblk16_1))] = vblk16; } return rt(bool, true); } } else { return rt(bool, false); } } }
 }
-fn m_handle_leader_19(r_88: *Router, current_89: u16, mods_90: u8, keycode_91: u32, pressed_92: bool) Decision {
-    if ((m_is_modifier_keycode_8(keycode_91) or !pressed_92)) { return @as(Decision, .swallow); } else { if ((keycode_91 == rt(u32, 1))) { { const vblk17: ?u16 = @as(?u16, null); r_88.*.active_leader = vblk17; } return @as(Decision, .leader_cancel); } else { { var i_94: usize = rt(usize, 0); _ = &i_94; var _bd95: usize = if (comptime safe_mode) ((r_88.*).leader_nodes_len - i_94) else 0; _ = &_bd95; if (comptime safe_mode) { if (mneg(_bd95)) @panic("loop bound exceeded"); } lp95: while (true) { if ((i_94 < (r_88.*).leader_nodes_len)) { { const node_96: LeaderNode = maget(&((r_88.*).leader_nodes), i_94); if ((((node_96).parent_id == current_89) and (((node_96).keycode == keycode_91) and (((node_96).mods == mods_90) or ((node_96).allow_alt_held and (((node_96).mods | rt(u8, 4)) == mods_90)))))) { if (std.meta.eql((node_96).kind, LeaderNodeKind.prefix)) { { const vblk18: ?u16 = @as(?u16, (node_96).id); r_88.*.active_leader = vblk18; } return Decision{ .leader_enter = (node_96).id }; } else { { const vblk19: ?u16 = @as(?u16, null); r_88.*.active_leader = vblk19; } return Decision{ .leader_fire = (node_96).action_id }; } } else { { const t95_0 = (i_94 + rt(usize, 1)); i_94 = t95_0; if (comptime safe_mode) { const _nb95 = ((r_88.*).leader_nodes_len - i_94); if (mneg(_nb95) or _nb95 >= _bd95) @panic("loop bound exceeded"); _bd95 = _nb95; } continue :lp95; } } } } else { { const vblk20: ?u16 = @as(?u16, null); r_88.*.active_leader = vblk20; } return @as(Decision, .leader_cancel); } } } } }
+fn m_handle_leader_13(r_82: *Router, current_83: u16, mods_84: u8, keycode_85: u32, pressed_86: bool) Decision {
+    if ((m_is_modifier_keycode_2(keycode_85) or !pressed_86)) { return @as(Decision, .swallow); } else { if ((keycode_85 == rt(u32, 1))) { { const vblk17: ?u16 = @as(?u16, null); r_82.*.active_leader = vblk17; } return @as(Decision, .leader_cancel); } else { { var i_88: usize = rt(usize, 0); _ = &i_88; var _bd89: usize = if (comptime safe_mode) ((r_82.*).leader_nodes_len - i_88) else 0; _ = &_bd89; if (comptime safe_mode) { if (mneg(_bd89)) @panic("loop bound exceeded"); } lp89: while (true) { if ((i_88 < (r_82.*).leader_nodes_len)) { { const node_90: LeaderNode = maget(&((r_82.*).leader_nodes), i_88); if ((((node_90).parent_id == current_83) and (((node_90).keycode == keycode_85) and (((node_90).mods == mods_84) or ((node_90).allow_alt_held and (((node_90).mods | rt(u8, 4)) == mods_84)))))) { if (std.meta.eql((node_90).kind, LeaderNodeKind.prefix)) { { const vblk18: ?u16 = @as(?u16, (node_90).id); r_82.*.active_leader = vblk18; } return Decision{ .leader_enter = (node_90).id }; } else { { const vblk19: ?u16 = @as(?u16, null); r_82.*.active_leader = vblk19; } return Decision{ .leader_fire = (node_90).action_id }; } } else { { const t89_0 = (i_88 + rt(usize, 1)); i_88 = t89_0; if (comptime safe_mode) { const _nb89 = ((r_82.*).leader_nodes_len - i_88); if (mneg(_nb89) or _nb89 >= _bd89) @panic("loop bound exceeded"); _bd89 = _nb89; } continue :lp89; } } } } else { { const vblk20: ?u16 = @as(?u16, null); r_82.*.active_leader = vblk20; } return @as(Decision, .leader_cancel); } } } } }
 }
-fn m_class_matches_20(route_97: AppRoute, class_98: []const u8) bool {
-    { const n_100: usize = @as(usize, @intCast((route_97).class_len)); return ((n_100 == rt(usize, 0)) or ((@as(usize, (class_98).len) == n_100) and blk21: { { var j_101: usize = rt(usize, 0); _ = &j_101; var _bd102: usize = if (comptime safe_mode) (n_100 - j_101) else 0; _ = &_bd102; if (comptime safe_mode) { if (mneg(_bd102)) @panic("loop bound exceeded"); } lp102: while (true) { if ((j_101 < n_100)) { if ((maget(&((route_97).class_buf), j_101) == msget(class_98, j_101))) { { const t102_0 = (j_101 + rt(usize, 1)); j_101 = t102_0; if (comptime safe_mode) { const _nb102 = (n_100 - j_101); if (mneg(_nb102) or _nb102 >= _bd102) @panic("loop bound exceeded"); _bd102 = _nb102; } continue :lp102; } } else { break :blk21 rt(bool, false); } } else { break :blk21 rt(bool, true); } } } })); }
+fn m_class_matches_14(route_91: AppRoute, class_92: []const u8) bool {
+    { const n_94: usize = @as(usize, @intCast((route_91).class_len)); return ((n_94 == rt(usize, 0)) or ((@as(usize, (class_92).len) == n_94) and blk21: { { var j_95: usize = rt(usize, 0); _ = &j_95; var _bd96: usize = if (comptime safe_mode) (n_94 - j_95) else 0; _ = &_bd96; if (comptime safe_mode) { if (mneg(_bd96)) @panic("loop bound exceeded"); } lp96: while (true) { if ((j_95 < n_94)) { if ((maget(&((route_91).class_buf), j_95) == msget(class_92, j_95))) { { const t96_0 = (j_95 + rt(usize, 1)); j_95 = t96_0; if (comptime safe_mode) { const _nb96 = (n_94 - j_95); if (mneg(_nb96) or _nb96 >= _bd96) @panic("loop bound exceeded"); _bd96 = _nb96; } continue :lp96; } } else { break :blk21 rt(bool, false); } } else { break :blk21 rt(bool, true); } } } })); }
 }
-fn m_handle_app_route_21(r_103: *Router, focused_class_104: []const u8, mods_105: u8, keycode_106: u32) ?Decision {
-    { var i_108: usize = rt(usize, 0); _ = &i_108; lp109: while (true) { if ((i_108 < (r_103.*).app_routes_len)) { if ((((maget(&((r_103.*).app_routes), i_108)).keycode == keycode_106) and (((maget(&((r_103.*).app_routes), i_108)).mods == mods_105) and m_class_matches_20(maget(&((r_103.*).app_routes), i_108), focused_class_104)))) { { const route_110: AppRoute = maget(&((r_103.*).app_routes), i_108); return @as(?Decision, (switch ((route_110).kind) { .pass => @as(Decision, .forward), .remap => Decision{ .remap_send = RemapSend{ .mods = (route_110).out_mods, .keycode = (route_110).out_keycode } }, .leader => blk22: { { const vblk23: ?u16 = @as(?u16, (route_110).leader_root); r_103.*.active_leader = vblk23; } break :blk22 Decision{ .leader_enter = (route_110).leader_root }; }, .action => Decision{ .bind_fire = (route_110).action_id } })); } } else { { const t109_0 = (i_108 + rt(usize, 1)); i_108 = t109_0; continue :lp109; } } } else { return @as(?Decision, null); } } }
+fn m_handle_app_route_15(r_97: *Router, focused_class_98: []const u8, mods_99: u8, keycode_100: u32) ?Decision {
+    { var i_102: usize = rt(usize, 0); _ = &i_102; lp103: while (true) { if ((i_102 < (r_97.*).app_routes_len)) { if ((((maget(&((r_97.*).app_routes), i_102)).keycode == keycode_100) and (((maget(&((r_97.*).app_routes), i_102)).mods == mods_99) and m_class_matches_14(maget(&((r_97.*).app_routes), i_102), focused_class_98)))) { { const route_104: AppRoute = maget(&((r_97.*).app_routes), i_102); return @as(?Decision, (switch ((route_104).kind) { .pass => @as(Decision, .forward), .remap => Decision{ .remap_send = RemapSend{ .mods = (route_104).out_mods, .keycode = (route_104).out_keycode } }, .leader => blk22: { { const vblk23: ?u16 = @as(?u16, (route_104).leader_root); r_97.*.active_leader = vblk23; } break :blk22 Decision{ .leader_enter = (route_104).leader_root }; }, .action => Decision{ .bind_fire = (route_104).action_id } })); } } else { { const t103_0 = (i_102 + rt(usize, 1)); i_102 = t103_0; continue :lp103; } } } else { return @as(?Decision, null); } } }
 }
-fn m_global_binding_22(r_111: *Router, mods_112: u8, keycode_113: u32, is_repeat_114: bool) Decision {
-    { var i_116: usize = rt(usize, 0); _ = &i_116; lp117: while (true) { if ((i_116 < (r_111.*).bindings_len)) { { const b_118: Binding = maget(&((r_111.*).bindings), i_116); if ((((b_118).keycode != keycode_113) or (((b_118).mods != mods_112) or ((r_111.*).session_locked and !(b_118).locked)))) { { const t117_0 = (i_116 + rt(usize, 1)); i_116 = t117_0; continue :lp117; } } else { if ((is_repeat_114 and !(b_118).repeating)) { return @as(Decision, .swallow); } else { if (std.meta.eql((b_118).kind, BindingKind.hold)) { if (m_has_hold_for_key_17(r_111, keycode_113)) { return @as(Decision, .swallow); } else { if (m_record_hold_18(r_111, b_118)) { return Decision{ .hold_start = (b_118).id }; } else { return @as(Decision, .swallow); } } } else { return Decision{ .bind_fire = (b_118).id }; } } } } } else { return @as(Decision, .forward); } } }
+fn m_global_binding_16(r_105: *Router, mods_106: u8, keycode_107: u32, is_repeat_108: bool) Decision {
+    { var i_110: usize = rt(usize, 0); _ = &i_110; lp111: while (true) { if ((i_110 < (r_105.*).bindings_len)) { { const b_112: Binding = maget(&((r_105.*).bindings), i_110); if ((((b_112).keycode != keycode_107) or (((b_112).mods != mods_106) or ((r_105.*).session_locked and !(b_112).locked)))) { { const t111_0 = (i_110 + rt(usize, 1)); i_110 = t111_0; continue :lp111; } } else { if ((is_repeat_108 and !(b_112).repeating)) { return @as(Decision, .swallow); } else { if (std.meta.eql((b_112).kind, BindingKind.hold)) { if (m_has_hold_for_key_11(r_105, keycode_107)) { return @as(Decision, .swallow); } else { if (m_record_hold_12(r_105, b_112)) { return Decision{ .hold_start = (b_112).id }; } else { return @as(Decision, .swallow); } } } else { return Decision{ .bind_fire = (b_112).id }; } } } } } else { return @as(Decision, .forward); } } }
 }
-fn m_leader_step_23(r_119: *Router, mods_120: u8, keycode_121: u32, pressed_122: bool) ?Decision {
-    if ((r_119.*).active_leader) |cur_124| { if ((r_119.*).session_locked) { { const vblk24: ?u16 = @as(?u16, null); r_119.*.active_leader = vblk24; } return @as(?Decision, null); } else { return @as(?Decision, m_handle_leader_19(r_119, cur_124, mods_120, keycode_121, pressed_122)); } } else { return @as(?Decision, null); }
+fn m_leader_step_17(r_113: *Router, mods_114: u8, keycode_115: u32, pressed_116: bool) ?Decision {
+    if ((r_113.*).active_leader) |cur_118| { if ((r_113.*).session_locked) { { const vblk24: ?u16 = @as(?u16, null); r_113.*.active_leader = vblk24; } return @as(?Decision, null); } else { return @as(?Decision, m_handle_leader_13(r_113, cur_118, mods_114, keycode_115, pressed_116)); } } else { return @as(?Decision, null); }
 }
-fn m_decide_24(r_125: *Router, focused_class_126: []const u8, mods_127: u8, keycode_128: u32, pressed_129: bool, is_repeat_130: bool) Decision {
-    if (m_check_escape_hatch_15(mods_127, keycode_128, pressed_129)) |d_132| { return d_132; } else { if ((if (pressed_129) @as(?u32, null) else m_check_hold_release_16(r_125, keycode_128))) |id_133| { return Decision{ .hold_end = id_133 }; } else { if (((r_125.*).overlay_grab and !(r_125.*).session_locked)) { return Decision{ .overlay_key = OverlayKey{ .mods = mods_127, .keycode = keycode_128, .pressed = pressed_129 } }; } else { if (m_leader_step_23(r_125, mods_127, keycode_128, pressed_129)) |d_134| { return d_134; } else { if (!pressed_129) { return @as(Decision, .forward); } else { if ((if (((r_125.*).session_locked or is_repeat_130)) @as(?Decision, null) else m_handle_app_route_21(r_125, focused_class_126, mods_127, keycode_128))) |d_135| { return d_135; } else { return m_global_binding_22(r_125, mods_127, keycode_128, is_repeat_130); } } } } } }
+fn m_decide_18(r_119: *Router, focused_class_120: []const u8, mods_121: u8, keycode_122: u32, pressed_123: bool, is_repeat_124: bool) Decision {
+    if (m_check_escape_hatch_9(mods_121, keycode_122, pressed_123)) |d_126| { return d_126; } else { if ((if (pressed_123) @as(?u32, null) else m_check_hold_release_10(r_119, keycode_122))) |id_127| { return Decision{ .hold_end = id_127 }; } else { if (((r_119.*).overlay_grab and !(r_119.*).session_locked)) { return Decision{ .overlay_key = OverlayKey{ .mods = mods_121, .keycode = keycode_122, .pressed = pressed_123 } }; } else { if (m_leader_step_17(r_119, mods_121, keycode_122, pressed_123)) |d_128| { return d_128; } else { if (!pressed_123) { return @as(Decision, .forward); } else { if ((if (((r_119.*).session_locked or is_repeat_124)) @as(?Decision, null) else m_handle_app_route_15(r_119, focused_class_120, mods_121, keycode_122))) |d_129| { return d_129; } else { return m_global_binding_16(r_119, mods_121, keycode_122, is_repeat_124); } } } } } }
 }
-fn m_key_in_25(s_136: A_KeySet_6, k_137: u32) bool {
+fn m_key_in_19(s_130: KeySet, k_131: u32) bool {
     if (comptime safe_mode) {
-        if (!((k_137 < rt(u32, 768)))) @panic("precondition failed");
+        if (!((k_131 < rt(u32, 768)))) @panic("precondition failed");
     }
-    return ((maget(&(s_136), mshr(k_137, rt(u32, 6))) & mshl(rt(u64, 1), @as(u64, @intCast((k_137 & rt(u32, 63)))))) != rt(u64, 0));
+    return ((maget(&(s_130), mshr(k_131, rt(u32, 6))) & mshl(rt(u64, 1), @as(u64, @intCast((k_131 & rt(u32, 63)))))) != rt(u64, 0));
 }
-fn m_mark_key_26(r_139: *Router, k_140: u32, consumed_141: bool, forwarded_142: bool) void {
+fn m_mark_key_20(r_133: *Router, k_134: u32, consumed_135: bool, forwarded_136: bool) void {
     if (comptime safe_mode) {
-        if (!((k_140 < rt(u32, 768)))) @panic("precondition failed");
+        if (!((k_134 < rt(u32, 768)))) @panic("precondition failed");
     }
-    _ = blk25: { { const w_144: u32 = mshr(k_140, rt(u32, 6)); const b_145: u64 = mshl(rt(u64, 1), @as(u64, @intCast((k_140 & rt(u32, 63))))); const rest_146: u64 = (b_145 ^ rt(u64, 18446744073709551615)); { const iblk26_1: u32 = w_144; const vblk26: u64 = (if (consumed_141) (maget(&((r_139.*).consumed), w_144) | b_145) else (maget(&((r_139.*).consumed), w_144) & rest_146)); if (comptime safe_mode) { if (mneg(iblk26_1) or iblk26_1 >= 12) @panic("index out of bounds"); } r_139.*.consumed[@as(usize, @intCast(iblk26_1))] = vblk26; } break :blk25 blk27: { const iblk27_1: u32 = w_144; const vblk27: u64 = (if (forwarded_142) (maget(&((r_139.*).forwarded), w_144) | b_145) else (maget(&((r_139.*).forwarded), w_144) & rest_146)); if (comptime safe_mode) { if (mneg(iblk27_1) or iblk27_1 >= 12) @panic("index out of bounds"); } r_139.*.forwarded[@as(usize, @intCast(iblk27_1))] = vblk27; break :blk27 vblk27; }; } };
+    _ = blk25: { { const w_138: u32 = mshr(k_134, rt(u32, 6)); const b_139: u64 = mshl(rt(u64, 1), @as(u64, @intCast((k_134 & rt(u32, 63))))); const rest_140: u64 = (b_139 ^ rt(u64, 18446744073709551615)); { const iblk26_1: u32 = w_138; const vblk26: u64 = (if (consumed_135) (maget(&((r_133.*).consumed), w_138) | b_139) else (maget(&((r_133.*).consumed), w_138) & rest_140)); if (comptime safe_mode) { if (mneg(iblk26_1) or iblk26_1 >= 12) @panic("index out of bounds"); } r_133.*.consumed[@as(usize, @intCast(iblk26_1))] = vblk26; } break :blk25 blk27: { const iblk27_1: u32 = w_138; const vblk27: u64 = (if (forwarded_136) (maget(&((r_133.*).forwarded), w_138) | b_139) else (maget(&((r_133.*).forwarded), w_138) & rest_140)); if (comptime safe_mode) { if (mneg(iblk27_1) or iblk27_1 >= 12) @panic("index out of bounds"); } r_133.*.forwarded[@as(usize, @intCast(iblk27_1))] = vblk27; break :blk27 vblk27; }; } };
 }
-fn m_paired_release_27(r_147: *Router, keycode_148: u32) ?Decision {
-    { const was_forwarded_150: bool = m_key_in_25((r_147.*).forwarded, keycode_148); if ((was_forwarded_150 or m_key_in_25((r_147.*).consumed, keycode_148))) { _ = m_mark_key_26(r_147, keycode_148, rt(bool, false), rt(bool, false)); return @as(?Decision, (if (m_check_hold_release_16(r_147, keycode_148)) |id_151| Decision{ .hold_end = id_151 } else (if (was_forwarded_150) @as(Decision, .forward) else @as(Decision, .swallow)))); } else { return @as(?Decision, null); } }
+fn m_paired_release_21(r_141: *Router, keycode_142: u32) ?Decision {
+    { const was_forwarded_144: bool = m_key_in_19((r_141.*).forwarded, keycode_142); if ((was_forwarded_144 or m_key_in_19((r_141.*).consumed, keycode_142))) { _ = m_mark_key_20(r_141, keycode_142, rt(bool, false), rt(bool, false)); return @as(?Decision, (if (m_check_hold_release_10(r_141, keycode_142)) |id_145| Decision{ .hold_end = id_145 } else (if (was_forwarded_144) @as(Decision, .forward) else @as(Decision, .swallow)))); } else { return @as(?Decision, null); } }
 }
-fn m_process_28(r_152: *Router, focused_class_153: []const u8, mods_154: u8, keycode_155: u32, pressed_156: bool, is_repeat_157: bool) Decision {
-    { const tracked_159: bool = (keycode_155 < rt(u32, 768)); if ((if ((!pressed_156 and tracked_159)) m_paired_release_27(r_152, keycode_155) else @as(?Decision, null))) |d_160| { return d_160; } else { { const d_161: Decision = m_decide_24(r_152, focused_class_153, mods_154, keycode_155, pressed_156, is_repeat_157); if ((pressed_156 and tracked_159)) { _ = (if (std.meta.eql(d_161, @as(Decision, .forward))) m_mark_key_26(r_152, keycode_155, rt(bool, false), rt(bool, true)) else m_mark_key_26(r_152, keycode_155, rt(bool, true), rt(bool, false))); return d_161; } else { return d_161; } } } }
+fn m_process_22(r_146: *Router, focused_class_147: []const u8, mods_148: u8, keycode_149: u32, pressed_150: bool, is_repeat_151: bool) Decision {
+    { const tracked_153: bool = (keycode_149 < rt(u32, 768)); if ((if ((!pressed_150 and tracked_153)) m_paired_release_21(r_146, keycode_149) else @as(?Decision, null))) |d_154| { return d_154; } else { { const d_155: Decision = m_decide_18(r_146, focused_class_147, mods_148, keycode_149, pressed_150, is_repeat_151); if ((pressed_150 and tracked_153)) { _ = (if (std.meta.eql(d_155, @as(Decision, .forward))) m_mark_key_20(r_146, keycode_149, rt(bool, false), rt(bool, true)) else m_mark_key_20(r_146, keycode_149, rt(bool, true), rt(bool, false))); return d_155; } else { return d_155; } } } }
 }
-fn m_process_inhibited_29(r_162: *Router, mods_163: u8, keycode_164: u32, pressed_165: bool) Decision {
-    if (m_check_escape_hatch_15(mods_163, keycode_164, pressed_165)) |d_167| { return d_167; } else { if ((if (pressed_165) @as(?u32, null) else m_check_hold_release_16(r_162, keycode_164))) |id_168| { return Decision{ .hold_end = id_168 }; } else { return @as(Decision, .forward); } }
+fn m_process_inhibited_23(r_156: *Router, mods_157: u8, keycode_158: u32, pressed_159: bool) Decision {
+    if (m_check_escape_hatch_9(mods_157, keycode_158, pressed_159)) |d_161| { return d_161; } else { if ((if (pressed_159) @as(?u32, null) else m_check_hold_release_10(r_156, keycode_158))) |id_162| { return Decision{ .hold_end = id_162 }; } else { return @as(Decision, .forward); } }
 }
-pub const mod_bit_for_keycode = m_mod_bit_for_keycode_7;
-pub const is_modifier_keycode = m_is_modifier_keycode_8;
-pub const clear_bindings = m_clear_bindings_9;
-pub const add_binding = m_add_binding_10;
-pub const add_leader_node = m_add_leader_node_11;
-pub const add_app_route = m_add_app_route_12;
-pub const active_hold_count = m_active_hold_count_13;
-pub const drain_active_hold = m_drain_active_hold_14;
-pub const process = m_process_28;
-pub const process_inhibited = m_process_inhibited_29;
+pub const mod_bit_for_keycode = m_mod_bit_for_keycode_1;
+pub const is_modifier_keycode = m_is_modifier_keycode_2;
+pub const clear_bindings = m_clear_bindings_3;
+pub const add_binding = m_add_binding_4;
+pub const add_leader_node = m_add_leader_node_5;
+pub const add_app_route = m_add_app_route_6;
+pub const active_hold_count = m_active_hold_count_7;
+pub const drain_active_hold = m_drain_active_hold_8;
+pub const process = m_process_22;
+pub const process_inhibited = m_process_inhibited_23;

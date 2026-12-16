@@ -70,50 +70,50 @@ pub const Box = struct {
     w: i32 = 0,
     h: i32 = 0,
 
-    pub const empty = m_box_empty_2;
+    pub const empty = m_box_empty_1;
 
-    pub const intersect = m_box_intersect_3;
+    pub const intersect = m_box_intersect_2;
 
-    pub const contains = m_box_contains_4;
+    pub const contains = m_box_contains_3;
 
-    pub const around = m_box_around_5;
+    pub const around = m_box_around_4;
 };
 pub const Boxes = struct {
-    items: A_BoxSlots_1 = undefined,
+    items: BoxSlots = undefined,
     len: u64 = 0,
 
-    pub const of = m_boxes_of_6;
+    pub const of = m_boxes_of_5;
 
-    pub const subtract = m_boxes_subtract_7;
+    pub const subtract = m_boxes_subtract_6;
 
-    pub const area = m_boxes_area_8;
+    pub const area = m_boxes_area_7;
 };
-const A_BoxSlots_1 = [32]Box;
-fn m_box_empty_2(b_9: Box) bool {
-    return (((b_9).w <= rt(i32, 0)) or ((b_9).h <= rt(i32, 0)));
+pub const BoxSlots = [32]Box;
+fn m_box_empty_1(b_8: Box) bool {
+    return (((b_8).w <= rt(i32, 0)) or ((b_8).h <= rt(i32, 0)));
 }
-fn m_box_intersect_3(a_11: Box, b_12: Box) Box {
-    { const x0_14: i32 = @max((a_11).x, (b_12).x); const y0_15: i32 = @max((a_11).y, (b_12).y); const x1_16: i32 = @min(((a_11).x + (a_11).w), ((b_12).x + (b_12).w)); const y1_17: i32 = @min(((a_11).y + (a_11).h), ((b_12).y + (b_12).h)); return Box{ .x = x0_14, .y = y0_15, .w = @max(rt(i32, 0), (x1_16 - x0_14)), .h = @max(rt(i32, 0), (y1_17 - y0_15)) }; }
+fn m_box_intersect_2(a_10: Box, b_11: Box) Box {
+    { const x0_13: i32 = @max((a_10).x, (b_11).x); const y0_14: i32 = @max((a_10).y, (b_11).y); const x1_15: i32 = @min(((a_10).x + (a_10).w), ((b_11).x + (b_11).w)); const y1_16: i32 = @min(((a_10).y + (a_10).h), ((b_11).y + (b_11).h)); return Box{ .x = x0_13, .y = y0_14, .w = @max(rt(i32, 0), (x1_15 - x0_13)), .h = @max(rt(i32, 0), (y1_16 - y0_14)) }; }
 }
-fn m_box_contains_4(a_18: Box, b_19: Box) bool {
-    return (m_box_empty_2(b_19) or ((((a_18).x <= (b_19).x) and ((a_18).y <= (b_19).y)) and ((((a_18).x + (a_18).w) >= ((b_19).x + (b_19).w)) and (((a_18).y + (a_18).h) >= ((b_19).y + (b_19).h)))));
+fn m_box_contains_3(a_17: Box, b_18: Box) bool {
+    return (m_box_empty_1(b_18) or ((((a_17).x <= (b_18).x) and ((a_17).y <= (b_18).y)) and ((((a_17).x + (a_17).w) >= ((b_18).x + (b_18).w)) and (((a_17).y + (a_17).h) >= ((b_18).y + (b_18).h)))));
 }
-fn m_box_around_5(x_21: f32, y_22: f32, w_23: f32, h_24: f32) Box {
-    { const x0_26: i32 = @as(i32, @intFromFloat(@floor(x_21))); const y0_27: i32 = @as(i32, @intFromFloat(@floor(y_22))); const x1_28: i32 = @as(i32, @intFromFloat(@ceil((x_21 + w_23)))); const y1_29: i32 = @as(i32, @intFromFloat(@ceil((y_22 + h_24)))); return Box{ .x = x0_26, .y = y0_27, .w = @max(rt(i32, 0), (x1_28 - x0_26)), .h = @max(rt(i32, 0), (y1_29 - y0_27)) }; }
+fn m_box_around_4(x_20: f32, y_21: f32, w_22: f32, h_23: f32) Box {
+    { const x0_25: i32 = @as(i32, @intFromFloat(@floor(x_20))); const y0_26: i32 = @as(i32, @intFromFloat(@floor(y_21))); const x1_27: i32 = @as(i32, @intFromFloat(@ceil((x_20 + w_22)))); const y1_28: i32 = @as(i32, @intFromFloat(@ceil((y_21 + h_23)))); return Box{ .x = x0_25, .y = y0_26, .w = @max(rt(i32, 0), (x1_27 - x0_25)), .h = @max(rt(i32, 0), (y1_28 - y0_26)) }; }
 }
-fn m_boxes_of_6(b_30: Box) Boxes {
-    { var r_32: Boxes = undefined; _ = &r_32; r_32.len = rt(u64, 0); if (m_box_empty_2(b_30)) { return r_32; } else { { const iblk1_1: u32 = rt(u32, 0); const vblk1: Box = b_30; if (comptime safe_mode) { if (mneg(iblk1_1) or iblk1_1 >= 32) @panic("index out of bounds"); } r_32.items[@as(usize, @intCast(iblk1_1))] = vblk1; } { const vblk2: u64 = rt(u64, 1); r_32.len = vblk2; } return r_32; } }
+fn m_boxes_of_5(b_29: Box) Boxes {
+    { var r_31: Boxes = undefined; _ = &r_31; r_31.len = rt(u64, 0); if (m_box_empty_1(b_29)) { return r_31; } else { { const iblk1_1: u32 = rt(u32, 0); const vblk1: Box = b_29; if (comptime safe_mode) { if (mneg(iblk1_1) or iblk1_1 >= 32) @panic("index out of bounds"); } r_31.items[@as(usize, @intCast(iblk1_1))] = vblk1; } { const vblk2: u64 = rt(u64, 1); r_31.len = vblk2; } return r_31; } }
 }
-fn m_boxes_subtract_7(self_33: *Boxes, cut_34: Box) void {
-    _ = blk3: { if (m_box_empty_2(cut_34)) { break :blk3 rt(bool, false); } else { { var out_36: Boxes = undefined; _ = &out_36; out_36.len = rt(u64, 0); { var k_38: u64 = rt(u64, 0); _ = &k_38; lp39: while (true) { if ((k_38 < (self_33.*).len)) { { const a_40: Box = maget(&((self_33.*).items), k_38); const i_41: Box = m_box_intersect_3(a_40, cut_34); _ = (if (m_box_empty_2(i_41)) (if (((out_36).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk4: { { const iblk5_1: u64 = (out_36).len; const vblk5: Box = a_40; if (comptime safe_mode) { if (mneg(iblk5_1) or iblk5_1 >= 32) @panic("index out of bounds"); } out_36.items[@as(usize, @intCast(iblk5_1))] = vblk5; } break :blk4 blk6: { const vblk6: u64 = ((out_36).len + rt(u64, 1)); out_36.len = vblk6; break :blk6 vblk6; }; }) else blk7: { { const top_42: Box = Box{ .x = (a_40).x, .y = (a_40).y, .w = (a_40).w, .h = ((i_41).y - (a_40).y) }; const bot_43: Box = Box{ .x = (a_40).x, .y = ((i_41).y + (i_41).h), .w = (a_40).w, .h = (((a_40).y + (a_40).h) - ((i_41).y + (i_41).h)) }; const lft_44: Box = Box{ .x = (a_40).x, .y = (i_41).y, .w = ((i_41).x - (a_40).x), .h = (i_41).h }; const rgt_45: Box = Box{ .x = ((i_41).x + (i_41).w), .y = (i_41).y, .w = (((a_40).x + (a_40).w) - ((i_41).x + (i_41).w)), .h = (i_41).h }; _ = (if (m_box_empty_2(top_42)) rt(u64, 0) else (if (((out_36).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk8: { { const iblk9_1: u64 = (out_36).len; const vblk9: Box = top_42; if (comptime safe_mode) { if (mneg(iblk9_1) or iblk9_1 >= 32) @panic("index out of bounds"); } out_36.items[@as(usize, @intCast(iblk9_1))] = vblk9; } break :blk8 blk10: { const vblk10: u64 = ((out_36).len + rt(u64, 1)); out_36.len = vblk10; break :blk10 vblk10; }; })); _ = (if (m_box_empty_2(bot_43)) rt(u64, 0) else (if (((out_36).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk11: { { const iblk12_1: u64 = (out_36).len; const vblk12: Box = bot_43; if (comptime safe_mode) { if (mneg(iblk12_1) or iblk12_1 >= 32) @panic("index out of bounds"); } out_36.items[@as(usize, @intCast(iblk12_1))] = vblk12; } break :blk11 blk13: { const vblk13: u64 = ((out_36).len + rt(u64, 1)); out_36.len = vblk13; break :blk13 vblk13; }; })); _ = (if (m_box_empty_2(lft_44)) rt(u64, 0) else (if (((out_36).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk14: { { const iblk15_1: u64 = (out_36).len; const vblk15: Box = lft_44; if (comptime safe_mode) { if (mneg(iblk15_1) or iblk15_1 >= 32) @panic("index out of bounds"); } out_36.items[@as(usize, @intCast(iblk15_1))] = vblk15; } break :blk14 blk16: { const vblk16: u64 = ((out_36).len + rt(u64, 1)); out_36.len = vblk16; break :blk16 vblk16; }; })); if (m_box_empty_2(rgt_45)) { break :blk7 rt(u64, 0); } else { if (((out_36).len == rt(u64, 32))) { break :blk3 rt(bool, false); } else { { const iblk17_1: u64 = (out_36).len; const vblk17: Box = rgt_45; if (comptime safe_mode) { if (mneg(iblk17_1) or iblk17_1 >= 32) @panic("index out of bounds"); } out_36.items[@as(usize, @intCast(iblk17_1))] = vblk17; } break :blk7 blk18: { const vblk18: u64 = ((out_36).len + rt(u64, 1)); out_36.len = vblk18; break :blk18 vblk18; }; } } } }); { const t39_0 = (k_38 + rt(u64, 1)); k_38 = t39_0; continue :lp39; } } } else { self_33.* = out_36;  break :blk3 rt(bool, true); } } } } } };
+fn m_boxes_subtract_6(self_32: *Boxes, cut_33: Box) void {
+    _ = blk3: { if (m_box_empty_1(cut_33)) { break :blk3 rt(bool, false); } else { { var out_35: Boxes = undefined; _ = &out_35; out_35.len = rt(u64, 0); { var k_37: u64 = rt(u64, 0); _ = &k_37; lp38: while (true) { if ((k_37 < (self_32.*).len)) { { const a_39: Box = maget(&((self_32.*).items), k_37); const i_40: Box = m_box_intersect_2(a_39, cut_33); _ = (if (m_box_empty_1(i_40)) (if (((out_35).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk4: { { const iblk5_1: u64 = (out_35).len; const vblk5: Box = a_39; if (comptime safe_mode) { if (mneg(iblk5_1) or iblk5_1 >= 32) @panic("index out of bounds"); } out_35.items[@as(usize, @intCast(iblk5_1))] = vblk5; } break :blk4 blk6: { const vblk6: u64 = ((out_35).len + rt(u64, 1)); out_35.len = vblk6; break :blk6 vblk6; }; }) else blk7: { { const top_41: Box = Box{ .x = (a_39).x, .y = (a_39).y, .w = (a_39).w, .h = ((i_40).y - (a_39).y) }; const bot_42: Box = Box{ .x = (a_39).x, .y = ((i_40).y + (i_40).h), .w = (a_39).w, .h = (((a_39).y + (a_39).h) - ((i_40).y + (i_40).h)) }; const lft_43: Box = Box{ .x = (a_39).x, .y = (i_40).y, .w = ((i_40).x - (a_39).x), .h = (i_40).h }; const rgt_44: Box = Box{ .x = ((i_40).x + (i_40).w), .y = (i_40).y, .w = (((a_39).x + (a_39).w) - ((i_40).x + (i_40).w)), .h = (i_40).h }; _ = (if (m_box_empty_1(top_41)) rt(u64, 0) else (if (((out_35).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk8: { { const iblk9_1: u64 = (out_35).len; const vblk9: Box = top_41; if (comptime safe_mode) { if (mneg(iblk9_1) or iblk9_1 >= 32) @panic("index out of bounds"); } out_35.items[@as(usize, @intCast(iblk9_1))] = vblk9; } break :blk8 blk10: { const vblk10: u64 = ((out_35).len + rt(u64, 1)); out_35.len = vblk10; break :blk10 vblk10; }; })); _ = (if (m_box_empty_1(bot_42)) rt(u64, 0) else (if (((out_35).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk11: { { const iblk12_1: u64 = (out_35).len; const vblk12: Box = bot_42; if (comptime safe_mode) { if (mneg(iblk12_1) or iblk12_1 >= 32) @panic("index out of bounds"); } out_35.items[@as(usize, @intCast(iblk12_1))] = vblk12; } break :blk11 blk13: { const vblk13: u64 = ((out_35).len + rt(u64, 1)); out_35.len = vblk13; break :blk13 vblk13; }; })); _ = (if (m_box_empty_1(lft_43)) rt(u64, 0) else (if (((out_35).len == rt(u64, 32))) break :blk3 rt(bool, false) else blk14: { { const iblk15_1: u64 = (out_35).len; const vblk15: Box = lft_43; if (comptime safe_mode) { if (mneg(iblk15_1) or iblk15_1 >= 32) @panic("index out of bounds"); } out_35.items[@as(usize, @intCast(iblk15_1))] = vblk15; } break :blk14 blk16: { const vblk16: u64 = ((out_35).len + rt(u64, 1)); out_35.len = vblk16; break :blk16 vblk16; }; })); if (m_box_empty_1(rgt_44)) { break :blk7 rt(u64, 0); } else { if (((out_35).len == rt(u64, 32))) { break :blk3 rt(bool, false); } else { { const iblk17_1: u64 = (out_35).len; const vblk17: Box = rgt_44; if (comptime safe_mode) { if (mneg(iblk17_1) or iblk17_1 >= 32) @panic("index out of bounds"); } out_35.items[@as(usize, @intCast(iblk17_1))] = vblk17; } break :blk7 blk18: { const vblk18: u64 = ((out_35).len + rt(u64, 1)); out_35.len = vblk18; break :blk18 vblk18; }; } } } }); { const t38_0 = (k_37 + rt(u64, 1)); k_37 = t38_0; continue :lp38; } } } else { self_32.* = out_35;  break :blk3 rt(bool, true); } } } } } };
 }
-fn m_boxes_area_8(bs_46: Boxes) i64 {
-    { var k_48: u64 = rt(u64, 0); _ = &k_48; var n_49: i64 = rt(i64, 0); _ = &n_49; lp50: while (true) { if ((k_48 < (bs_46).len)) { { const b_51: Box = maget(&((bs_46).items), k_48); { const t50_0 = (k_48 + rt(u64, 1)); const t50_1 = (n_49 + (@as(i64, @intCast((b_51).w)) * @as(i64, @intCast((b_51).h)))); k_48 = t50_0; n_49 = t50_1; continue :lp50; } } } else { return n_49; } } }
+fn m_boxes_area_7(bs_45: Boxes) i64 {
+    { var k_47: u64 = rt(u64, 0); _ = &k_47; var n_48: i64 = rt(i64, 0); _ = &n_48; lp49: while (true) { if ((k_47 < (bs_45).len)) { { const b_50: Box = maget(&((bs_45).items), k_47); { const t49_0 = (k_47 + rt(u64, 1)); const t49_1 = (n_48 + (@as(i64, @intCast((b_50).w)) * @as(i64, @intCast((b_50).h)))); k_47 = t49_0; n_48 = t49_1; continue :lp49; } } } else { return n_48; } } }
 }
-pub const box_empty = m_box_empty_2;
-pub const box_intersect = m_box_intersect_3;
-pub const box_contains = m_box_contains_4;
-pub const box_around = m_box_around_5;
-pub const boxes_of = m_boxes_of_6;
-pub const boxes_subtract = m_boxes_subtract_7;
-pub const boxes_area = m_boxes_area_8;
+pub const box_empty = m_box_empty_1;
+pub const box_intersect = m_box_intersect_2;
+pub const box_contains = m_box_contains_3;
+pub const box_around = m_box_around_4;
+pub const boxes_of = m_boxes_of_5;
+pub const boxes_subtract = m_boxes_subtract_6;
+pub const boxes_area = m_boxes_area_7;
