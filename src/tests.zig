@@ -804,12 +804,77 @@ test "Boxes.subtract leaves exactly the pixels no cut covers, as disjoint boxes"
         // Every remaining pixel is in exactly one box, and no cut pixel is.
         for (0..H) |y| for (0..W) |x| {
             var hits: usize = 0;
-            for (bs.slice()) |b| {
+            for (clip.live(&bs)) |b| {
                 if (!(clip.Box{ .x = @intCast(x), .y = @intCast(y), .w = 1, .h = 1 }).intersect(b).empty()) hits += 1;
             }
             try std.testing.expectEqual(@as(usize, if (want[y][x]) 1 else 0), hits);
         };
     }
+}
+
+test "Malm-generated Box and Boxes behave as the hand-written Zig they replaced" {
+    // Differential (T503): render/clip.malm against render/clip_ref.zig on
+    // random boxes, cut sequences long enough to fill Boxes past its 32
+    // slots (where both stop cutting), and float rects for Box.around.
+    const clip = @import("render/clip.zig");
+    const ref = @import("render/clip_ref.zig");
+    const S = struct {
+        fn box(r: std.Random) clip.Box {
+            return .{ .x = r.intRangeAtMost(i32, -50, 300), .y = r.intRangeAtMost(i32, -50, 300), .w = r.intRangeAtMost(i32, -5, 200), .h = r.intRangeAtMost(i32, -5, 200) };
+        }
+        // Small cuts inside a box fragment it into many pieces.
+        fn small(r: std.Random) clip.Box {
+            return .{ .x = r.intRangeAtMost(i32, -10, 300), .y = r.intRangeAtMost(i32, -10, 300), .w = r.intRangeAtMost(i32, 1, 12), .h = r.intRangeAtMost(i32, 1, 12) };
+        }
+        fn toRef(b: clip.Box) ref.Box {
+            return .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+        }
+        fn same(r: ref.Box, b: clip.Box) !void {
+            try std.testing.expectEqual(toRef(b), r);
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(503);
+    const rnd = prng.random();
+    var full: usize = 0;
+    for (0..2000) |_| {
+        const a = S.box(rnd);
+        const b = S.box(rnd);
+        try S.same(S.toRef(a).intersect(S.toRef(b)), a.intersect(b));
+        try std.testing.expectEqual(S.toRef(a).contains(S.toRef(b)), a.contains(b));
+        try std.testing.expectEqual(S.toRef(a).empty(), a.empty());
+        const fx = (rnd.float(f32) - 0.2) * 3000;
+        const fy = (rnd.float(f32) - 0.2) * 2000;
+        const fw = rnd.float(f32) * 500;
+        const fh = rnd.float(f32) * 500;
+        try S.same(ref.Box.around(fx, fy, fw, fh), clip.Box.around(fx, fy, fw, fh));
+
+        var mine = clip.Boxes.of(a);
+        var theirs = ref.Boxes.of(S.toRef(a));
+        for (0..rnd.intRangeAtMost(usize, 0, 40)) |_| {
+            const cut = if (rnd.boolean()) S.box(rnd) else S.small(rnd);
+            mine.subtract(cut);
+            theirs.subtract(S.toRef(cut));
+            try std.testing.expectEqual(theirs.len, mine.len);
+            for (theirs.slice(), clip.live(&mine)) |r, m| try S.same(r, m);
+            try std.testing.expectEqual(theirs.area(), mine.area());
+            if (theirs.len == 32) full += 1;
+        }
+    }
+    // The cuts reach the capacity edge, where subtract gives up.
+    try std.testing.expect(full > 0);
+
+    // Exactly at capacity: each full-height slit splits a box in two, so
+    // the 31st fills all 32 slots and the 32nd does not fit.
+    var mine = clip.Boxes.of(.{ .w = 1000, .h = 10 });
+    var theirs = ref.Boxes.of(.{ .w = 1000, .h = 10 });
+    for (1..33) |k| {
+        const slit = clip.Box{ .x = @intCast(k * 30), .y = -1, .w = 1, .h = 12 };
+        mine.subtract(slit);
+        theirs.subtract(S.toRef(slit));
+        try std.testing.expectEqual(theirs.len, mine.len);
+        for (theirs.slice(), clip.live(&mine)) |r, m| try S.same(r, m);
+    }
+    try std.testing.expectEqual(@as(usize, 32), theirs.len);
 }
 
 test "directScanoutCandidate accepts smart-gaps solo window (radius 0) and rejects gapped/rounded or UI overlay" {

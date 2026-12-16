@@ -4,3 +4,7 @@
 pub const scene = @import("render/scene.zig");
 pub const router = @import("input/router.zig");
 pub const limits = @import("limits.zig");
+/// The repaint region's boxes (render/clip.malm, T503) and the hand Zig
+/// they replaced, measured side by side.
+pub const clip = @import("render/clip.zig");
+pub const clip_ref = @import("render/clip_ref.zig");

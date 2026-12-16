@@ -89,6 +89,30 @@ const Keys = struct {
     }
 };
 
+/// The bare wallpaper under opaque glass (render/gpu.zig cutOpaqueGlass):
+/// a damaged region of the output minus PANELS glass panels, then a walk over
+/// the boxes left, as the frame clears each, in the Malm module segel ships
+/// (render/clip.malm) and the hand Zig it replaced.
+fn Cut(comptime M: type, comptime panels: usize) type {
+    return struct {
+        i: u32 = 0,
+
+        fn run(s: *@This()) void {
+            s.i +%= 1;
+            const k: i32 = @intCast(s.i % 16);
+            var bare = M.Boxes.of(.{ .x = k * 10, .y = 0, .w = 2560 - k * 20, .h = 1600 });
+            for (0..panels) |n| {
+                const c: i32 = @intCast(n);
+                bare.subtract(.{ .x = @mod(c * 397 + k * 13, 2300), .y = @mod(c * 211 + k * 7, 1400), .w = 180 + @mod(c * 31, 120), .h = 90 + @mod(c * 17, 80) });
+            }
+            const live = if (M == api.clip) M.live(&bare) else bare.slice();
+            var px: i64 = 0;
+            for (live) |b| px += @as(i64, b.w) * b.h;
+            bench.keep(px);
+        }
+    };
+}
+
 pub fn main(init: std.process.Init) !u8 {
     var h = try bench.Harness.init(init);
     defer h.deinit();
@@ -105,5 +129,13 @@ pub fn main(init: std.process.Init) !u8 {
     k.* = .{};
     try k.setup();
     try h.run("router/keystroke", .{ .max_allocs = 0 }, k, Keys.key);
+    // 3 panels (a few glass windows: few, large boxes) and 12 (many, small).
+    inline for (.{ 3, 12 }) |panels| {
+        const name = std.fmt.comptimePrint("clip/glass-cut-{d}", .{panels});
+        var cut_malm: Cut(api.clip, panels) = .{};
+        try h.run(name, .{ .max_allocs = 0 }, &cut_malm, Cut(api.clip, panels).run);
+        var cut_ref: Cut(api.clip_ref, panels) = .{};
+        try h.run(name ++ "-zig", .{ .max_allocs = 0 }, &cut_ref, Cut(api.clip_ref, panels).run);
+    }
     return h.finish();
 }

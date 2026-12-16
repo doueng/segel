@@ -179,7 +179,25 @@ pub fn build(b: *std.Build) void {
             .omit_frame_pointer = false,
         }) }},
     });
+
+    // The Malm modules (T503): malm emit-module compiles each .malm to the
+    // Zig module beside it, which stays checked in so a build (Guix's too)
+    // needs no malm. zig build malm regenerates them, with malm on PATH or
+    // -Dmalm=path/to/malm; check.sh gate 1a fails when one is stale.
+    const malm_bin = b.option([]const u8, "malm", "the malm command (default: malm on PATH)") orelse "malm";
+    const malm_step = b.step("malm", "Regenerate the Zig modules of segel's Malm sources");
+    for (malm_modules) |m| {
+        const gen = b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1] });
+        gen.setCwd(b.path("."));
+        gen.has_side_effects = true;
+        malm_step.dependOn(&gen.step);
+    }
 }
+
+/// Each Malm source and the Zig module malm emit-module makes of it.
+pub const malm_modules = [_][2][]const u8{
+    .{ "src/render/clip.malm", "src/render/clip_malm.zig" },
+};
 
 const system_libs = [_][]const u8{
     "wlroots-0.20",

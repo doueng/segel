@@ -1674,7 +1674,7 @@ pub const GpuRenderer = struct {
             var bare = clip_mod.Boxes.of(clip.region.intersect(clip.output));
             self.cutOpaqueGlass(&bare, fr, plan);
             c.glClearColor(clear_rgb[0], clear_rgb[1], clear_rgb[2], 1.0); // Catppuccin Mocha crust #11111b
-            for (bare.slice()) |b| {
+            for (clip_mod.live(&bare)) |b| {
                 if (!clip.narrow(b)) continue;
                 c.glClear(c.GL_COLOR_BUFFER_BIT);
                 // Under a translucent window covering the screen (fullscreen,

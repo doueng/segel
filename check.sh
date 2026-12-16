@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # segel verification gates:
 #   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI),
-#      then the microbenchmarks' allocation check (bench/main.zig)
+#      then that each checked-in Malm module (src/**/*_malm.zig) is what malm emit-module
+#      makes of its .malm, then the microbenchmarks' allocation check (bench/main.zig)
 #   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
 #      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
 #      SQLite and zlib, wlroots with libliftoff, sources as guix.scm selects them, the
@@ -185,6 +186,29 @@ fi
 
 echo "== 1. Zig unit & invariant tests"
 run_in_env zig build test
+
+# build.zig's malm_modules: each generated module against a fresh malm
+# emit-module of its source (T503). malm is $MALM, else on PATH, else
+# ../malm (projects/malm beside segel); without one the gate is skipped.
+echo "== 1a. Malm modules match their sources (malm emit-module)"
+malm_cmd=${MALM:-$(command -v malm || true)}
+[ -z "$malm_cmd" ] && [ -x ../malm/bin/malm ] && malm_cmd=$PWD/../malm/bin/malm
+if [ -n "$malm_cmd" ]; then
+  sed -n 's/^ *\.{ "\(src\/[^"]*\.malm\)", "\(src\/[^"]*\.zig\)" },$/\1 \2/p' build.zig |
+    while read -r src gen; do
+      fresh=$(mktemp)
+      "$malm_cmd" emit-module "$src" -o "$fresh"
+      if ! diff -u "$gen" "$fresh"; then
+        rm -f "$fresh"
+        echo "FAIL: $gen is stale; run zig build malm -Dmalm=$malm_cmd"
+        exit 1
+      fi
+      rm -f "$fresh"
+      echo "$gen matches $src"
+    done
+else
+  echo "SKIPPED: no malm (set MALM, or put projects/malm beside segel)"
+fi
 
 # bench/main.zig: the scene's frame path and the key router allocate
 # nothing (counts, not times). With perf, on a P-core, no case regresses
