@@ -31,37 +31,7 @@ pub const BackendMode = enum {
     headless,
 };
 
-pub const EventKind = enum(u8) {
-    window_map,
-    window_unmap,
-    window_destroy,
-    window_title,
-    window_class,
-    window_tag,
-    window_urgent,
-    window_fullscreen_req,
-    window_focus,
-    bind_fire,
-    hold_start,
-    hold_end,
-    leader_enter,
-    leader_fire,
-    leader_cancel,
-    overlay_key,
-    ui_click,
-    lid_toggle,
-    notification,
-    notification_close,
-    ipc_eval,
-    emergency_reload,
-    /// A toplevel's first commit: Clojure answers with its initial size.
-    window_new,
-    /// Outputs, the lid or the primary output's size changed.
-    output_change,
-    /// A greetd reply (`segel --greeter`): a = greetd_mod.Reply.Kind,
-    /// extra = its error or auth message type, text = its description or message.
-    greetd,
-};
+pub const EventKind = @import("../bridge/codecs_malm.zig").EventKind;
 
 pub const Event = struct {
     kind: EventKind = .window_map,

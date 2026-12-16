@@ -23,6 +23,7 @@ const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
 const db_mod = @import("db.zig");
 const greetd_mod = @import("greetd.zig");
+const codecs = @import("codecs_malm.zig");
 
 var comp_bytes: [@sizeOf(comp_mod.Compositor)]u8 align(@alignOf(comp_mod.Compositor)) = @splat(0);
 pub const comp: *comp_mod.Compositor = @ptrCast(&comp_bytes);
@@ -84,33 +85,7 @@ fn kwV(s: []const u8) E!Value {
 }
 
 fn eventToMap(ev: *const comp_mod.Event) E!Value {
-    const kind_name: []const u8 = switch (ev.kind) {
-        .window_map => "window-map",
-        .window_unmap => "window-unmap",
-        .window_destroy => "window-destroy",
-        .window_title => "window-title",
-        .window_class => "window-class",
-        .window_tag => "window-tag",
-        .window_urgent => "window-urgent",
-        .window_fullscreen_req => "window-fullscreen-req",
-        .window_focus => "window-focus",
-        .bind_fire => "bind-fire",
-        .hold_start => "hold-start",
-        .hold_end => "hold-end",
-        .leader_enter => "leader-enter",
-        .leader_fire => "leader-fire",
-        .leader_cancel => "leader-cancel",
-        .overlay_key => "overlay-key",
-        .ui_click => "ui-click",
-        .lid_toggle => "lid-toggle",
-        .notification => "notification",
-        .notification_close => "notification-close",
-        .ipc_eval => "ipc-eval",
-        .emergency_reload => "emergency-reload",
-        .window_new => "window-new",
-        .output_change => "output-change",
-        .greetd => "greetd",
-    };
+    const kind_name: []const u8 = codecs.eventKindName(ev.kind);
     if (ev.kind == .ipc_eval and comp.ipc_queued > 0) comp.ipc_queued -= 1;
     const text_slice: []const u8 = if (ev.kind == .ipc_eval and ev.a > 0 and ev.a <= comp_mod.ipc_payload_slots) blk: {
         const slot = &comp.ipc_payloads[ev.a - 1];
@@ -259,20 +234,11 @@ fn gestureF(args: []Value) E!Value {
 /// later; returns how many attached touchpads it updated.
 fn setTouchpadF(args: []Value) E!Value {
     try arity(args, 1, "set-touchpad!");
-    const m = args[0];
-    var t: touchpad_mod.Config = .{};
-    const tap_v = try mapGet(m, "tap");
-    if (tap_v != .nil) t.tap = asBool(tap_v);
-    const map_v = try mapGet(m, "tap-button-map");
-    if (map_v != .nil) t.tap_button_map = std.meta.stringToEnum(touchpad_mod.TapButtonMap, try asBytes(map_v, "set-touchpad!")) orelse
-        return fail("segel.core/set-touchpad!: :tap-button-map is :lrm or :lmr", .{});
-    const drag_v = try mapGet(m, "tap-drag");
-    if (drag_v != .nil) t.tap_drag = asBool(drag_v);
-    const lock_v = try mapGet(m, "drag-lock");
-    if (lock_v != .nil) t.drag_lock = std.meta.stringToEnum(touchpad_mod.DragLock, try asBytes(lock_v, "set-touchpad!")) orelse
-        return fail("segel.core/set-touchpad!: :drag-lock is :off, :timeout or :sticky", .{});
-    const dwt_v = try mapGet(m, "dwt");
-    if (dwt_v != .nil) t.dwt = asBool(dwt_v);
+    const t = codecs.decodeTouchpadConfig(args[0]) catch |e| switch (e) {
+        error.InvalidTapButtonMap => return fail("segel.core/set-touchpad!: :tap-button-map is :lrm or :lmr", .{}),
+        error.InvalidDragLock => return fail("segel.core/set-touchpad!: :drag-lock is :off, :timeout or :sticky", .{}),
+        else => return fail("segel.core/set-touchpad!: invalid config", .{}),
+    };
     return Value.makeFix(@intCast(comp.setTouchpad(t)));
 }
 
@@ -471,25 +437,7 @@ fn commitLayoutF(args: []Value) E!Value {
 /// A :glass rule map's own parameters ({:tint \"#rrggbb\" :tint-alpha 0.2
 /// :bezel 30 :refraction 12 :sharp 0.5 :highlight 0.8}); the rest stay global.
 fn glassOverride(m: Value) E!scene_mod.GlassOverride {
-    var o = scene_mod.GlassOverride{};
-    const refr_v = try mapGet(m, "refraction");
-    if (refr_v != .nil) o.refraction = try asFloat(refr_v, "glass rule");
-    const bezel_v = try mapGet(m, "bezel");
-    if (bezel_v != .nil) o.bezel = try asFloat(bezel_v, "glass rule");
-    const sharp_v = try mapGet(m, "sharp");
-    if (sharp_v != .nil) o.sharp = std.math.clamp(try asFloat(sharp_v, "glass rule"), 0.0, 1.0);
-    const hl_v = try mapGet(m, "highlight");
-    if (hl_v != .nil) o.highlight = try asFloat(hl_v, "glass rule");
-    const tint_v = try mapGet(m, "tint");
-    if (tint_v.is(.string)) {
-        const tc = ui_mod.Color.parseHex(api.str.bytesOf(tint_v), 1.0);
-        o.tint_r = tc.r;
-        o.tint_g = tc.g;
-        o.tint_b = tc.b;
-    }
-    const ta_v = try mapGet(m, "tint-alpha");
-    if (ta_v != .nil) o.tint_a = std.math.clamp(try asFloat(ta_v, "glass rule"), 0.0, 1.0);
-    return o;
+    return codecs.decodeGlassOverride(m) catch return fail("segel.core/glass rule: expected number", .{});
 }
 
 /// (initial-configure! id w h tiled? fullscreen?): a new window's first size.
@@ -541,7 +489,7 @@ fn addBindingF(args: []Value) E!Value {
     const mods: u8 = @intCast(try asInt(args[1], "add-binding!") & 0xff);
     const keycode: u32 = @intCast(@max(0, try asInt(args[2], "add-binding!")));
     const kind_s = try asBytes(args[3], "add-binding!");
-    const kind: router_mod.BindingKind = if (std.mem.eql(u8, kind_s, "hold")) .hold else .press;
+    const kind: router_mod.BindingKind = codecs.parseBindingKind(kind_s) orelse .press;
     const locked = asBool(args[4]);
     const repeating = asBool(args[5]);
 
@@ -564,12 +512,7 @@ fn addLeaderNodeF(args: []Value) E!Value {
     const keycode: u32 = @intCast(@max(0, try asInt(args[3], "add-leader-node!")));
     const allow_alt = asBool(args[4]);
     const kind_s = try asBytes(args[5], "add-leader-node!");
-    const kind: router_mod.LeaderNodeKind = if (std.mem.eql(u8, kind_s, "root"))
-        .root
-    else if (std.mem.eql(u8, kind_s, "prefix"))
-        .prefix
-    else
-        .leaf;
+    const kind: router_mod.LeaderNodeKind = codecs.parseLeaderNodeKind(kind_s) orelse .leaf;
     const action_id: u32 = @intCast(@max(0, try asInt(args[6], "add-leader-node!")));
 
     comp.router.addLeaderNode(.{
@@ -590,14 +533,7 @@ fn addAppRouteF(args: []Value) E!Value {
     const mods: u8 = @intCast(try asInt(args[1], "add-app-route!") & 0xff);
     const keycode: u32 = @intCast(@max(0, try asInt(args[2], "add-app-route!")));
     const kind_s = try asBytes(args[3], "add-app-route!");
-    const kind: router_mod.AppRouteKind = if (std.mem.eql(u8, kind_s, "pass"))
-        .pass
-    else if (std.mem.eql(u8, kind_s, "remap"))
-        .remap
-    else if (std.mem.eql(u8, kind_s, "leader"))
-        .leader
-    else
-        .action;
+    const kind: router_mod.AppRouteKind = codecs.parseAppRouteKind(kind_s) orelse .action;
     const out_mods: u8 = @intCast(try asInt(args[4], "add-app-route!") & 0xff);
     const out_keycode: u32 = @intCast(@max(0, try asInt(args[5], "add-app-route!")));
     const leader_root: u16 = @intCast(@max(0, try asInt(args[6], "add-app-route!")));
@@ -839,9 +775,7 @@ fn spawnDetachedF(args: []Value) E!Value {
 fn parseAlign(v: Value) ui_mod.Align {
     if (!v.is(.keyword) and !v.is(.string)) return .start;
     const s = if (v.is(.string)) api.str.bytesOf(v) else kwBytes(v);
-    if (std.mem.eql(u8, s, "center")) return .center;
-    if (std.mem.eql(u8, s, "end") or std.mem.eql(u8, s, "right")) return .end;
-    return .start;
+    return codecs.parseAlign(s);
 }
 
 fn parseColorField(v: Value, default_col: ui_mod.Color) ui_mod.Color {
@@ -856,8 +790,7 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
 
     const kind_v = try mapGet(m, "kind");
     if (kind_v != .nil) {
-        const ks = try asBytes(kind_v, "commit-ui!");
-        if (std.mem.eql(u8, ks, "column")) node.kind = .column else if (std.mem.eql(u8, ks, "row")) node.kind = .row else if (std.mem.eql(u8, ks, "text")) node.kind = .text else if (std.mem.eql(u8, ks, "progress")) node.kind = .progress else if (std.mem.eql(u8, ks, "input")) node.kind = .input else node.kind = .box;
+        node.kind = codecs.parseNodeKind(try asBytes(kind_v, "commit-ui!")) orelse .box;
     }
 
     const pos_v = try mapGet(m, "position");
@@ -999,26 +932,7 @@ fn measureText(ctx: *anyopaque, text: []const u8, font_size: f32, bold: bool) f3
 /// The logical box the UI tree draws in (cards with their shadows, and text),
 /// padded for glyphs that hang past their run; null when it draws nothing.
 fn uiBounds(tree: *const ui_mod.UiTree) ?scene_mod.FRect {
-    var x0: f32 = std.math.inf(f32);
-    var y0: f32 = std.math.inf(f32);
-    var x1: f32 = -std.math.inf(f32);
-    var y1: f32 = -std.math.inf(f32);
-    for (tree.quads[0..tree.quads_len]) |q| {
-        const pad = if (q.shadow_sigma > 0.5) q.shadow_sigma * 2.5 else 0.0;
-        x0 = @min(x0, q.x - pad);
-        y0 = @min(y0, q.y - pad);
-        x1 = @max(x1, q.x + q.w + pad);
-        y1 = @max(y1, q.y + q.h + pad);
-    }
-    for (tree.runs[0..tree.runs_len]) |r| {
-        x0 = @min(x0, r.x);
-        y0 = @min(y0, r.y);
-        x1 = @max(x1, r.x + r.w);
-        y1 = @max(y1, r.y + r.h);
-    }
-    if (x1 < x0 or y1 < y0) return null;
-    const m: f32 = 8.0;
-    return .{ .x = x0 - m, .y = y0 - m, .w = x1 - x0 + 2 * m, .h = y1 - y0 + 2 * m };
+    return codecs.uiBounds(tree);
 }
 
 /// Damage the UI tree's box at the output's scale (physical px).
