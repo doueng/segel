@@ -1087,3 +1087,130 @@ test "xdg-activation: only an input token from the keyboard's window focuses" {
         }
     }
 }
+
+test "Malm-generated touchpad Config behaves as the hand-written Zig it replaced" {
+    // Differential (T505): input/touchpad.malm against input/touchpad_ref.zig
+    // on every config (2 x 2 x 2 x 3 x 2) and finger counts 0 to 6, from
+    // the defaults up.
+    const ref = @import("input/touchpad_ref.zig");
+    try std.testing.expectEqual(ref.BTN_LEFT, touchpad.BTN_LEFT);
+    try std.testing.expectEqual(ref.BTN_RIGHT, touchpad.BTN_RIGHT);
+    try std.testing.expectEqual(ref.BTN_MIDDLE, touchpad.BTN_MIDDLE);
+    const d: touchpad.Config = .{};
+    const rd: ref.Config = .{};
+    try std.testing.expect(d.tap == rd.tap and d.tap_drag == rd.tap_drag and d.dwt == rd.dwt);
+    try std.testing.expectEqualStrings(@tagName(rd.tap_button_map), @tagName(d.tap_button_map));
+    try std.testing.expectEqualStrings(@tagName(rd.drag_lock), @tagName(d.drag_lock));
+    var n: usize = 0;
+    for ([_]bool{ false, true }) |tap| {
+        for (std.enums.values(ref.TapButtonMap)) |map| {
+            for ([_]bool{ false, true }) |drag| {
+                for (std.enums.values(ref.DragLock)) |lock| {
+                    for ([_]bool{ false, true }) |dwt| {
+                        const r: ref.Config = .{ .tap = tap, .tap_button_map = map, .tap_drag = drag, .drag_lock = lock, .dwt = dwt };
+                        const m: touchpad.Config = .{
+                            .tap = tap,
+                            .tap_button_map = std.meta.stringToEnum(touchpad.TapButtonMap, @tagName(map)).?,
+                            .tap_drag = drag,
+                            .drag_lock = std.meta.stringToEnum(touchpad.DragLock, @tagName(lock)).?,
+                            .dwt = dwt,
+                        };
+                        for (0..7) |f| {
+                            try std.testing.expectEqual(r.tapButton(@intCast(f)), m.tapButton(@intCast(f)));
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2 * 2 * 2 * 3 * 2 * 7), n);
+}
+
+test "Malm-generated presence rules behave as the hand-written Zig they replaced" {
+    // Differential (T505): hal/presence.malm against hal/presence_ref.zig.
+    // Boxes are small and near each other, so they often overlap or touch,
+    // or at the i32 extremes, where the far edges need i64; output lists
+    // are 0 to 8 slots with empty ones; change and the inhibitor rule over
+    // every input.
+    const ref = @import("hal/presence_ref.zig");
+    const S = struct {
+        fn coord(r: std.Random) i32 {
+            return switch (r.uintLessThan(u8, 8)) {
+                0 => std.math.maxInt(i32) - r.intRangeAtMost(i32, 0, 5),
+                1 => std.math.minInt(i32) + r.intRangeAtMost(i32, 0, 5),
+                else => r.intRangeAtMost(i32, -20, 20),
+            };
+        }
+        fn size(r: std.Random) i32 {
+            return switch (r.uintLessThan(u8, 8)) {
+                0 => std.math.maxInt(i32),
+                1 => std.math.minInt(i32),
+                else => r.intRangeAtMost(i32, -2, 20),
+            };
+        }
+        fn box(r: std.Random) presence.Box {
+            return .{ .x = coord(r), .y = coord(r), .w = size(r), .h = size(r) };
+        }
+        fn toRef(b: presence.Box) ref.Box {
+            return .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(505);
+    const r = prng.random();
+    var hits: usize = 0;
+    for (0..20000) |_| {
+        const a = S.box(r);
+        const b = S.box(r);
+        const want = S.toRef(a).overlaps(S.toRef(b));
+        try std.testing.expectEqual(want, a.overlaps(b));
+        if (want) hits += 1;
+
+        var outs: [8]?presence.Box = undefined;
+        var routs: [8]?ref.Box = undefined;
+        const n = r.uintAtMost(usize, outs.len);
+        for (0..n) |i| {
+            outs[i] = if (r.uintLessThan(u8, 4) == 0) null else S.box(r);
+            routs[i] = if (outs[i]) |o| S.toRef(o) else null;
+        }
+        try std.testing.expectEqual(ref.outputsOf(S.toRef(a), routs[0..n]), presence.outputsOf(a, outs[0..n]));
+        try std.testing.expectEqual(ref.outputsOf(null, routs[0..n]), presence.outputsOf(null, outs[0..n]));
+
+        var inh: [8]presence.Inhibitor = undefined;
+        var rinh: [8]ref.Inhibitor = undefined;
+        for (0..n) |i| {
+            inh[i] = .{ .mapped = r.boolean(), .shown = r.boolean(), .lock_surface = r.boolean() };
+            rinh[i] = .{ .mapped = inh[i].mapped, .shown = inh[i].shown, .lock_surface = inh[i].lock_surface };
+        }
+        const locked = r.boolean();
+        try std.testing.expectEqual(ref.idleInhibited(rinh[0..n], locked), presence.idleInhibited(inh[0..n], locked));
+    }
+    // Both outcomes of overlaps are exercised.
+    if (hits < 200 or hits > 19800) std.debug.print("overlaps hits: {d}\n", .{hits});
+    try std.testing.expect(hits >= 200 and hits <= 19800);
+
+    for (0..8) |i| try std.testing.expectEqual(ref.bit(i), presence.bit(i));
+    for (0..256) |e| {
+        for (0..256) |w| {
+            const rc = ref.change(@intCast(e), @intCast(w));
+            const mc = presence.change(@intCast(e), @intCast(w));
+            try std.testing.expect(rc.enter == mc.enter and rc.leave == mc.leave and rc.none() == mc.none());
+        }
+    }
+    for ([_]bool{ false, true }) |seat| {
+        for ([_]bool{ false, true }) |ff| {
+            try std.testing.expectEqualStrings(
+                @tagName(ref.activation(.{ .seat = seat, .from_focused = ff })),
+                @tagName(presence.activation(.{ .seat = seat, .from_focused = ff })),
+            );
+        }
+    }
+    for (0..16) |k| {
+        const i: presence.Inhibitor = .{ .mapped = k & 1 != 0, .shown = k & 2 != 0, .lock_surface = k & 4 != 0 };
+        const ri: ref.Inhibitor = .{ .mapped = i.mapped, .shown = i.shown, .lock_surface = i.lock_surface };
+        try std.testing.expectEqual(ref.inhibitorActive(ri, k & 8 != 0), presence.inhibitorActive(i, k & 8 != 0));
+    }
+    // A default Inhibitor is no lock surface in both.
+    const di: presence.Inhibitor = .{ .mapped = true, .shown = true };
+    try std.testing.expect(!di.lock_surface);
+}

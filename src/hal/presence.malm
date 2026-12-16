@@ -1,0 +1,99 @@
+;; Two pure rules behind protocols that report where a client is shown and
+;; whether someone is at the machine, in Malm (T505). build.zig compiles this
+;; with malm emit-module into presence_malm.zig, which hal/presence.zig
+;; re-exports and compositor.zig applies to wlroots; hal/presence_ref.zig
+;; keeps the hand-written Zig this replaced, the oracle of tests.zig's
+;; differential test.
+;;
+;; Outputs. A surface is on an output when the surface's box (layout
+;; coordinates) overlaps the output's layout box with positive area, and only
+;; while segel shows it: a window on another workspace, a popup of a hidden
+;; window, or a layer surface segel does not draw is on no output.
+;; wl_surface.enter and leave move a surface's entered set to that.
+;; segel puts every output at 0,0 to mirror the primary one, so a visible
+;; surface is usually on every enabled output. The rule does not assume this.
+;;
+;; Idle. wlroots' ext-idle-notify-v1 runs the timers. segel reports activity
+;; and whether idle is inhibited: idle-inhibit-unstable-v1 inhibitors count
+;; while their surface is mapped and shown (sway's rule, so a video on another
+;; workspace no longer keeps the screen on), and while the session is locked
+;; only a lock surface's inhibitor counts.
+;;
+;; A set of output slots is a u8 mask (presence.Mask): bit i is
+;; compositor.outputs[i].
+
+(defstruct Box [^i32 x ^i32 y ^i32 w ^i32 h]
+  {:methods {:overlaps overlaps}})
+
+;; Positive-area overlap, the far edges in i64 so no sum overflows.
+(defn ^bool overlaps [^Box a ^Box b]
+  (if (or (or (<= (. a :w) 0) (<= (. a :h) 0)) (or (<= (. b :w) 0) (<= (. b :h) 0)))
+    false
+    (let [ax2 (+ (as i64 (. a :x)) (as i64 (. a :w)))
+          ay2 (+ (as i64 (. a :y)) (as i64 (. a :h)))
+          bx2 (+ (as i64 (. b :x)) (as i64 (. b :w)))
+          by2 (+ (as i64 (. b :y)) (as i64 (. b :h)))]
+      (and (and (< (as i64 (. a :x)) bx2) (< (as i64 (. b :x)) ax2))
+           (and (< (as i64 (. a :y)) by2) (< (as i64 (. b :y)) ay2))))))
+
+;; The mask of slot SLOT alone.
+(defn ^u8 bit [^usize slot]
+  {:requires [(< slot 8)]}
+  (shl 1u8 (as u8 slot)))
+
+;; The outputs a surface shown at BOX is on (nil BOX: not shown). OUTPUTS
+;; holds each slot's layout box, or nil for an unused or disabled slot.
+(defn ^u8 outputs-of [^(? Box) box ^(slice (? Box)) outputs]
+  (if-some [b box]
+    (loop [^usize i 0 ^u8 m 0] {:bound (- (len outputs) i)}
+      (if (< i (len outputs))
+        (recur (+ i 1) (if-some [o (aget outputs i)]
+                         (if (overlaps b o) (bit-or m (bit i)) m)
+                         m))
+        m))
+    0))
+
+;; The enter and leave events that move a surface's entered set to WANT.
+(defstruct Change [^u8 enter ^u8 leave]
+  {:methods {:none change-none}})
+
+(defn- ^bool change-none [^Change self]
+  (and (= (. self :enter) 0) (= (. self :leave) 0)))
+
+(defn ^Change change [^u8 entered ^u8 want]
+  (Change (bit-and want (bit-xor entered 255)) (bit-and entered (bit-xor want 255))))
+
+;; An xdg-activation-v1 token as segel judges it when a window asks to be
+;; activated with it (mutter's and KWin's rule; sway asks only for the
+;; serial). It focuses only if it carries an input serial (wlroots checked
+;; it against the seat) and was made by the surface that had the keyboard
+;; then: the focused app passing focus on (a clicked link, an Open with).
+;; wlroots already rejects a token whose surface has neither the keyboard
+;; nor the pointer; this also refuses one the pointer merely passes over.
+;; Any other token marks the window urgent, so a background app can't
+;; steal focus.
+(defstruct Token [^bool seat ^bool from-focused])
+
+(defenum Activation [:focus :urgent])
+
+(defn ^Activation activation [^Token t]
+  (if (and (. t :seat) (. t :from-focused)) :focus :urgent))
+
+;; One idle inhibitor's surface as segel sees it. mapped: the surface (or the
+;; window it belongs to) is mapped. shown: segel draws it now, a placed
+;; window, a drawn popup or layer surface. lock-surface: it is a
+;; session-lock surface.
+(defstruct Inhibitor [^bool mapped ^bool shown ^bool lock-surface]
+  {:defaults {:lock-surface false}})
+
+(defn ^bool inhibitor-active [^Inhibitor i ^bool locked]
+  (if (not (. i :mapped))
+    false
+    (if locked (. i :lock-surface) (. i :shown))))
+
+;; Idle is inhibited while any inhibitor is active.
+(defn ^bool idle-inhibited [^(slice Inhibitor) inhibitors ^bool locked]
+  (loop [^usize i 0] {:bound (- (len inhibitors) i)}
+    (if (< i (len inhibitors))
+      (if (inhibitor-active (aget inhibitors i) locked) true (recur (+ i 1)))
+      false)))

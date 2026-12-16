@@ -197,6 +197,8 @@ pub fn build(b: *std.Build) void {
 /// Each Malm source and the Zig module malm emit-module makes of it.
 pub const malm_modules = [_][2][]const u8{
     .{ "src/render/clip.malm", "src/render/clip_malm.zig" },
+    .{ "src/input/touchpad.malm", "src/input/touchpad_malm.zig" },
+    .{ "src/hal/presence.malm", "src/hal/presence_malm.zig" },
 };
 
 const system_libs = [_][]const u8{

@@ -60,7 +60,7 @@
         (list 'set! (list '. bs :len) (list '+ (list '. bs :len) 1))))
 
 ;; Push B unless it is empty; false when there is no room for it.
-(defn ^bool push-some [^(&mut Boxes) bs ^Box b]
+(defn- ^bool push-some [^(&mut Boxes) bs ^Box b]
   (if (box-empty b)
     true
     (if (= (. bs :len) 32)

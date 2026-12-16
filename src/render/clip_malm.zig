@@ -42,6 +42,20 @@ inline fn maget(a: anytype, idx: anytype) @typeInfo(@typeInfo(@TypeOf(a)).pointe
     }
     return a[@as(usize, @intCast(idx))];
 }
+/// A slice's element at idx: Malm's index check, under safe_mode only.
+inline fn msget(s: anytype, idx: anytype) @typeInfo(@TypeOf(s)).pointer.child {
+    if (comptime safe_mode) {
+        if (mneg(idx) or idx >= s.len) @panic("index out of bounds");
+    }
+    return s[@as(usize, @intCast(idx))];
+}
+/// Elements lo up to hi of s: lo <= hi <= s.len, checked under safe_mode.
+inline fn msub(comptime T: type, s: []const T, lo: anytype, hi: anytype) []const T {
+    if (comptime safe_mode) {
+        if (mneg(lo) or mneg(hi) or lo > hi or hi > s.len) @panic("index out of bounds");
+    }
+    return s[@as(usize, @intCast(lo))..@as(usize, @intCast(hi))];
+}
 inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) @TypeOf(a) {
     if (comptime safe_mode) {
         if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
@@ -99,3 +113,10 @@ fn m_boxes_subtract_8(self_37: *Boxes, cut_38: Box) void {
 fn m_boxes_area_9(bs_50: Boxes) i64 {
     { var k_52: u64 = rt(u64, 0); _ = &k_52; var n_53: i64 = rt(i64, 0); _ = &n_53; lp54: while (true) { if ((k_52 < (bs_50).len)) { { const b_55: Box = maget(&((bs_50).items), k_52); { const t54_0 = (k_52 + rt(u64, 1)); const t54_1 = (n_53 + (@as(i64, @intCast((b_55).w)) * @as(i64, @intCast((b_55).h)))); k_52 = t54_0; n_53 = t54_1; continue :lp54; } } } else { return n_53; } } }
 }
+pub const box_empty = m_box_empty_2;
+pub const box_intersect = m_box_intersect_3;
+pub const box_contains = m_box_contains_4;
+pub const box_around = m_box_around_5;
+pub const boxes_of = m_boxes_of_6;
+pub const boxes_subtract = m_boxes_subtract_8;
+pub const boxes_area = m_boxes_area_9;

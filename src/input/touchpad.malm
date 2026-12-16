@@ -1,0 +1,39 @@
+;; Touchpad settings segel gives libinput, in Malm (T505). build.zig compiles
+;; this with malm emit-module into touchpad_malm.zig, which input/touchpad.zig
+;; re-exports; input/touchpad_ref.zig keeps the hand-written Zig this
+;; replaced, the oracle of tests.zig's differential test.
+;;
+;; Tap to click follows libinput's button map: with :lrm (the default) one
+;; finger taps a left click, two a right click and three a middle click; :lmr
+;; swaps right and middle.
+
+;; linux/input-event-codes.h
+(defconst ^u32 BTN_LEFT 0x110)
+(defconst ^u32 BTN_RIGHT 0x111)
+(defconst ^u32 BTN_MIDDLE 0x112)
+
+(defenum TapButtonMap [:lrm :lmr])
+
+;; Whether a tap-drag survives lifting the finger: off, for a moment
+;; (timeout) or until the next tap (sticky).
+(defenum DragLock [:off :timeout :sticky])
+
+;; tap: tap to click. tap-button-map: which button a two- and a three-finger
+;; tap send. tap-drag: tap, then touch and move, to drag. dwt: disable the
+;; touchpad while typing.
+(defstruct Config [^bool tap ^TapButtonMap tap-button-map ^bool tap-drag ^DragLock drag-lock ^bool dwt]
+  {:defaults {:tap true :tap-button-map :lrm :tap-drag true :drag-lock :off :dwt true}
+   :methods {:tapButton tap-button}})
+
+;; The button libinput sends for a FINGERS-finger tap under this config, or
+;; nil when such a tap does not click.
+(defn ^(? u32) tap-button [^Config self ^u32 fingers]
+  (if (not (. self :tap))
+    nil
+    (if (= fingers 1)
+      (some BTN_LEFT)
+      (if (= fingers 2)
+        (some (match (. self :tap-button-map) :lrm BTN_RIGHT :lmr BTN_MIDDLE))
+        (if (= fingers 3)
+          (some (match (. self :tap-button-map) :lrm BTN_MIDDLE :lmr BTN_RIGHT))
+          nil)))))
