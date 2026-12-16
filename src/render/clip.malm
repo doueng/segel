@@ -59,13 +59,15 @@
         (list 'set! (list 'aget (list '. bs :items) (list '. bs :len)) b)
         (list 'set! (list '. bs :len) (list '+ (list '. bs :len) 1))))
 
-;; Push B unless it is empty; false when there is no room for it.
-(defn- ^bool push-some [^(&mut Boxes) bs ^Box b]
-  (if (box-empty b)
-    true
-    (if (= (. bs :len) 32)
-      false
-      (do (push! bs b) true))))
+;; Push B, or with no room for it leave the enclosing block :full.
+(defmacro push-fit! [bs b]
+  (list 'if (list '= (list '. bs :len) 32)
+        (list 'break :full false)
+        (list 'push! bs b)))
+
+;; Push B unless it is empty.
+(defmacro push-some! [bs b]
+  (list 'if (list 'box-empty b) 0 (list 'push-fit! bs b)))
 
 ;; Remove CUT: each box it meets splits into the bands above and below it
 ;; and the pieces left and right of it, pushed in that order. When one does
@@ -80,17 +82,16 @@
             (let [a (aget (. self :items) k)
                   i (box-intersect a cut)]
               (if (box-empty i)
-                (if (= (. out :len) 32)
-                  (break :full false)
-                  (do (push! out a) (recur (+ k 1))))
+                (push-fit! out a)
                 (let [top (Box (. a :x) (. a :y) (. a :w) (- (. i :y) (. a :y)))
                       bot (Box (. a :x) (+ (. i :y) (. i :h)) (. a :w) (- (+ (. a :y) (. a :h)) (+ (. i :y) (. i :h))))
                       lft (Box (. a :x) (. i :y) (- (. i :x) (. a :x)) (. i :h))
                       rgt (Box (+ (. i :x) (. i :w)) (. i :y) (- (+ (. a :x) (. a :w)) (+ (. i :x) (. i :w))) (. i :h))]
-                  (if (and (and (push-some out top) (push-some out bot))
-                           (and (push-some out lft) (push-some out rgt)))
-                    (recur (+ k 1))
-                    (break :full false)))))
+                  (push-some! out top)
+                  (push-some! out bot)
+                  (push-some! out lft)
+                  (push-some! out rgt)))
+              (recur (+ k 1)))
             (do (set! self out) true)))))))
 
 (defn ^i64 boxes-area [^Boxes bs]
