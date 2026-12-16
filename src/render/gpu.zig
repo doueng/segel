@@ -31,9 +31,15 @@ const Clip = clip_mod.Clip;
 /// Catppuccin Mocha crust #11111b, behind the wallpaper.
 const clear_rgb = [3]f32{ 0.067, 0.067, 0.106 };
 
-/// Glass element keys for segel's cards: the quad's index under this bit
-/// (window ids are small, surface addresses are user-space pointers).
+/// Glass element keys for segel's cards: stable by anim_id (never shifted
+/// when UiMotion prepends exit ghosts) or unshifted quad index.
 const card_key: u64 = 1 << 63;
+
+fn uiCardKey(scene: *const scene_mod.Scene, q: ui.Quad, i: usize) u64 {
+    if (q.anim_id != 0) return card_key | (1 << 62) | @as(u64, q.anim_id);
+    const stable: u64 = if (i >= scene.ui_motion.shift) @intCast(i - scene.ui_motion.shift) else @intCast(i);
+    return card_key | stable;
+}
 
 fn toRect(b: Box) scene_mod.Rect {
     return .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
@@ -548,6 +554,10 @@ const VideoPlane = struct {
     layer_busy: bool = false,
     /// plane.configKey of the configuration a test-only commit refused.
     rejected: u64 = 0,
+    /// plane.configKey confirmed accepted by KMS on a real commit: before this
+    /// matches, the probe commit still draws the video into primary so a refused
+    /// layer never drops a frame.
+    confirmed_key: u64 = 0,
     /// The video committed a buffer the plane does not show yet.
     dirty: bool = false,
 };
@@ -1276,23 +1286,28 @@ pub const GpuRenderer = struct {
             if (sys.getenv("SEGEL_PLANE_DEBUG") != null) std.debug.print("segel plane: candidate {d}x{d} refused={} damaged={}\n", .{ v.dst.w, v.dst.h, v.key == self.video.rejected, damaged });
             if (v.key == self.video.rejected) break :plane_path;
             // Explicit sync: the plane must not show the buffer before the
-            // client's GPU has finished it, and layers carry no fence. Keep
-            // showing the last one; a waiter asks for a frame once it signals.
+            // client's GPU has finished it, and layers carry no fence. When
+            // nothing else is damaged, wait for the fence; if UI/windows ARE
+            // damaged, fall through to GLES composition (which waits on GPU
+            // via FenceWait) so the output never stalls on a slow video frame.
             if (acquireOf(v.surf)) |a| {
                 var done = false;
                 if (!c.wlr_drm_syncobj_timeline_check(a.timeline, a.point, 0, &done) or !done) {
                     self.acquire.arm(a, output);
-                    return false;
+                    if (!damaged and self.pending_screenshot_len == 0 and !forced) return false;
+                    break :plane_path;
                 }
             }
             videoLayer(&layer_state, layer, v);
-            if (!damaged and self.pending_screenshot_len == 0 and !forced) {
+            const confirmed = (v.key != 0 and v.key == self.video.confirmed_key);
+            if (confirmed and !damaged and self.pending_screenshot_len == 0 and !forced) {
                 // Only the video changed: a plane update, nothing composed.
                 c.wlr_output_state_set_layers(&state, &layer_state, 1);
                 if (c.wlr_output_test_state(output, &state)) {
                     c.wlr_presentation_surface_scanned_out_on_output(v.surf, output);
                     if (commitConsumed(output, &state, scene)) {
                         if (!layerShown(&layer_state)) {
+                            self.video.confirmed_key = 0;
                             self.videoDropped(v, output, scene);
                             return true;
                         }
@@ -1304,8 +1319,13 @@ pub const GpuRenderer = struct {
                     }
                 }
             } else if (c.wlr_renderer_is_gles2(wlr_renderer)) {
-                switch (self.renderGles(wlr_renderer, output, &state, scene, phys_w, phys_h, logical_w, logical_h, scale, lookup, &layer_state, v.surf)) {
+                // Probe-before-omit: on the first commit of an unconfirmed config
+                // key, still draw the video into the primary FBO (skip = null) so
+                // if KMS declines `accepted`, zero frames go out missing video.
+                const skip_surf: ?*c.wlr_surface = if (confirmed) v.surf else null;
+                switch (self.renderGles(wlr_renderer, output, &state, scene, phys_w, phys_h, logical_w, logical_h, scale, lookup, &layer_state, skip_surf)) {
                     .ok => {
+                        self.video.confirmed_key = v.key;
                         self.noteVideo(v);
                         scene.perf.video_plane_frames += 1;
                         const dt_us: u32 = @intCast(@max(0, @divTrunc(sys.nanoTimestamp() - t0, 1000)));
@@ -1317,6 +1337,7 @@ pub const GpuRenderer = struct {
                         break :plane_path;
                     },
                     .dropped => {
+                        self.video.confirmed_key = 0;
                         self.videoDropped(v, output, scene);
                         return true;
                     },
@@ -1569,12 +1590,12 @@ pub const GpuRenderer = struct {
 
         if (scene.blur_enabled) {
             for (scene.ui_tree.quads[0..scene.ui_tree.quads_len], 0..) |q, i| {
-                if (!q.blur) continue;
+                if (!q.blur or q.opacity <= 0.001) continue;
                 const r = Box.around(q.x * scale, q.y * scale, q.w * scale, q.h * scale);
                 // A card over nothing but the wallpaper (the greeter's) reads
                 // the wallpaper blur for free.
                 const over = plan.coversAny(r) or windowsMeet(scene, r, scale) or popupsMeet(&popups, r);
-                plan.add(self, scene, .{ .key = card_key | i, .rect = r, .radius = q.radius * scale, .prm = q.glass.apply(scene.glass), .opacity = 1.0, .live = over, .card = true }, out_box, scale);
+                plan.add(self, scene, .{ .key = uiCardKey(scene, q, i), .rect = r, .radius = q.radius * scale, .prm = q.glass.apply(scene.glass), .opacity = q.opacity, .live = over, .card = true }, out_box, scale);
             }
         }
         plan.spill(scene);
@@ -1772,6 +1793,7 @@ pub const GpuRenderer = struct {
         // Built-in UI quads (tab bars, toasts, OSD, launcher, which-key, hints);
         // the cards that ask for :blur sit on glass.
         for (scene.ui_tree.quads[0..scene.ui_tree.quads_len], 0..) |q, i| {
+            if (q.opacity <= 0.001) continue;
             const px: f32 = q.x * scale;
             const py: f32 = q.y * scale;
             const pwidth: f32 = q.w * scale;
@@ -1779,15 +1801,15 @@ pub const GpuRenderer = struct {
             const pradius: f32 = q.radius * scale;
             const sigma = q.shadow_sigma * scale;
             const pad = if (sigma > 0.5) sigma * 2.5 else 0.0;
-            const glass_src = if (q.blur) self.glassSource(fr, plan, card_key | i, clip) else null;
+            const glass_src = if (q.blur) self.glassSource(fr, plan, uiCardKey(scene, q, i), clip) else null;
             if (glass_src) |gs| {
                 // The shadow first, then the glass over it, then the fill.
                 if (sigma > 0.5) self.drawUiQuad(proj, px - pad, py - pad, pwidth + pad * 2.0, pheight + pad * 2.0, pad, pradius, 0, .{}, .{}, sigma);
                 self.bindQuadVbo();
-                self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, 1.0, gs.el.prm, scale);
+                self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
                 self.bindQuadVbo();
                 self.drawUiQuad(proj, px, py, pwidth, pheight, 0, pradius, q.border_w * scale, q.fill, q.border, 0);
-                self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, 1.0, gs.el.prm, scale);
+                self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
                 self.bindQuadVbo();
                 continue;
             }

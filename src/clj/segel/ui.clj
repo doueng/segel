@@ -101,42 +101,51 @@
 (defn- tab-bars-nodes
   "Each tab bar as a row of glass pills (T440): the panes' glass under a
   tint (:blur, so the same Liquid Glass parameters and rim), fully round
-  ends, a bold title centred both ways, the active pill tinted brighter.
-  Over the wallpaper a pill reads the cached wallpaper blur, so the bar
-  costs no live blur."
+  ends, a bold title centred both ways, and a dedicated sliding active-pill
+  indicator (:anim-id 1 + bar-idx) that springs smoothly across the track on
+  tab switches. Over the wallpaper a pill reads the cached wallpaper blur, so
+  the bar costs no live blur."
   [tab-bars windows]
-  (for [{:keys [x y w h members active]} tab-bars
-        :let [n (max 1 (count members))
-              gap (space :tab)
-              ;; Fractional, so the last pill ends at the window's edge.
-              pill-w (max 20 (/ (double (- w (* gap (dec n)))) n))]]
-    {:kind :row
-     :position :absolute
-     :left x :top y :width w :height h :gap gap
-     :children
-     (vec
-      (for [mid members
-            :let [act? (= mid active)
-                  win (get windows mid)
-                  title (let [t (or (:title win) (:class win) (str "tab " mid))]
-                          (if (str/blank? t) (str "pane " mid) t))]]
-        {:kind :row
-         :width pill-w :height h :padding [0 (quot h 2)] :radius (/ h 2.0) :align :center :justify :center
-         ;; The panes' glass and rim, its lens narrowed to the pill: the
-         ;; default 24 px band would fill it and refract the sharp backdrop
-         ;; into speckles.
-         :blur (tok :glass :lens :pill)
-         ;; The active tab is where you are (:current); the others a glass wash.
-         :bg (if act? (hex-alpha (color :current) (alpha :card)) (hex-alpha (color :bg) (alpha :wash)))
-         ;; No border: the rim is the glass's own light catch, as on the panes.
-         :click-id (+ 10000 mid)
-         ;; Springs to its new place when tabs come and go (T440).
-         :anim-id (inc mid)
-         :children [{:kind :text
-                     :text title
-                     :font-size (size :xs)
-                     :bold true
-                     :color (if act? (color :bg-deep) (color :text))}]}))}))
+  (map-indexed
+   (fn [bar-idx {:keys [x y w h members active]}]
+     (let [n (max 1 (count members))
+           gap (space :tab)
+           ;; Fractional, so the last pill ends at the window's edge.
+           pill-w (max 20 (/ (double (- w (* gap (dec n)))) n))
+           act-idx (or (first (keep-indexed (fn [i m] (when (= m active) i)) members)) 0)
+           act-left (* act-idx (+ pill-w gap))
+           indicator {:kind :box
+                      :position :absolute
+                      :left act-left :top 0 :width pill-w :height h
+                      :radius (/ h 2.0)
+                      :blur (tok :glass :lens :pill)
+                      :bg (hex-alpha (color :current) (alpha :card))
+                      :anim-id (+ 1 bar-idx)}
+           pills (for [mid members
+                       :let [act? (= mid active)
+                             win (get windows mid)
+                             title (let [t (or (:title win) (:class win) (str "tab " mid))]
+                                     (if (str/blank? t) (str "pane " mid) t))]]
+                   (cond-> {:kind :row
+                            :width pill-w :height h :padding [0 (quot h 2)] :radius (/ h 2.0) :align :center :justify :center
+                            :bg (if act? "#00000000" (hex-alpha (color :bg) (alpha :wash)))
+                            ;; No border: the rim is the glass's own light catch, as on the panes.
+                            :click-id (+ 10000 mid)
+                            ;; Springs to its new place when tabs come and go (T440).
+                            :anim-id (+ 100 mid)
+                            :children [{:kind :text
+                                        :text title
+                                        :font-size (size :xs)
+                                        :bold true
+                                        :color (if act? (color :bg-deep) (color :text))}]}
+                     ;; Inactive pills draw their own glass lens; the active tab sits
+                     ;; cleanly over the sliding indicator's glass pill.
+                     (not act?) (assoc :blur (tok :glass :lens :pill))))]
+       {:kind :row
+        :position :absolute
+        :left x :top y :width w :height h :gap gap
+        :children (into [indicator] pills)}))
+   tab-bars))
 
 (defn- card
   "A card on glass: the large radius, a 1 px outline and the card material

@@ -154,17 +154,19 @@
 (defn- ^f32 clamp01-m [^f32 x]
   (max 0.0f32 (min x 1.0f32)))
 
-(defn- ^ui/Quad place-quad [^ui/Quad q ^Rect frame ^Rect r]
+(defn- ^ui/Quad place-quad [^ui/Quad q ^Rect frame ^Rect r ^f32 opacity]
   (let [sx (if (> (. frame :w) 0.0f32) (/ (. r :w) (. frame :w)) 0.0f32)
         sy (if (> (. frame :h) 0.0f32) (/ (. r :h) (. frame :h)) 0.0f32)
         ow (* (. q :w) sx)
-        oh (* (. q :h) sy)]
+        oh (* (. q :h) sy)
+        op (clamp01-m opacity)]
     (ui/Quad (+ (. r :x) (* (- (. q :x) (. frame :x)) sx))
              (+ (. r :y) (* (- (. q :y) (. frame :y)) sy))
              ow oh
              (min (. q :radius) (/ (min ow oh) 2.0f32))
              (. q :border-w) (. q :fill) (. q :border)
-             (. q :shadow-sigma) (. q :blur) (. q :glass))))
+             (. q :shadow-sigma) (. q :blur) (. q :glass)
+             (. q :anim-id) (* (. q :opacity) op))))
 
 (defn- ^ui/TextRun place-run [^ui/TextRun run ^Rect frame ^Rect r ^f32 alpha]
   (let [sx (if (> (. frame :w) 0.0f32) (/ (. r :w) (. frame :w)) 0.0f32)
@@ -215,15 +217,16 @@
                       (loop [^usize qi 0usize] {:bound (- (. e :nq) qi)}
                         (if (and (< qi (. e :nq)) (< ng max-ghosts))
                           (let [q (aget (. e :quads) qi)
-                                g0 (place-quad q (. e :frame) r)
                                 fade (- 1.0f32 t)
+                                g0 (place-quad q (. e :frame) r fade)
                                 fc (. g0 :fill)
                                 bc (. g0 :border)
                                 g1 (ui/Quad (. g0 :x) (. g0 :y) (. g0 :w) (. g0 :h)
                                             (. g0 :radius) (. g0 :border-w)
                                             (ui/Color (. fc :r) (. fc :g) (. fc :b) (* (. fc :a) fade))
                                             (ui/Color (. bc :r) (. bc :g) (. bc :b) (* (. bc :a) fade))
-                                            (. g0 :shadow-sigma) (. g0 :blur) (. g0 :glass))]
+                                            (. g0 :shadow-sigma) (. g0 :blur) (. g0 :glass)
+                                            (. g0 :anim-id) (. g0 :opacity))]
                             (set! (aget ghosts ng) g1)
                             (set! ng (+ ng 1usize))
                             (recur (+ qi 1usize)))
@@ -234,7 +237,7 @@
                           (if (< qi (. e :nq))
                             (do (if (< (+ (. e :q0) qi) (. tree :quads-len))
                                   (do (set! (aget (. tree :quads) (+ (. e :q0) qi))
-                                            (place-quad (aget (. e :quads) qi) (. e :frame) r))
+                                            (place-quad (aget (. e :quads) qi) (. e :frame) r 1.0f32))
                                       false)
                                   false)
                                 (recur (+ qi 1usize)))
@@ -253,8 +256,17 @@
                       (loop [^usize qi 0usize] {:bound (- (. e :nq) qi)}
                         (if (< qi (. e :nq))
                           (do (if (< (+ (. e :q0) qi) (. tree :quads-len))
-                                (do (set! (aget (. tree :quads) (+ (. e :q0) qi))
-                                          (place-quad (aget (. e :quads) qi) (. e :frame) r))
+                                (do (let [q (aget (. e :quads) qi)
+                                          g0 (place-quad q (. e :frame) r a)
+                                          fc (. g0 :fill)
+                                          bc (. g0 :border)
+                                          g1 (ui/Quad (. g0 :x) (. g0 :y) (. g0 :w) (. g0 :h)
+                                                      (. g0 :radius) (. g0 :border-w)
+                                                      (ui/Color (. fc :r) (. fc :g) (. fc :b) (* (. fc :a) a))
+                                                      (ui/Color (. bc :r) (. bc :g) (. bc :b) (* (. bc :a) a))
+                                                      (. g0 :shadow-sigma) (. g0 :blur) (. g0 :glass)
+                                                      (. g0 :anim-id) (. g0 :opacity))]
+                                      (set! (aget (. tree :quads) (+ (. e :q0) qi)) g1))
                                     false)
                                 false)
                               (recur (+ qi 1usize)))

@@ -16,6 +16,7 @@ const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
+const ui_mod = @import("../render/ui.zig");
 const gpu_mod = @import("../render/gpu.zig");
 const roder_mod = @import("roder.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
@@ -476,6 +477,15 @@ pub const Compositor = struct {
 
     router: router_mod.Router = .{},
     scene: scene_mod.Scene = .{},
+    /// Staged UI tree held behind the active layout barrier so tab bars and
+    /// pills flip on the exact same frame as the windows they describe.
+    staged_ui_tree: ui_mod.UiTree = .{},
+    has_staged_ui: bool = false,
+    /// Deferred visual activation (xdg_toplevel.activated + foreign-toplevel)
+    /// while a layout barrier is pending: keyboard routing switches immediately
+    /// while visual focus flips atomically with the scene.
+    staged_visual_focus: u64 = 0,
+    has_staged_focus: bool = false,
     lid_closed: bool = false,
     /// The fractional scale clients are told: the primary output's.
     client_scale: f32 = 0,
@@ -926,6 +936,7 @@ pub const Compositor = struct {
         // Check atomic configure-serial barrier timeout (scene.barrier_timeout_ms)
         if (self.scene.checkBarrierTimeout(now)) {
             self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
+            self.applyStagedTransaction();
             self.syncSuspendedStates();
             self.replaceReactivePopups();
             self.scheduleAllOutputs();
@@ -1107,8 +1118,46 @@ pub const Compositor = struct {
         return "";
     }
 
-    /// Focus a window by integer ID: updates seat keyboard focus, xdg activated state,
-    /// and pushes `focus <class>\n` directly to /run/roder.sock in < 10 us!
+    /// Apply xdg_toplevel.activated and foreign-toplevel activated state for
+    /// TARGET (0 for none). Held behind the layout barrier when a scene
+    /// transaction is pending so old visible windows never flash unfocused.
+    fn applyVisualActivation(self: *Compositor, target: u64) void {
+        var sent = false;
+        for (&self.windows) |*w| {
+            if (!w.used or !w.mapped) continue;
+            const want = (w.id == target);
+            if (w.toplevel) |tl| {
+                if (tl.*.base.*.initialized and tl.*.scheduled.activated != want) {
+                    _ = c.wlr_xdg_toplevel_set_activated(tl, want);
+                    sent = true;
+                }
+            }
+            if (w.ftl) |h| c.wlr_foreign_toplevel_handle_v1_set_activated(h, want);
+        }
+        if (sent) {
+            if (self.display) |d| c.wl_display_flush_clients(d);
+        }
+    }
+
+    /// Flip staged UI tree and deferred visual focus atomically with a layout
+    /// barrier completion (or immediate layout commit).
+    pub fn applyStagedTransaction(self: *Compositor) void {
+        if (self.has_staged_ui) {
+            self.scene.ui_motion.capture(&self.scene.ui_tree);
+            self.scene.ui_tree = self.staged_ui_tree;
+            self.has_staged_ui = false;
+            self.scene.ui_motion.start(&self.scene.ui_tree);
+        }
+        if (self.has_staged_focus) {
+            const target = self.staged_visual_focus;
+            self.has_staged_focus = false;
+            self.applyVisualActivation(target);
+        }
+    }
+
+    /// Focus a window by integer ID: updates seat keyboard focus immediately for
+    /// zero-latency typing, pushes `focus <class>\n` to /run/roder.sock, and
+    /// synchronizes xdg_toplevel.activated atomically with any pending layout barrier.
     pub fn focusWindow(self: *Compositor, win_id: u64) void {
         if (self.focused_win_id != 0 and self.focused_win_id != win_id) {
             if (self.getWindowById(self.focused_win_id)) |prev| {
@@ -1116,15 +1165,16 @@ pub const Compositor = struct {
                 // them their grab, which would otherwise keep the keyboard on
                 // the old window and the pointer on a menu that may not show.
                 closePopups(prev);
-                // An unmapped window's xdg surface is reset (not initialized):
-                // wlroots asserts on a configure to it, so it gets none.
-                if (prev.toplevel) |tl| {
-                    if (tl.*.base.*.initialized) _ = c.wlr_xdg_toplevel_set_activated(tl, false);
-                }
-                if (prev.ftl) |h| c.wlr_foreign_toplevel_handle_v1_set_activated(h, false);
             }
         }
         self.focused_win_id = win_id;
+        if (self.scene.has_pending) {
+            self.staged_visual_focus = win_id;
+            self.has_staged_focus = true;
+        } else {
+            self.has_staged_focus = false;
+            self.applyVisualActivation(win_id);
+        }
         const seat = self.seat orelse return;
         // A layer surface that asked for the keyboard (slurp, for its Escape)
         // keeps it while it is up; the window gets it when it goes.
@@ -1146,10 +1196,8 @@ pub const Compositor = struct {
         const win = self.getWindowById(win_id) orelse return;
         const tl = win.toplevel orelse return;
         // Every scene sync asks for the focus again; when nothing changed, do
-        // not re-activate or re-push it to roder.
-        if (seat.keyboard_state.focused_surface == tl.*.base.*.surface and tl.*.current.activated) return;
-        _ = c.wlr_xdg_toplevel_set_activated(tl, true);
-        if (win.ftl) |h| c.wlr_foreign_toplevel_handle_v1_set_activated(h, true);
+        // not re-enter or re-push it to roder.
+        if (seat.keyboard_state.focused_surface == tl.*.base.*.surface) return;
 
         const kbd = c.wlr_seat_get_keyboard(seat);
         if (kbd != null) {
@@ -1172,27 +1220,20 @@ pub const Compositor = struct {
     }
 
     /// Apply a declarative layout from Clojure: sends xdg_toplevel_configure in one
-    /// batch and arms the atomic configure-serial barrier.
+    /// batch and arms the atomic configure-serial barrier across all resizing and
+    /// resuming clients (never nuking neighbor barriers on window open).
     pub fn commitLayout(self: *Compositor, placed: []const scene_mod.PlacedWindow) void {
         var barriers: [limits.barrier_slots_max]scene_mod.BarrierEntry = undefined;
         var b_len: usize = 0;
 
-        // A layout that shows a window for the first time (it just mapped, already
-        // drawn at its tile's size by its initial configure) shows now: the person
-        // is waiting to see it. Its neighbours show clipped, never stretched, until
-        // they redraw. Any other change waits for its clients, up to the timeout.
-        var opens = false;
         for (placed) |pw| {
             const win = self.getWindowById(pw.win_id) orelse continue;
             win.has_preconfig = false;
             const tl = win.toplevel orelse continue;
-            const surf = tl.*.base.*.surface;
-            const placeholder = surf.*.current.buffer_width <= 1 and surf.*.current.buffer_height <= 1 and pw.w > 1 and pw.h > 1;
-            if (win.mapped and win.shown_us == 0 and !placeholder) opens = true;
             setTiledState(tl, pw.floating, pw.fullscreen);
             // Unsuspend any window about to show BEFORE arming the barrier so a
-            // suspended client (e.g. brygga-panes) draws and acks immediately
-            // instead of stalling until barrier_timeout_ms.
+            // suspended client draws and acks immediately instead of stalling
+            // until barrier_timeout_ms.
             var resume_serial: u32 = 0;
             const was_suspended = tl.*.scheduled.suspended;
             if (was_suspended and tl.*.base.*.initialized) {
@@ -1215,26 +1256,19 @@ pub const Compositor = struct {
                 barriers[b_len] = .{ .win_id = pw.win_id, .serial = wait_serial, .acked = false };
                 b_len += 1;
             } else if (was_suspended and win.mapped and resume_serial != 0 and b_len < limits.barrier_slots_max) {
-                // Atomic resume sync: wait for a 1x1 suspend placeholder or a
-                // RexPane window (which acks/commits in 0.05-2 ms) before flipping,
-                // so neither a blank frame nor stale hidden text ever flashes.
-                const is_rex_pane = std.mem.eql(u8, win.appIdSlice(), "dev.engstrand.RexPane");
-                if (placeholder or is_rex_pane) {
-                    barriers[b_len] = .{ .win_id = pw.win_id, .serial = resume_serial, .acked = false };
-                    b_len += 1;
-                }
+                // Atomic resume sync for ALL suspended windows (RexPane, Chrome,
+                // Ghostty, IntelliJ, mpv): wait up to barrier_timeout_ms for the
+                // client to ack unsuspend and attach a fresh buffer before flipping.
+                barriers[b_len] = .{ .win_id = pw.win_id, .serial = resume_serial, .acked = false };
+                b_len += 1;
             }
         }
         if (self.display) |d| c.wl_display_flush_clients(d);
         self.scene.perf.staged_at_us = nowUs();
-        if (opens) {
-            if (b_len > 0 or self.scene.has_pending) self.scene.perf.layouts_opened_now += 1;
-            self.scene.cancelPending();
-            b_len = 0;
-        }
         self.scene.stageLayout(placed, barriers[0..b_len], nowMs());
         if (!self.scene.has_pending) {
             self.scene.perf.last_flip_wait_us = 0;
+            self.applyStagedTransaction();
             self.syncSuspendedStates();
             self.replaceReactivePopups();
             self.scheduleAllOutputs();
@@ -3343,8 +3377,6 @@ pub const Compositor = struct {
         ev.setText(w.appIdSlice());
         ev.setExtra(w.titleSlice());
         w.comp.events.push(ev);
-        w.comp.scene.markFullDamage();
-        w.comp.scheduleAllOutputs();
     }
 
     fn onWinUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
@@ -3358,8 +3390,6 @@ pub const Compositor = struct {
         }
         ftlDestroy(w);
         w.comp.events.push(.{ .kind = .window_unmap, .id = w.id });
-        w.comp.scene.markFullDamage();
-        w.comp.scheduleAllOutputs();
     }
 
     fn onWinCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
@@ -3389,15 +3419,16 @@ pub const Compositor = struct {
         }
         if (w.comp.scene.onClientCommit(w.id, tl.base.*.current.configure_serial)) {
             w.comp.scene.perf.last_flip_wait_us = nowUs() - w.comp.scene.perf.staged_at_us;
+            w.comp.applyStagedTransaction();
             w.comp.syncSuspendedStates();
             w.comp.replaceReactivePopups();
             w.comp.scheduleAllOutputs();
         }
-        // A hidden window's frames change nothing on screen: no redraw.
-        if (!w.comp.scene.isPlaced(w.id)) return;
-        // Accumulate surface-local damage into physical output damage instead
-        // of forcing full-screen damage on every cursor blink or small repaint.
-        if (w.comp.scene.placed(w.id)) |pw| {
+        // Only commits for windows currently active in the committed scene
+        // damage the screen: hidden windows AND windows waiting solely inside
+        // pending_wins must NOT trigger a redraw of the old scene.
+        const pw = w.comp.scene.placed(w.id) orelse return;
+        {
             const scale: f32 = if (w.comp.client_scale > 0) w.comp.client_scale else limits.m1_scale;
             const ox = scene_mod.toPhysical(@floatFromInt(pw.x - tl.base.*.geometry.x), scale);
             const oy = scene_mod.toPhysical(@floatFromInt(pw.y - tl.base.*.geometry.y), scale);
@@ -3446,8 +3477,6 @@ pub const Compositor = struct {
             }
             // No damage (GTK commits only to ask for a frame callback):
             // nothing to repaint, but the frame still answers the callback.
-        } else {
-            w.comp.scene.markFullDamage();
         }
         w.comp.scheduleDamaged();
     }
@@ -3479,8 +3508,6 @@ pub const Compositor = struct {
         w.mapped = false;
         w.toplevel = null;
         comp.events.push(.{ .kind = .window_destroy, .id = wid });
-        comp.scene.markFullDamage();
-        comp.scheduleAllOutputs();
     }
 
     fn onWinSetTitle(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {

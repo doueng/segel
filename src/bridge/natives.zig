@@ -946,6 +946,35 @@ fn damageUi(b: scene_mod.FRect, scale: f32) void {
 
 fn commitUiF(args: []Value) E!Value {
     try arity(args, 1, "commit-ui!");
+    var lw: f32 = @floatFromInt(limits.m1_logical_width);
+    var lh: f32 = @floatFromInt(limits.m1_logical_height);
+    var scale: ?f32 = null;
+    for (comp.outputs) |slot| {
+        if (slot.used) {
+            if (slot.wlr_output) |out| {
+                lw = @as(f32, @floatFromInt(out.width)) / slot.scale;
+                lh = @as(f32, @floatFromInt(out.height)) / slot.scale;
+                measure_scale = slot.scale;
+                scale = slot.scale;
+                break;
+            }
+        }
+    }
+    // Atomic SceneTransaction: while a layout barrier is pending, stage the
+    // new UI tree separately so the active frame never renders the new tab bar
+    // or pills ahead of the windows they belong to. applyStagedTransaction()
+    // commits it and starts ui_motion on the exact barrier-flip frame.
+    if (comp.scene.has_pending) {
+        comp.staged_ui_tree.reset();
+        if (args[0] != .nil) {
+            try buildUiNode(&comp.staged_ui_tree, -1, args[0], 0);
+            if (comp.gpu.atlas.ft_lib != null) comp.staged_ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
+            comp.staged_ui_tree.solve(lw, lh);
+        }
+        comp.has_staged_ui = true;
+        return Value.makeFix(@intCast(comp.staged_ui_tree.quads_len));
+    }
+    comp.has_staged_ui = false;
     // Only what the old and the new tree cover changes on screen.
     const before = uiBounds(&comp.scene.ui_tree);
     // Where each tab pill is drawn now, mid-spring too (T440).
@@ -953,35 +982,16 @@ fn commitUiF(args: []Value) E!Value {
     comp.scene.ui_tree.reset();
     if (args[0] != .nil) {
         try buildUiNode(&comp.scene.ui_tree, -1, args[0], 0);
-        var lw: f32 = @floatFromInt(limits.m1_logical_width);
-        var lh: f32 = @floatFromInt(limits.m1_logical_height);
-        for (comp.outputs) |slot| {
-            if (slot.used) {
-                if (slot.wlr_output) |out| {
-                    lw = @as(f32, @floatFromInt(out.width)) / slot.scale;
-                    lh = @as(f32, @floatFromInt(out.height)) / slot.scale;
-                    measure_scale = slot.scale;
-                    break;
-                }
-            }
-        }
         if (comp.gpu.atlas.ft_lib != null) comp.scene.ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
         comp.scene.ui_tree.solve(lw, lh);
     }
     // Pills that moved spring from where they were (drawn so already).
     comp.scene.ui_motion.start(&comp.scene.ui_tree);
-    var scale: ?f32 = null;
-    for (comp.outputs) |slot| {
-        if (slot.used and slot.wlr_output != null) {
-            scale = slot.scale;
-            break;
-        }
-    }
     if (scale) |s| {
         if (before) |b| damageUi(b, s);
         if (uiBounds(&comp.scene.ui_tree)) |b| damageUi(b, s);
-        if (!comp.scene.has_pending) comp.scheduleDamaged();
-    } else if (!comp.scene.has_pending) {
+        comp.scheduleDamaged();
+    } else {
         comp.scheduleAllOutputs();
     }
     return Value.makeFix(@intCast(comp.scene.ui_tree.quads_len));

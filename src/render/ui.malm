@@ -98,9 +98,10 @@
 
 (defstruct Quad [^f32 x ^f32 y ^f32 w ^f32 h ^f32 radius ^f32 border-w
                  ^Color fill ^Color border ^f32 shadow-sigma ^bool blur
-                 ^geo/GlassOverride glass]
+                 ^geo/GlassOverride glass ^u32 anim-id ^f32 opacity]
   {:defaults {:glass (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
-                                        (nan f32) (nan f32) (nan f32) (nan f32))}})
+                                        (nan f32) (nan f32) (nan f32) (nan f32))
+              :anim-id 0u32 :opacity 1.0f32}})
 
 (defstruct TextRun [^f32 x ^f32 y ^f32 w ^f32 h ^u32 text-off ^u16 text-len
                     ^f32 font-size ^Color color ^Align align-h ^bool bold])
@@ -357,7 +358,8 @@
                (< (. self :quads-len) limits/ui-quads-max))
         (do (set! (aget (. self :quads) (. self :quads-len))
                   (Quad (. n :x) (. n :y) (. n :w) (. n :h) (. n :radius) (. n :border-w)
-                        (. n :bg) (. n :border-col) (. n :shadow-sigma) (. n :blur) (. n :glass)))
+                        (. n :bg) (. n :border-col) (. n :shadow-sigma) (. n :blur) (. n :glass)
+                        (. n :anim-id) 1.0f32))
             (set! (. self :quads-len) (+ (. self :quads-len) 1usize))
             false)
         false)
@@ -367,14 +369,14 @@
           (if (< (. self :quads-len) limits/ui-quads-max)
             (do (set! (aget (. self :quads) (. self :quads-len))
                       (Quad (. n :x) (. n :y) (. n :w) track-h (* track-h 0.5f32) 0.0f32
-                            (. n :progress-track) zero-col 0.0f32 false nan-glass))
+                            (. n :progress-track) zero-col 0.0f32 false nan-glass 0u32 1.0f32))
                 (set! (. self :quads-len) (+ (. self :quads-len) 1usize))
                 false)
             false)
           (if (and (> fw 0.5f32) (< (. self :quads-len) limits/ui-quads-max))
             (do (set! (aget (. self :quads) (. self :quads-len))
                       (Quad (. n :x) (. n :y) fw track-h (* track-h 0.5f32) 0.0f32
-                            (. n :progress-fill) zero-col 0.0f32 false nan-glass))
+                            (. n :progress-fill) zero-col 0.0f32 false nan-glass 0u32 1.0f32))
                 (set! (. self :quads-len) (+ (. self :quads-len) 1usize))
                 false)
             false))
