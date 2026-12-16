@@ -1,0 +1,466 @@
+;; Full Scene state machine, atomic configure-serial barrier, damage-gated glass
+;; backdrop tracking, direct-scanout eligibility, and resize glide (Wave 2a).
+;; Zero heap allocation on the 60 Hz frame path; uses cross-module imports of
+;; limits.malm, scene.malm, ui.malm and ui_motion.malm.
+(use "../limits.malm" :as limits :zig "../limits.zig")
+(use "scene.malm" :as geo :zig "scene_malm.zig")
+(use "ui.malm" :as ui :zig "ui_malm.zig")
+(use "ui_motion.malm" :as uim :zig "ui_motion_malm.zig")
+
+(defstruct PlacedWindow [^u64 win-id ^i32 x ^i32 y ^i32 w ^i32 h
+                         ^f32 radius ^f32 border-w ^ui/Color border-col
+                         ^f32 opacity ^bool floating ^bool fullscreen
+                         ^bool opaque-surface ^bool glass ^geo/GlassOverride glass-over
+                         ^geo/FRect draw ^geo/FRect from]
+  {:defaults {:win-id 0u64 :x 0i32 :y 0i32 :w 0i32 :h 0i32
+              :radius 11.0f32 :border-w 0.0f32
+              :border-col (ui/Color 0.0f32 0.0f32 0.0f32 0.0f32)
+              :opacity 1.0f32 :floating false :fullscreen false
+              :opaque-surface true :glass false
+              :glass-over (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
+                                            (nan f32) (nan f32) (nan f32) (nan f32))
+              :draw (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)
+              :from (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)}
+   :methods {:slot pw-slot}})
+
+(defn ^geo/FRect pw-slot [^PlacedWindow self]
+  (geo/FRect (as f32 (. self :x)) (as f32 (. self :y))
+             (as f32 (. self :w)) (as f32 (. self :h))))
+
+(defarray PlacedWinArr limits/layout-rects-max PlacedWindow)
+(defarray BarrierArr limits/barrier-slots-max geo/BarrierEntry)
+(defarray OwnDamageArr limits/own-damage-max geo/OwnDamage)
+
+(defn- ^PlacedWindow default-win []
+  (PlacedWindow 0u64 0i32 0i32 0i32 0i32 11.0f32 0.0f32
+                (ui/Color 0.0f32 0.0f32 0.0f32 0.0f32)
+                1.0f32 false false true false
+                (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
+                                   (nan f32) (nan f32) (nan f32) (nan f32))
+                (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)
+                (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)))
+
+(defn- ^geo/GlassParams default-glass []
+  (geo/GlassParams 11.0f32 24.0f32 0.6f32 1.0f32
+                   (array geo/TintVec 0.10f32 0.10f32 0.16f32 0.12f32)
+                   (array geo/LightVec 0.6f32 0.8f32)
+                   2u8))
+
+(defstruct Scene [^PlacedWinArr active-wins ^usize active-len
+                  ^PlacedWinArr pending-wins ^usize pending-len ^bool has-pending
+                  ^BarrierArr barrier ^usize barrier-len
+                  ^i64 barrier-deadline-ms ^i64 barrier-timeout-ms
+                  ^geo/Rect damage ^bool full-damage
+                  ^ui/UiTree ui-tree ^uim/UiMotion ui-motion
+                  ^bool blur-enabled ^u8 blur-passes ^f32 blur-offset
+                  ^f32 corner-radius ^bool wallpaper-loaded
+                  ^geo/GlassParams glass ^bool glass-enabled ^bool glass-layers
+                  ^geo/Rect backdrop-damage ^bool backdrop-full
+                  ^OwnDamageArr own-damage ^usize own-len
+                  ^geo/PerfStats perf
+                  ^u32 motion-ms ^i64 motion-start-ms ^bool moving]
+  {:defaults {:active-wins (uninit PlacedWinArr) :active-len 0usize
+              :pending-wins (uninit PlacedWinArr) :pending-len 0usize :has-pending false
+              :barrier (uninit BarrierArr) :barrier-len 0usize
+              :barrier-deadline-ms 0i64 :barrier-timeout-ms limits/barrier-timeout-ms
+              :damage (geo/Rect 0i32 0i32 0i32 0i32) :full-damage true
+              :ui-tree (zeroes ui/UiTree) :ui-motion (zeroes uim/UiMotion)
+              :blur-enabled true :blur-passes 2u8 :blur-offset 2.0f32
+              :corner-radius 11.0f32 :wallpaper-loaded false
+              :glass (geo/GlassParams 11.0f32 24.0f32 0.6f32 1.0f32
+                                      (array geo/TintVec 0.10f32 0.10f32 0.16f32 0.12f32)
+                                      (array geo/LightVec 0.6f32 0.8f32)
+                                      2u8)
+              :glass-enabled true :glass-layers false
+              :backdrop-damage (geo/Rect 0i32 0i32 0i32 0i32) :backdrop-full true
+              :own-damage (uninit OwnDamageArr) :own-len 0usize
+              :perf (zeroes geo/PerfStats)
+              :motion-ms 0u32 :motion-start-ms 0i64 :moving false}
+   :methods {:resetVisuals scene-reset-visuals
+             :markFullDamage scene-mark-full-damage
+             :addDamage scene-add-damage
+             :addOwnDamage scene-add-own-damage
+             :addTopDamage scene-add-top-damage
+             :clearDamage scene-clear-damage
+             :backdropChanged scene-backdrop-changed
+             :isPartialDamage scene-is-partial-damage
+             :stageLayout scene-stage-layout
+             :cancelPending scene-cancel-pending
+             :isPlaced scene-is-placed
+             :willBePlaced scene-will-be-placed
+             :msUntilDeadline scene-ms-until-deadline
+             :onClientCommit scene-on-client-commit
+             :checkBarrierTimeout scene-check-barrier-timeout
+             :tickUi scene-tick-ui
+             :tickMotion scene-tick-motion
+             :directScanoutCandidate scene-direct-scanout-candidate
+             :isBackgroundOccluded scene-is-background-occluded
+             :backgroundOccluder scene-background-occluder
+             :glassy scene-glassy
+             :placed scene-placed
+             :windowAt scene-window-at}})
+
+(defn- ^void scene-reset-visuals [^(&mut Scene) self]
+  (set! (. self :blur-enabled) true)
+  (set! (. self :blur-passes) 2u8)
+  (set! (. self :blur-offset) 2.0f32)
+  (set! (. self :corner-radius) 11.0f32)
+  (set! (. self :glass) (default-glass))
+  (set! (. self :glass-enabled) true)
+  (set! (. self :glass-layers) false)
+  (set! (. self :motion-ms) 0u32)
+  (set! (. self :full-damage) true)
+  (set! (. self :backdrop-full) true)
+  false)
+
+(defn- ^void scene-mark-full-damage [^(&mut Scene) self]
+  (set! (. self :full-damage) true)
+  (set! (. self :backdrop-full) true)
+  false)
+
+(defn- ^void scene-add-damage [^(&mut Scene) self ^geo/Rect phys-rect]
+  (set! (. self :damage) (geo/rect-union (. self :damage) phys-rect))
+  (set! (. self :backdrop-damage) (geo/rect-union (. self :backdrop-damage) phys-rect))
+  false)
+
+(defn- ^void scene-add-own-damage [^(&mut Scene) self ^u64 win-id ^geo/Rect phys-rect]
+  (set! (. self :damage) (geo/rect-union (. self :damage) phys-rect))
+  (let [found (loop [^usize i 0usize]
+                (if (< i (. self :own-len))
+                  (let [o (aget (. self :own-damage) i)]
+                    (if (= (. o :win-id) win-id)
+                      (do (set! (. (aget (. self :own-damage) i) :rect) (geo/rect-union (. o :rect) phys-rect))
+                          true)
+                      (recur (+ i 1usize))))
+                  false))]
+    (if found
+      false
+      (if (< (. self :own-len) limits/own-damage-max)
+        (do (set! (aget (. self :own-damage) (. self :own-len)) (geo/OwnDamage win-id phys-rect))
+            (set! (. self :own-len) (+ (. self :own-len) 1usize))
+            false)
+        (do (set! (. self :backdrop-damage) (geo/rect-union (. self :backdrop-damage) phys-rect))
+            false)))))
+
+(defn- ^void scene-add-top-damage [^(&mut Scene) self ^geo/Rect phys-rect]
+  (set! (. self :damage) (geo/rect-union (. self :damage) phys-rect))
+  false)
+
+(defn- ^void scene-clear-damage [^(&mut Scene) self]
+  (set! (. self :damage) (geo/Rect 0i32 0i32 0i32 0i32))
+  (set! (. self :full-damage) false)
+  (set! (. self :backdrop-damage) (geo/Rect 0i32 0i32 0i32 0i32))
+  (set! (. self :backdrop-full) false)
+  (set! (. self :own-len) 0usize)
+  false)
+
+(defn- ^bool scene-backdrop-changed [^(& Scene) self ^geo/Rect box ^u64 owner]
+  (if (. self :backdrop-full)
+    true
+    (if (geo/rect-intersects (. self :backdrop-damage) box)
+      true
+      (loop [^usize i 0usize]
+        (if (< i (. self :own-len))
+          (let [o (aget (. self :own-damage) i)]
+            (if (and (not= (. o :win-id) owner) (geo/rect-intersects (. o :rect) box))
+              true
+              (recur (+ i 1usize))))
+          false)))))
+
+(defn- ^bool scene-is-partial-damage [^(& Scene) self]
+  (and (not (. self :full-damage))
+       (and (> (. (. self :damage) :w) 0i32) (> (. (. self :damage) :h) 0i32))))
+
+(defn- ^bool placed-in-slice [^(slice PlacedWindow) wins ^usize n ^u64 win-id]
+  (loop [^usize i 0usize]
+    (if (< i n)
+      (if (= (. (aget wins i) :win-id) win-id)
+        true
+        (recur (+ i 1usize)))
+      false)))
+
+(defn- ^bool placed-in-arr [^(& PlacedWinArr) arr ^usize n ^u64 win-id]
+  (loop [^usize i 0usize]
+    (if (< i n)
+      (if (= (. (aget arr i) :win-id) win-id)
+        true
+        (recur (+ i 1usize)))
+      false)))
+
+(defn- ^void scene-activate-slice [^(&mut Scene) self ^(slice PlacedWindow) wins ^usize n]
+  (let-mut [next (uninit PlacedWinArr)
+            any false]
+    (loop [^usize i 0usize]
+      (if (< i n)
+        (let [w (aget wins i)
+              to (pw-slot w)]
+          (let-mut [nw w]
+            (set! (. nw :draw) to)
+            (set! (. nw :from) to)
+            (if (and (> (. self :motion-ms) 0u32) (not (. w :fullscreen)))
+              (loop [^usize j 0usize]
+                (if (< j (. self :active-len))
+                  (let [old (aget (. self :active-wins) j)]
+                    (if (and (= (. old :win-id) (. w :win-id)) (not (. old :fullscreen)))
+                      (if (and (and (not (geo/same-rect (. old :draw) to)) (> (. (. old :draw) :w) 0.0f32))
+                               (> (. (. old :draw) :h) 0.0f32))
+                        (do (set! (. nw :from) (. old :draw))
+                            (set! (. nw :draw) (. old :draw))
+                            (set! any true)
+                            false)
+                        false)
+                      (recur (+ j 1usize))))
+                  false))
+              false)
+            (set! (aget next i) nw))
+          (recur (+ i 1usize)))
+        false))
+    (zig-expr void "@memcpy(($0).active_wins[0..$2], ($1)[0..$2])" (addr-mut self) (addr next) n)
+    (set! (. self :active-len) n)
+    (set! (. self :moving) any)
+    (set! (. self :motion-start-ms) 0i64)
+    (scene-mark-full-damage self)
+    false))
+
+(defn- ^void scene-activate-pending [^(&mut Scene) self]
+  (let [n (. self :pending-len)]
+    (let-mut [next (uninit PlacedWinArr)
+              any false]
+      (loop [^usize i 0usize]
+        (if (< i n)
+          (let [w (aget (. self :pending-wins) i)
+                to (pw-slot w)]
+            (let-mut [nw w]
+              (set! (. nw :draw) to)
+              (set! (. nw :from) to)
+              (if (and (> (. self :motion-ms) 0u32) (not (. w :fullscreen)))
+                (loop [^usize j 0usize]
+                  (if (< j (. self :active-len))
+                    (let [old (aget (. self :active-wins) j)]
+                      (if (and (= (. old :win-id) (. w :win-id)) (not (. old :fullscreen)))
+                        (if (and (and (not (geo/same-rect (. old :draw) to)) (> (. (. old :draw) :w) 0.0f32))
+                                 (> (. (. old :draw) :h) 0.0f32))
+                          (do (set! (. nw :from) (. old :draw))
+                              (set! (. nw :draw) (. old :draw))
+                              (set! any true)
+                              false)
+                          false)
+                        (recur (+ j 1usize))))
+                    false))
+                false)
+              (set! (aget next i) nw))
+            (recur (+ i 1usize)))
+          false))
+      (zig-expr void "@memcpy(($0).active_wins[0..$2], ($1)[0..$2])" (addr-mut self) (addr next) n)
+      (set! (. self :active-len) n)
+      (set! (. self :moving) any)
+      (set! (. self :motion-start-ms) 0i64)
+      (scene-mark-full-damage self)
+      false)))
+
+(defn- ^void scene-commit-pending [^(&mut Scene) self ^bool timed-out]
+  (scene-activate-pending self)
+  (set! (. self :has-pending) false)
+  (set! (. self :barrier-len) 0usize)
+  (set! (. (. self :perf) :barriers-committed) (+ (. (. self :perf) :barriers-committed) 1u64))
+  (if timed-out
+    (set! (. (. self :perf) :barriers-timed-out) (+ (. (. self :perf) :barriers-timed-out) 1u64))
+    0u64)
+  false)
+
+(defn- ^void scene-stage-layout [^(&mut Scene) self ^(slice PlacedWindow) wins ^(slice geo/BarrierEntry) barriers ^i64 now-ms]
+  (let [n (min (len wins) limits/layout-rects-max)]
+    (let-mut [merged (uninit BarrierArr)
+              m 0usize]
+      (if (. self :has-pending)
+        (loop [^usize i 0usize]
+          (if (< i (. self :barrier-len))
+            (let [e (aget (. self :barrier) i)]
+              (if (and (not (. e :acked)) (placed-in-slice wins n (. e :win-id)))
+                (do (set! (aget merged m) e)
+                    (set! m (+ m 1usize))
+                    false)
+                false)
+              (recur (+ i 1usize)))
+            false))
+        false)
+      (let [carried m]
+        (loop [^usize bi 0usize]
+          (if (< bi (len barriers))
+            (let [e (aget barriers bi)]
+              (let-mut [replaced false]
+                (loop [^usize j 0usize]
+                  (if (< j m)
+                    (do (if (= (. (aget merged j) :win-id) (. e :win-id))
+                          (do (set! (aget merged j) e)
+                              (set! replaced true)
+                              false)
+                          false)
+                        (recur (+ j 1usize)))
+                    false))
+                (if (and (not replaced) (< m limits/barrier-slots-max))
+                  (do (set! (aget merged m) e)
+                      (set! m (+ m 1usize))
+                      false)
+                  false))
+              (recur (+ bi 1usize)))
+            false))
+        (if (= m 0usize)
+          (do (scene-activate-slice self wins n)
+              (set! (. self :has-pending) false)
+              (set! (. self :barrier-len) 0usize)
+              false)
+          (do (zig-expr void "@memcpy(($0).pending_wins[0..$2], ($1)[0..$2])" (addr-mut self) wins n)
+              (set! (. self :pending-len) n)
+              (zig-expr void "@memcpy(($0).barrier[0..$2], ($1)[0..$2])" (addr-mut self) (addr merged) m)
+              (set! (. self :barrier-len) m)
+              (if (or (not (. self :has-pending)) (> m carried))
+                (set! (. self :barrier-deadline-ms) (+ now-ms (. self :barrier-timeout-ms)))
+                0i64)
+              (set! (. self :has-pending) true)
+              false))))))
+
+(defn- ^void scene-cancel-pending [^(&mut Scene) self]
+  (if (. self :has-pending)
+    (do (set! (. self :has-pending) false)
+        (set! (. self :barrier-len) 0usize)
+        false)
+    false))
+
+(defn- ^bool scene-is-placed [^(& Scene) self ^u64 win-id]
+  (if (placed-in-arr (. self :active-wins) (. self :active-len) win-id)
+    true
+    (and (. self :has-pending) (placed-in-arr (. self :pending-wins) (. self :pending-len) win-id))))
+
+(defn- ^bool scene-will-be-placed [^(& Scene) self ^u64 win-id]
+  (if (. self :has-pending)
+    (placed-in-arr (. self :pending-wins) (. self :pending-len) win-id)
+    (placed-in-arr (. self :active-wins) (. self :active-len) win-id)))
+
+(defn- ^(? i64) scene-ms-until-deadline [^(& Scene) self ^i64 now-ms]
+  (if (not (. self :has-pending))
+    nil
+    (some (max 0i64 (- (. self :barrier-deadline-ms) now-ms)))))
+
+(defn- ^bool scene-on-client-commit [^(&mut Scene) self ^u64 win-id ^u32 acked-serial]
+  (if (not (. self :has-pending))
+    false
+    (let-mut [all-done true]
+      (loop [^usize i 0usize]
+        (if (< i (. self :barrier-len))
+          (let [e (aget (. self :barrier) i)]
+            (if (and (= (. e :win-id) win-id) (>= acked-serial (. e :serial)))
+              (do (set! (. (aget (. self :barrier) i) :acked) true) false)
+              false)
+            (if (not (. (aget (. self :barrier) i) :acked))
+              (do (set! all-done false) false)
+              false)
+            (recur (+ i 1usize)))
+          false))
+      (if all-done
+        (do (scene-commit-pending self false) true)
+        false))))
+
+(defn- ^bool scene-check-barrier-timeout [^(&mut Scene) self ^i64 now-ms]
+  (if (not (. self :has-pending))
+    false
+    (if (>= now-ms (. self :barrier-deadline-ms))
+      (do (scene-commit-pending self true) true)
+      false)))
+
+(defn- ^bool scene-tick-ui [^(&mut Scene) self ^i64 now-ms ^f32 scale]
+  (if (= (. (. self :ui-motion) :len) 0usize)
+    false
+    (let [mb (zig-expr (? uim/Rect) "($0).ui_motion.apply(&($0).ui_tree, @max($1, 1))" (addr-mut self) now-ms)]
+      (if-some [b mb]
+        (let [x0 (as i32 (- (floor (* (. b :x) scale)) 2.0f32))
+              y0 (as i32 (- (floor (* (. b :y) scale)) 2.0f32))
+              x1 (as i32 (+ (ceil (* (+ (. b :x) (. b :w)) scale)) 2.0f32))
+              y1 (as i32 (+ (ceil (* (+ (. b :y) (. b :h)) scale)) 2.0f32))]
+          (scene-add-damage self (geo/Rect x0 y0 (- x1 x0) (- y1 y0)))
+          false)
+        false)
+      (> (. (. self :ui-motion) :len) 0usize))))
+
+(defn- ^bool scene-tick-motion [^(&mut Scene) self ^i64 now-ms]
+  (if (not (. self :moving))
+    false
+    (do
+      (if (= (. self :motion-start-ms) 0i64)
+        (set! (. self :motion-start-ms) (max now-ms 1i64))
+        0i64)
+      (let [dur (as f32 (max (. self :motion-ms) 1u32))
+            raw (/ (as f32 (as f64 (- now-ms (. self :motion-start-ms)))) dur)
+            t (max 0.0f32 (min raw 1.0f32))
+            k (geo/ease-out t)]
+        (loop [^usize i 0usize] {:bound (- (. self :active-len) i)}
+          (if (< i (. self :active-len))
+            (let [w (aget (. self :active-wins) i)]
+              (set! (. (aget (. self :active-wins) i) :draw) (geo/lerp-rect (. w :from) (pw-slot w) k))
+              (recur (+ i 1usize)))
+            false))
+        (if (>= t 1.0f32)
+          (set! (. self :moving) false)
+          false)
+        (scene-mark-full-damage self)
+        (. self :moving)))))
+
+(defn- ^bool scene-glassy [^(& Scene) self ^PlacedWindow w]
+  (and (and (. w :glass) (. self :glass-enabled)) (not (. w :fullscreen))))
+
+(defn- ^(? u64) scene-direct-scanout-candidate [^(& Scene) self ^i32 logical-w ^i32 logical-h]
+  (if (or (> (. (. self :ui-tree) :quads-len) 0usize) (> (. (. self :ui-tree) :runs-len) 0usize))
+    nil
+    (if (or (= (. self :active-len) 0usize) (. self :moving))
+      nil
+      (let [top (aget (. self :active-wins) (- (. self :active-len) 1usize))]
+        (if (or (or (scene-glassy self top) (or (not (. top :opaque-surface)) (< (. top :opacity) 0.999f32)))
+                (and (not (. top :fullscreen)) (> (. top :radius) 0.5f32)))
+          nil
+          (let [screen (geo/Rect 0i32 0i32 logical-w logical-h)
+                win-rect (geo/Rect (. top :x) (. top :y) (. top :w) (. top :h))]
+            (if (geo/rect-covers win-rect screen)
+              (some (. top :win-id))
+              nil)))))))
+
+(defn- ^(? u64) scene-background-occluder [^(& Scene) self ^i32 logical-w ^i32 logical-h]
+  (let [screen (geo/Rect 0i32 0i32 logical-w logical-h)]
+    (loop [^usize i 0usize] {:bound (- (. self :active-len) i)}
+      (if (< i (. self :active-len))
+        (let [w (aget (. self :active-wins) i)]
+          (if (and (and (and (. w :opaque-surface) (not (scene-glassy self w)))
+                        (>= (. w :opacity) 0.999f32))
+                   (and (<= (. w :radius) 0.5f32)
+                        (geo/rect-covers (geo/Rect (. w :x) (. w :y) (. w :w) (. w :h)) screen)))
+            (some (. w :win-id))
+            (recur (+ i 1usize))))
+        nil))))
+
+(defn- ^bool scene-is-background-occluded [^(& Scene) self ^i32 logical-w ^i32 logical-h]
+  (if-some [_ (scene-background-occluder self logical-w logical-h)]
+    true
+    false))
+
+(defn- ^(? PlacedWindow) scene-placed [^(& Scene) self ^u64 win-id]
+  (loop [^usize i 0usize] {:bound (- (. self :active-len) i)}
+    (if (< i (. self :active-len))
+      (let [w (aget (. self :active-wins) i)]
+        (if (= (. w :win-id) win-id)
+          (some w)
+          (recur (+ i 1usize))))
+      nil)))
+
+(defn- ^(? PlacedWindow) scene-window-at [^(& Scene) self ^f32 lx ^f32 ly]
+  (loop [^usize i (. self :active-len)] {:bound i}
+    (if (> i 0usize)
+      (let [j (- i 1usize)
+            w (aget (. self :active-wins) j)
+            fx (as f32 (. w :x))
+            fy (as f32 (. w :y))
+            fw (as f32 (. w :w))
+            fh (as f32 (. w :h))]
+        (if (and (and (>= lx fx) (< lx (+ fx fw)))
+                 (and (>= ly fy) (< ly (+ fy fh))))
+          (some w)
+          (recur j)))
+      nil)))
