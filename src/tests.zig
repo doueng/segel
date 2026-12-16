@@ -1555,3 +1555,295 @@ fn near_or(s: anytype, near: bool, x: f32) f32 {
     if (!near) return s.flt();
     return x + deltas[s.r.uintLessThan(usize, deltas.len)];
 }
+
+test "Malm-generated router routes as the hand-written Zig it replaced" {
+    // Differential (T513): input/router.malm against input/router_ref.zig.
+    // Each case draws a policy (which commands, their weights, a length from
+    // 0 to 400), then gives both routers the same commands and checks after
+    // every step that the decision or table result and the router's state
+    // agree. Keys, mods and class names come from menus of the router's own
+    // edges (modifier keys, F1..F6 and their neighbours, the 768 tracked
+    // keycodes, 64-byte class names); a fill command runs a table to its
+    // limit. Reach: every Decision tag and each table-full error happen.
+    // SEGEL_ROUTER_SEED=n replays a run, SEGEL_ROUTER_CASES=n soaks (the gate
+    // runs 300 cases).
+    const ref = @import("input/router_ref.zig");
+    const D = router_mod.Decision;
+    const Cmd = enum { add_binding, add_leader, add_route, clear, overlay, poke_leader, lock, press, release, repeat, hit, inhibited, drain, fill };
+    const n_cmds = comptime std.meta.fieldNames(Cmd).len;
+    const S = struct {
+        const classes = [_][]const u8{
+            "",                                                                   "a",
+            "google-chrome",                                                      "dev.engstrand.RexPane",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccx",
+            "google-chromf",
+        };
+        fn keycode(r: std.Random) u32 {
+            const menu = [_]u32{ 1, 14, 19, 29, 42, 54, 56, 58, 59, 60, 64, 65, 97, 100, 125, 126, 30, 31, 32, 33, 50, 767, 768, 769, std.math.maxInt(u32) };
+            return switch (r.uintLessThan(u8, 8)) {
+                0 => r.uintLessThan(u32, 1000),
+                1, 2, 3 => 30 + r.uintLessThan(u32, 4),
+                else => menu[r.uintLessThan(usize, menu.len)],
+            };
+        }
+        fn mods(r: std.Random) u8 {
+            const menu = [_]u8{ 0, Mod.shift, Mod.ctrl, Mod.alt, Mod.super, Mod.super | Mod.shift, Mod.ctrl | Mod.alt, Mod.ctrl | Mod.alt | Mod.shift, Mod.alt | Mod.super };
+            return if (r.uintLessThan(u8, 10) == 0) r.int(u8) else menu[r.uintLessThan(usize, menu.len)];
+        }
+        fn class(r: std.Random) []const u8 {
+            return classes[r.uintLessThan(usize, classes.len)];
+        }
+        fn sameDecision(want: ref.Decision, got: D) !void {
+            try std.testing.expectEqualStrings(@tagName(want), @tagName(got));
+            switch (want) {
+                .vt_switch => |v| try std.testing.expectEqual(v, got.vt_switch),
+                .overlay_key => |o| try std.testing.expect(o.mods == got.overlay_key.mods and o.keycode == got.overlay_key.keycode and o.pressed == got.overlay_key.pressed),
+                .bind_fire => |v| try std.testing.expectEqual(v, got.bind_fire),
+                .hold_start => |v| try std.testing.expectEqual(v, got.hold_start),
+                .hold_end => |v| try std.testing.expectEqual(v, got.hold_end),
+                .leader_enter => |v| try std.testing.expectEqual(v, got.leader_enter),
+                .leader_fire => |v| try std.testing.expectEqual(v, got.leader_fire),
+                .remap_send => |s| try std.testing.expect(s.mods == got.remap_send.mods and s.keycode == got.remap_send.keycode),
+                .forward, .swallow, .emergency_exit, .emergency_reload, .leader_cancel => {},
+            }
+        }
+        /// One key event to both routers. paths counts the preconditions
+        /// of three rare rules: a release paired with its press, a hold
+        /// ended by releasing one of its modifiers, and a route whose class
+        /// fills ClassBuf matched by the window class.
+        fn step(a: *Router, b: *ref.Router, cls: []const u8, md: u8, kc: u32, p: bool, rep: bool, tags: []usize, paths: []usize) !void {
+            if (!p and kc < 768 and (b.consumed.isSet(kc) or b.forwarded.isSet(kc))) paths[0] += 1;
+            if (p and cls.len == 64) {
+                for (b.app_routes[0..b.app_routes_len]) |*x| {
+                    if (x.keycode == kc and x.mods == md and std.mem.eql(u8, x.classSlice(), cls)) paths[2] += 1;
+                }
+            }
+            const want = b.process(cls, md, kc, p, rep);
+            try sameDecision(want, a.process(cls, md, kc, p, rep));
+            tags[@intFromEnum(want)] += 1;
+            if (want == .hold_end and router_mod.isModifierKeycode(kc)) paths[1] += 1;
+        }
+        fn sameResult(want: anyerror!void, got: router_mod.RouterError!void) !void {
+            if (want) |_| {
+                try got;
+            } else |we| {
+                if (got) |_| return error.TestExpectedError else |ge| try std.testing.expectEqualStrings(@errorName(we), @errorName(ge));
+            }
+        }
+        fn sameState(a: *const Router, b: *const ref.Router, tables: bool) !void {
+            try std.testing.expectEqual(b.bindings_len, a.bindings_len);
+            try std.testing.expectEqual(b.leader_nodes_len, a.leader_nodes_len);
+            try std.testing.expectEqual(b.app_routes_len, a.app_routes_len);
+            try std.testing.expectEqual(b.active_leader, a.active_leader);
+            try std.testing.expectEqual(b.overlay_grab, a.overlay_grab);
+            try std.testing.expectEqual(b.session_locked, a.session_locked);
+            try std.testing.expectEqual(b.activeHoldCount(), a.activeHoldCount());
+            for (b.holds, a.holds) |h, g| {
+                try std.testing.expect(h.active == g.active and h.binding_id == g.binding_id and
+                    h.trigger_keycode == g.trigger_keycode and h.trigger_mods == g.trigger_mods);
+            }
+            for (b.consumed.masks, a.consumed, b.forwarded.masks, a.forwarded) |bc, ac, bf, af| {
+                try std.testing.expectEqual(@as(u64, bc), ac);
+                try std.testing.expectEqual(@as(u64, bf), af);
+            }
+            if (!tables) return;
+            for (b.bindings[0..b.bindings_len], a.bindings[0..a.bindings_len]) |x, y| {
+                try std.testing.expect(x.id == y.id and x.mods == y.mods and x.keycode == y.keycode and
+                    std.mem.eql(u8, @tagName(x.kind), @tagName(y.kind)) and x.locked == y.locked and x.repeating == y.repeating);
+            }
+            for (b.leader_nodes[0..b.leader_nodes_len], a.leader_nodes[0..a.leader_nodes_len]) |x, y| {
+                try std.testing.expect(x.id == y.id and x.parent_id == y.parent_id and x.mods == y.mods and x.keycode == y.keycode and
+                    x.allow_alt_held == y.allow_alt_held and std.mem.eql(u8, @tagName(x.kind), @tagName(y.kind)) and x.action_id == y.action_id);
+            }
+            for (b.app_routes[0..b.app_routes_len], a.app_routes[0..a.app_routes_len]) |x, y| {
+                try std.testing.expectEqualStrings(x.classSlice(), y.class_buf[0..y.class_len]);
+                try std.testing.expect(x.mods == y.mods and x.keycode == y.keycode and std.mem.eql(u8, @tagName(x.kind), @tagName(y.kind)) and
+                    x.out_mods == y.out_mods and x.out_keycode == y.out_keycode and x.leader_root == y.leader_root and x.action_id == y.action_id);
+            }
+        }
+    };
+    const env_seed = if (sys.getenv("SEGEL_ROUTER_SEED")) |s| std.fmt.parseInt(u64, s, 10) catch 513 else 513;
+    const cases = if (sys.getenv("SEGEL_ROUTER_CASES")) |s| std.fmt.parseInt(usize, s, 10) catch 300 else 300;
+    var master = std.Random.DefaultPrng.init(env_seed);
+    // How often each Decision tag and each table error happened.
+    var tags: [std.meta.fieldNames(ref.Decision).len]usize = @splat(0);
+    var fulls: [3]usize = @splat(0);
+    var paths: [3]usize = @splat(0);
+    const a = try std.testing.allocator.create(Router);
+    defer std.testing.allocator.destroy(a);
+    const b = try std.testing.allocator.create(ref.Router);
+    defer std.testing.allocator.destroy(b);
+    for (0..cases) |case| {
+        const seed = master.random().int(u64);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        a.* = .{};
+        b.* = .{};
+        // The policy: a non-empty subset of commands, each with a weight.
+        var weights: [n_cmds]u32 = @splat(0);
+        var total: u32 = 0;
+        while (total == 0) {
+            for (&weights) |*w| w.* = if (r.boolean()) r.intRangeAtMost(u32, 1, 10) else 0;
+            for (weights) |w| total += w;
+        }
+        const steps: usize = switch (r.uintLessThan(u8, 6)) {
+            0, 1 => r.uintAtMost(usize, 8),
+            2, 3 => r.intRangeAtMost(usize, 9, 60),
+            else => r.intRangeAtMost(usize, 61, 400),
+        };
+        for (0..steps) |step| {
+            var pick = r.uintLessThan(u32, total);
+            const cmd: Cmd = for (weights, 0..) |w, i| {
+                if (pick < w) break @enumFromInt(i);
+                pick -= w;
+            } else unreachable;
+            errdefer std.debug.print("router differential: SEGEL_ROUTER_SEED={d}, case {d} (seed {d}), step {d}: {s}\n", .{ env_seed, case, seed, step, @tagName(cmd) });
+            var tables = false;
+            switch (cmd) {
+                .add_binding => {
+                    const bd: router_mod.Binding = .{ .id = r.uintLessThan(u32, 50), .mods = S.mods(r), .keycode = S.keycode(r), .kind = if (r.boolean()) .hold else .press, .locked = r.boolean(), .repeating = r.boolean() };
+                    try S.sameResult(b.addBinding(.{ .id = bd.id, .mods = bd.mods, .keycode = bd.keycode, .kind = if (bd.kind == .hold) .hold else .press, .locked = bd.locked, .repeating = bd.repeating }), a.addBinding(bd));
+                    tables = true;
+                },
+                .add_leader => {
+                    const kinds = [_]router_mod.LeaderNodeKind{ .root, .prefix, .leaf };
+                    const k = r.uintLessThan(usize, 3);
+                    const n: router_mod.LeaderNode = .{ .id = r.uintLessThan(u16, 6), .parent_id = r.uintLessThan(u16, 6), .mods = S.mods(r), .keycode = S.keycode(r), .allow_alt_held = r.boolean(), .kind = kinds[k], .action_id = r.uintLessThan(u32, 50) };
+                    const rkinds = [_]ref.LeaderNodeKind{ .root, .prefix, .leaf };
+                    try S.sameResult(b.addLeaderNode(.{ .id = n.id, .parent_id = n.parent_id, .mods = n.mods, .keycode = n.keycode, .allow_alt_held = n.allow_alt_held, .kind = rkinds[k], .action_id = n.action_id }), a.addLeaderNode(n));
+                    tables = true;
+                },
+                .add_route => {
+                    const kinds = [_]router_mod.AppRouteKind{ .pass, .remap, .leader, .action };
+                    const rkinds = [_]ref.AppRouteKind{ .pass, .remap, .leader, .action };
+                    const k = r.uintLessThan(usize, 4);
+                    const cls = S.class(r);
+                    const md = S.mods(r);
+                    const kc = S.keycode(r);
+                    const om = S.mods(r);
+                    const ok = S.keycode(r);
+                    const lr = r.uintLessThan(u16, 6);
+                    const ai = r.uintLessThan(u32, 50);
+                    try S.sameResult(b.addAppRoute(cls, md, kc, rkinds[k], om, ok, lr, ai), a.addAppRoute(cls, md, kc, kinds[k], om, ok, lr, ai));
+                    tables = true;
+                },
+                .clear => {
+                    a.clearBindings();
+                    b.clearBindings();
+                    tables = true;
+                },
+                .overlay => {
+                    const g = r.boolean();
+                    a.overlay_grab = g;
+                    b.overlay_grab = g;
+                },
+                .poke_leader => {
+                    const l: ?u16 = if (r.uintLessThan(u8, 4) == 0) null else r.uintLessThan(u16, 6);
+                    a.active_leader = l;
+                    b.active_leader = l;
+                },
+                .lock => {
+                    const l = r.boolean();
+                    a.session_locked = l;
+                    b.session_locked = l;
+                },
+                .press, .release, .repeat => {
+                    const cls = S.class(r);
+                    const md = S.mods(r);
+                    const kc = S.keycode(r);
+                    try S.step(a, b, cls, md, kc, cmd != .release, cmd == .repeat, &tags, &paths);
+                },
+                .hit => {
+                    // Press (or release) the key of an entry in a table, so
+                    // bindings, routes and leader children match.
+                    var md = S.mods(r);
+                    var kc = S.keycode(r);
+                    var cls = S.class(r);
+                    var p = r.uintLessThan(u8, 4) != 0;
+                    switch (r.uintLessThan(u8, 4)) {
+                        0 => if (b.bindings_len > 0) {
+                            const x = b.bindings[r.uintLessThan(usize, b.bindings_len)];
+                            md = x.mods;
+                            kc = x.keycode;
+                        },
+                        1 => if (b.app_routes_len > 0) {
+                            const x = &b.app_routes[r.uintLessThan(usize, b.app_routes_len)];
+                            md = x.mods;
+                            kc = x.keycode;
+                            if (x.class_len > 0 and r.uintLessThan(u8, 4) != 0) cls = x.classSlice();
+                        },
+                        2 => if (b.leader_nodes_len > 0) {
+                            const x = b.leader_nodes[r.uintLessThan(usize, b.leader_nodes_len)];
+                            // Often with its parent active, as set-leader-active! does.
+                            if (r.boolean()) {
+                                a.active_leader = x.parent_id;
+                                b.active_leader = x.parent_id;
+                            }
+                            md = if (r.boolean()) x.mods else x.mods | Mod.alt;
+                            kc = x.keycode;
+                        },
+                        // Release the key or a modifier of an active hold.
+                        else => for (b.holds) |h| {
+                            if (!h.active) continue;
+                            const mod_keys = [_]u32{ Key.lshift, Key.rctrl, Key.lalt, Key.rmeta };
+                            const k = mod_keys[r.uintLessThan(usize, mod_keys.len)];
+                            kc = if (r.boolean()) h.trigger_keycode else k;
+                            p = false;
+                            break;
+                        },
+                    }
+                    try S.step(a, b, cls, md, kc, p, false, &tags, &paths);
+                },
+                .inhibited => {
+                    const md = S.mods(r);
+                    const kc = S.keycode(r);
+                    const p = r.boolean();
+                    const want = b.processInhibited(md, kc, p);
+                    try S.sameDecision(want, a.processInhibited(md, kc, p));
+                    tags[@intFromEnum(want)] += 1;
+                },
+                .drain => try std.testing.expectEqual(b.drainActiveHold(), a.drainActiveHold()),
+                .fill => {
+                    // Run one table to its limit and a little past.
+                    const which = r.uintLessThan(u8, 3);
+                    for (0..limits.bindings_max + 2) |i| {
+                        const id: u32 = @intCast(i);
+                        const kc = 30 + r.uintLessThan(u32, 4);
+                        const cls = S.class(r);
+                        const want: anyerror!void = switch (which) {
+                            0 => b.addBinding(.{ .id = id, .keycode = kc, .mods = Mod.super }),
+                            1 => b.addLeaderNode(.{ .id = @intCast(i % 6), .parent_id = @intCast(i % 5), .keycode = kc }),
+                            else => b.addAppRoute(cls, 0, kc, .action, 0, 0, 0, id),
+                        };
+                        const got: router_mod.RouterError!void = switch (which) {
+                            0 => a.addBinding(.{ .id = id, .keycode = kc, .mods = Mod.super }),
+                            1 => a.addLeaderNode(.{ .id = @intCast(i % 6), .parent_id = @intCast(i % 5), .keycode = kc }),
+                            else => a.addAppRoute(cls, 0, kc, .action, 0, 0, 0, id),
+                        };
+                        try S.sameResult(want, got);
+                        if (want) |_| {} else |_| {
+                            fulls[which] += 1;
+                            break;
+                        }
+                    }
+                    tables = true;
+                },
+            }
+            try S.sameState(a, b, tables);
+        }
+    }
+    // Reach: every Decision and every table-full error happened.
+    for (tags, 0..) |n, i| {
+        if (n == 0) std.debug.print("router differential never decided {s}\n", .{std.meta.fieldNames(ref.Decision)[i]});
+        try std.testing.expect(n > 0);
+    }
+    for (fulls) |n| try std.testing.expect(n > 0);
+    for (paths) |n| try std.testing.expect(n > 0);
+    if (sys.getenv("SEGEL_ROUTER_REPORT") != null) {
+        std.debug.print("router differential, seed {d}, {d} cases\n", .{ env_seed, cases });
+        for (tags, 0..) |n, i| std.debug.print("  {s}: {d}\n", .{ std.meta.fieldNames(ref.Decision)[i], n });
+        std.debug.print("  bindings, leader nodes, app routes full: {any}\n  paired release, hold ended by a modifier, 64-byte class route: {any}\n", .{ fulls, paths });
+    }
+}

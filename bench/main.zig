@@ -64,30 +64,34 @@ const Frame = struct {
 };
 
 /// A keystroke into a client with the user's full table: 80 binds and
-/// 20 app routes to search, press then release. Every key takes this path.
-const Keys = struct {
-    r: api.router.Router = .{},
-    i: u32 = 0,
+/// 20 app routes to search, press then release. Every key takes this path:
+/// in the Malm router segel ships (input/router.malm, T513) and in the hand
+/// Zig it replaced (-zig).
+fn Keys(comptime R: type) type {
+    return struct {
+        r: R.Router = .{},
+        i: u32 = 0,
 
-    fn setup(k: *Keys) !void {
-        for (0..80) |n| try k.r.addBinding(.{ .id = @intCast(n), .mods = 0x40, .keycode = @intCast(2 + n % 60) });
-        for (0..20) |n| {
-            var route: api.router.AppRoute = .{ .mods = 0x40, .keycode = @intCast(30 + n), .kind = .remap, .out_mods = 0x04, .out_keycode = @intCast(30 + n) };
-            const class = "com.google.Chrome";
-            @memcpy(route.class_buf[0..class.len], class);
-            route.class_len = class.len;
-            k.r.app_routes[k.r.app_routes_len] = route;
-            k.r.app_routes_len += 1;
+        fn setup(k: *@This()) !void {
+            for (0..80) |n| try k.r.addBinding(.{ .id = @intCast(n), .mods = 0x40, .keycode = @intCast(2 + n % 60) });
+            for (0..20) |n| {
+                var route: R.AppRoute = .{ .mods = 0x40, .keycode = @intCast(30 + n), .kind = .remap, .out_mods = 0x04, .out_keycode = @intCast(30 + n) };
+                const class = "com.google.Chrome";
+                @memcpy(route.class_buf[0..class.len], class);
+                route.class_len = class.len;
+                k.r.app_routes[k.r.app_routes_len] = route;
+                k.r.app_routes_len += 1;
+            }
         }
-    }
 
-    fn key(k: *Keys) void {
-        k.i +%= 1;
-        const code: u32 = 16 + k.i % 30;
-        bench.keep(k.r.process("com.mitchellh.ghostty", 0, code, true, false));
-        bench.keep(k.r.process("com.mitchellh.ghostty", 0, code, false, false));
-    }
-};
+        fn key(k: *@This()) void {
+            k.i +%= 1;
+            const code: u32 = 16 + k.i % 30;
+            bench.keep(k.r.process("com.mitchellh.ghostty", 0, code, true, false));
+            bench.keep(k.r.process("com.mitchellh.ghostty", 0, code, false, false));
+        }
+    };
+}
 
 /// The bare wallpaper under opaque glass (render/gpu.zig cutOpaqueGlass):
 /// a damaged region of the output minus PANELS glass panels, then a walk over
@@ -124,11 +128,14 @@ pub fn main(init: std.process.Init) !u8 {
     try h.run("scene/frame-damage", .{ .max_allocs = 0 }, f, Frame.frame);
     try h.run("scene/window-at", .{ .max_allocs = 0 }, f, Frame.hit);
     try h.run("scene/frame-p99", .{ .max_allocs = 0 }, f, Frame.percentile);
-    const k = try init.gpa.create(Keys);
-    defer init.gpa.destroy(k);
-    k.* = .{};
-    try k.setup();
-    try h.run("router/keystroke", .{ .max_allocs = 0 }, k, Keys.key);
+    inline for (.{ .{ api.router, "router/keystroke" }, .{ api.router_ref, "router/keystroke-zig" } }) |rk| {
+        const K = Keys(rk[0]);
+        const k = try init.gpa.create(K);
+        defer init.gpa.destroy(k);
+        k.* = .{};
+        try k.setup();
+        try h.run(rk[1], .{ .max_allocs = 0 }, k, K.key);
+    }
     // 3 panels (a few glass windows: few, large boxes) and 12 (many, small).
     // Compare Malm with Zig on insn/op, which is exact run to run. Cycles are
     // not: glass-cut-12-zig runs at ~2063 or ~2170 cycles/op (692 or 727 ns at

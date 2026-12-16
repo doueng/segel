@@ -1,0 +1,390 @@
+;; segel's key router in Malm (T513): pure, bounded and allocation free.
+;; build.zig compiles this with malm emit-module into router_malm.zig, which
+;; input/router.zig re-exports under the names the compositor, the natives
+;; and the tests use; input/router_ref.zig keeps the hand-written Zig this
+;; replaced, the oracle of tests.zig's differential test. Specified formally
+;; by specs/quint/segel.qnt.
+;;
+;; Every hardware or virtual key event goes through, in order:
+;;   0. the escape hatch (VT switch, emergency exit and reload), always on
+;;   1. a hold's release, so a hold ends exactly once
+;;   2. an overlay's exclusive grab (launcher, winhint, region select)
+;;   3. an active leader prefix (modifier presses never cancel it)
+;;   4. app-scoped routes (a Chrome Vimium remap, Alt+Space routing)
+;;   5. the global bindings (press or hold, locked, repeating)
+;;   6. else the focused client gets the key
+;; A release goes where its press went (consumed and forwarded below).
+
+(defmacro all [& xs]
+  (if (= 1 (count xs)) (first xs) (list 'and (first xs) (cons 'all (rest xs)))))
+(defmacro any [& xs]
+  (if (= 1 (count xs)) (first xs) (list 'or (first xs) (cons 'any (rest xs)))))
+
+;; Modifier bits (router.zig's Mod).
+(defconst ^u8 mod-shift 1)
+(defconst ^u8 mod-ctrl 2)
+(defconst ^u8 mod-alt 4)
+(defconst ^u8 mod-super 8)
+
+;; Linux evdev keycodes (linux/input-event-codes.h; xkb = evdev + 8).
+(defconst ^u32 key-esc 1)
+(defconst ^u32 key-backspace 14)
+(defconst ^u32 key-r 19)
+(defconst ^u32 key-lctrl 29)
+(defconst ^u32 key-lshift 42)
+(defconst ^u32 key-rshift 54)
+(defconst ^u32 key-lalt 56)
+(defconst ^u32 key-capslock 58)
+(defconst ^u32 key-f1 59)
+(defconst ^u32 key-f6 64)
+(defconst ^u32 key-rctrl 97)
+(defconst ^u32 key-ralt 100)
+(defconst ^u32 key-lmeta 125)
+(defconst ^u32 key-rmeta 126)
+
+;; Keycodes whose presses and releases the router pairs (KEY_MAX is 0x2ff).
+(defconst ^u32 keys-tracked 768)
+
+;; The modifier bit a modifier key holds, 0 for any other key.
+(defn ^u8 mod-bit-for-keycode [^u32 keycode]
+  (if (any (= keycode key-lshift) (= keycode key-rshift))
+    mod-shift
+    (if (any (= keycode key-lctrl) (= keycode key-rctrl))
+      mod-ctrl
+      (if (any (= keycode key-lalt) (= keycode key-ralt))
+        mod-alt
+        (if (any (= keycode key-lmeta) (= keycode key-rmeta)) mod-super 0)))))
+
+(defn ^bool is-modifier-keycode [^u32 keycode]
+  (not= (mod-bit-for-keycode keycode) 0))
+
+(defenum BindingKind u8 [:press :hold])
+
+(defstruct Binding [^u32 id ^u8 mods ^u32 keycode ^BindingKind kind ^bool locked ^bool repeating]
+  {:defaults {:id 0 :mods 0 :keycode 0 :kind :press :locked false :repeating false}})
+
+(defenum LeaderNodeKind u8 [:root :prefix :leaf])
+
+(defstruct LeaderNode [^u16 id ^u16 parent-id ^u8 mods ^u32 keycode ^bool allow-alt-held
+                       ^LeaderNodeKind kind ^u32 action-id]
+  {:defaults {:id 0 :parent-id 0 :mods 0 :keycode 0 :allow-alt-held true :kind :root :action-id 0}})
+
+(defenum AppRouteKind u8 [:pass :remap :leader :action])
+
+;; A window class name, its first class-len bytes.
+(defarray ClassBuf 64 u8)
+
+;; An app route matches a key in windows of one class, or in any window when
+;; its class is empty.
+(defstruct AppRoute [^ClassBuf class-buf ^u8 class-len ^u8 mods ^u32 keycode ^AppRouteKind kind
+                     ^u8 out-mods ^u32 out-keycode ^u16 leader-root ^u32 action-id]
+  {:defaults {:class-buf (array-repeat ClassBuf 0) :class-len 0 :mods 0 :keycode 0 :kind :pass
+              :out-mods 0 :out-keycode 0 :leader-root 0 :action-id 0}})
+
+(defstruct ActiveHold [^bool active ^u32 binding-id ^u32 trigger-keycode ^u8 trigger-mods]
+  {:defaults {:active false :binding-id 0 :trigger-keycode 0 :trigger-mods 0}})
+
+(defstruct OverlayKey [^u8 mods ^u32 keycode ^bool pressed])
+(defstruct RemapSend [^u8 mods ^u32 keycode])
+
+;; What becomes of a key event.
+(defunion Decision
+  [:forward]
+  [:swallow]
+  [:vt-switch u8]
+  [:emergency-exit]
+  [:emergency-reload]
+  [:overlay-key OverlayKey]
+  [:bind-fire u32]
+  [:hold-start u32]
+  [:hold-end u32]
+  [:leader-enter u16]
+  [:leader-fire u32]
+  [:leader-cancel]
+  [:remap-send RemapSend])
+
+(deferror RouterError [:BindingsFull :LeaderNodesFull :AppRoutesFull])
+
+;; Table sizes: router.zig asserts they are limits.zig's.
+(defarray Bindings 512 Binding)
+(defarray LeaderNodes 256 LeaderNode)
+(defarray AppRoutes 64 AppRoute)
+(defarray Holds 8 ActiveHold)
+;; A set of tracked keycodes, bit k%64 of word k/64.
+(defarray KeySet 12 u64)
+
+;; consumed: keys whose press segel kept (a bind, leader, overlay or remap):
+;; their release is segel's too, never a stray release in the newly focused
+;; window. forwarded: keys whose press went to a client: their release goes
+;; to it, even when an overlay grabbed the keyboard in between.
+(defstruct Router [^Bindings bindings ^usize bindings-len
+                   ^LeaderNodes leader-nodes ^usize leader-nodes-len
+                   ^AppRoutes app-routes ^usize app-routes-len
+                   ^Holds holds
+                   ^(? u16) active-leader ^bool overlay-grab ^bool session-locked
+                   ^KeySet consumed ^KeySet forwarded]
+  {:defaults {:bindings (array-repeat Bindings (Binding 0 0 0 :press false false)) :bindings-len 0
+              :leader-nodes (array-repeat LeaderNodes (LeaderNode 0 0 0 0 true :root 0)) :leader-nodes-len 0
+              :app-routes (array-repeat AppRoutes (AppRoute (array-repeat ClassBuf 0) 0 0 0 :pass 0 0 0 0))
+              :app-routes-len 0
+              :holds (array-repeat Holds (ActiveHold false 0 0 0))
+              :active-leader nil :overlay-grab false :session-locked false
+              :consumed (array-repeat KeySet 0) :forwarded (array-repeat KeySet 0)}
+   :methods {:clearBindings clear-bindings :addBinding add-binding :addLeaderNode add-leader-node
+             :addAppRoute add-app-route :activeHoldCount active-hold-count
+             :drainActiveHold drain-active-hold :processInhibited process-inhibited :process process}})
+
+(defn ^void clear-bindings [^(&mut Router) r]
+  (set! (. r :bindings-len) 0)
+  (set! (. r :leader-nodes-len) 0)
+  (set! (. r :app-routes-len) 0)
+  (set! (. r :active-leader) nil))
+
+(defn ^(! void RouterError) add-binding [^(&mut Router) r ^Binding b]
+  (if (>= (. r :bindings-len) (len (. r :bindings)))
+    (err :BindingsFull)
+    (do (set! (aget (. r :bindings) (. r :bindings-len)) b)
+        (set! (. r :bindings-len) (+ (. r :bindings-len) 1))
+        (ok))))
+
+(defn ^(! void RouterError) add-leader-node [^(&mut Router) r ^LeaderNode node]
+  (if (>= (. r :leader-nodes-len) (len (. r :leader-nodes)))
+    (err :LeaderNodesFull)
+    (do (set! (aget (. r :leader-nodes) (. r :leader-nodes-len)) node)
+        (set! (. r :leader-nodes-len) (+ (. r :leader-nodes-len) 1))
+        (ok))))
+
+;; A class name longer than ClassBuf keeps its first 64 bytes.
+(defn ^(! void RouterError) add-app-route [^(&mut Router) r ^(slice u8) class-name ^u8 mods ^u32 keycode
+                                          ^AppRouteKind kind ^u8 out-mods ^u32 out-keycode
+                                          ^u16 leader-root ^u32 action-id]
+  (if (>= (. r :app-routes-len) (len (. r :app-routes)))
+    (err :AppRoutesFull)
+    (let [n (min (len class-name) 64)]
+      (let-mut [route (AppRoute (array-repeat ClassBuf 0) (as u8 n) mods keycode kind
+                                out-mods out-keycode leader-root action-id)]
+        (loop [^usize i 0] {:bound (- n i)}
+          (if (< i n)
+            (do (set! (aget (. route :class-buf) i) (aget class-name i))
+                (recur (+ i 1)))
+            n))
+        (set! (aget (. r :app-routes) (. r :app-routes-len)) route)
+        (set! (. r :app-routes-len) (+ (. r :app-routes-len) 1))
+        (ok)))))
+
+(defn ^usize active-hold-count [^Router r]
+  (loop [^usize i 0 ^usize n 0] {:bound (- (len (. r :holds)) i)}
+    (if (< i (len (. r :holds)))
+      (recur (+ i 1) (if (. (aget (. r :holds) i) :active) (+ n 1) n))
+      n)))
+
+;; Ends the first active hold and gives its binding id, nil when none is
+;; left: on a VT switch the compositor drains them all.
+(defn ^(? u32) drain-active-hold [^(&mut Router) r]
+  (loop [^usize i 0] {:bound (- (len (. r :holds)) i)}
+    (if (< i (len (. r :holds)))
+      (if (. (aget (. r :holds) i) :active)
+        (do (set! (. (aget (. r :holds) i) :active) false)
+            (some (. (aget (. r :holds) i) :binding-id)))
+        (recur (+ i 1)))
+      nil)))
+
+;; Ctrl+Alt+F1..F6 switch VT; Ctrl+Alt+Shift+Backspace exits segel and
+;; Ctrl+Alt+Shift+R reloads it, even when Clojure crashed or the session is
+;; locked.
+(defn- ^(? Decision) check-escape-hatch [^u8 mods ^u32 keycode ^bool pressed]
+  (let [ctrl-alt (bit-or mod-ctrl mod-alt)
+        shift (not= (bit-and mods mod-shift) 0)]
+    (if (any (not pressed) (not= (bit-and mods ctrl-alt) ctrl-alt))
+      nil
+      (if (all (>= keycode key-f1) (<= keycode key-f6))
+        (some [:vt-switch (as u8 (+ (- keycode key-f1) 1))])
+        (if (all (= keycode key-backspace) shift)
+          (some :emergency-exit)
+          (if (all (= keycode key-r) shift) (some :emergency-reload) nil))))))
+
+;; A release ends the first active hold it triggers: its own key, or a
+;; modifier the hold's binding needs. The hold's binding id, else nil.
+(defn- ^(? u32) check-hold-release [^(&mut Router) r ^u32 keycode]
+  (let [rel-mod (mod-bit-for-keycode keycode)]
+    (loop [^usize i 0] {:bound (- (len (. r :holds)) i)}
+      (if (< i (len (. r :holds)))
+        (let [h (aget (. r :holds) i)]
+          (if (all (. h :active)
+                   (any (= keycode (. h :trigger-keycode))
+                        (all (not= rel-mod 0) (not= (bit-and (. h :trigger-mods) rel-mod) 0))))
+            (do (set! (. (aget (. r :holds) i) :active) false)
+                (some (. h :binding-id)))
+            (recur (+ i 1))))
+        nil))))
+
+;; The router is &mut in the helpers below though some only read it: a
+;; Router is 17 KB, which Zig might copy as a value.
+(defn- ^bool has-hold-for-key [^(&mut Router) r ^u32 keycode]
+  (loop [^usize i 0] {:bound (- (len (. r :holds)) i)}
+    (if (< i (len (. r :holds)))
+      (if (all (. (aget (. r :holds) i) :active) (= (. (aget (. r :holds) i) :trigger-keycode) keycode))
+        true
+        (recur (+ i 1)))
+      false)))
+
+;; Starts a hold of B in a free slot; false when all are taken.
+(defn- ^bool record-hold [^(&mut Router) r ^Binding b]
+  (loop [^usize i 0] {:bound (- (len (. r :holds)) i)}
+    (if (< i (len (. r :holds)))
+      (if (. (aget (. r :holds) i) :active)
+        (recur (+ i 1))
+        (do (set! (aget (. r :holds) i) (ActiveHold true (. b :id) (. b :keycode) (. b :mods)))
+            true))
+      false)))
+
+;; A key while leader node CURRENT is active: a child it names (exact
+;; modifiers, or those plus Alt when the node allows Alt held) enters that
+;; prefix or fires its leaf; Esc or any other key cancels. Modifier presses
+;; and releases are swallowed and never cancel.
+(defn- ^Decision handle-leader [^(&mut Router) r ^u16 current ^u8 mods ^u32 keycode ^bool pressed]
+  (if (any (is-modifier-keycode keycode) (not pressed))
+    :swallow
+    (if (= keycode key-esc)
+      (do (set! (. r :active-leader) nil) :leader-cancel)
+      (loop [^usize i 0] {:bound (- (. r :leader-nodes-len) i)}
+        (if (< i (. r :leader-nodes-len))
+          (let [node (aget (. r :leader-nodes) i)]
+            (if (all (= (. node :parent-id) current)
+                     (= (. node :keycode) keycode)
+                     (any (= (. node :mods) mods)
+                          (all (. node :allow-alt-held) (= (bit-or (. node :mods) mod-alt) mods))))
+              (if (= (. node :kind) :prefix)
+                (do (set! (. r :active-leader) (some (. node :id)))
+                    [:leader-enter (. node :id)])
+                (do (set! (. r :active-leader) nil)
+                    [:leader-fire (. node :action-id)]))
+              (recur (+ i 1))))
+          (do (set! (. r :active-leader) nil) :leader-cancel))))))
+
+;; ROUTE's class is empty (any window) or CLASS.
+(defn- ^bool class-matches [^AppRoute route ^(slice u8) class]
+  (let [n (as usize (. route :class-len))]
+    (any (= n 0)
+         (all (= (len class) n)
+              (loop [^usize j 0] {:bound (- n j)}
+                (if (< j n)
+                  (if (= (aget (. route :class-buf) j) (aget class j)) (recur (+ j 1)) false)
+                  true))))))
+
+;; The first app route for this key and window, else nil. This loop and
+;; global-binding's run on every key, so they have no :bound (i rises to the
+;; table's length): its check per element cost the keystroke bench a third
+;; more instructions than the hand Zig.
+(defn- ^(? Decision) handle-app-route [^(&mut Router) r ^(slice u8) focused-class ^u8 mods ^u32 keycode]
+  (loop [^usize i 0]
+    (if (< i (. r :app-routes-len))
+      (if (all (= (. (aget (. r :app-routes) i) :keycode) keycode)
+               (= (. (aget (. r :app-routes) i) :mods) mods)
+               (class-matches (aget (. r :app-routes) i) focused-class))
+        (let [route (aget (. r :app-routes) i)]
+          (some (match (. route :kind)
+                  :pass :forward
+                  :remap [:remap-send (RemapSend (. route :out-mods) (. route :out-keycode))]
+                  :leader (do (set! (. r :active-leader) (some (. route :leader-root)))
+                              [:leader-enter (. route :leader-root)])
+                  :action [:bind-fire (. route :action-id)])))
+        (recur (+ i 1)))
+      nil)))
+
+;; The first global binding for this key, else forward. A repeat of a
+;; binding that does not repeat is swallowed; a hold never starts twice on
+;; one physical key (SUPER+M while SUPER+SHIFT+M is held).
+(defn- ^Decision global-binding [^(&mut Router) r ^u8 mods ^u32 keycode ^bool is-repeat]
+  (loop [^usize i 0]
+    (if (< i (. r :bindings-len))
+      (let [b (aget (. r :bindings) i)]
+        (if (any (not= (. b :keycode) keycode) (not= (. b :mods) mods)
+                 (all (. r :session-locked) (not (. b :locked))))
+          (recur (+ i 1))
+          (if (all is-repeat (not (. b :repeating)))
+            :swallow
+            (if (= (. b :kind) :hold)
+              (if (has-hold-for-key r keycode)
+                :swallow
+                (if (record-hold r b) [:hold-start (. b :id)] :swallow))
+              [:bind-fire (. b :id)]))))
+      :forward)))
+
+;; Steps 3: an active leader takes the key, unless the session is locked,
+;; which drops it.
+(defn- ^(? Decision) leader-step [^(&mut Router) r ^u8 mods ^u32 keycode ^bool pressed]
+  (if-some [cur (. r :active-leader)]
+    (if (. r :session-locked)
+      (do (set! (. r :active-leader) nil) nil)
+      (some (handle-leader r cur mods keycode pressed)))
+    nil))
+
+;; Steps 0 to 6 for one key event (see the top of the file).
+(defn- ^Decision decide [^(&mut Router) r ^(slice u8) focused-class ^u8 mods ^u32 keycode
+                         ^bool pressed ^bool is-repeat]
+  (if-some [d (check-escape-hatch mods keycode pressed)]
+    d
+    (if-some [id (if pressed nil (check-hold-release r keycode))]
+      [:hold-end id]
+      (if (all (. r :overlay-grab) (not (. r :session-locked)))
+        [:overlay-key (OverlayKey mods keycode pressed)]
+        (if-some [d (leader-step r mods keycode pressed)]
+          d
+          (if (not pressed)
+            :forward
+            (if-some [d (if (any (. r :session-locked) is-repeat)
+                          nil
+                          (handle-app-route r focused-class mods keycode))]
+              d
+              (global-binding r mods keycode is-repeat))))))))
+
+;; Keycode K's bit in a KeySet.
+(defn- ^bool key-in [^KeySet s ^u32 k]
+  {:requires [(< k keys-tracked)]}
+  (not= (bit-and (aget s (shr k 6)) (shl 1u64 (as u64 (bit-and k 63)))) 0))
+
+;; Puts K in the consumed set or not, and in the forwarded set or not.
+(defn- ^void mark-key [^(&mut Router) r ^u32 k ^bool consumed ^bool forwarded]
+  {:requires [(< k keys-tracked)]}
+  (let [w (shr k 6)
+        b (shl 1u64 (as u64 (bit-and k 63)))
+        rest (bit-xor b 18446744073709551615u64)]
+    (set! (aget (. r :consumed) w)
+          (if consumed (bit-or (aget (. r :consumed) w) b) (bit-and (aget (. r :consumed) w) rest)))
+    (set! (aget (. r :forwarded) w)
+          (if forwarded (bit-or (aget (. r :forwarded) w) b) (bit-and (aget (. r :forwarded) w) rest)))))
+
+;; The release of a tracked key whose press the router saw goes where the
+;; press went (ending a hold it triggers); nil for any other release.
+(defn- ^(? Decision) paired-release [^(&mut Router) r ^u32 keycode]
+  (let [was-forwarded (key-in (. r :forwarded) keycode)]
+    (if (any was-forwarded (key-in (. r :consumed) keycode))
+      (do (mark-key r keycode false false)
+          (some (if-some [id (check-hold-release r keycode)]
+                  [:hold-end id]
+                  (if was-forwarded :forward :swallow))))
+      nil)))
+
+;; Routes one key event, pairing each release with its press.
+(defn ^Decision process [^(&mut Router) r ^(slice u8) focused-class ^u8 mods ^u32 keycode
+                         ^bool pressed ^bool is-repeat]
+  (let [tracked (< keycode keys-tracked)]
+    (if-some [d (if (all (not pressed) tracked) (paired-release r keycode) nil)]
+      d
+      (let [d (decide r focused-class mods keycode pressed is-repeat)]
+        (if (all pressed tracked)
+          (do (if (= d :forward) (mark-key r keycode false true) (mark-key r keycode true false))
+              d)
+          d)))))
+
+;; While the focused client inhibits shortcuts (keyboard-shortcuts-inhibit:
+;; a remote desktop, a VM), its keys reach it, bound ones included. The
+;; escape hatch still works, and a hold begun before still ends on its
+;; release.
+(defn ^Decision process-inhibited [^(&mut Router) r ^u8 mods ^u32 keycode ^bool pressed]
+  (if-some [d (check-escape-hatch mods keycode pressed)]
+    d
+    (if-some [id (if pressed nil (check-hold-release r keycode))]
+      [:hold-end id]
+      :forward)))

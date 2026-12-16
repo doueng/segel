@@ -203,6 +203,7 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/render/ui_motion.malm", "src/render/ui_motion_malm.zig" },
     .{ "src/render/scene.malm", "src/render/scene_malm.zig" },
     .{ "src/limits.malm", "src/limits.zig" },
+    .{ "src/input/router.malm", "src/input/router_malm.zig" },
 };
 
 const system_libs = [_][]const u8{

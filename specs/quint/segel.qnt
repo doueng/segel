@@ -14,7 +14,7 @@ module segel {
   var rexTabs: Set[int]
   var rexActiveTab: int               // 0 = none
 
-  // Key router state (mirrors src/input/router.zig)
+  // Key router state (mirrors src/input/router.malm)
   var activeHold: int                 // 0 = none, else hold binding id
   var holdStarts: int
   var holdEnds: int
