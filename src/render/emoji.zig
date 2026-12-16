@@ -1,33 +1,22 @@
-//! Which parts of a UI string are emoji, so font.zig can shape them as one
-//! cluster with HarfBuzz on the colour emoji face (ZWJ sequences, skin tones,
-//! flags, keycaps) and draw the rest with the text face. Pure: the faces'
-//! coverage comes in through a context, so tests.zig checks it without fonts.
+//! Emoji segmentation: pure Z3-verified predicates live in src/render/emoji.malm;
+//! this thin adapter bridges Zig's duck-typed `ctx: anytype` and UTF-8 iteration.
 const std = @import("std");
+const m = @import("emoji_malm.zig");
 
-pub const zwj: u21 = 0x200D;
-pub const vs15: u21 = 0xFE0E;
-pub const vs16: u21 = 0xFE0F;
-pub const keycap: u21 = 0x20E3;
+pub const zwj: u21 = @intCast(m.zwj);
+pub const vs15: u21 = @intCast(m.vs15);
+pub const vs16: u21 = @intCast(m.vs16);
+pub const keycap: u21 = @intCast(m.keycap);
 
-/// Code points that only modify the emoji before them, or join it to the next.
 pub fn isContinuation(cp: u21) bool {
-    return cp == zwj or cp == vs16 or cp == vs15 or cp == keycap or
-        (cp >= 0x1F3FB and cp <= 0x1F3FF) or // skin tones
-        (cp >= 0xE0020 and cp <= 0xE007F); // tag sequences (subdivision flags)
+    return m.isContinuation(cp);
 }
 
-/// Whether CP, followed by NEXT (0 at the end), starts an emoji. Code points
-/// from U+1F000 up show as emoji by default, as does anything followed by
-/// VS16; others (λ, ✓, ★) only when the text face lacks them.
 pub fn startsEmoji(cp: u21, next: u21, ctx: anytype) bool {
-    if (isContinuation(cp)) return false;
-    if (next == vs15) return false;
-    if (!ctx.emojiHas(cp)) return false;
-    return cp >= 0x1F000 or next == vs16 or !ctx.primaryHas(cp);
+    if (m.isContinuation(cp) or next == vs15) return false;
+    return m.startsEmojiCore(cp, next, ctx.emojiHas(cp), ctx.primaryHas(cp));
 }
 
-/// End (byte offset) of the emoji segment that starts at START: emoji, their
-/// modifiers, and whatever a ZWJ joins on, up to the first plain text.
 pub fn segmentEnd(text: []const u8, start: usize, ctx: anytype) usize {
     var i = start;
     var after_zwj = false;
@@ -46,7 +35,6 @@ pub fn segmentEnd(text: []const u8, start: usize, ctx: anytype) usize {
     return i;
 }
 
-/// The code point at byte offset I, or 0 at the end or on bad UTF-8.
 pub fn peek(text: []const u8, i: usize) u21 {
     if (i >= text.len) return 0;
     const len = std.unicode.utf8ByteSequenceLength(text[i]) catch return 0;

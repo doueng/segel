@@ -1,0 +1,528 @@
+;; Liquid Glass renderer (Wave 2b, replaces src/render/glass.zig, 649 LOC).
+;; Showcases Phase-2 defcomptime `defshader`: all 19 GL uniforms are declared
+;; ONCE as EDN data, generating GLSL shader sources, the typed Prog struct,
+;; and uniform-location linking with zero drift. Uses C/GLES2 FFI via zig-import.
+(use "../limits.malm" :as limits :zig "../limits.zig")
+(use "clip.malm" :as clip :zig "clip_malm.zig")
+(use "scene.malm" :as scene :zig "scene_malm.zig")
+(use "shaders.malm" :as shaders :zig "shaders_malm.zig")
+(zig-import "../c.zig" :as cmod)
+(zig-import "sys" :as sys)
+(zig-import "clip.zig" :as clip_zig)
+
+(defopaque Clip "clip_zig.Clip")
+
+;; ---- Phase-2 defcomptime: single-source-of-truth GLSL + Prog + linker ----
+
+(defcomptime glass-common []
+  (str "float sdRoundBox(vec2 p, vec2 b, float r) {\n"
+       "    vec2 q = abs(p) - b + vec2(r);\n"
+       "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+       "}\n"
+       "vec3 grade(vec3 col, vec4 tint) {\n"
+       "    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));\n"
+       "    col = mix(vec3(lum), col, 1.35);\n"
+       "    col = mix(col, tint.rgb, tint.a);\n"
+       "    col *= 1.0 - 0.25 * smoothstep(0.55, 0.95, lum);\n"
+       "    col += 0.06 * (1.0 - smoothstep(0.1, 0.45, lum));\n"
+       "    return col;\n"
+       "}\n\n"))
+
+(defcomptime def-glass-shader [sym prec varyings uniforms common? body]
+  (let [u-decls (apply str (for [[uname utype] uniforms]
+                             (str "uniform " utype " " (name uname) ";\n")))
+        v-decls (apply str (for [[vname vtype] varyings]
+                             (str "varying " vtype " " (name vname) ";\n")))
+        src (str "#version 100\nprecision " prec " float;\n"
+                 v-decls u-decls "\n"
+                 (when common? (glass-common))
+                 body)]
+    (list 'defconst (with-meta sym {:tag 'cstr}) src)))
+
+(defcomptime def-glass-prog [all-uniforms]
+  (let [fields (into [(with-meta 'prog {:tag 'u32})]
+                     (for [u all-uniforms]
+                       (with-meta (symbol (name u)) {:tag 'i32})))
+        defaults (into {:prog (symbol "0u32")}
+                       (for [u all-uniforms]
+                         [(keyword (name u)) (symbol "-1i32")]))
+        loc-calls (into ['Prog 'p]
+                        (for [u all-uniforms]
+                          (list 'gl-uniform-loc 'p (name u))))]
+    (list 'do
+          (list 'defstruct 'Prog fields {:defaults defaults})
+          (list 'defn- (with-meta 'bind-prog-uniforms {:tag 'Prog})
+                [(with-meta 'p {:tag 'u32})]
+                (apply list loc-calls)))))
+
+(comptime
+  (def-glass-prog
+    [:u_proj :u_rect :u_size :u_radius :u_blur :u_blur_rect
+     :u_sharp :u_sharp_rect :u_sharp_k :u_bezel :u_refr
+     :u_tint :u_spec :u_light :u_opacity :u_mode
+     :u_tex :u_halfpixel :u_uvxf]))
+
+(comptime
+  (def-glass-shader 'edge_frag "highp"
+    [[:v_local "vec2"]]
+    [[:u_size "vec2"] [:u_radius "float"] [:u_blur "sampler2D"] [:u_blur_rect "vec4"]
+     [:u_sharp "sampler2D"] [:u_sharp_rect "vec4"] [:u_sharp_k "float"]
+     [:u_bezel "float"] [:u_refr "float"] [:u_tint "vec4"]
+     [:u_spec "float"] [:u_light "vec2"] [:u_opacity "float"] [:u_mode "float"]]
+    true
+    (str "void main() {\n"
+         "    vec2 h = u_size * 0.5;\n"
+         "    vec2 p = v_local - h;\n"
+         "    float r = min(u_radius, min(h.x, h.y));\n"
+         "    float d = sdRoundBox(p, h, r);\n"
+         "    float aa = 1.0 - smoothstep(-0.5, 0.5, d);\n"
+         "    if (aa <= 0.001) discard;\n"
+         "    float e = 1.0 - clamp(-d / u_bezel, 0.0, 1.0);\n"
+         "    vec2 q = abs(p) - h + vec2(r);\n"
+         "    vec2 sg = sign(p);\n"
+         "    vec2 n;\n"
+         "    if (q.x > 0.0 && q.y > 0.0) n = normalize(q) * sg;\n"
+         "    else n = (q.x > q.y) ? vec2(sg.x, 0.0) : vec2(0.0, sg.y);\n"
+         "    if (u_mode > 1.5) { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); return; }\n"
+         "    if (u_mode > 0.5) {\n"
+         "        float lit = max(dot(n, -u_light), 0.0);\n"
+         "        float back = max(dot(n, u_light), 0.0);\n"
+         "        vec2 lc = -sign(u_light) * h;\n"
+         "        float fall = 8.0 * u_bezel;\n"
+         "        float catchl = lit * lit * (0.2 + 0.8 * exp(-length(p - lc) / fall)) + 0.3 * back * back * exp(-length(p + lc) / fall);\n"
+         "        float line = 1.0 - smoothstep(0.0, 1.0, -d) + 0.3 * (1.0 - smoothstep(0.0, 3.0, -d));\n"
+         "        float hl = u_spec * catchl * (0.6 * line + 0.12 * e * e * e * e);\n"
+         "        vec3 bd = texture2D(u_blur, (gl_FragCoord.xy - u_blur_rect.xy) / u_blur_rect.zw).rgb;\n"
+         "        vec3 hue = bd / max(max(bd.r, bd.g), max(bd.b, 0.001));\n"
+         "        gl_FragColor = vec4(mix(vec3(1.0), hue, 0.35) * (hl * aa * u_opacity), 0.0);\n"
+         "        return;\n"
+         "    }\n"
+         "    float rf = min(u_refr, 0.45 * u_bezel);\n"
+         "    vec2 sp = gl_FragCoord.xy - n * (e * e) * rf;\n"
+         "    vec3 col = texture2D(u_blur, (sp - u_blur_rect.xy) / u_blur_rect.zw).rgb;\n"
+         "    if (u_sharp_k > 0.0) col = mix(col, texture2D(u_sharp, (sp - u_sharp_rect.xy) / u_sharp_rect.zw).rgb, u_sharp_k * e * e * e);\n"
+         "    gl_FragColor = vec4(grade(col, u_tint), 1.0) * (aa * u_opacity);\n"
+         "}\n")))
+
+(comptime
+  (def-glass-shader 'inner_frag "highp"
+    []
+    [[:u_blur "sampler2D"] [:u_blur_rect "vec4"] [:u_tint "vec4"] [:u_opacity "float"]]
+    true
+    (str "void main() {\n"
+         "    vec2 uv = (gl_FragCoord.xy - u_blur_rect.xy) / u_blur_rect.zw;\n"
+         "    gl_FragColor = vec4(grade(texture2D(u_blur, uv).rgb, u_tint), 1.0) * u_opacity;\n"
+         "}\n")))
+
+(comptime
+  (def-glass-shader 'down_frag "mediump"
+    [[:v_uv "vec2"]]
+    [[:u_tex "sampler2D"] [:u_halfpixel "highp vec2"] [:u_uvxf "highp vec4"]]
+    false
+    (str "void main() {\n"
+         "    highp vec2 uv = v_uv * u_uvxf.xy + u_uvxf.zw;\n"
+         "    highp vec2 o = u_halfpixel;\n"
+         "    vec4 s = texture2D(u_tex, uv) * 4.0;\n"
+         "    s += texture2D(u_tex, uv - o);\n"
+         "    s += texture2D(u_tex, uv + o);\n"
+         "    s += texture2D(u_tex, uv + vec2(o.x, -o.y));\n"
+         "    s += texture2D(u_tex, uv - vec2(o.x, -o.y));\n"
+         "    gl_FragColor = s * 0.125;\n"
+         "}\n")))
+
+(comptime
+  (def-glass-shader 'up_frag "mediump"
+    [[:v_uv "vec2"]]
+    [[:u_tex "sampler2D"] [:u_halfpixel "highp vec2"]]
+    false
+    (str "void main() {\n"
+         "    highp vec2 o = u_halfpixel;\n"
+         "    vec4 s = texture2D(u_tex, v_uv + vec2(-o.x * 2.0, 0.0));\n"
+         "    s += texture2D(u_tex, v_uv + vec2(-o.x, o.y)) * 2.0;\n"
+         "    s += texture2D(u_tex, v_uv + vec2(0.0, o.y * 2.0));\n"
+         "    s += texture2D(u_tex, v_uv + vec2(o.x, o.y)) * 2.0;\n"
+         "    s += texture2D(u_tex, v_uv + vec2(o.x * 2.0, 0.0));\n"
+         "    s += texture2D(u_tex, v_uv + vec2(o.x, -o.y)) * 2.0;\n"
+         "    s += texture2D(u_tex, v_uv + vec2(0.0, -o.y * 2.0));\n"
+         "    s += texture2D(u_tex, v_uv + vec2(-o.x, -o.y)) * 2.0;\n"
+         "    gl_FragColor = s / 12.0;\n"
+         "}\n")))
+
+;; ---- GLES2 C FFI wrappers ----
+
+(defn- ^i32 gl-uniform-loc [^u32 p ^cstr nm]
+  (zig-expr i32 "cmod.c.glGetUniformLocation($0, ($1).ptr)" p nm))
+
+(defn- ^u32 compile-shader [^u32 kind ^cstr src]
+  (zig-expr u32 "blk_cs: { const s = cmod.c.glCreateShader($0); var ptr: [*c]const cmod.c.GLchar = ($1).ptr; cmod.c.glShaderSource(s, 1, &ptr, null); cmod.c.glCompileShader(s); var ok: cmod.c.GLint = 0; cmod.c.glGetShaderiv(s, cmod.c.GL_COMPILE_STATUS, &ok); if (ok == 0) { var log: [512]u8 = undefined; var l: cmod.c.GLsizei = 0; cmod.c.glGetShaderInfoLog(s, log.len, &l, &log); std.debug.print(\"segel glass shader: {s}\\n\", .{log[0..@intCast(@max(0, l))]}); cmod.c.glDeleteShader(s); break :blk_cs 0; } break :blk_cs s; }"
+            kind src))
+
+(defn- ^Prog link-shader [^cstr frag]
+  (let [vs (compile-shader (zig-expr u32 "cmod.c.GL_VERTEX_SHADER") shaders/quad_vert)
+        fs (compile-shader (zig-expr u32 "cmod.c.GL_FRAGMENT_SHADER") frag)]
+    (if (or (= vs 0u32) (= fs 0u32))
+      (do (if (not= vs 0u32) (zig-expr void "cmod.c.glDeleteShader($0)" vs) (zig-expr void "{}"))
+          (if (not= fs 0u32) (zig-expr void "cmod.c.glDeleteShader($0)" fs) (zig-expr void "{}"))
+          (zeroes Prog))
+      (do (defer (zig-expr void "cmod.c.glDeleteShader($0)" vs))
+          (defer (zig-expr void "cmod.c.glDeleteShader($0)" fs))
+          (let [p (zig-expr u32 "blk_lk: { const pr = cmod.c.glCreateProgram(); cmod.c.glAttachShader(pr, $0); cmod.c.glAttachShader(pr, $1); cmod.c.glBindAttribLocation(pr, 0, \"a_pos\"); cmod.c.glBindAttribLocation(pr, 1, \"a_uv\"); cmod.c.glLinkProgram(pr); var ok: cmod.c.GLint = 0; cmod.c.glGetProgramiv(pr, cmod.c.GL_LINK_STATUS, &ok); if (ok == 0) { var log: [512]u8 = undefined; var l: cmod.c.GLsizei = 0; cmod.c.glGetProgramInfoLog(pr, log.len, &l, &log); std.debug.print(\"segel glass link: {s}\\n\", .{log[0..@intCast(@max(0, l))]}); cmod.c.glDeleteProgram(pr); break :blk_lk 0; } break :blk_lk pr; }"
+                            vs fs)]
+            (if (= p 0u32)
+              (zeroes Prog)
+              (bind-prog-uniforms p)))))))
+
+(defn- ^u32 make-tex [^i32 w ^i32 h]
+  (zig-expr u32 "blk_mt: { var t: cmod.c.GLuint = 0; cmod.c.glGenTextures(1, &t); cmod.c.glBindTexture(cmod.c.GL_TEXTURE_2D, t); cmod.c.glTexImage2D(cmod.c.GL_TEXTURE_2D, 0, cmod.c.GL_RGBA, $0, $1, 0, cmod.c.GL_RGBA, cmod.c.GL_UNSIGNED_BYTE, null); cmod.c.glTexParameteri(cmod.c.GL_TEXTURE_2D, cmod.c.GL_TEXTURE_MIN_FILTER, cmod.c.GL_LINEAR); cmod.c.glTexParameteri(cmod.c.GL_TEXTURE_2D, cmod.c.GL_TEXTURE_MAG_FILTER, cmod.c.GL_LINEAR); cmod.c.glTexParameteri(cmod.c.GL_TEXTURE_2D, cmod.c.GL_TEXTURE_WRAP_S, cmod.c.GL_CLAMP_TO_EDGE); cmod.c.glTexParameteri(cmod.c.GL_TEXTURE_2D, cmod.c.GL_TEXTURE_WRAP_T, cmod.c.GL_CLAMP_TO_EDGE); break :blk_mt t; }"
+            w h))
+
+;; ---- Blur chain & live-blur LRU cache ----
+
+(defstruct Level [^u32 fb ^u32 tex ^i32 w ^i32 h]
+  {:defaults {:fb 0u32 :tex 0u32 :w 0i32 :h 0i32}})
+
+(defarray LevelArr 3 Level)
+
+(defstruct Chain [^LevelArr lv ^i32 w ^i32 h]
+  {:defaults {:lv (array-repeat LevelArr (Level 0u32 0u32 0i32 0i32)) :w 0i32 :h 0i32}
+   :methods {:free chain-free :ensure chain-ensure}})
+
+(defn- ^void chain-free [^(&mut Chain) self]
+  (loop [^usize i 0usize] {:bound (- 3usize i)}
+    (if (< i 3usize)
+      (let [l (aget (. self :lv) i)]
+        (if (not= (. l :fb) 0u32)
+          (zig-expr void "{ var f = $0; var t = $1; cmod.c.glDeleteFramebuffers(1, &f); cmod.c.glDeleteTextures(1, &t); }"
+                    (. l :fb) (. l :tex))
+          (zig-expr void "{}"))
+        (set! (aget (. self :lv) i) (Level 0u32 0u32 0i32 0i32))
+        (recur (+ i 1usize)))
+      false))
+  (set! (. self :w) 0i32)
+  (set! (. self :h) 0i32)
+  false)
+
+(defn- ^bool chain-ensure [^(&mut Chain) self ^i32 w ^i32 h]
+  (if (and (and (= (. self :w) w) (= (. self :h) h)) (not= (. (aget (. self :lv) 0u32) :fb) 0u32))
+    false
+    (do (chain-free self)
+        (loop [^usize i 0usize] {:bound (- 3usize i)}
+          (if (< i 3usize)
+            (let [sh (as i32 (+ i 2usize))
+                  lw (max 8i32 (shr w sh))
+                  lh (max 8i32 (shr h sh))
+                  lt (make-tex lw lh)
+                  lfb (zig-expr u32 "blk_fb: { var f: cmod.c.GLuint = 0; cmod.c.glGenFramebuffers(1, &f); cmod.c.glBindFramebuffer(cmod.c.GL_FRAMEBUFFER, f); cmod.c.glFramebufferTexture2D(cmod.c.GL_FRAMEBUFFER, cmod.c.GL_COLOR_ATTACHMENT0, cmod.c.GL_TEXTURE_2D, $0, 0); break :blk_fb f; }"
+                                lt)]
+              (set! (aget (. self :lv) i) (Level lfb lt lw lh))
+              (recur (+ i 1usize)))
+            false))
+        (set! (. self :w) w)
+        (set! (. self :h) h)
+        true)))
+
+(defstruct Live [^u64 key ^clip/Box box ^u32 src ^i32 src-w ^i32 src-h
+                 ^Chain chain ^bool valid ^u64 used]
+  {:defaults {:key 0u64 :box (clip/Box 0i32 0i32 0i32 0i32)
+              :src 0u32 :src-w 0i32 :src-h 0i32
+              :chain (zeroes Chain) :valid false :used 0u64}
+   :methods {:free live-free}})
+
+(defn- ^void live-free [^(&mut Live) self]
+  (if (not= (. self :src) 0u32)
+    (zig-expr void "{ var t = $0; cmod.c.glDeleteTextures(1, &t); }" (. self :src))
+    (zig-expr void "{}"))
+  (zig-expr void "($0).chain.free()" (addr-mut self))
+  (set! self (zeroes Live))
+  false)
+
+(defconst ^u64 live-keep-frames 600u64)
+(defarray LiveArr limits/glass-live-max Live)
+(defarray Vec4 4 f32)
+(defarray Vec3 3 f32)
+
+(defstruct Source [^u32 blur ^Vec4 blur-rect ^u32 sharp ^Vec4 sharp-rect ^bool has-sharp])
+
+;; Pure geometry helpers for glass edge band width and backdrop reach.
+(defn ^i32 bandWidth [^scene/GlassParams prm ^f32 scale ^f32 radius]
+  (as i32 (ceil (+ (max (* (. prm :bezel) scale) radius) 2.0f32))))
+
+(defn ^f32 reach [^scene/GlassParams prm ^f32 scale]
+  (+ (* (min (. prm :refraction) (* 0.45f32 (. prm :bezel))) scale) 8.0f32))
+
+(defn ^Source liveSource [^(& Live) l]
+  (let [b (. l :box)
+        r (array Vec4 (as f32 (. b :x)) (as f32 (. b :y)) (as f32 (. b :w)) (as f32 (. b :h)))]
+    (Source (. (aget (. (. l :chain) :lv) 0u32) :tex) r (. l :src) r true)))
+
+(defstruct Glass [^bool ready ^bool tried
+                  ^Prog p-edge ^Prog p-inner ^Prog p-down ^Prog p-up
+                  ^Chain bg ^bool bg-valid ^u8 bg-levels
+                  ^LiveArr lives ^u64 frame ^u32 blank
+                  ^u64 bg-builds ^u64 live-builds
+                  ^bool debug ^bool warmed]
+  {:defaults {:ready false :tried false
+              :p-edge (zeroes Prog) :p-inner (zeroes Prog) :p-down (zeroes Prog) :p-up (zeroes Prog)
+              :bg (zeroes Chain) :bg-valid false :bg-levels 0u8
+              :lives (array-repeat LiveArr (zeroes Live)) :frame 0u64 :blank 0u32
+              :bg-builds 0u64 :live-builds 0u64
+              :debug false :warmed false}
+   :methods {:ensure glass-ensure
+             :warmUp glass-warm-up
+             :invalidateBackground glass-invalidate-bg
+             :invalidateAll glass-invalidate-all
+             :beginFrame glass-begin-frame
+             :prepareBackground glass-prepare-background
+             :liveFor glass-live-for
+             :buildLive glass-build-live
+             :bgSource glass-bg-source
+             :liveSource liveSource
+             :bandWidth bandWidth
+             :reach reach
+             :drawBackdrop glass-draw-backdrop
+             :drawRim glass-draw-rim}})
+
+(defn- ^bool glass-ensure [^(&mut Glass) self]
+  (if (. self :tried)
+    (. self :ready)
+    (do (set! (. self :tried) true)
+        (set! (. self :p-edge) (link-shader edge_frag))
+        (set! (. self :p-inner) (link-shader inner_frag))
+        (set! (. self :p-down) (link-shader down_frag))
+        (set! (. self :p-up) (link-shader up_frag))
+        (set! (. self :blank) (make-tex 1i32 1i32))
+        (set! (. self :debug) (zig-expr bool "(sys.getenv(\"SEGEL_GLASS_DEBUG\") != null)"))
+        (let [ok (and (and (not= (. (. self :p-edge) :prog) 0u32) (not= (. (. self :p-inner) :prog) 0u32))
+                      (and (not= (. (. self :p-down) :prog) 0u32) (not= (. (. self :p-up) :prog) 0u32)))]
+          (set! (. self :ready) ok)
+          ok))))
+
+(defn- ^void glass-invalidate-bg [^(&mut Glass) self]
+  (set! (. self :bg-valid) false)
+  false)
+
+(defn- ^void glass-invalidate-all [^(&mut Glass) self]
+  (set! (. self :bg-valid) false)
+  (loop [^usize i 0usize] {:bound (- limits/glass-live-max i)}
+    (if (< i limits/glass-live-max)
+      (do (set! (. (aget (. self :lives) i) :valid) false)
+          (recur (+ i 1usize)))
+      false)))
+
+(defn- ^void glass-begin-frame [^(&mut Glass) self]
+  (set! (. self :frame) (+ (. self :frame) 1u64))
+  (loop [^usize i 0usize] {:bound (- limits/glass-live-max i)}
+    (if (< i limits/glass-live-max)
+      (let [l (aget (. self :lives) i)]
+        (if (and (not= (. l :src) 0u32) (> (- (. self :frame) (. l :used)) live-keep-frames))
+          (zig-expr void "($0).lives[$1].free()" (addr-mut self) i)
+          (zig-expr void "{}"))
+        (recur (+ i 1usize)))
+      false)))
+
+(defn- ^void draw-quad [^(& Prog) p ^f32 w ^f32 h ^f32 x ^f32 y ^f32 rw ^f32 rh]
+  (zig-expr void "{ const proj = [4]f32{ 2.0 / $1, 2.0 / $2, -1.0, -1.0 }; cmod.c.glUniform4fv(($0).u_proj, 1, &proj); cmod.c.glUniform4f(($0).u_rect, $3, $4, $5, $6); cmod.c.glDrawArrays(cmod.c.GL_TRIANGLE_STRIP, 0, 4); }"
+            (addr p) w h x y rw rh)
+  false)
+
+(defn- ^void run-chain [^(& Prog) p-down ^(& Prog) p-up ^(ptr-mut Chain) ch ^u32 src ^Vec4 uvxf ^u8 levels]
+  (let [n (max 1usize (min (as usize levels) 3usize))]
+    (zig-expr void "{ cmod.c.glDisable(cmod.c.GL_SCISSOR_TEST); cmod.c.glDisable(cmod.c.GL_BLEND); cmod.c.glActiveTexture(cmod.c.GL_TEXTURE0); }")
+    (loop [^usize i 0usize] {:bound (- n i)}
+      (if (< i n)
+        (let [d (aget (. (deref ch) :lv) i)
+              s-tex (if (= i 0usize) src (. (aget (. (deref ch) :lv) (- i 1usize)) :tex))
+              xf (if (= i 0usize) uvxf (array Vec4 1.0f32 1.0f32 0.0f32 0.0f32))
+              dw (as f32 (. d :w))
+              dh (as f32 (. d :h))]
+          (zig-expr void "{ cmod.c.glBindFramebuffer(cmod.c.GL_FRAMEBUFFER, $0); cmod.c.glViewport(0, 0, $1, $2); cmod.c.glUseProgram(($3).prog); cmod.c.glBindTexture(cmod.c.GL_TEXTURE_2D, $4); cmod.c.glUniform1i(($3).u_tex, 0); const xf = $5; cmod.c.glUniform2f(($3).u_halfpixel, 0.5 / $6 * xf[0], 0.5 / $7 * xf[1]); cmod.c.glUniform4fv(($3).u_uvxf, 1, &xf); }"
+                    (. d :fb) (. d :w) (. d :h) (addr p-down) s-tex xf dw dh)
+          (draw-quad p-down dw dh 0.0f32 0.0f32 dw dh)
+          (recur (+ i 1usize)))
+        false))
+    (loop [^usize i (- n 1usize)] {:bound i}
+      (if (> i 0usize)
+        (let [d (aget (. (deref ch) :lv) (- i 1usize))
+              s (aget (. (deref ch) :lv) i)
+              dw (as f32 (. d :w))
+              dh (as f32 (. d :h))
+              sw (as f32 (. s :w))
+              sh (as f32 (. s :h))]
+          (zig-expr void "{ cmod.c.glBindFramebuffer(cmod.c.GL_FRAMEBUFFER, $0); cmod.c.glViewport(0, 0, $1, $2); cmod.c.glUseProgram(($3).prog); cmod.c.glBindTexture(cmod.c.GL_TEXTURE_2D, $4); cmod.c.glUniform1i(($3).u_tex, 0); cmod.c.glUniform2f(($3).u_halfpixel, 0.5 / $5, 0.5 / $6); }"
+                    (. d :fb) (. d :w) (. d :h) (addr p-up) (. s :tex) sw sh)
+          (draw-quad p-up dw dh 0.0f32 0.0f32 dw dh)
+          (recur (- i 1usize)))
+        false))
+    (zig-expr void "cmod.c.glEnable(cmod.c.GL_BLEND)")
+    false))
+
+(defn- ^bool glass-prepare-background [^(&mut Glass) self ^i32 phys-w ^i32 phys-h ^u32 wp-tex ^Vec4 wp ^Vec3 clear ^u8 levels]
+  (if (zig-expr bool "($0).bg.ensure($1, $2)" (addr-mut self) phys-w phys-h)
+    (set! (. self :bg-valid) false)
+    false)
+  (if (not= levels (. self :bg-levels))
+    (set! (. self :bg-valid) false)
+    false)
+  (set! (. self :bg-levels) levels)
+  (if (. self :bg-valid)
+    false
+    (let [fw (as f32 phys-w)
+          fh (as f32 phys-h)]
+      (if (not= wp-tex 0u32)
+        (let [xf (array Vec4 (/ fw (aget wp 2u32)) (/ fh (aget wp 3u32))
+                             (/ (- 0.0f32 (aget wp 0u32)) (aget wp 2u32))
+                             (/ (- 0.0f32 (aget wp 1u32)) (aget wp 3u32)))]
+          (run-chain (. self :p-down) (. self :p-up) (zig-expr (ptr-mut Chain) "&($0).bg" (addr-mut self)) wp-tex xf levels)
+          false)
+        (loop [^usize i 0usize] {:bound (- 3usize i)}
+          (if (< i 3usize)
+            (let [fb (. (aget (. (. self :bg) :lv) i) :fb)]
+              (zig-expr void "{ cmod.c.glBindFramebuffer(cmod.c.GL_FRAMEBUFFER, $0); cmod.c.glClearColor($1, $2, $3, 1.0); cmod.c.glClear(cmod.c.GL_COLOR_BUFFER_BIT); }"
+                        fb (aget clear 0u32) (aget clear 1u32) (aget clear 2u32))
+              (recur (+ i 1usize)))
+            false)))
+      (set! (. self :bg-valid) true)
+      (set! (. self :bg-builds) (+ (. self :bg-builds) 1u64))
+      true)))
+
+(defn- ^(? (ptr-mut Live)) glass-live-for [^(&mut Glass) self ^u64 key ^clip/Box box]
+  (loop [^usize i 0usize] {:bound (- limits/glass-live-max i)}
+    (if (< i limits/glass-live-max)
+      (let [l (aget (. self :lives) i)]
+        (if (and (and (. l :valid) (= (. l :key) key)) (= (. l :box) box))
+          (do (set! (. (aget (. self :lives) i) :used) (. self :frame))
+              (some (zig-expr (ptr-mut Live) "&($0).lives[$1]" (addr-mut self) i)))
+          (recur (+ i 1usize))))
+      nil)))
+
+(defn- ^usize find-slot-idx [^(& Glass) self ^u64 key]
+  (let-mut [best 0usize]
+    (loop [^usize i 0usize] {:bound (- limits/glass-live-max i)}
+      (if (< i limits/glass-live-max)
+        (let [l (aget (. self :lives) i)
+              b (aget (. self :lives) best)]
+          (if (and (= (. l :key) key) (not= (. l :src) 0u32))
+            i
+            (do (if (and (= (. l :src) 0u32) (not= (. b :src) 0u32))
+                  (set! best i)
+                  0usize)
+                (let [b2 (aget (. self :lives) best)]
+                  (if (and (and (not= (. l :src) 0u32) (not= (. b2 :src) 0u32)) (< (. l :used) (. b2 :used)))
+                    (set! best i)
+                    0usize))
+                (recur (+ i 1usize)))))
+        best))))
+
+(defn- ^(ptr-mut Live) glass-build-live [^(&mut Glass) self ^u64 key ^u32 target-fbo ^i32 phys-w ^i32 phys-h ^clip/Box box ^u8 levels]
+  (let [si (find-slot-idx self key)
+        cur (aget (. self :lives) si)]
+    (if (not= (. cur :key) key)
+      (set! (. (aget (. self :lives) si) :valid) false)
+      false)
+    (if (or (= (. cur :src) 0u32) (or (not= (. cur :src-w) (. box :w)) (not= (. cur :src-h) (. box :h))))
+      (do (if (not= (. cur :src) 0u32)
+            (zig-expr void "{ var t = $0; cmod.c.glDeleteTextures(1, &t); }" (. cur :src))
+            (zig-expr void "{}"))
+          (set! (. (aget (. self :lives) si) :src) (make-tex (. box :w) (. box :h)))
+          (set! (. (aget (. self :lives) si) :src-w) (. box :w))
+          (set! (. (aget (. self :lives) si) :src-h) (. box :h))
+          false)
+      false)
+    (zig-expr bool "($0).lives[$1].chain.ensure($2, $3)" (addr-mut self) si (. box :w) (. box :h))
+    (set! (. (aget (. self :lives) si) :key) key)
+    (set! (. (aget (. self :lives) si) :box) box)
+    (let [src-tex (. (aget (. self :lives) si) :src)]
+      (zig-expr void "{ cmod.c.glBindFramebuffer(cmod.c.GL_FRAMEBUFFER, $0); cmod.c.glActiveTexture(cmod.c.GL_TEXTURE0); cmod.c.glBindTexture(cmod.c.GL_TEXTURE_2D, $1); cmod.c.glCopyTexSubImage2D(cmod.c.GL_TEXTURE_2D, 0, 0, 0, $2, $3, $4, $5); }"
+                target-fbo src-tex (. box :x) (. box :y) (. box :w) (. box :h))
+      (run-chain (. self :p-down) (. self :p-up) (zig-expr (ptr-mut Chain) "&($0).lives[$1].chain" (addr-mut self) si)
+                 src-tex (array Vec4 1.0f32 1.0f32 0.0f32 0.0f32) levels)
+      (set! (. (aget (. self :lives) si) :valid) true)
+      (set! (. (aget (. self :lives) si) :used) (. self :frame))
+      (set! (. self :live-builds) (+ (. self :live-builds) 1u64))
+      (zig-expr void "{ cmod.c.glBindFramebuffer(cmod.c.GL_FRAMEBUFFER, $0); cmod.c.glViewport(0, 0, $1, $2); }"
+                target-fbo phys-w phys-h)
+      (zig-expr (ptr-mut Live) "&($0).lives[$1]" (addr-mut self) si))))
+
+(defn- ^Source glass-bg-source [^(& Glass) self ^i32 phys-w ^i32 phys-h ^u32 wp-tex ^Vec4 wp]
+  (Source (. (aget (. (. self :bg) :lv) 0u32) :tex)
+          (array Vec4 0.0f32 0.0f32 (as f32 phys-w) (as f32 phys-h))
+          (if (not= wp-tex 0u32) wp-tex (. self :blank))
+          (if (not= wp-tex 0u32) wp (array Vec4 0.0f32 0.0f32 1.0f32 1.0f32))
+          (not= wp-tex 0u32)))
+
+(defn- ^void set-edge [^(& Glass) self ^Source src ^f32 w ^f32 h ^f32 radius ^f32 opacity ^scene/GlassParams prm ^f32 scale ^f32 mode]
+  (let [sharp-k (if (. src :has-sharp) (. prm :sharp) 0.0f32)
+        bezel (max 1.0f32 (* (. prm :bezel) scale))
+        refr (* (. prm :refraction) scale)]
+    (zig-expr void "{ const p = &($0).p_edge; const sr = $1; const prm = $2; cmod.c.glUseProgram(p.prog); cmod.c.glActiveTexture(cmod.c.GL_TEXTURE1); cmod.c.glBindTexture(cmod.c.GL_TEXTURE_2D, sr.sharp); cmod.c.glActiveTexture(cmod.c.GL_TEXTURE0); cmod.c.glBindTexture(cmod.c.GL_TEXTURE_2D, sr.blur); cmod.c.glUniform1i(p.u_blur, 0); cmod.c.glUniform1i(p.u_sharp, 1); cmod.c.glUniform4fv(p.u_blur_rect, 1, &sr.blur_rect); cmod.c.glUniform4fv(p.u_sharp_rect, 1, &sr.sharp_rect); cmod.c.glUniform1f(p.u_sharp_k, $3); cmod.c.glUniform2f(p.u_size, $4, $5); cmod.c.glUniform1f(p.u_radius, $6); cmod.c.glUniform1f(p.u_bezel, $7); cmod.c.glUniform1f(p.u_refr, $8); cmod.c.glUniform4fv(p.u_tint, 1, &prm.tint); cmod.c.glUniform1f(p.u_spec, prm.highlight); cmod.c.glUniform2fv(p.u_light, 1, &prm.light); cmod.c.glUniform1f(p.u_opacity, $9); cmod.c.glUniform1f(p.u_mode, $10); }"
+              (addr self) src prm sharp-k w h radius bezel refr opacity mode))
+  false)
+
+(defarray StripArr 4 clip/Box)
+
+(defn- ^void draw-strips [^(& Prog) p ^Clip clip-arg ^f32 fw ^f32 fh ^clip/Box r ^i32 band]
+  (let [b (min band (quot (min (. r :w) (. r :h)) 2i32))
+        s (array StripArr
+                 (clip/Box (. r :x) (. r :y) (. r :w) b)
+                 (clip/Box (. r :x) (- (+ (. r :y) (. r :h)) b) (. r :w) b)
+                 (clip/Box (. r :x) (+ (. r :y) b) b (- (. r :h) (* 2i32 b)))
+                 (clip/Box (- (+ (. r :x) (. r :w)) b) (+ (. r :y) b) b (- (. r :h) (* 2i32 b))))]
+    (loop [^usize i 0usize] {:bound (- 4usize i)}
+      (if (< i 4usize)
+        (let [sb (aget s i)]
+          (if (and (not (clip/box-empty sb)) (zig-expr bool "($0).narrow($1)" clip-arg sb))
+            (draw-quad p fw fh (as f32 (. r :x)) (as f32 (. r :y)) (as f32 (. r :w)) (as f32 (. r :h)))
+            (zig-expr void "{}"))
+          (recur (+ i 1usize)))
+        false))))
+
+(defn- ^void glass-draw-backdrop [^(&mut Glass) self ^Source src ^Clip clip-arg ^i32 phys-w ^i32 phys-h
+                                  ^clip/Box r ^f32 radius ^f32 opacity ^scene/GlassParams prm ^f32 scale]
+  (if (or (clip/box-empty r) (not (zig-expr bool "($0).meets($1)" clip-arg r)))
+    false
+    (let [fw (as f32 phys-w)
+          fh (as f32 phys-h)
+          bd (bandWidth prm scale radius)
+          b (min bd (quot (min (. r :w) (. r :h)) 2i32))
+          inner (clip/Box (+ (. r :x) b) (+ (. r :y) b) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b)))]
+      (set-edge self src (as f32 (. r :w)) (as f32 (. r :h)) radius opacity prm scale (if (. self :debug) 2.0f32 0.0f32))
+      (draw-strips (. self :p-edge) clip-arg fw fh r bd)
+      (if (and (not (clip/box-empty inner)) (zig-expr bool "($0).narrow($1)" clip-arg inner))
+        (do (zig-expr void "{ const p = &($0).p_inner; const sr = $1; const prm = $2; cmod.c.glUseProgram(p.prog); cmod.c.glUniform1i(p.u_blur, 0); cmod.c.glUniform4fv(p.u_blur_rect, 1, &sr.blur_rect); cmod.c.glUniform4fv(p.u_tint, 1, &prm.tint); cmod.c.glUniform1f(p.u_opacity, $3); if ($3 >= 0.999) cmod.c.glDisable(cmod.c.GL_BLEND); }"
+                      (addr-mut self) src prm opacity)
+            (draw-quad (. self :p-inner) fw fh (as f32 (. inner :x)) (as f32 (. inner :y)) (as f32 (. inner :w)) (as f32 (. inner :h)))
+            (zig-expr void "cmod.c.glEnable(cmod.c.GL_BLEND)")
+            false)
+        false)
+      (zig-expr void "($0).apply()" clip-arg)
+      false)))
+
+(defn- ^void glass-draw-rim [^(&mut Glass) self ^Source src ^Clip clip-arg ^i32 phys-w ^i32 phys-h
+                             ^clip/Box r ^f32 radius ^f32 opacity ^scene/GlassParams prm ^f32 scale]
+  (if (or (<= (. prm :highlight) 0.0f32) (or (clip/box-empty r) (not (zig-expr bool "($0).meets($1)" clip-arg r))))
+    false
+    (let [fw (as f32 phys-w)
+          fh (as f32 phys-h)]
+      (set-edge self src (as f32 (. r :w)) (as f32 (. r :h)) radius opacity prm scale 1.0f32)
+      (zig-expr void "cmod.c.glBlendFunc(cmod.c.GL_ONE, cmod.c.GL_ONE)")
+      (draw-strips (. self :p-edge) clip-arg fw fh r (bandWidth prm scale radius))
+      (zig-expr void "cmod.c.glBlendFunc(cmod.c.GL_ONE, cmod.c.GL_ONE_MINUS_SRC_ALPHA)")
+      (zig-expr void "($0).apply()" clip-arg)
+      false)))
+
+(defn- ^void glass-warm-up [^(&mut Glass) self ^u32 target-fbo ^i32 phys-w ^i32 phys-h ^scene/GlassParams prm]
+  (if (. self :warmed)
+    false
+    (do (set! (. self :warmed) true)
+        (if (or (not (glass-ensure self)) (or (< phys-w 64i32) (< phys-h 64i32)))
+          false
+          (let [box (clip/Box 0i32 0i32 64i32 64i32)
+                live (glass-build-live self 0xffffffffffffffffu64 target-fbo phys-w phys-h box 3u8)
+                src (zig-expr Source "liveSource($0)" live)
+                cl (zig-expr Clip "clip_zig.Clip{ .region = $0, .output = .{ .w = $1, .h = $2 } }" box phys-w phys-h)]
+            (set! (. self :live-builds) (- (. self :live-builds) 1u64))
+            (zig-expr void "{ cmod.c.glEnable(cmod.c.GL_BLEND); cmod.c.glBlendFunc(cmod.c.GL_ONE, cmod.c.GL_ONE_MINUS_SRC_ALPHA); cmod.c.glEnable(cmod.c.GL_SCISSOR_TEST); }")
+            (glass-draw-backdrop self src cl phys-w phys-h box 8.0f32 0.9f32 prm 1.0f32)
+            (glass-draw-rim self src cl phys-w phys-h box 8.0f32 0.9f32 prm 1.0f32)
+            (zig-expr void "{ cmod.c.glDisable(cmod.c.GL_SCISSOR_TEST); ($0).free(); }" live)
+            false)))))

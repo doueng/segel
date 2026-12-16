@@ -207,6 +207,9 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/render/plane.malm", "src/render/plane_malm.zig" },
     .{ "src/render/ui.malm", "src/render/ui_malm.zig" },
     .{ "src/render/scene_state.malm", "src/render/scene_state_malm.zig" },
+    .{ "src/render/shaders.malm", "src/render/shaders_malm.zig" },
+    .{ "src/render/emoji.malm", "src/render/emoji_malm.zig" },
+    .{ "src/render/glass.malm", "src/render/glass_malm.zig" },
 };
 
 const system_libs = [_][]const u8{

@@ -1803,7 +1803,7 @@ pub const GpuRenderer = struct {
 
     /// The glass to draw under element KEY this frame, building its live blur
     /// when the plan says so; null for no glass.
-    fn glassSource(self: *GpuRenderer, fr: Frame, plan: *GlassPlan, key: u64, clip: Clip) ?struct { el: GlassEl, src: glass_mod.Glass.Source } {
+    fn glassSource(self: *GpuRenderer, fr: Frame, plan: *GlassPlan, key: u64, clip: Clip) ?struct { el: GlassEl, src: glass_mod.Source } {
         const el = plan.find(key) orelse return null;
         if (!el.live) {
             return .{ .el = el.*, .src = self.glass.bgSource(fr.phys_w, fr.phys_h, self.wp_tex, wpArr(self, fr)) };
