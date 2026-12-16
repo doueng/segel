@@ -1,0 +1,427 @@
+;; Declarative Flexbox-lite UI layout engine (Wave 2a, replaces src/render/ui.zig).
+;; Pure Malm with fixed capacities from limits.malm, zero heap allocation per frame,
+;; Z3-verified hex digit parsing and fitRun bounds, and defer-scoped Group emission.
+(use "../limits.malm" :as limits :zig "../limits.zig")
+(use "scene.malm" :as geo :zig "scene_malm.zig")
+(zig-import "ui_measure.zig" :as ui_meas)
+
+(defopaque Measure "ui_meas.Measure")
+
+(defstruct Color [^f32 r ^f32 g ^f32 b ^f32 a]
+  {:defaults {:r 0.0f32 :g 0.0f32 :b 0.0f32 :a 0.0f32}
+   :methods {:fromRgbaU32 color-from-rgba-u32 :parseHex color-parse-hex}})
+
+(defn ^Color color-from-rgba-u32 [^u32 rgba]
+  (Color (/ (as f32 (bit-and (shr rgba 24u32) 0xffu32)) 255.0f32)
+         (/ (as f32 (bit-and (shr rgba 16u32) 0xffu32)) 255.0f32)
+         (/ (as f32 (bit-and (shr rgba 8u32) 0xffu32)) 255.0f32)
+         (/ (as f32 (bit-and rgba 0xffu32)) 255.0f32)))
+
+;; Z3-verified single hex digit decoder: returns (? u32) in 0..15.
+(defn ^(? u32) hex-digit [^u8 ch]
+  {:ensures [(if-some [v %] (< v 16u32) true)]}
+  (if (and (>= ch 48u8) (<= ch 57u8))
+    (some (as u32 (- ch 48u8)))
+    (if (and (>= ch 97u8) (<= ch 102u8))
+      (some (+ (as u32 (- ch 97u8)) 10u32))
+      (if (and (>= ch 65u8) (<= ch 70u8))
+        (some (+ (as u32 (- ch 65u8)) 10u32))
+        nil))))
+
+(defn- ^(? u32) parse-hex-u32 [^(slice u8) s]
+  (loop [^usize i 0usize ^u32 acc 0u32] {:bound (- (len s) i)}
+    (if (< i (len s))
+      (if-some [d (hex-digit (aget s i))]
+        (recur (+ i 1usize) (bit-or (shl acc 4u32) d))
+        nil)
+      (some acc))))
+
+(defn- ^f32 clamp01 [^f32 x]
+  (max 0.0f32 (min x 1.0f32)))
+
+(defn ^Color color-parse-hex [^(slice u8) s ^f32 alpha-mul]
+  (let [hex (if (and (> (len s) 0usize) (= (aget s 0usize) 35u8))
+              (subslice s 1usize (len s))
+              s)
+        n (len hex)]
+    (if (= n 6usize)
+      (if-some [v (parse-hex-u32 hex)]
+        (Color (/ (as f32 (bit-and (shr v 16u32) 0xffu32)) 255.0f32)
+               (/ (as f32 (bit-and (shr v 8u32) 0xffu32)) 255.0f32)
+               (/ (as f32 (bit-and v 0xffu32)) 255.0f32)
+               (clamp01 alpha-mul))
+        (Color 0.0f32 0.0f32 0.0f32 0.0f32))
+      (if (= n 8usize)
+        (if-some [v (parse-hex-u32 hex)]
+          (Color (/ (as f32 (bit-and (shr v 24u32) 0xffu32)) 255.0f32)
+                 (/ (as f32 (bit-and (shr v 16u32) 0xffu32)) 255.0f32)
+                 (/ (as f32 (bit-and (shr v 8u32) 0xffu32)) 255.0f32)
+                 (* (/ (as f32 (bit-and v 0xffu32)) 255.0f32) (clamp01 alpha-mul)))
+          (Color 0.0f32 0.0f32 0.0f32 0.0f32))
+        (Color 0.0f32 0.0f32 0.0f32 0.0f32)))))
+
+(defenum NodeKind u8 [:column :row :box :text :progress :input])
+(defenum Align u8 [:start :center :end])
+(defenum SizeSpec u8 [:auto :fixed :full])
+(deferror UiError [:UiNodesFull])
+
+(defstruct Node [^NodeKind kind ^i16 parent ^i16 first-child ^i16 next-sibling
+                 ^bool absolute ^f32 left ^f32 top
+                 ^SizeSpec w-spec ^SizeSpec h-spec ^f32 w-val ^f32 h-val ^bool grow
+                 ^f32 pad-top ^f32 pad-right ^f32 pad-bottom ^f32 pad-left ^f32 gap
+                 ^Align align-items ^Align justify
+                 ^Color bg ^f32 border-w ^Color border-col ^f32 radius ^f32 shadow-sigma
+                 ^bool blur ^geo/GlassOverride glass
+                 ^u32 text-off ^u16 text-len ^f32 font-size ^Color text-col
+                 ^Align text-align ^bool bold ^f32 progress-val ^Color progress-fill
+                 ^Color progress-track ^Color caret-col
+                 ^u32 click-id ^u32 anim-id
+                 ^f32 x ^f32 y ^f32 w ^f32 h]
+  {:defaults {:kind :box :parent -1i16 :first-child -1i16 :next-sibling -1i16
+              :absolute false :left 0.0f32 :top 0.0f32
+              :w-spec :auto :h-spec :auto :w-val 0.0f32 :h-val 0.0f32 :grow false
+              :pad-top 0.0f32 :pad-right 0.0f32 :pad-bottom 0.0f32 :pad-left 0.0f32 :gap 0.0f32
+              :align-items :start :justify :start
+              :bg (Color 0.0f32 0.0f32 0.0f32 0.0f32) :border-w 0.0f32
+              :border-col (Color 0.0f32 0.0f32 0.0f32 0.0f32) :radius 0.0f32 :shadow-sigma 0.0f32
+              :blur false
+              :glass (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
+                                        (nan f32) (nan f32) (nan f32) (nan f32))
+              :text-off 0u32 :text-len 0u16 :font-size 13.0f32
+              :text-col (Color 0.80f32 0.84f32 0.96f32 1.0f32)
+              :text-align :start :bold false :progress-val 0.0f32
+              :progress-fill (Color 0.0f32 0.0f32 0.0f32 0.0f32)
+              :progress-track (Color 0.0f32 0.0f32 0.0f32 0.0f32)
+              :caret-col (Color 0.0f32 0.0f32 0.0f32 0.0f32)
+              :click-id 0u32 :anim-id 0u32
+              :x 0.0f32 :y 0.0f32 :w 0.0f32 :h 0.0f32}})
+
+(defstruct Quad [^f32 x ^f32 y ^f32 w ^f32 h ^f32 radius ^f32 border-w
+                 ^Color fill ^Color border ^f32 shadow-sigma ^bool blur
+                 ^geo/GlassOverride glass]
+  {:defaults {:glass (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
+                                        (nan f32) (nan f32) (nan f32) (nan f32))}})
+
+(defstruct TextRun [^f32 x ^f32 y ^f32 w ^f32 h ^u32 text-off ^u16 text-len
+                    ^f32 font-size ^Color color ^Align align-h ^bool bold])
+
+(defstruct Group [^u32 id ^f32 x ^f32 y ^f32 w ^f32 h ^usize q0 ^usize q1 ^usize r0 ^usize r1])
+
+(defstruct HitBox [^f32 x ^f32 y ^f32 w ^f32 h ^u32 click-id])
+
+(defstruct FitResult [^usize n ^bool ellipsis])
+
+(defn ^FitResult fitRun [^(slice f32) ends ^bool more ^f32 max-w ^f32 ell]
+  (if (and (not more) (or (= (len ends) 0usize) (<= (aget ends (- (len ends) 1usize)) (+ max-w 0.5f32))))
+    (FitResult (len ends) false)
+    (if (> ell max-w)
+      (FitResult 0usize false)
+      (loop [^usize k (len ends)] {:bound k}
+        (if (and (> k 0usize) (> (+ (aget ends (- k 1usize)) ell) max-w))
+          (recur (- k 1usize))
+          (FitResult k true))))))
+
+(defconst ^usize text-arena-max (* 64usize 1024usize))
+(defconst ^usize groups-max 32usize)
+
+(defarray NodeArr limits/ui-nodes-max Node)
+(defarray TextArena text-arena-max u8)
+(defarray QuadArr limits/ui-quads-max Quad)
+(defarray RunArr limits/ui-nodes-max TextRun)
+(defarray HitArr limits/ui-nodes-max HitBox)
+(defarray GroupArr groups-max Group)
+
+(defstruct InternResult [^u32 off ^u16 len])
+
+(defstruct UiTree [^NodeArr nodes ^usize nodes-len ^(? Measure) measure
+                   ^TextArena text-arena ^usize text-len
+                   ^QuadArr quads ^usize quads-len
+                   ^RunArr runs ^usize runs-len
+                   ^HitArr hits ^usize hits-len
+                   ^GroupArr groups ^usize groups-len]
+  {:defaults {:nodes (uninit NodeArr) :nodes-len 0usize :measure nil
+              :text-arena (uninit TextArena) :text-len 0usize
+              :quads (uninit QuadArr) :quads-len 0usize
+              :runs (uninit RunArr) :runs-len 0usize
+              :hits (uninit HitArr) :hits-len 0usize
+              :groups (uninit GroupArr) :groups-len 0usize}
+   :methods {:reset tree-reset :internText tree-intern-text :addNode tree-add-node
+             :solve tree-solve :hitTest tree-hit-test}})
+
+(defn- ^void tree-reset [^(&mut UiTree) self]
+  (set! (. self :nodes-len) 0usize)
+  (set! (. self :text-len) 0usize)
+  (set! (. self :quads-len) 0usize)
+  (set! (. self :runs-len) 0usize)
+  (set! (. self :hits-len) 0usize)
+  (set! (. self :groups-len) 0usize)
+  false)
+
+(defn- ^InternResult tree-intern-text [^(&mut UiTree) self ^(slice u8) s]
+  (let [avail (- text-arena-max (. self :text-len))
+        n (min (len s) (min avail 65535usize))
+        off (as u32 (. self :text-len))]
+    (loop [^usize i 0usize] {:bound (- n i)}
+      (if (< i n)
+        (do (set! (aget (. self :text-arena) (+ (. self :text-len) i)) (aget s i))
+            (recur (+ i 1usize)))
+        false))
+    (set! (. self :text-len) (+ (. self :text-len) n))
+    (InternResult off (as u16 n))))
+
+(defn- ^(! i16 UiError) tree-add-node [^(&mut UiTree) self ^i16 parent ^Node node-in]
+  (if (>= (. self :nodes-len) limits/ui-nodes-max)
+    (err :UiNodesFull)
+    (let [idx (as i16 (. self :nodes-len))]
+      (let-mut [nd node-in]
+        (set! (. nd :parent) parent)
+        (set! (. nd :first-child) -1i16)
+        (set! (. nd :next-sibling) -1i16)
+        (set! (aget (. self :nodes) (. self :nodes-len)) nd)
+        (set! (. self :nodes-len) (+ (. self :nodes-len) 1usize)))
+      (if (>= parent 0i16)
+        (let [pu (as usize parent)
+              fc (. (aget (. self :nodes) pu) :first-child)]
+          (if (< fc 0i16)
+            (do (set! (. (aget (. self :nodes) pu) :first-child) idx) false)
+            (loop [^i16 cur fc ^usize guard 0usize] {:bound (- limits/ui-nodes-max guard)}
+              (let [cu (as usize cur)
+                    ns (. (aget (. self :nodes) cu) :next-sibling)]
+                (if (and (>= ns 0i16) (< guard limits/ui-nodes-max))
+                  (recur ns (+ guard 1usize))
+                  (do (set! (. (aget (. self :nodes) cu) :next-sibling) idx) false))))))
+        false)
+      (ok idx))))
+
+(defn- ^f32 approx-text-width [^u16 text-len ^f32 font-size]
+  (* (* (as f32 text-len) font-size) 0.60f32))
+
+(defn- ^f32 measure-text-width [^(&mut UiTree) self ^u32 off ^u16 tlen ^f32 font-size ^bool bold]
+  (if-some [m (. self :measure)]
+    (zig-expr f32 "blk_m: { const start: usize = $1; const end: usize = @min(start + $2, ($5).text_len); break :blk_m ($0).width(($0).ctx, ($5).text_arena[start..end], $3, $4); }"
+              m off tlen font-size bold (addr-mut self))
+    (approx-text-width tlen font-size)))
+
+(defn- ^void measure-node [^(&mut UiTree) self ^i16 idx ^f32 avail-w ^f32 avail-h ^usize depth]
+  (if (or (< idx 0i16) (> depth 32usize))
+    false
+    (let [u (as usize idx)
+          n0 (aget (. self :nodes) u)
+          pad-x (+ (. n0 :pad-left) (. n0 :pad-right))
+          pad-y (+ (. n0 :pad-top) (. n0 :pad-bottom))
+          inner-avail-w (match (. n0 :w-spec)
+                          :fixed (max 0.0f32 (- (. n0 :w-val) pad-x))
+                          :full (max 0.0f32 (- avail-w pad-x))
+                          :auto (max 0.0f32 (- avail-w pad-x)))
+          inner-avail-h (match (. n0 :h-spec)
+                          :fixed (max 0.0f32 (- (. n0 :h-val) pad-y))
+                          :full (max 0.0f32 (- avail-h pad-y))
+                          :auto (max 0.0f32 (- avail-h pad-y)))]
+      (let-mut [child-w-sum 0.0f32
+                child-h-sum 0.0f32
+                child-w-max 0.0f32
+                child-h-max 0.0f32
+                flow-count 0usize]
+        (loop [^i16 ch (. n0 :first-child) ^usize guard 0usize] {:bound (- limits/ui-nodes-max guard)}
+          (if (and (>= ch 0i16) (< guard limits/ui-nodes-max))
+            (do (measure-node self ch inner-avail-w inner-avail-h (+ depth 1usize))
+                (let [cn (aget (. self :nodes) (as usize ch))]
+                  (if (not (. cn :absolute))
+                    (do (set! child-w-sum (+ child-w-sum (. cn :w)))
+                        (set! child-h-sum (+ child-h-sum (. cn :h)))
+                        (set! child-w-max (max child-w-max (. cn :w)))
+                        (set! child-h-max (max child-h-max (. cn :h)))
+                        (set! flow-count (+ flow-count 1usize))
+                        false)
+                    false)
+                  (recur (. cn :next-sibling) (+ guard 1usize))))
+            false))
+        (let [n (aget (. self :nodes) u)
+              gaps (if (> flow-count 1usize) (* (. n :gap) (as f32 (as u32 (- flow-count 1usize)))) 0.0f32)
+              content-w (match (. n :kind)
+                          :row (+ child-w-sum gaps)
+                          :column child-w-max
+                          :box child-w-max
+                          :text (measure-text-width self (. n :text-off) (. n :text-len) (. n :font-size) (. n :bold))
+                          :input (measure-text-width self (. n :text-off) (. n :text-len) (. n :font-size) (. n :bold))
+                          :progress 100.0f32)
+              content-h (match (. n :kind)
+                          :column (+ child-h-sum gaps)
+                          :row child-h-max
+                          :box child-h-max
+                          :text (* (. n :font-size) 1.35f32)
+                          :input (max 28.0f32 (* (. n :font-size) 1.8f32))
+                          :progress 6.0f32)
+              nw (match (. n :w-spec)
+                   :fixed (. n :w-val)
+                   :full avail-w
+                   :auto (if (or (= (. n :kind) :text) (= (. n :kind) :input))
+                           (min (+ content-w pad-x) avail-w)
+                           (+ content-w pad-x)))
+              nh (match (. n :h-spec)
+                   :fixed (. n :h-val)
+                   :full avail-h
+                   :auto (+ content-h pad-y))]
+          (set! (. (aget (. self :nodes) u) :w) nw)
+          (set! (. (aget (. self :nodes) u) :h) nh)
+          false)))))
+
+(defn- ^void place-node [^(&mut UiTree) self ^i16 idx ^f32 x ^f32 y ^usize depth]
+  (if (or (< idx 0i16) (> depth 32usize))
+    false
+    (let [u (as usize idx)]
+      (set! (. (aget (. self :nodes) u) :x) x)
+      (set! (. (aget (. self :nodes) u) :y) y)
+      (let [n (aget (. self :nodes) u)
+            inner-x (+ x (. n :pad-left))
+            inner-y (+ y (. n :pad-top))
+            inner-w (max 0.0f32 (- (- (. n :w) (. n :pad-left)) (. n :pad-right)))
+            inner-h (max 0.0f32 (- (- (. n :h) (. n :pad-top)) (. n :pad-bottom)))
+            is-row (= (. n :kind) :row)]
+        (let-mut [fixed-main 0.0f32 flow-count 0usize grow-count 0usize]
+          (loop [^i16 ch (. n :first-child) ^usize guard 0usize] {:bound (- limits/ui-nodes-max guard)}
+            (if (and (>= ch 0i16) (< guard limits/ui-nodes-max))
+              (let [cn (aget (. self :nodes) (as usize ch))]
+                (if (not (. cn :absolute))
+                  (do (set! flow-count (+ flow-count 1usize))
+                      (if (. cn :grow)
+                        (do (set! grow-count (+ grow-count 1usize)) false)
+                        (do (set! fixed-main (+ fixed-main (if is-row (. cn :w) (. cn :h)))) false)))
+                  false)
+                (recur (. cn :next-sibling) (+ guard 1usize)))
+              false))
+          (let [gaps (if (> flow-count 1usize) (* (. n :gap) (as f32 (as u32 (- flow-count 1usize)))) 0.0f32)
+                main-avail (if is-row inner-w inner-h)
+                rem-main (max 0.0f32 (- (- main-avail fixed-main) gaps))
+                grow-share (if (> grow-count 0usize) (/ rem-main (as f32 (as u32 grow-count))) 0.0f32)
+                total-main (+ (+ fixed-main gaps) (if (> grow-count 0usize) rem-main 0.0f32))
+                init-cursor (match (. n :justify)
+                              :start 0.0f32
+                              :center (max 0.0f32 (* (- main-avail total-main) 0.5f32))
+                              :end (max 0.0f32 (- main-avail total-main)))]
+            (let-mut [cursor init-cursor]
+              (loop [^i16 ch (. n :first-child) ^usize guard 0usize] {:bound (- limits/ui-nodes-max guard)}
+                (if (and (>= ch 0i16) (< guard limits/ui-nodes-max))
+                  (let [cu (as usize ch)
+                        cn0 (aget (. self :nodes) cu)]
+                    (if (. cn0 :absolute)
+                      (do (if (= (. cn0 :w-spec) :full) (set! (. (aget (. self :nodes) cu) :w) (. n :w)) 0.0f32)
+                          (if (= (. cn0 :h-spec) :full) (set! (. (aget (. self :nodes) cu) :h) (. n :h)) 0.0f32)
+                          (place-node self ch (+ x (. cn0 :left)) (+ y (. cn0 :top)) (+ depth 1usize))
+                          false)
+                      (if is-row
+                        (do (if (. cn0 :grow) (set! (. (aget (. self :nodes) cu) :w) grow-share) 0.0f32)
+                            (if (= (. cn0 :h-spec) :full) (set! (. (aget (. self :nodes) cu) :h) inner-h) 0.0f32)
+                            (let [cn1 (aget (. self :nodes) cu)
+                                  cy (+ inner-y (match (. n :align-items)
+                                                  :start 0.0f32
+                                                  :center (* (- inner-h (. cn1 :h)) 0.5f32)
+                                                  :end (- inner-h (. cn1 :h))))]
+                              (place-node self ch (+ inner-x cursor) cy (+ depth 1usize))
+                              (set! cursor (+ (+ cursor (. cn1 :w)) (. n :gap)))
+                              false))
+                        (do (if (. cn0 :grow) (set! (. (aget (. self :nodes) cu) :h) grow-share) 0.0f32)
+                            (if (= (. cn0 :w-spec) :full) (set! (. (aget (. self :nodes) cu) :w) inner-w) 0.0f32)
+                            (let [cn1 (aget (. self :nodes) cu)
+                                  cx (+ inner-x (match (. n :align-items)
+                                                  :start 0.0f32
+                                                  :center (* (- inner-w (. cn1 :w)) 0.5f32)
+                                                  :end (- inner-w (. cn1 :w))))]
+                              (place-node self ch cx (+ inner-y cursor) (+ depth 1usize))
+                              (set! cursor (+ (+ cursor (. cn1 :h)) (. n :gap)))
+                              false))))
+                    (recur (. (aget (. self :nodes) cu) :next-sibling) (+ guard 1usize)))
+                  false))
+              false)))))))
+
+(defn- ^void emit-node [^(&mut UiTree) self ^i16 idx ^usize depth]
+  (if (or (< idx 0i16) (> depth 32usize))
+    false
+    (let [u (as usize idx)
+          n (aget (. self :nodes) u)
+          q0 (. self :quads-len)
+          r0 (. self :runs-len)
+          zero-col (Color 0.0f32 0.0f32 0.0f32 0.0f32)
+          nan-glass (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
+                                       (nan f32) (nan f32) (nan f32) (nan f32))]
+      (defer
+        (if (and (not= (. n :anim-id) 0u32) (< (. self :groups-len) groups-max))
+          (do (set! (aget (. self :groups) (. self :groups-len))
+                    (Group (. n :anim-id) (. n :x) (. n :y) (. n :w) (. n :h)
+                           q0 (. self :quads-len) r0 (. self :runs-len)))
+              (set! (. self :groups-len) (+ (. self :groups-len) 1usize))
+              false)
+          false))
+      (if (and (or (or (> (. (. n :bg) :a) 0.001f32) (> (. n :border-w) 0.0f32))
+                   (or (> (. n :shadow-sigma) 0.5f32) (. n :blur)))
+               (< (. self :quads-len) limits/ui-quads-max))
+        (do (set! (aget (. self :quads) (. self :quads-len))
+                  (Quad (. n :x) (. n :y) (. n :w) (. n :h) (. n :radius) (. n :border-w)
+                        (. n :bg) (. n :border-col) (. n :shadow-sigma) (. n :blur) (. n :glass)))
+            (set! (. self :quads-len) (+ (. self :quads-len) 1usize))
+            false)
+        false)
+      (if (= (. n :kind) :progress)
+        (let [track-h (. n :h)
+              fw (* (. n :w) (clamp01 (. n :progress-val)))]
+          (if (< (. self :quads-len) limits/ui-quads-max)
+            (do (set! (aget (. self :quads) (. self :quads-len))
+                      (Quad (. n :x) (. n :y) (. n :w) track-h (* track-h 0.5f32) 0.0f32
+                            (. n :progress-track) zero-col 0.0f32 false nan-glass))
+                (set! (. self :quads-len) (+ (. self :quads-len) 1usize))
+                false)
+            false)
+          (if (and (> fw 0.5f32) (< (. self :quads-len) limits/ui-quads-max))
+            (do (set! (aget (. self :quads) (. self :quads-len))
+                      (Quad (. n :x) (. n :y) fw track-h (* track-h 0.5f32) 0.0f32
+                            (. n :progress-fill) zero-col 0.0f32 false nan-glass))
+                (set! (. self :quads-len) (+ (. self :quads-len) 1usize))
+                false)
+            false))
+        false)
+      (if (and (and (or (= (. n :kind) :text) (= (. n :kind) :input)) (> (. n :text-len) 0u16))
+               (< (. self :runs-len) limits/ui-nodes-max))
+        (do (set! (aget (. self :runs) (. self :runs-len))
+                  (TextRun (+ (. n :x) (. n :pad-left))
+                           (+ (. n :y) (. n :pad-top))
+                           (max 0.0f32 (- (- (. n :w) (. n :pad-left)) (. n :pad-right)))
+                           (max 0.0f32 (- (- (. n :h) (. n :pad-top)) (. n :pad-bottom)))
+                           (. n :text-off) (. n :text-len) (. n :font-size) (. n :text-col)
+                           (. n :text-align) (. n :bold)))
+            (set! (. self :runs-len) (+ (. self :runs-len) 1usize))
+            false)
+        false)
+      (if (and (not= (. n :click-id) 0u32) (< (. self :hits-len) limits/ui-nodes-max))
+        (do (set! (aget (. self :hits) (. self :hits-len))
+                  (HitBox (. n :x) (. n :y) (. n :w) (. n :h) (. n :click-id)))
+            (set! (. self :hits-len) (+ (. self :hits-len) 1usize))
+            false)
+        false)
+      (loop [^i16 ch (. n :first-child) ^usize guard 0usize] {:bound (- limits/ui-nodes-max guard)}
+        (if (and (>= ch 0i16) (< guard limits/ui-nodes-max))
+          (do (emit-node self ch (+ depth 1usize))
+              (recur (. (aget (. self :nodes) (as usize ch)) :next-sibling) (+ guard 1usize)))
+          false)))))
+
+(defn- ^void tree-solve [^(&mut UiTree) self ^f32 vw ^f32 vh]
+  (set! (. self :quads-len) 0usize)
+  (set! (. self :runs-len) 0usize)
+  (set! (. self :hits-len) 0usize)
+  (set! (. self :groups-len) 0usize)
+  (if (= (. self :nodes-len) 0usize)
+    false
+    (do (measure-node self 0i16 vw vh 0usize)
+        (place-node self 0i16 0.0f32 0.0f32 0usize)
+        (emit-node self 0i16 0usize)
+        false)))
+
+(defn- ^(? u32) tree-hit-test [^(& UiTree) self ^f32 lx ^f32 ly]
+  (loop [^usize i (. self :hits-len)] {:bound i}
+    (if (> i 0usize)
+      (let [j (- i 1usize)
+            h (aget (. self :hits) j)]
+        (if (and (and (>= lx (. h :x)) (<= lx (+ (. h :x) (. h :w))))
+                 (and (>= ly (. h :y)) (<= ly (+ (. h :y) (. h :h)))))
+          (some (. h :click-id))
+          (recur j)))
+      nil)))

@@ -205,6 +205,7 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/limits.malm", "src/limits.zig" },
     .{ "src/input/router.malm", "src/input/router_malm.zig" },
     .{ "src/render/plane.malm", "src/render/plane_malm.zig" },
+    .{ "src/render/ui.malm", "src/render/ui_malm.zig" },
 };
 
 const system_libs = [_][]const u8{

@@ -1987,7 +1987,7 @@ pub const GpuRenderer = struct {
         var placed: [512]font.Placed = undefined;
         var bound: enum { none, alpha, color } = .none;
         for (scene.ui_tree.runs[0..scene.ui_tree.runs_len]) |run| {
-            const text = scene.ui_tree.textSlice(run.text_off, run.text_len);
+            const text = ui.textSlice(&scene.ui_tree, run.text_off, run.text_len);
             const px_size: u16 = @intFromFloat(@max(8.0, @round(run.font_size * scale)));
             const pen0: f32 = run.x * scale;
             const baseline_y: f32 = (run.y + run.h * 0.5 + run.font_size * 0.35) * scale;
