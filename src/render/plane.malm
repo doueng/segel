@@ -1,0 +1,109 @@
+;; Video on the display's overlay plane (T477), migrated to Malm (Wave 2a).
+;; Uses cross-module (use "clip.malm" :as clip) for Box, &T const borrows
+;; for Above.meets, and zig-expr for std.hash.Wyhash in configKey.
+;; build.zig compiles this with malm emit-module into plane_malm.zig;
+;; plane.zig re-exports it and keeps PerOutput(T, n) (which returns a slice
+;; into its own fixed array, outside Malm's no-escaping-slice rule).
+(use "clip.malm" :as clip)
+
+(defconst ^u32 fourcc_nv12 0x3231564eu32)
+(defconst ^u32 fourcc_p010 0x30313050u32)
+
+;; YCbCr formats the Apple DCP planes convert in hardware.
+(defn ^bool isVideoFormat [^u32 fourcc]
+  {:ensures [(= % (or (= fourcc fourcc_nv12) (= fourcc fourcc_p010)))]}
+  (or (= fourcc fourcc_nv12) (= fourcc fourcc_p010)))
+
+;; wp_color_representation_surface_v1 values (0 = unset).
+(defconst ^u32 coeffs_bt709 2u32)
+(defconst ^u32 range_limited 2u32)
+
+;; True when a surface's declared colour representation matches BT.709 limited
+;; (or unset, which means BT.709 limited for HD video).
+(defn ^bool planeColourMatches [^u32 coefficients ^u32 range]
+  {:ensures [(= % (and (or (= coefficients 0u32) (= coefficients coeffs_bt709))
+                       (or (= range 0u32) (= range range_limited))))]}
+  (and (or (= coefficients 0u32) (= coefficients coeffs_bt709))
+       (or (= range 0u32) (= range range_limited))))
+
+(defstruct FBox [^f64 x ^f64 y ^f64 w ^f64 h])
+
+(defstruct Cropped [^clip/Box dst ^FBox src])
+
+;; DST (physical px) with its buffer source SRC cut to the output OUT:
+;; the plane cannot start off-screen. Nil when nothing is left on screen.
+(defn ^(? Cropped) cropToOutput [^clip/Box dst ^FBox src ^clip/Box out]
+  (let [vis (clip/box-intersect dst out)]
+    (if (or (clip/box-empty vis) (or (<= (. dst :w) 0i32) (<= (. dst :h) 0i32)))
+      nil
+      (let [kx (/ (. src :w) (as f64 (. dst :w)))
+            ky (/ (. src :h) (as f64 (. dst :h)))]
+        (some (Cropped vis
+                       (FBox (+ (. src :x) (* (as f64 (- (. vis :x) (. dst :x))) kx))
+                             (+ (. src :y) (* (as f64 (- (. vis :y) (. dst :y))) ky))
+                             (* (as f64 (. vis :w)) kx)
+                             (* (as f64 (. vis :h)) ky))))))))
+
+;; What the frame draws above a video candidate. Past its capacity (64)
+;; it answers that everything is covered: composing is always correct.
+(defconst ^usize ABOVE_MAX 64usize)
+(defarray AboveBoxes ABOVE_MAX clip/Box)
+
+(defstruct Above [^AboveBoxes boxes ^usize len ^bool overflow]
+  {:defaults {:boxes (uninit AboveBoxes) :len 0usize :overflow false}
+   :methods {:add above-add :addCorners above-add-corners :meets above-meets}})
+
+(defn- ^void above-add [^(&mut Above) self ^clip/Box b]
+  (if (clip/box-empty b)
+    false
+    (if (= (. self :len) ABOVE_MAX)
+      (set! (. self :overflow) true)
+      (do (set! (aget (. self :boxes) (. self :len)) b)
+          (set! (. self :len) (+ (. self :len) 1usize))
+          false))))
+
+;; R's four rounded corners of RADIUS physical px: the window's corner
+;; mask cuts them, which the plane cannot.
+(defn- ^void above-add-corners [^(&mut Above) self ^clip/Box r ^f32 radius]
+  (if (<= radius 0.0f32)
+    false
+    (let [s (min (as i32 (ceil radius)) (quot (min (. r :w) (. r :h)) 2i32))]
+      (above-add self (clip/Box (. r :x) (. r :y) s s))
+      (above-add self (clip/Box (- (+ (. r :x) (. r :w)) s) (. r :y) s s))
+      (above-add self (clip/Box (. r :x) (- (+ (. r :y) (. r :h)) s) s s))
+      (above-add self (clip/Box (- (+ (. r :x) (. r :w)) s) (- (+ (. r :y) (. r :h)) s) s s))
+      false)))
+
+(defn- ^bool above-meets [^(& Above) self ^clip/Box r]
+  (if (. self :overflow)
+    true
+    (loop [^usize i 0usize] {:bound (- (. self :len) i)}
+      (if (< i (. self :len))
+        (if (not (clip/box-empty (clip/box-intersect (aget (. self :boxes) i) r)))
+          true
+          (recur (+ i 1usize)))
+        false))))
+
+;; Pure integer inset helper (Z3-verified: never negative dimensions, always inside r).
+(defn ^clip/Box insetBox [^clip/Box r ^i32 px]
+  {:requires [(>= (. r :w) 0i32) (>= (. r :h) 0i32) (>= px 0i32)
+              (<= (. r :x) 1000000i32) (>= (. r :x) -1000000i32)
+              (<= (. r :y) 1000000i32) (>= (. r :y) -1000000i32)
+              (<= (. r :w) 1000000i32) (<= (. r :h) 1000000i32)]
+   :ensures [(>= (. % :w) 0i32) (>= (. % :h) 0i32)
+             (>= (. % :x) (. r :x)) (>= (. % :y) (. r :y))
+             (<= (+ (. % :x) (. % :w)) (+ (. r :x) (. r :w)))
+             (<= (+ (. % :y) (. % :h)) (+ (. r :y) (. r :h)))]}
+  (let [b (min px (quot (min (. r :w) (. r :h)) 2i32))]
+    (clip/Box (+ (. r :x) b) (+ (. r :y) b) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b)))))
+
+;; R inside its glass rim: 4 logical px inward feather.
+(defn ^clip/Box insideRim [^clip/Box r ^f32 scale]
+  (let [px (as i32 (ceil (* 4.0f32 scale)))
+        b (min px (quot (min (. r :w) (. r :h)) 2i32))]
+    (clip/Box (+ (. r :x) b) (+ (. r :y) b) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b)))))
+
+;; Config cache key for atomic test-only commits (Wyhash over buffer geometry + fourcc + modifier).
+(defn ^u64 configKey [^i32 buf_w ^i32 buf_h ^u32 fourcc ^u64 modifier ^clip/Box dst]
+  (zig-expr u64 "blk_h: { var h = std.hash.Wyhash.init(0x7477); h.update(std.mem.asBytes(&[_]i64{ $0, $1, $2, @bitCast($3), $4, $5 })); break :blk_h h.final(); }"
+            buf_w buf_h fourcc modifier (. dst :w) (. dst :h)))

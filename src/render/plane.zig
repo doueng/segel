@@ -13,90 +13,20 @@
 //! last word (a rejected configuration is composed as before).
 const std = @import("std");
 const Box = @import("clip.zig").Box;
+const m = @import("plane_malm.zig");
 
-pub const fourcc_nv12: u32 = 0x3231564e;
-pub const fourcc_p010: u32 = 0x30313050;
-
-/// YCbCr formats the planes convert in hardware.
-pub fn isVideoFormat(fourcc: u32) bool {
-    return fourcc == fourcc_nv12 or fourcc == fourcc_p010;
-}
-
-/// wp_color_representation_surface_v1 values (0 = unset).
-pub const coeffs_bt709: u32 = 2;
-pub const range_limited: u32 = 2;
-
-/// True when a surface's declared colour representation is what the planes
-/// convert with: BT.709 limited range, the plane defaults wlroots leaves in
-/// place, and what an unset representation means for HD video.
-pub fn planeColourMatches(coefficients: u32, range: u32) bool {
-    return (coefficients == 0 or coefficients == coeffs_bt709) and (range == 0 or range == range_limited);
-}
-
-pub const FBox = struct { x: f64, y: f64, w: f64, h: f64 };
-
-/// DST (physical px) with its buffer source SRC cut to the output OUT: the
-/// plane cannot start off-screen. Null when nothing is left on screen.
-pub fn cropToOutput(dst: Box, src: FBox, out: Box) ?struct { dst: Box, src: FBox } {
-    const vis = dst.intersect(out);
-    if (vis.empty() or dst.w <= 0 or dst.h <= 0) return null;
-    const kx = src.w / @as(f64, @floatFromInt(dst.w));
-    const ky = src.h / @as(f64, @floatFromInt(dst.h));
-    return .{ .dst = vis, .src = .{
-        .x = src.x + @as(f64, @floatFromInt(vis.x - dst.x)) * kx,
-        .y = src.y + @as(f64, @floatFromInt(vis.y - dst.y)) * ky,
-        .w = @as(f64, @floatFromInt(vis.w)) * kx,
-        .h = @as(f64, @floatFromInt(vis.h)) * ky,
-    } };
-}
-
-/// What the frame draws above a video candidate. Past its capacity it
-/// answers that everything is covered: composing is always correct.
-pub const Above = struct {
-    boxes: [64]Box = undefined,
-    len: usize = 0,
-    overflow: bool = false,
-
-    pub fn add(self: *Above, b: Box) void {
-        if (b.empty()) return;
-        if (self.len == self.boxes.len) {
-            self.overflow = true;
-            return;
-        }
-        self.boxes[self.len] = b;
-        self.len += 1;
-    }
-
-    /// R's four rounded corners of RADIUS physical px: the window's corner
-    /// mask cuts them, which the plane cannot.
-    pub fn addCorners(self: *Above, r: Box, radius: f32) void {
-        if (radius <= 0) return;
-        const s = @min(@as(i32, @intFromFloat(@ceil(radius))), @divTrunc(@min(r.w, r.h), 2));
-        self.add(.{ .x = r.x, .y = r.y, .w = s, .h = s });
-        self.add(.{ .x = r.x + r.w - s, .y = r.y, .w = s, .h = s });
-        self.add(.{ .x = r.x, .y = r.y + r.h - s, .w = s, .h = s });
-        self.add(.{ .x = r.x + r.w - s, .y = r.y + r.h - s, .w = s, .h = s });
-    }
-
-    pub fn meets(self: *const Above, r: Box) bool {
-        if (self.overflow) return true;
-        for (self.boxes[0..self.len]) |b| {
-            if (!b.intersect(r).empty()) return true;
-        }
-        return false;
-    }
-};
-
-/// R inside its glass rim: a 1 px line with a 3 px inward feather
-/// (render/glass.zig), drawn over the window's own pixels. A video on the
-/// plane is cropped to this, so the rim's few pixels at the window's edge
-/// show the window under the video, not the video, and the rest goes on the
-/// plane (a video filling a tiled window's width touches the rim).
-pub fn insideRim(r: Box, scale: f32) Box {
-    const px: i32 = @intFromFloat(@ceil(4.0 * scale));
-    const b = @min(px, @divTrunc(@min(r.w, r.h), 2));
-    return .{ .x = r.x + b, .y = r.y + b, .w = r.w - 2 * b, .h = r.h - 2 * b };
-}
+pub const fourcc_nv12 = m.fourcc_nv12;
+pub const fourcc_p010 = m.fourcc_p010;
+pub const isVideoFormat = m.isVideoFormat;
+pub const coeffs_bt709 = m.coeffs_bt709;
+pub const range_limited = m.range_limited;
+pub const planeColourMatches = m.planeColourMatches;
+pub const FBox = m.FBox;
+pub const Cropped = m.Cropped;
+pub const cropToOutput = m.cropToOutput;
+pub const Above = m.Above;
+pub const insideRim = m.insideRim;
+pub const configKey = m.configKey;
 
 /// State kept per output (its overlay plane), N outputs at most. Each output
 /// has its own overlay layer, and a layer keeps its buffer until a commit to
@@ -132,15 +62,6 @@ pub fn PerOutput(comptime T: type, comptime n: usize) type {
             return &self.vals;
         }
     };
-}
-
-/// What a test-only commit judged: the same key is not tried again after a
-/// rejection, so a configuration DCP refuses costs one extra test, not one
-/// per frame. Buffer size, format and modifier, and the size on screen.
-pub fn configKey(buf_w: i32, buf_h: i32, fourcc: u32, modifier: u64, dst: Box) u64 {
-    var h = std.hash.Wyhash.init(0x7477);
-    h.update(std.mem.asBytes(&[_]i64{ buf_w, buf_h, fourcc, @bitCast(modifier), dst.w, dst.h }));
-    return h.final();
 }
 
 test "video formats are the YCbCr ones the planes convert" {
