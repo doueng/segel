@@ -8,6 +8,9 @@
 ;; order, so results agree to the bit, and its traps (an i32 sum that
 ;; overflows, a float too big for i32) come at the same steps.
 
+;; The scene's geometry, glass parameters and telemetry, in Malm.
+(use "../limits.malm" :as limits :zig "../limits.zig")
+
 ;; A damage rect in physical pixels.
 (defstruct Rect [^i32 x ^i32 y ^i32 w ^i32 h]
   {:defaults {:x 0 :y 0 :w 0 :h 0}
@@ -140,3 +143,127 @@
 (defn ^bool same-rect [^FRect a ^FRect b]
   (and (and (< (abs (- (. a :x) (. b :x))) 0.01f32) (< (abs (- (. a :y) (. b :y))) 0.01f32))
        (and (< (abs (- (. a :w) (. b :w))) 0.01f32) (< (abs (- (. a :h) (. b :h))) 0.01f32))))
+
+;; ---- Liquid Glass parameters & per-window NaN-sentinel overrides ----
+
+(defarray TintVec 4 f32)
+(defarray LightVec 2 f32)
+
+(defstruct GlassParams [^f32 refraction ^f32 bezel ^f32 sharp ^f32 highlight
+                        ^TintVec tint ^LightVec light ^u8 levels]
+  {:defaults {:refraction 11.0f32 :bezel 24.0f32 :sharp 0.6f32 :highlight 1.0f32
+              :tint (array TintVec 0.10f32 0.10f32 0.16f32 0.12f32)
+              :light (array LightVec 0.6f32 0.8f32)
+              :levels 2u8}})
+
+(defstruct GlassOverride [^f32 refraction ^f32 bezel ^f32 sharp ^f32 highlight
+                          ^f32 tint-r ^f32 tint-g ^f32 tint-b ^f32 tint-a]
+  {:defaults {:refraction (nan f32) :bezel (nan f32) :sharp (nan f32) :highlight (nan f32)
+              :tint-r (nan f32) :tint-g (nan f32) :tint-b (nan f32) :tint-a (nan f32)}
+   :methods {:apply glass-override-apply}})
+
+(defn ^GlassParams glass-override-apply [^GlassOverride self ^GlassParams base]
+  (let-mut [p base]
+    (if (not (nan? (. self :refraction))) (set! (. p :refraction) (. self :refraction)) 0.0f32)
+    (if (not (nan? (. self :bezel))) (set! (. p :bezel) (. self :bezel)) 0.0f32)
+    (if (not (nan? (. self :sharp))) (set! (. p :sharp) (. self :sharp)) 0.0f32)
+    (if (not (nan? (. self :highlight))) (set! (. p :highlight) (. self :highlight)) 0.0f32)
+    (if (not (nan? (. self :tint-r)))
+      (do (set! (aget (. p :tint) 0u32) (. self :tint-r))
+          (set! (aget (. p :tint) 1u32) (. self :tint-g))
+          (set! (aget (. p :tint) 2u32) (. self :tint-b))
+          0.0f32)
+      0.0f32)
+    (if (not (nan? (. self :tint-a))) (set! (aget (. p :tint) 3u32) (. self :tint-a)) 0.0f32)
+    p))
+
+;; ---- Atomic barrier & own-damage entries ----
+
+(defstruct BarrierEntry [^u64 win-id ^u32 serial ^bool acked]
+  {:defaults {:win-id 0u64 :serial 0u32 :acked false}})
+
+(defstruct OwnDamage [^u64 win-id ^Rect rect]
+  {:defaults {:win-id 0u64 :rect (Rect 0i32 0i32 0i32 0i32)}})
+
+;; ---- Frame-time & GPU telemetry ring buffers ----
+
+(defarray PerfU32Ring limits/perf-ring-max u32)
+(defarray PerfI64Ring limits/perf-ring-max i64)
+
+(defstruct PerfStats [^PerfU32Ring frame-us ^usize ring-idx ^usize ring-count
+                      ^u64 frames-total ^u64 direct-scanout-frames ^u64 dmabuf-feedback-sent
+                      ^u64 acquire-waits ^u64 overlay-frames ^u64 video-plane-frames
+                      ^u64 video-plane-rejected ^u64 partial-damage-frames ^u64 full-damage-frames
+                      ^u64 blur-passes-run ^u64 blur-passes-skipped
+                      ^u64 glass-bg-builds ^u64 glass-live-builds ^u64 glass-live-reused
+                      ^u64 client-commits ^u64 repaint-px
+                      ^PerfU32Ring gpu-us ^usize gpu-idx ^usize gpu-count ^u64 gpu-frames
+                      ^u64 damage-checked ^u64 damage-mismatch-frames ^u64 damage-mismatch-px-max
+                      ^u64 barriers-committed ^u64 barriers-timed-out ^u32 last-render-us
+                      ^u64 mismatch-frames ^u64 gap-frames ^u64 layouts-opened-now
+                      ^PerfI64Ring frame-start-us ^usize frame-ts-idx
+                      ^i64 last-flip-wait-us ^i64 staged-at-us]
+  {:defaults {:frame-us (array-repeat PerfU32Ring 0u32) :ring-idx 0usize :ring-count 0usize
+              :frames-total 0u64 :direct-scanout-frames 0u64 :dmabuf-feedback-sent 0u64
+              :acquire-waits 0u64 :overlay-frames 0u64 :video-plane-frames 0u64
+              :video-plane-rejected 0u64 :partial-damage-frames 0u64 :full-damage-frames 0u64
+              :blur-passes-run 0u64 :blur-passes-skipped 0u64
+              :glass-bg-builds 0u64 :glass-live-builds 0u64 :glass-live-reused 0u64
+              :client-commits 0u64 :repaint-px 0u64
+              :gpu-us (array-repeat PerfU32Ring 0u32) :gpu-idx 0usize :gpu-count 0usize :gpu-frames 0u64
+              :damage-checked 0u64 :damage-mismatch-frames 0u64 :damage-mismatch-px-max 0u64
+              :barriers-committed 0u64 :barriers-timed-out 0u64 :last-render-us 0u32
+              :mismatch-frames 0u64 :gap-frames 0u64 :layouts-opened-now 0u64
+              :frame-start-us (array-repeat PerfI64Ring 0i64) :frame-ts-idx 0usize
+              :last-flip-wait-us 0i64 :staged-at-us 0i64}
+   :methods {:recordFrameStart perf-record-frame-start
+             :recordFrame perf-record-frame
+             :recordGpu perf-record-gpu
+             :gpuPercentileUs perf-gpu-percentile-us
+             :recordDamageKind perf-record-damage-kind
+             :percentileUs perf-percentile-us}})
+
+(defn- ^void perf-record-frame-start [^(&mut PerfStats) self ^i64 now-us]
+  (set! (aget (. self :frame-start-us) (. self :frame-ts-idx)) now-us)
+  (set! (. self :frame-ts-idx) (rem (+ (. self :frame-ts-idx) 1usize) limits/perf-ring-max))
+  false)
+
+(defn- ^void perf-record-frame [^(&mut PerfStats) self ^u32 us ^bool direct-scanout]
+  (set! (aget (. self :frame-us) (. self :ring-idx)) us)
+  (set! (. self :ring-idx) (rem (+ (. self :ring-idx) 1usize) limits/perf-ring-max))
+  (if (< (. self :ring-count) limits/perf-ring-max)
+    (set! (. self :ring-count) (+ (. self :ring-count) 1usize))
+    0usize)
+  (set! (. self :frames-total) (+ (. self :frames-total) 1u64))
+  (set! (. self :last-render-us) us)
+  (if direct-scanout
+    (set! (. self :direct-scanout-frames) (+ (. self :direct-scanout-frames) 1u64))
+    0u64)
+  false)
+
+(defn- ^void perf-record-gpu [^(&mut PerfStats) self ^u32 us]
+  (set! (aget (. self :gpu-us) (. self :gpu-idx)) us)
+  (set! (. self :gpu-idx) (rem (+ (. self :gpu-idx) 1usize) limits/perf-ring-max))
+  (if (< (. self :gpu-count) limits/perf-ring-max)
+    (set! (. self :gpu-count) (+ (. self :gpu-count) 1usize))
+    0usize)
+  (set! (. self :gpu-frames) (+ (. self :gpu-frames) 1u64))
+  false)
+
+(defn- ^u32 perf-percentile-of [^(& PerfU32Ring) ring ^usize n ^usize pct]
+  (if (= n 0usize)
+    0u32
+    (zig-expr u32 "blk_p: { var tmp: [limits.perf_ring_max]u32 = undefined; @memcpy(tmp[0..$1], ($0)[0..$1]); std.mem.sort(u32, tmp[0..$1], {}, std.sort.asc(u32)); const idx = @min($1 - 1, ($1 * $2) / 100); break :blk_p tmp[idx]; }"
+              ring n pct)))
+
+(defn- ^u32 perf-gpu-percentile-us [^(& PerfStats) self ^usize pct]
+  (perf-percentile-of (. self :gpu-us) (. self :gpu-count) pct))
+
+(defn- ^void perf-record-damage-kind [^(&mut PerfStats) self ^bool partial]
+  (if partial
+    (set! (. self :partial-damage-frames) (+ (. self :partial-damage-frames) 1u64))
+    (set! (. self :full-damage-frames) (+ (. self :full-damage-frames) 1u64)))
+  false)
+
+(defn- ^u32 perf-percentile-us [^(& PerfStats) self ^usize pct]
+  (perf-percentile-of (. self :frame-us) (. self :ring-count) pct))

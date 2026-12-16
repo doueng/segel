@@ -64,17 +64,18 @@ inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) 
     out_a[@as(usize, @intCast(idx))] = v;
     return out_a;
 }
+const limits = @import("../limits.zig");
 pub const Rect = struct {
     x: i32 = 0,
     y: i32 = 0,
     w: i32 = 0,
     h: i32 = 0,
 
-    pub const intersects = m_rect_intersects_2;
+    pub const intersects = m_rect_intersects_1;
 
-    pub const covers = m_rect_covers_3;
+    pub const covers = m_rect_covers_2;
 
-    pub const unionWith = m_rect_union_4;
+    pub const unionWith = m_rect_union_3;
 };
 pub const FRect = struct {
     x: f32,
@@ -90,51 +91,160 @@ pub const Placement = struct {
     clip: bool,
     backdrop: bool,
 };
-const A_Uv_1 = [4]f32;
-fn m_rect_intersects_2(a_14: Rect, b_15: Rect) bool {
-    if (((((a_14).w <= rt(i32, 0)) or ((a_14).h <= rt(i32, 0))) or (((b_15).w <= rt(i32, 0)) or ((b_15).h <= rt(i32, 0))))) { return rt(bool, false); } else { return ((((a_14).x < ((b_15).x + (b_15).w)) and ((b_15).x < ((a_14).x + (a_14).w))) and (((a_14).y < ((b_15).y + (b_15).h)) and ((b_15).y < ((a_14).y + (a_14).h)))); }
+pub const GlassParams = struct {
+    refraction: f32 = 11.0,
+    bezel: f32 = 24.0,
+    sharp: f32 = 0.6000000238418579,
+    highlight: f32 = 1.0,
+    tint: TintVec = .{ 0.10000000149011612, 0.10000000149011612, 0.1599999964237213, 0.11999999731779099 },
+    light: LightVec = .{ 0.6000000238418579, 0.800000011920929 },
+    levels: u8 = 2,
+};
+pub const GlassOverride = struct {
+    refraction: f32 = std.math.nan(f32),
+    bezel: f32 = std.math.nan(f32),
+    sharp: f32 = std.math.nan(f32),
+    highlight: f32 = std.math.nan(f32),
+    tint_r: f32 = std.math.nan(f32),
+    tint_g: f32 = std.math.nan(f32),
+    tint_b: f32 = std.math.nan(f32),
+    tint_a: f32 = std.math.nan(f32),
+
+    pub const apply = m_glass_override_apply_13;
+};
+pub const BarrierEntry = struct {
+    win_id: u64 = 0,
+    serial: u32 = 0,
+    acked: bool = false,
+};
+pub const OwnDamage = struct {
+    win_id: u64 = 0,
+    rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+};
+pub const PerfStats = struct {
+    frame_us: PerfU32Ring = @splat(0),
+    ring_idx: usize = 0,
+    ring_count: usize = 0,
+    frames_total: u64 = 0,
+    direct_scanout_frames: u64 = 0,
+    dmabuf_feedback_sent: u64 = 0,
+    acquire_waits: u64 = 0,
+    overlay_frames: u64 = 0,
+    video_plane_frames: u64 = 0,
+    video_plane_rejected: u64 = 0,
+    partial_damage_frames: u64 = 0,
+    full_damage_frames: u64 = 0,
+    blur_passes_run: u64 = 0,
+    blur_passes_skipped: u64 = 0,
+    glass_bg_builds: u64 = 0,
+    glass_live_builds: u64 = 0,
+    glass_live_reused: u64 = 0,
+    client_commits: u64 = 0,
+    repaint_px: u64 = 0,
+    gpu_us: PerfU32Ring = @splat(0),
+    gpu_idx: usize = 0,
+    gpu_count: usize = 0,
+    gpu_frames: u64 = 0,
+    damage_checked: u64 = 0,
+    damage_mismatch_frames: u64 = 0,
+    damage_mismatch_px_max: u64 = 0,
+    barriers_committed: u64 = 0,
+    barriers_timed_out: u64 = 0,
+    last_render_us: u32 = 0,
+    mismatch_frames: u64 = 0,
+    gap_frames: u64 = 0,
+    layouts_opened_now: u64 = 0,
+    frame_start_us: PerfI64Ring = @splat(0),
+    frame_ts_idx: usize = 0,
+    last_flip_wait_us: i64 = 0,
+    staged_at_us: i64 = 0,
+
+    pub const recordFrameStart = m_perf_record_frame_start_14;
+
+    pub const recordFrame = m_perf_record_frame_15;
+
+    pub const recordGpu = m_perf_record_gpu_16;
+
+    pub const gpuPercentileUs = m_perf_gpu_percentile_us_18;
+
+    pub const recordDamageKind = m_perf_record_damage_kind_19;
+
+    pub const percentileUs = m_perf_percentile_us_20;
+};
+pub const Uv = [4]f32;
+pub const TintVec = [4]f32;
+pub const LightVec = [2]f32;
+pub const PerfU32Ring = [256]u32;
+pub const PerfI64Ring = [256]i64;
+fn m_rect_intersects_1(a_21: Rect, b_22: Rect) bool {
+    if (((((a_21).w <= rt(i32, 0)) or ((a_21).h <= rt(i32, 0))) or (((b_22).w <= rt(i32, 0)) or ((b_22).h <= rt(i32, 0))))) { return rt(bool, false); } else { return ((((a_21).x < ((b_22).x + (b_22).w)) and ((b_22).x < ((a_21).x + (a_21).w))) and (((a_21).y < ((b_22).y + (b_22).h)) and ((b_22).y < ((a_21).y + (a_21).h)))); }
 }
-fn m_rect_covers_3(a_17: Rect, b_18: Rect) bool {
-    return ((((a_17).x <= (b_18).x) and ((a_17).y <= (b_18).y)) and ((((a_17).x + (a_17).w) >= ((b_18).x + (b_18).w)) and (((a_17).y + (a_17).h) >= ((b_18).y + (b_18).h))));
+fn m_rect_covers_2(a_24: Rect, b_25: Rect) bool {
+    return ((((a_24).x <= (b_25).x) and ((a_24).y <= (b_25).y)) and ((((a_24).x + (a_24).w) >= ((b_25).x + (b_25).w)) and (((a_24).y + (a_24).h) >= ((b_25).y + (b_25).h))));
 }
-fn m_rect_union_4(a_20: Rect, b_21: Rect) Rect {
-    if ((((a_20).w <= rt(i32, 0)) or ((a_20).h <= rt(i32, 0)))) { return b_21; } else { if ((((b_21).w <= rt(i32, 0)) or ((b_21).h <= rt(i32, 0)))) { return a_20; } else { { const x1_23: i32 = @min((a_20).x, (b_21).x); const y1_24: i32 = @min((a_20).y, (b_21).y); const x2_25: i32 = @max(((a_20).x + (a_20).w), ((b_21).x + (b_21).w)); const y2_26: i32 = @max(((a_20).y + (a_20).h), ((b_21).y + (b_21).h)); return Rect{ .x = x1_23, .y = y1_24, .w = (x2_25 - x1_23), .h = (y2_26 - y1_24) }; } } }
+fn m_rect_union_3(a_27: Rect, b_28: Rect) Rect {
+    if ((((a_27).w <= rt(i32, 0)) or ((a_27).h <= rt(i32, 0)))) { return b_28; } else { if ((((b_28).w <= rt(i32, 0)) or ((b_28).h <= rt(i32, 0)))) { return a_27; } else { { const x1_30: i32 = @min((a_27).x, (b_28).x); const y1_31: i32 = @min((a_27).y, (b_28).y); const x2_32: i32 = @max(((a_27).x + (a_27).w), ((b_28).x + (b_28).w)); const y2_33: i32 = @max(((a_27).y + (a_27).h), ((b_28).y + (b_28).h)); return Rect{ .x = x1_30, .y = y1_31, .w = (x2_32 - x1_30), .h = (y2_33 - y1_31) }; } } }
 }
-fn m_to_physical_5(logical_27: f32, scale_28: f32) i32 {
-    return @as(i32, @intFromFloat(@round((logical_27 * scale_28))));
+fn m_to_physical_4(logical_34: f32, scale_35: f32) i32 {
+    return @as(i32, @intFromFloat(@round((logical_34 * scale_35))));
 }
-fn m_within_one_6(d_30: i32) bool {
-    return ((d_30 <= rt(i32, 1)) and (d_30 >= rt(i32, -1)));
+fn m_within_one_5(d_37: i32) bool {
+    return ((d_37 <= rt(i32, 1)) and (d_37 >= rt(i32, -1)));
 }
-fn m_place_buffer_7(sw_32: i32, sh_33: i32, gx_34: i32, gy_35: i32, gw_36: i32, gh_37: i32, slot_w_38: i32, slot_h_39: i32, px_40: f32, py_41: f32, pw_42: f32, ph_43: f32, scale_44: f32) Placement {
-    { const none_46: Placement = Placement{ .x = px_40, .y = py_41, .w = pw_42, .h = ph_43, .clip = rt(bool, false), .backdrop = rt(bool, false) }; if (((sw_32 <= rt(i32, 0)) or (sh_33 <= rt(i32, 0)))) { return none_46; } else { { const geo_w_47: i32 = (if ((gw_36 > rt(i32, 0))) gw_36 else sw_32); const geo_h_48: i32 = (if ((gh_37 > rt(i32, 0))) gh_37 else sh_33); const off_x_49: i32 = (if ((gw_36 > rt(i32, 0))) gx_34 else rt(i32, 0)); const off_y_50: i32 = (if ((gh_37 > rt(i32, 0))) gy_35 else rt(i32, 0)); if ((((m_within_one_6((geo_w_47 - slot_w_38)) and m_within_one_6((geo_h_48 - slot_h_39))) and ((off_x_49 == rt(i32, 0)) and (off_y_50 == rt(i32, 0)))) and ((sw_32 == geo_w_47) and (sh_33 == geo_h_48)))) { return none_46; } else { return Placement{ .x = (px_40 - @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(off_x_49)), scale_44)))), .y = (py_41 - @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(off_y_50)), scale_44)))), .w = @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(sw_32)), scale_44))), .h = @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(sh_33)), scale_44))), .clip = rt(bool, true), .backdrop = ((geo_w_47 < (slot_w_38 - rt(i32, 1))) or (geo_h_48 < (slot_h_39 - rt(i32, 1)))) }; } } } }
+fn m_place_buffer_6(sw_39: i32, sh_40: i32, gx_41: i32, gy_42: i32, gw_43: i32, gh_44: i32, slot_w_45: i32, slot_h_46: i32, px_47: f32, py_48: f32, pw_49: f32, ph_50: f32, scale_51: f32) Placement {
+    { const none_53: Placement = Placement{ .x = px_47, .y = py_48, .w = pw_49, .h = ph_50, .clip = rt(bool, false), .backdrop = rt(bool, false) }; if (((sw_39 <= rt(i32, 0)) or (sh_40 <= rt(i32, 0)))) { return none_53; } else { { const geo_w_54: i32 = (if ((gw_43 > rt(i32, 0))) gw_43 else sw_39); const geo_h_55: i32 = (if ((gh_44 > rt(i32, 0))) gh_44 else sh_40); const off_x_56: i32 = (if ((gw_43 > rt(i32, 0))) gx_41 else rt(i32, 0)); const off_y_57: i32 = (if ((gh_44 > rt(i32, 0))) gy_42 else rt(i32, 0)); if ((((m_within_one_5((geo_w_54 - slot_w_45)) and m_within_one_5((geo_h_55 - slot_h_46))) and ((off_x_56 == rt(i32, 0)) and (off_y_57 == rt(i32, 0)))) and ((sw_39 == geo_w_54) and (sh_40 == geo_h_55)))) { return none_53; } else { return Placement{ .x = (px_47 - @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(off_x_56)), scale_51)))), .y = (py_48 - @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(off_y_57)), scale_51)))), .w = @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(sw_39)), scale_51))), .h = @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(sh_40)), scale_51))), .clip = rt(bool, true), .backdrop = ((geo_w_54 < (slot_w_45 - rt(i32, 1))) or (geo_h_55 < (slot_h_46 - rt(i32, 1)))) }; } } } }
 }
-fn m_popup_rect_8(ox_51: f32, oy_52: f32, sx_53: i32, sy_54: i32, sw_55: i32, sh_56: i32, scale_57: f32) FRect {
-    return FRect{ .x = (ox_51 + @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(sx_53)), scale_57)))), .y = (oy_52 + @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(sy_54)), scale_57)))), .w = @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(@max(sw_55, rt(i32, 0)))), scale_57))), .h = @as(f32, @floatFromInt(m_to_physical_5(@as(f32, @floatFromInt(@max(sh_56, rt(i32, 0)))), scale_57))) };
+fn m_popup_rect_7(ox_58: f32, oy_59: f32, sx_60: i32, sy_61: i32, sw_62: i32, sh_63: i32, scale_64: f32) FRect {
+    return FRect{ .x = (ox_58 + @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(sx_60)), scale_64)))), .y = (oy_59 + @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(sy_61)), scale_64)))), .w = @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(@max(sw_62, rt(i32, 0)))), scale_64))), .h = @as(f32, @floatFromInt(m_to_physical_4(@as(f32, @floatFromInt(@max(sh_63, rt(i32, 0)))), scale_64))) };
 }
-fn m_source_uv_9(sx_59: f64, sy_60: f64, sw_61: f64, sh_62: f64, bw_63: i32, bh_64: i32) A_Uv_1 {
-    { var uv_66: A_Uv_1 = @as(A_Uv_1, undefined); _ = &uv_66; if ((((bw_63 <= rt(i32, 0)) or (bh_64 <= rt(i32, 0))) or ((sw_61 <= rt(f64, 0.0)) or (sh_62 <= rt(f64, 0.0))))) { { const iblk1_0: u32 = rt(u32, 0); const vblk1: f32 = rt(f32, 0.0); if (comptime safe_mode) { if (mneg(iblk1_0) or iblk1_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk1_0))] = vblk1; } { const iblk2_0: u32 = rt(u32, 1); const vblk2: f32 = rt(f32, 0.0); if (comptime safe_mode) { if (mneg(iblk2_0) or iblk2_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk2_0))] = vblk2; } { const iblk3_0: u32 = rt(u32, 2); const vblk3: f32 = rt(f32, 1.0); if (comptime safe_mode) { if (mneg(iblk3_0) or iblk3_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk3_0))] = vblk3; } { const iblk4_0: u32 = rt(u32, 3); const vblk4: f32 = rt(f32, 1.0); if (comptime safe_mode) { if (mneg(iblk4_0) or iblk4_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk4_0))] = vblk4; } return uv_66; } else { { const fw_67: f64 = @as(f64, @floatFromInt(bw_63)); const fh_68: f64 = @as(f64, @floatFromInt(bh_64)); { const iblk5_0: u32 = rt(u32, 0); const vblk5: f32 = @as(f32, @floatCast((sx_59 / fw_67))); if (comptime safe_mode) { if (mneg(iblk5_0) or iblk5_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk5_0))] = vblk5; } { const iblk6_0: u32 = rt(u32, 1); const vblk6: f32 = @as(f32, @floatCast((sy_60 / fh_68))); if (comptime safe_mode) { if (mneg(iblk6_0) or iblk6_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk6_0))] = vblk6; } { const iblk7_0: u32 = rt(u32, 2); const vblk7: f32 = @as(f32, @floatCast((sw_61 / fw_67))); if (comptime safe_mode) { if (mneg(iblk7_0) or iblk7_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk7_0))] = vblk7; } { const iblk8_0: u32 = rt(u32, 3); const vblk8: f32 = @as(f32, @floatCast((sh_62 / fh_68))); if (comptime safe_mode) { if (mneg(iblk8_0) or iblk8_0 >= 4) @panic("index out of bounds"); } uv_66[@as(usize, @intCast(iblk8_0))] = vblk8; } return uv_66; } } }
+fn m_source_uv_8(sx_66: f64, sy_67: f64, sw_68: f64, sh_69: f64, bw_70: i32, bh_71: i32) Uv {
+    { var uv_73: Uv = @as(Uv, undefined); _ = &uv_73; if ((((bw_70 <= rt(i32, 0)) or (bh_71 <= rt(i32, 0))) or ((sw_68 <= rt(f64, 0.0)) or (sh_69 <= rt(f64, 0.0))))) { { const iblk1_0: u32 = rt(u32, 0); const vblk1: f32 = rt(f32, 0.0); if (comptime safe_mode) { if (mneg(iblk1_0) or iblk1_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk1_0))] = vblk1; } { const iblk2_0: u32 = rt(u32, 1); const vblk2: f32 = rt(f32, 0.0); if (comptime safe_mode) { if (mneg(iblk2_0) or iblk2_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk2_0))] = vblk2; } { const iblk3_0: u32 = rt(u32, 2); const vblk3: f32 = rt(f32, 1.0); if (comptime safe_mode) { if (mneg(iblk3_0) or iblk3_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk3_0))] = vblk3; } { const iblk4_0: u32 = rt(u32, 3); const vblk4: f32 = rt(f32, 1.0); if (comptime safe_mode) { if (mneg(iblk4_0) or iblk4_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk4_0))] = vblk4; } return uv_73; } else { { const fw_74: f64 = @as(f64, @floatFromInt(bw_70)); const fh_75: f64 = @as(f64, @floatFromInt(bh_71)); { const iblk5_0: u32 = rt(u32, 0); const vblk5: f32 = @as(f32, @floatCast((sx_66 / fw_74))); if (comptime safe_mode) { if (mneg(iblk5_0) or iblk5_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk5_0))] = vblk5; } { const iblk6_0: u32 = rt(u32, 1); const vblk6: f32 = @as(f32, @floatCast((sy_67 / fh_75))); if (comptime safe_mode) { if (mneg(iblk6_0) or iblk6_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk6_0))] = vblk6; } { const iblk7_0: u32 = rt(u32, 2); const vblk7: f32 = @as(f32, @floatCast((sw_68 / fw_74))); if (comptime safe_mode) { if (mneg(iblk7_0) or iblk7_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk7_0))] = vblk7; } { const iblk8_0: u32 = rt(u32, 3); const vblk8: f32 = @as(f32, @floatCast((sh_69 / fh_75))); if (comptime safe_mode) { if (mneg(iblk8_0) or iblk8_0 >= 4) @panic("index out of bounds"); } uv_73[@as(usize, @intCast(iblk8_0))] = vblk8; } return uv_73; } } }
 }
-fn m_cover_rect_10(iw_69: i32, ih_70: i32, ow_71: f32, oh_72: f32) FRect {
-    if (((iw_69 <= rt(i32, 0)) or (ih_70 <= rt(i32, 0)))) { return FRect{ .x = rt(f32, 0.0), .y = rt(f32, 0.0), .w = ow_71, .h = oh_72 }; } else { { const fw_74: f32 = @as(f32, @floatFromInt(iw_69)); const fh_75: f32 = @as(f32, @floatFromInt(ih_70)); const k_76: f32 = @max((ow_71 / fw_74), (oh_72 / fh_75)); const w_77: f32 = (fw_74 * k_76); const h_78: f32 = (fh_75 * k_76); return FRect{ .x = ((ow_71 - w_77) / rt(f32, 2.0)), .y = ((oh_72 - h_78) / rt(f32, 2.0)), .w = w_77, .h = h_78 }; } }
+fn m_cover_rect_9(iw_76: i32, ih_77: i32, ow_78: f32, oh_79: f32) FRect {
+    if (((iw_76 <= rt(i32, 0)) or (ih_77 <= rt(i32, 0)))) { return FRect{ .x = rt(f32, 0.0), .y = rt(f32, 0.0), .w = ow_78, .h = oh_79 }; } else { { const fw_81: f32 = @as(f32, @floatFromInt(iw_76)); const fh_82: f32 = @as(f32, @floatFromInt(ih_77)); const k_83: f32 = @max((ow_78 / fw_81), (oh_79 / fh_82)); const w_84: f32 = (fw_81 * k_83); const h_85: f32 = (fh_82 * k_83); return FRect{ .x = ((ow_78 - w_84) / rt(f32, 2.0)), .y = ((oh_79 - h_85) / rt(f32, 2.0)), .w = w_84, .h = h_85 }; } }
 }
-fn m_ease_out_11(t_79: f32) f32 {
-    { const u_81: f32 = (rt(f32, 1.0) - @max(rt(f32, 0.0), @min(t_79, rt(f32, 1.0)))); return (rt(f32, 1.0) - ((u_81 * u_81) * u_81)); }
+fn m_ease_out_10(t_86: f32) f32 {
+    { const u_88: f32 = (rt(f32, 1.0) - @max(rt(f32, 0.0), @min(t_86, rt(f32, 1.0)))); return (rt(f32, 1.0) - ((u_88 * u_88) * u_88)); }
 }
-fn m_lerp_rect_12(a_82: FRect, b_83: FRect, k_84: f32) FRect {
-    return FRect{ .x = ((a_82).x + (((b_83).x - (a_82).x) * k_84)), .y = ((a_82).y + (((b_83).y - (a_82).y) * k_84)), .w = ((a_82).w + (((b_83).w - (a_82).w) * k_84)), .h = ((a_82).h + (((b_83).h - (a_82).h) * k_84)) };
+fn m_lerp_rect_11(a_89: FRect, b_90: FRect, k_91: f32) FRect {
+    return FRect{ .x = ((a_89).x + (((b_90).x - (a_89).x) * k_91)), .y = ((a_89).y + (((b_90).y - (a_89).y) * k_91)), .w = ((a_89).w + (((b_90).w - (a_89).w) * k_91)), .h = ((a_89).h + (((b_90).h - (a_89).h) * k_91)) };
 }
-fn m_same_rect_13(a_86: FRect, b_87: FRect) bool {
-    return (((@abs(((a_86).x - (b_87).x)) < rt(f32, 0.009999999776482582)) and (@abs(((a_86).y - (b_87).y)) < rt(f32, 0.009999999776482582))) and ((@abs(((a_86).w - (b_87).w)) < rt(f32, 0.009999999776482582)) and (@abs(((a_86).h - (b_87).h)) < rt(f32, 0.009999999776482582))));
+fn m_same_rect_12(a_93: FRect, b_94: FRect) bool {
+    return (((@abs(((a_93).x - (b_94).x)) < rt(f32, 0.009999999776482582)) and (@abs(((a_93).y - (b_94).y)) < rt(f32, 0.009999999776482582))) and ((@abs(((a_93).w - (b_94).w)) < rt(f32, 0.009999999776482582)) and (@abs(((a_93).h - (b_94).h)) < rt(f32, 0.009999999776482582))));
 }
-pub const rect_intersects = m_rect_intersects_2;
-pub const rect_covers = m_rect_covers_3;
-pub const rect_union = m_rect_union_4;
-pub const to_physical = m_to_physical_5;
-pub const place_buffer = m_place_buffer_7;
-pub const popup_rect = m_popup_rect_8;
-pub const source_uv = m_source_uv_9;
-pub const cover_rect = m_cover_rect_10;
-pub const ease_out = m_ease_out_11;
-pub const lerp_rect = m_lerp_rect_12;
-pub const same_rect = m_same_rect_13;
+fn m_glass_override_apply_13(self_96: GlassOverride, base_97: GlassParams) GlassParams {
+    { var p_99: GlassParams = base_97; _ = &p_99; _ = (if (!std.math.isNan((self_96).refraction)) blk9: { const vblk9: f32 = (self_96).refraction; p_99.refraction = vblk9; break :blk9 vblk9; } else rt(f32, 0.0)); _ = (if (!std.math.isNan((self_96).bezel)) blk10: { const vblk10: f32 = (self_96).bezel; p_99.bezel = vblk10; break :blk10 vblk10; } else rt(f32, 0.0)); _ = (if (!std.math.isNan((self_96).sharp)) blk11: { const vblk11: f32 = (self_96).sharp; p_99.sharp = vblk11; break :blk11 vblk11; } else rt(f32, 0.0)); _ = (if (!std.math.isNan((self_96).highlight)) blk12: { const vblk12: f32 = (self_96).highlight; p_99.highlight = vblk12; break :blk12 vblk12; } else rt(f32, 0.0)); _ = (if (!std.math.isNan((self_96).tint_r)) blk13: { { const iblk14_1: u32 = rt(u32, 0); const vblk14: f32 = (self_96).tint_r; if (comptime safe_mode) { if (mneg(iblk14_1) or iblk14_1 >= 4) @panic("index out of bounds"); } p_99.tint[@as(usize, @intCast(iblk14_1))] = vblk14; } { const iblk15_1: u32 = rt(u32, 1); const vblk15: f32 = (self_96).tint_g; if (comptime safe_mode) { if (mneg(iblk15_1) or iblk15_1 >= 4) @panic("index out of bounds"); } p_99.tint[@as(usize, @intCast(iblk15_1))] = vblk15; } { const iblk16_1: u32 = rt(u32, 2); const vblk16: f32 = (self_96).tint_b; if (comptime safe_mode) { if (mneg(iblk16_1) or iblk16_1 >= 4) @panic("index out of bounds"); } p_99.tint[@as(usize, @intCast(iblk16_1))] = vblk16; } break :blk13 rt(f32, 0.0); } else rt(f32, 0.0)); _ = (if (!std.math.isNan((self_96).tint_a)) blk17: { const iblk17_1: u32 = rt(u32, 3); const vblk17: f32 = (self_96).tint_a; if (comptime safe_mode) { if (mneg(iblk17_1) or iblk17_1 >= 4) @panic("index out of bounds"); } p_99.tint[@as(usize, @intCast(iblk17_1))] = vblk17; break :blk17 vblk17; } else rt(f32, 0.0)); return p_99; }
+}
+fn m_perf_record_frame_start_14(self_100: *PerfStats, now_us_101: i64) void {
+    _ = blk18: { { const iblk19_1: usize = (self_100.*).frame_ts_idx; const vblk19: i64 = now_us_101; if (comptime safe_mode) { if (mneg(iblk19_1) or iblk19_1 >= 256) @panic("index out of bounds"); } self_100.*.frame_start_us[@as(usize, @intCast(iblk19_1))] = vblk19; } { const vblk20: usize = mrem(((self_100.*).frame_ts_idx + rt(usize, 1)), rt(usize, 256)); self_100.*.frame_ts_idx = vblk20; } break :blk18 rt(bool, false); };
+}
+fn m_perf_record_frame_15(self_103: *PerfStats, us_104: u32, direct_scanout_105: bool) void {
+    _ = blk21: { { const iblk22_1: usize = (self_103.*).ring_idx; const vblk22: u32 = us_104; if (comptime safe_mode) { if (mneg(iblk22_1) or iblk22_1 >= 256) @panic("index out of bounds"); } self_103.*.frame_us[@as(usize, @intCast(iblk22_1))] = vblk22; } { const vblk23: usize = mrem(((self_103.*).ring_idx + rt(usize, 1)), rt(usize, 256)); self_103.*.ring_idx = vblk23; } _ = (if (((self_103.*).ring_count < rt(usize, 256))) blk24: { const vblk24: usize = ((self_103.*).ring_count + rt(usize, 1)); self_103.*.ring_count = vblk24; break :blk24 vblk24; } else rt(usize, 0)); { const vblk25: u64 = ((self_103.*).frames_total + rt(u64, 1)); self_103.*.frames_total = vblk25; } { const vblk26: u32 = us_104; self_103.*.last_render_us = vblk26; } _ = (if (direct_scanout_105) blk27: { const vblk27: u64 = ((self_103.*).direct_scanout_frames + rt(u64, 1)); self_103.*.direct_scanout_frames = vblk27; break :blk27 vblk27; } else rt(u64, 0)); break :blk21 rt(bool, false); };
+}
+fn m_perf_record_gpu_16(self_107: *PerfStats, us_108: u32) void {
+    _ = blk28: { { const iblk29_1: usize = (self_107.*).gpu_idx; const vblk29: u32 = us_108; if (comptime safe_mode) { if (mneg(iblk29_1) or iblk29_1 >= 256) @panic("index out of bounds"); } self_107.*.gpu_us[@as(usize, @intCast(iblk29_1))] = vblk29; } { const vblk30: usize = mrem(((self_107.*).gpu_idx + rt(usize, 1)), rt(usize, 256)); self_107.*.gpu_idx = vblk30; } _ = (if (((self_107.*).gpu_count < rt(usize, 256))) blk31: { const vblk31: usize = ((self_107.*).gpu_count + rt(usize, 1)); self_107.*.gpu_count = vblk31; break :blk31 vblk31; } else rt(usize, 0)); { const vblk32: u64 = ((self_107.*).gpu_frames + rt(u64, 1)); self_107.*.gpu_frames = vblk32; } break :blk28 rt(bool, false); };
+}
+fn m_perf_percentile_of_17(ring_110: *const PerfU32Ring, n_111: usize, pct_112: usize) u32 {
+    if ((n_111 == rt(usize, 0))) { return rt(u32, 0); } else { return blk_p: { var tmp: [limits.perf_ring_max]u32 = undefined; @memcpy(tmp[0..n_111], (ring_110.*)[0..n_111]); std.mem.sort(u32, tmp[0..n_111], {}, std.sort.asc(u32)); const idx = @min(n_111 - 1, (n_111 * pct_112) / 100); break :blk_p tmp[idx]; }; }
+}
+fn m_perf_gpu_percentile_us_18(self_114: *const PerfStats, pct_115: usize) u32 {
+    return m_perf_percentile_of_17(&((self_114.*).gpu_us), (self_114.*).gpu_count, pct_115);
+}
+fn m_perf_record_damage_kind_19(self_117: *PerfStats, partial_118: bool) void {
+    _ = blk33: { _ = (if (partial_118) blk34: { const vblk34: u64 = ((self_117.*).partial_damage_frames + rt(u64, 1)); self_117.*.partial_damage_frames = vblk34; break :blk34 vblk34; } else blk35: { const vblk35: u64 = ((self_117.*).full_damage_frames + rt(u64, 1)); self_117.*.full_damage_frames = vblk35; break :blk35 vblk35; }); break :blk33 rt(bool, false); };
+}
+fn m_perf_percentile_us_20(self_120: *const PerfStats, pct_121: usize) u32 {
+    return m_perf_percentile_of_17(&((self_120.*).frame_us), (self_120.*).ring_count, pct_121);
+}
+pub const rect_intersects = m_rect_intersects_1;
+pub const rect_covers = m_rect_covers_2;
+pub const rect_union = m_rect_union_3;
+pub const to_physical = m_to_physical_4;
+pub const place_buffer = m_place_buffer_6;
+pub const popup_rect = m_popup_rect_7;
+pub const source_uv = m_source_uv_8;
+pub const cover_rect = m_cover_rect_9;
+pub const ease_out = m_ease_out_10;
+pub const lerp_rect = m_lerp_rect_11;
+pub const same_rect = m_same_rect_12;
+pub const glass_override_apply = m_glass_override_apply_13;

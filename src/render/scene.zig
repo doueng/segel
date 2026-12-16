@@ -32,50 +32,8 @@ pub const sourceUv = geo.source_uv;
 /// The wallpaper's rect covering an output, as Dusk's `:fit :cover`.
 pub const coverRect = geo.cover_rect;
 
-/// The Liquid Glass look (set-visuals! :glass-*), used by render/glass.zig.
-/// Compositor.init sets these (Scene.resetVisuals): segel's compositor lives in
-/// zeroed static bytes, where field defaults never apply.
-pub const GlassParams = struct {
-    /// Largest shift of the backdrop at the very edge, logical px. The shader
-    /// caps it at 0.45 x bezel: more would fold the band into a mirror image.
-    refraction: f32 = 11.0,
-    /// Width of the lens band inside the edge, logical px.
-    bezel: f32 = 24.0,
-    /// How much of the unblurred backdrop shows through the lens band (0..1).
-    sharp: f32 = 0.6,
-    /// Rim and specular strength (0 turns them off).
-    highlight: f32 = 1.0,
-    /// Tint mixed over the blur: rgb and amount.
-    tint: [4]f32 = .{ 0.10, 0.10, 0.16, 0.12 },
-    /// Direction the light comes from (screen space, y down): top left.
-    light: [2]f32 = .{ 0.6, 0.8 },
-    /// Dual-Kawase levels below the 1/4-scale copy (1..3): more is blurrier.
-    levels: u8 = 2,
-};
-
-/// One window's glass rule parameters (a :glass map in a window rule): each
-/// field left NaN takes the global value from set-visuals!.
-pub const GlassOverride = struct {
-    refraction: f32 = std.math.nan(f32),
-    bezel: f32 = std.math.nan(f32),
-    sharp: f32 = std.math.nan(f32),
-    highlight: f32 = std.math.nan(f32),
-    tint_r: f32 = std.math.nan(f32),
-    tint_g: f32 = std.math.nan(f32),
-    tint_b: f32 = std.math.nan(f32),
-    tint_a: f32 = std.math.nan(f32),
-
-    pub fn apply(self: GlassOverride, base: GlassParams) GlassParams {
-        var p = base;
-        if (!std.math.isNan(self.refraction)) p.refraction = self.refraction;
-        if (!std.math.isNan(self.bezel)) p.bezel = self.bezel;
-        if (!std.math.isNan(self.sharp)) p.sharp = self.sharp;
-        if (!std.math.isNan(self.highlight)) p.highlight = self.highlight;
-        if (!std.math.isNan(self.tint_r)) p.tint = .{ self.tint_r, self.tint_g, self.tint_b, p.tint[3] };
-        if (!std.math.isNan(self.tint_a)) p.tint[3] = self.tint_a;
-        return p;
-    }
-};
+pub const GlassParams = geo.GlassParams;
+pub const GlassOverride = geo.GlassOverride;
 
 pub const PlacedWindow = struct {
     win_id: u64 = 0,
@@ -110,115 +68,8 @@ pub const easeOut = geo.ease_out;
 pub const lerpRect = geo.lerp_rect;
 const sameRect = geo.same_rect;
 
-pub const BarrierEntry = struct {
-    win_id: u64 = 0,
-    serial: u32 = 0,
-    acked: bool = false,
-};
-
-pub const PerfStats = struct {
-    frame_us: [limits.perf_ring_max]u32 = @splat(0),
-    ring_idx: usize = 0,
-    ring_count: usize = 0,
-    frames_total: u64 = 0,
-    direct_scanout_frames: u64 = 0,
-    dmabuf_feedback_sent: u64 = 0,
-    /// GPU waits for a client's explicit-sync acquire point before sampling its buffer (T420).
-    acquire_waits: u64 = 0,
-    overlay_frames: u64 = 0,
-    /// Frames that showed a video on the overlay plane (T477, render/plane.zig),
-    /// and plane configurations a test-only commit refused.
-    video_plane_frames: u64 = 0,
-    video_plane_rejected: u64 = 0,
-    partial_damage_frames: u64 = 0,
-    full_damage_frames: u64 = 0,
-    /// Glass under segel's own cards (launcher, OSD, notifications): live
-    /// blurs built, and frames that reused one (perf :blur-run, :blur-skipped).
-    blur_passes_run: u64 = 0,
-    blur_passes_skipped: u64 = 0,
-    glass_bg_builds: u64 = 0,
-    glass_live_builds: u64 = 0,
-    glass_live_reused: u64 = 0,
-    /// Client commits that damaged something: what an idle frame may answer.
-    client_commits: u64 = 0,
-    /// Physical pixels each composed frame repainted (its scissor), summed.
-    repaint_px: u64 = 0,
-    /// GPU time of composed frames (GL_EXT_disjoint_timer_query), us; a ring
-    /// like frame_us. gpu_frames counts frames timed.
-    gpu_us: [limits.perf_ring_max]u32 = @splat(0),
-    gpu_idx: usize = 0,
-    gpu_count: usize = 0,
-    gpu_frames: u64 = 0,
-    /// The damage check (set-damage-check!): frames compared against a full
-    /// redraw, frames that differed, and the most pixels that did.
-    damage_checked: u64 = 0,
-    damage_mismatch_frames: u64 = 0,
-    damage_mismatch_px_max: u64 = 0,
-    barriers_committed: u64 = 0,
-    barriers_timed_out: u64 = 0,
-    last_render_us: u32 = 0,
-    /// Frames that showed a window whose buffer did not match its layout rect
-    /// (stretched, squashed or cropped while the client caught up): visible jank.
-    mismatch_frames: u64 = 0,
-    /// Of those, frames where a buffer was smaller than its slot, so the backdrop
-    /// showed beside it (a gap). A larger buffer is only clipped at its slot's edge.
-    gap_frames: u64 = 0,
-    /// Layouts that showed at once, without the wait they would have had,
-    /// because they opened a window.
-    layouts_opened_now: u64 = 0,
-    /// Monotonic start time (us) of each recent frame, for pacing.
-    frame_start_us: [limits.perf_ring_max]i64 = @splat(0),
-    frame_ts_idx: usize = 0,
-    /// How long the last staged layout waited for its clients before it showed (us).
-    last_flip_wait_us: i64 = 0,
-    staged_at_us: i64 = 0,
-
-    pub fn recordFrameStart(self: *PerfStats, now_us: i64) void {
-        self.frame_start_us[self.frame_ts_idx] = now_us;
-        self.frame_ts_idx = (self.frame_ts_idx + 1) % limits.perf_ring_max;
-    }
-
-    pub fn recordFrame(self: *PerfStats, us: u32, direct_scanout: bool) void {
-        self.frame_us[self.ring_idx] = us;
-        self.ring_idx = (self.ring_idx + 1) % limits.perf_ring_max;
-        if (self.ring_count < limits.perf_ring_max) self.ring_count += 1;
-        self.frames_total += 1;
-        self.last_render_us = us;
-        if (direct_scanout) self.direct_scanout_frames += 1;
-    }
-
-    pub fn recordGpu(self: *PerfStats, us: u32) void {
-        self.gpu_us[self.gpu_idx] = us;
-        self.gpu_idx = (self.gpu_idx + 1) % limits.perf_ring_max;
-        if (self.gpu_count < limits.perf_ring_max) self.gpu_count += 1;
-        self.gpu_frames += 1;
-    }
-
-    pub fn gpuPercentileUs(self: *const PerfStats, pct: usize) u32 {
-        return percentileOf(self.gpu_us[0..self.gpu_count], pct);
-    }
-
-    pub fn recordDamageKind(self: *PerfStats, partial: bool) void {
-        if (partial) {
-            self.partial_damage_frames += 1;
-        } else {
-            self.full_damage_frames += 1;
-        }
-    }
-
-    pub fn percentileUs(self: *const PerfStats, pct: usize) u32 {
-        return percentileOf(self.frame_us[0..self.ring_count], pct);
-    }
-
-    fn percentileOf(xs: []const u32, pct: usize) u32 {
-        if (xs.len == 0) return 0;
-        var tmp: [limits.perf_ring_max]u32 = undefined;
-        @memcpy(tmp[0..xs.len], xs);
-        std.mem.sort(u32, tmp[0..xs.len], {}, std.sort.asc(u32));
-        const idx = @min(xs.len - 1, (xs.len * pct) / 100);
-        return tmp[idx];
-    }
-};
+pub const BarrierEntry = geo.BarrierEntry;
+pub const PerfStats = geo.PerfStats;
 
 pub const Scene = struct {
     /// Currently visible layout (swapped atomically when configure barrier finishes).
@@ -288,7 +139,7 @@ pub const Scene = struct {
     motion_start_ms: i64 = 0,
     moving: bool = false,
 
-    pub const OwnDamage = struct { win_id: u64 = 0, rect: Rect = .{} };
+    pub const OwnDamage = geo.OwnDamage;
 
     /// The look's defaults, which zeroed memory lacks (Compositor.init).
     pub fn resetVisuals(self: *Scene) void {
