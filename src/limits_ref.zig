@@ -88,8 +88,13 @@ pub const glass_live_max: usize = 8;
 pub const atlas_width: u32 = 2048;
 pub const atlas_height: u32 = 2048;
 
-/// Maximum cached glyph entries across font faces/sizes.
-pub const glyph_cache_max: usize = 4096;
+/// Maximum cached glyph entries across font faces/sizes (mono + prose + italic + emoji).
+pub const glyph_cache_max: usize = 8192;
+
+/// SGTG v2 static bounds (shared-memory surfaces and GPU image texture pool).
+pub const sgtg2_surfaces_max: usize = 64;
+pub const sgtg2_images_max: usize = 256;
+pub const sgtg2_image_bytes_max: usize = 320 * 1024 * 1024;
 
 /// Maximum simultaneous IPC control socket clients (segel ctl / event streams).
 pub const ipc_clients_max: usize = 32;

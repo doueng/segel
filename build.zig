@@ -48,8 +48,10 @@ pub fn build(b: *std.Build) void {
     // (virke's trace module). docs/zig-perf-tooling.html in ~/guix.
     const prof = @import("virke").profileOption(b);
     const virke = b.dependency("virke", .{ .target = target, .optimize = optimize, .tracy = tracy });
+    const virke_sgtg2 = b.dependency("virke_sgtg2", .{ .target = target, .optimize = optimize });
     const sys = virke.module("sys");
     const trace = virke.module("trace");
+    const sgtg2 = virke_sgtg2.module("sgtg2");
 
     // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
     // xdg-shell-enum.h and other staging enums itself, but still includes this header).
@@ -79,6 +81,7 @@ pub fn build(b: *std.Build) void {
     mod.addImport("trace", trace);
     mod.addImport("snabb", snabb);
     mod.addImport("sys", sys);
+    mod.addImport("sgtg2", sgtg2);
     mod.addIncludePath(gen_headers.getDirectory());
     mod.addCMacro("WLR_USE_UNSTABLE", "1");
 
@@ -156,28 +159,31 @@ pub fn build(b: *std.Build) void {
     });
     tmod.addImport("sys", sys);
     tmod.addImport("trace", trace);
+    tmod.addImport("sgtg2", sgtg2);
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Zig unit and invariant tests, and that segel reaches into no other project");
     test_step.dependOn(&run_tests.step);
-    // deps/snabb until snabb is a pinned package too.
-    test_step.dependOn(@import("virke").guard(b, virke, &.{"deps/snabb"}));
+    // deps/snabb and deps/virke until pinned packages are pushed.
+    test_step.dependOn(@import("virke").guard(b, virke, &.{ "deps/snabb", "deps/virke" }));
 
     // The benchmarks (bench/main.zig) on the scene's frame path as segel
     // ships it: zig build bench, perf, check-allocations and profile
     // (virke's benchSteps); bench/baseline.json is the gate's baseline.
+    const bench_segel_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench_api.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .strip = false,
+        .omit_frame_pointer = false,
+    });
+    bench_segel_mod.addImport("sgtg2", virke_sgtg2.module("sgtg2"));
     @import("virke").benchSteps(b, virke, .{
         .project = "segel",
         .root_source_file = b.path("bench/main.zig"),
         .target = target,
         .optimize = .ReleaseSafe,
-        .imports = &.{.{ .name = "segel", .module = b.createModule(.{
-            .root_source_file = b.path("src/bench_api.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .strip = false,
-            .omit_frame_pointer = false,
-        }) }},
+        .imports = &.{.{ .name = "segel", .module = bench_segel_mod }},
     });
 
     // The Malm modules (T503): malm emit-module compiles each .malm to the

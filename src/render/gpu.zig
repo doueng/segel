@@ -27,6 +27,9 @@ const clip_mod = @import("clip.zig");
 const plane = @import("plane.zig");
 const snapshot_mod = @import("snapshot.zig");
 const termgrid_mod = @import("termgrid.zig");
+const sgtg2 = @import("sgtg2");
+const sgtg2_core = @import("sgtg2_core.zig");
+const sgtg2_pool = @import("sgtg2_pool.zig");
 const audit_mod = @import("audit.zig");
 const Box = clip_mod.Box;
 const Clip = clip_mod.Clip;
@@ -704,6 +707,8 @@ pub const GpuRenderer = struct {
     snaps: snapshot_mod.SnapshotPool = .{},
     /// Compositor-direct lock-free shared-memory terminal cell-grid pool (SGTG v1).
     termgrid: termgrid_mod.TermGridPool = .{},
+    /// Compositor-direct typed GPU scene/grid surface protocol pool (SGTG v2).
+    sgtg2: sgtg2_pool.Sgtg2Pool = .{},
     /// Compositor-internal flicker & pixel audit oracle (SEGEL_FRAME_AUDIT=1).
     audit: audit_mod.FrameAudit = .{},
 
@@ -763,6 +768,7 @@ pub const GpuRenderer = struct {
     }
 
     pub fn deinit(self: *GpuRenderer) void {
+        self.sgtg2.deinit();
         self.termgrid.deinit();
         self.atlas.deinit();
         if (self.wp_rgb) |buf| {
@@ -1087,9 +1093,10 @@ pub const GpuRenderer = struct {
         if (!c.wlr_renderer_is_gles2(wlr_renderer)) return;
         const db = drawnBox(pw, scale);
         if (db.w <= 1 or db.h <= 1) return;
-        const grid_snap = self.termgrid.snapshotFor(@intCast(win_id));
-        const tex = if (grid_snap == null) (c.wlr_surface_get_texture(surf) orelse return) else null;
-        if (grid_snap == null) {
+        const v2_snap = self.sgtg2.snapshotFor(win_id);
+        const grid_snap = if (v2_snap == null) self.termgrid.snapshotFor(@intCast(win_id)) else null;
+        const tex = if (v2_snap == null and grid_snap == null) (c.wlr_surface_get_texture(surf) orelse return) else null;
+        if (v2_snap == null and grid_snap == null) {
             if (!c.wlr_texture_is_gles2(tex.?)) return;
             // Skip capturing a 1x1 suspend placeholder.
             if (surf.*.current.buffer_width <= 1 and surf.*.current.buffer_height <= 1) return;
@@ -1120,7 +1127,19 @@ pub const GpuRenderer = struct {
         const proj = [4]f32{ 2.0 / fw, 2.0 / fh, -1.0, -1.0 };
 
         var has_alpha = false;
-        if (grid_snap) |gsnap| {
+        if (v2_snap) |v2| {
+            has_alpha = (v2.res.meta.flags & sgtg2.FLAG_OPAQUE) == 0;
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, slot.fb);
+            c.glViewport(0, 0, db.w, db.h);
+            c.glDisable(c.GL_SCISSOR_TEST);
+            c.glDisable(c.GL_DEPTH_TEST);
+            c.glEnable(c.GL_BLEND);
+            c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+            c.glClearColor(0.0, 0.0, 0.0, 0.0);
+            c.glClear(c.GL_COLOR_BUFFER_BIT);
+            self.drawTermGridV2(proj, 0.0, 0.0, fw, fh, 0.0, 0.0, .{}, 1.0, v2);
+            c.glFlush();
+        } else if (grid_snap) |gsnap| {
             has_alpha = !gsnap.isOpaque();
             c.glBindFramebuffer(c.GL_FRAMEBUFFER, slot.fb);
             c.glViewport(0, 0, db.w, db.h);
@@ -1352,6 +1371,7 @@ pub const GpuRenderer = struct {
         const scanout_surf: ?*c.wlr_surface = blk: {
             if (self.snaps.hasActive()) break :blk null;
             const win_id = scene.directScanoutCandidate(logical_w, logical_h) orelse break :blk null;
+            if (self.sgtg2.hasReadySurface(win_id)) break :blk null;
             if (self.termgrid.hasReadyGrid(@intCast(win_id))) break :blk null;
             const surf = lookup.get_surface(lookup.ctx, win_id) orelse break :blk null;
             if (hasMappedPopup(surf)) break :blk null;
@@ -1811,6 +1831,9 @@ pub const GpuRenderer = struct {
     /// True when window ID's buffer may be translucent (an ARGB buffer), so
     /// what lies behind it shows even where it covers everything.
     fn windowHasAlpha(self: *GpuRenderer, fr: Frame, id: u64) bool {
+        if (self.sgtg2.snapshotFor(id)) |v2| {
+            return (v2.res.meta.flags & sgtg2.FLAG_OPAQUE) == 0;
+        }
         if (self.termgrid.snapshotFor(@intCast(id))) |gsnap| {
             return !gsnap.isOpaque();
         }
@@ -1824,6 +1847,7 @@ pub const GpuRenderer = struct {
 
     /// True when drawFrame draws window ID (and so its glass).
     fn windowDrawable(self: *GpuRenderer, fr: Frame, id: u64) bool {
+        if (self.sgtg2.hasReadySurface(id)) return true;
         if (self.termgrid.hasReadyGrid(@intCast(id))) return true;
         const surf = fr.lookup.get_surface(fr.lookup.ctx, id) orelse return false;
         const tex = c.wlr_surface_get_texture(surf) orelse return false;
@@ -1937,6 +1961,9 @@ pub const GpuRenderer = struct {
             }
         }
 
+        // Upload any newly attached SGTG v2 GPU image textures once per frame.
+        self.sgtg2.uploadPendingImages();
+
         // Visible Wayland windows with analytical SDF rounded corners + 1px borders.
         for (scene.active_wins[0..scene.active_len]) |pw| {
             const db = drawnBox(pw, scale);
@@ -1946,6 +1973,21 @@ pub const GpuRenderer = struct {
             const pheight: f32 = @floatFromInt(db.h);
             const pradius: f32 = if (pw.fullscreen) 0.0 else pw.radius * scale;
             const pborder: f32 = pw.border_w * scale;
+
+            // SGTG v2 typed shared-memory scene/grid surface path (kaj, tern, skal).
+            if (self.sgtg2.snapshotFor(pw.win_id)) |v2| {
+                self.audit.grid_frames += 1;
+                self.audit.sgtg2_frames += 1;
+                const glass_src = self.glassSource(fr, plan, pw.win_id, clip);
+                if (glass_src) |gs| self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
+                if (glass_src != null) self.bindQuadVbo();
+                self.drawTermGridV2(proj, px, py, pwidth, pheight, pradius, pborder, pw.border_col, pw.opacity, v2);
+                if (glass_src) |gs| {
+                    self.glass.drawRim(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);
+                    self.bindQuadVbo();
+                }
+                continue;
+            }
 
             // Compositor-direct AGX GPU cell-grid path (SGTG v1): renders directly
             // from brygga-panes' lock-free shared-memory grid with zero dma-bufs
@@ -2123,7 +2165,7 @@ pub const GpuRenderer = struct {
         if (self.audit.enabled) {
             self.audit.recordSceneFrame(scene, self.activeGhostArea(), fr.logical_w, fr.logical_h, @intCast(@divTrunc(sys.nanoTimestamp(), 1_000_000)));
             for (scene.active_wins[0..scene.active_len]) |pw| {
-                if (self.audit.isNewlyVisible(pw.win_id) and self.termgrid.isKnownSlot(@intCast(pw.win_id))) {
+                if (self.audit.isNewlyVisible(pw.win_id) and (self.termgrid.isKnownSlot(@intCast(pw.win_id)) or self.sgtg2.hasReadySurface(pw.win_id))) {
                     self.auditPanePixelsGles(drawnBox(pw, scale), phys_w, phys_h);
                 }
             }
@@ -2608,6 +2650,438 @@ pub const GpuRenderer = struct {
                 }
                 flushGl(&self.p_term_glyph, proj, px, py, pwidth, pheight, pradius, tex, want_color, &gverts, gn);
             }
+        }
+
+        c.glDisableVertexAttribArray(2);
+        self.bindQuadVbo();
+    }
+
+    /// Render an SGTG v2 typed scene/grid surface directly on the AGX GPU:
+    ///   - SDF background + below_bg GPU images
+    ///   - LayerRects (layer 0) + TableDesc zebra/borders/selection
+    ///   - Monospace cell grid (fractional scroll_x/y_px) + below_text GPU images
+    ///   - Proportional/italic/bold TextSpans (layer 0) + above_text GPU images
+    ///   - Sticky TableDesc headers / LayerRects / TextSpans (layer >= 1, un-scrolled)
+    ///   - Sub-pixel cursor
+    /// Zero heap allocations on the 60 Hz frame path.
+    fn drawTermGridV2(
+        self: *GpuRenderer,
+        proj: [4]f32,
+        px: f32,
+        py: f32,
+        pwidth: f32,
+        pheight: f32,
+        pradius: f32,
+        pborder: f32,
+        border_col: ui.Color,
+        opacity: f32,
+        snap: sgtg2_pool.V2Snapshot,
+    ) void {
+        const hdr = snap.slab.hdr;
+        const meta = snap.res.meta;
+        const slot = snap.res.slot;
+
+        const bg4 = sgtg2_core.unpackRgba(meta.bg_rgba);
+        const bg_col = ui.Color{ .r = bg4[0], .g = bg4[1], .b = bg4[2], .a = bg4[3] * opacity };
+        const b_col = ui.Color{ .r = border_col.r, .g = border_col.g, .b = border_col.b, .a = border_col.a * opacity };
+        self.bindQuadVbo();
+        self.drawUiQuad(proj, px, py, pwidth, pheight, 0.0, pradius, pborder, bg_col, b_col, 0.0);
+
+        const scroll_x = meta.scroll_x_px;
+        const scroll_y = meta.scroll_y_px;
+        const ox = px + @as(f32, @floatFromInt(meta.pad_x)) - scroll_x;
+        const oy = py + @as(f32, @floatFromInt(meta.pad_y)) - scroll_y;
+        const cw: f32 = @floatFromInt(@max(hdr.cell_w, 1));
+        const ch: f32 = @floatFromInt(@max(hdr.cell_h, 1));
+        const cols: usize = meta.cols;
+        const rows: usize = meta.rows;
+        const cell_limit = @min(@as(usize, meta.cell_count), sgtg2.MAX_CELLS);
+
+        // Helper to draw GPU images for a specific layer (0=below_bg, 1=below_text, 2=above_text).
+        const img_count = @min(@as(usize, meta.image_count), sgtg2.MAX_IMAGES);
+        const drawImagesLayer = struct {
+            fn run(
+                r: *GpuRenderer,
+                prj: [4]f32,
+                sx: f32,
+                sy: f32,
+                scx: f32,
+                scy: f32,
+                op: f32,
+                surf_id: u64,
+                imgs: []const sgtg2.ImagePlacement,
+                target_layer: u8,
+            ) void {
+                for (imgs) |im| {
+                    if (im.layer != target_layer) continue;
+                    const tex_info = r.sgtg2.findImageTex(surf_id, im.image_id) orelse continue;
+                    const prog = if (tex_info.gl_target == c.GL_TEXTURE_EXTERNAL_OES and r.p_winext.prog != 0)
+                        &r.p_winext
+                    else
+                        &r.p_win2d;
+                    const apply_scroll = (im.flags & sgtg2.IMG_APPLY_SCROLL) != 0;
+                    const dx = sx + im.dst_x - (if (apply_scroll) scx else 0.0);
+                    const dy = sy + im.dst_y - (if (apply_scroll) scy else 0.0);
+                    const rad = if ((im.flags & sgtg2.IMG_ROUNDED_CLIP) != 0) im.radius_px else 0.0;
+                    const uv = [4]f32{ im.src_u0, im.src_v0, im.src_u1 - im.src_u0, im.src_v1 - im.src_v0 };
+                    r.bindQuadVbo();
+                    r.drawTexturedQuadUv(prog, tex_info.gl_target, tex_info.gl_tex, prj, dx, dy, im.dst_w, im.dst_h, rad, 0.0, .{}, im.opacity * op, true, uv);
+                }
+            }
+        }.run;
+
+        // 1. below_bg GPU images
+        drawImagesLayer(self, proj, px, py, scroll_x, scroll_y, opacity, snap.surface_id, slot.images[0..img_count], 0);
+
+        // 2. Layer 0 SDF LayerRects + TableDesc backgrounds/zebra/selection
+        const rect_count = @min(@as(usize, meta.rect_count), sgtg2.MAX_RECTS);
+        const table_count = @min(@as(usize, meta.table_count), sgtg2.MAX_TABLES);
+        self.bindQuadVbo();
+        for (slot.rects[0..rect_count]) |rc| {
+            if (rc.layer != 0) continue;
+            const apply_scroll = (rc.flags & sgtg2.RECT_APPLY_SCROLL) != 0;
+            const rx = px + rc.x_px - (if (apply_scroll) scroll_x else 0.0);
+            const ry = py + rc.y_px - (if (apply_scroll) scroll_y else 0.0);
+            const f4 = sgtg2_core.unpackRgba(rc.fill_rgba);
+            const br4 = sgtg2_core.unpackRgba(rc.border_rgba);
+            self.drawUiQuad(proj, rx, ry, rc.w_px, rc.h_px, 0.0, rc.radius_px, rc.border_w_px, .{ .r = f4[0], .g = f4[1], .b = f4[2], .a = f4[3] * opacity }, .{ .r = br4[0], .g = br4[1], .b = br4[2], .a = br4[3] * opacity }, 0.0);
+        }
+        for (slot.tables[0..table_count]) |tbl| {
+            const tx = px + tbl.x_px;
+            const ty = py + tbl.y_px;
+            if ((tbl.flags & sgtg2.TABLE_BORDERED) != 0) {
+                self.drawUiQuad(proj, tx, ty, tbl.w_px, tbl.h_px, 0.0, 6.0, 1.0, .{ .r = 0.09, .g = 0.10, .b = 0.14, .a = 0.85 * opacity }, .{ .r = 0.25, .g = 0.28, .b = 0.36, .a = 0.9 * opacity }, 0.0);
+            }
+            // Zebra rows & selected row pill
+            for (0..tbl.vis_rows) |r_i| {
+                const ry = ty + tbl.header_h_px + @as(f32, @floatFromInt(r_i)) * tbl.row_h_px;
+                if (ry >= ty + tbl.h_px) break;
+                const logical_row: i32 = @intCast(tbl.scroll_row + r_i);
+                if (logical_row == tbl.selected_row) {
+                    self.drawUiQuad(proj, tx + 2.0, ry, @max(tbl.w_px - 4.0, 0.0), tbl.row_h_px, 0.0, 4.0, 0.0, .{ .r = 0.22, .g = 0.45, .b = 0.65, .a = 0.35 * opacity }, .{}, 0.0);
+                } else if ((tbl.flags & sgtg2.TABLE_ZEBRA) != 0 and (r_i & 1) == 1) {
+                    self.drawUiQuad(proj, tx + 1.0, ry, @max(tbl.w_px - 2.0, 0.0), tbl.row_h_px, 0.0, 0.0, 0.0, .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 0.03 * opacity }, .{}, 0.0);
+                }
+            }
+        }
+
+        // 3. Cell-grid coalesced backgrounds, decorations, and sub-pixel cursor
+        if (self.p_term_bg.prog != 0) {
+            const BG_BATCH_QUADS = 256;
+            var verts: [BG_BATCH_QUADS * 6 * 6]f32 = undefined;
+            var nq: usize = 0;
+
+            const flushBg = struct {
+                fn run(prog: *const QuadProg, prj: [4]f32, cx: f32, cy: f32, cw_: f32, ch_: f32, rad: f32, v: []const f32, count: usize) void {
+                    if (count == 0) return;
+                    c.glUseProgram(prog.prog);
+                    c.glUniform4fv(prog.u_proj, 1, &prj);
+                    c.glUniform4f(prog.u_clip_rect, cx, cy, cw_, ch_);
+                    c.glUniform1f(prog.u_clip_radius, rad);
+                    c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
+                    c.glEnableVertexAttribArray(0);
+                    c.glEnableVertexAttribArray(1);
+                    c.glDisableVertexAttribArray(2);
+                    c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 6 * @sizeOf(f32), v.ptr);
+                    c.glVertexAttribPointer(1, 4, c.GL_FLOAT, c.GL_FALSE, 6 * @sizeOf(f32), v.ptr + 2);
+                    c.glDrawArrays(c.GL_TRIANGLES, 0, @intCast(count * 6));
+                }
+            }.run;
+
+            const pushRect = struct {
+                fn run(
+                    prog: *const QuadProg,
+                    prj: [4]f32,
+                    clx: f32,
+                    cly: f32,
+                    clw: f32,
+                    clh: f32,
+                    rad: f32,
+                    v: *[BG_BATCH_QUADS * 6 * 6]f32,
+                    nq_ptr: *usize,
+                    x0: f32,
+                    y0: f32,
+                    x1: f32,
+                    y1: f32,
+                    col: [4]f32,
+                ) void {
+                    if (x1 <= x0 or y1 <= y0 or col[3] <= 0.001) return;
+                    if (nq_ptr.* >= BG_BATCH_QUADS) {
+                        flushBg(prog, prj, clx, cly, clw, clh, rad, v, nq_ptr.*);
+                        nq_ptr.* = 0;
+                    }
+                    const base = nq_ptr.* * 36;
+                    const pts = [6][2]f32{
+                        .{ x0, y0 }, .{ x1, y0 }, .{ x0, y1 },
+                        .{ x1, y0 }, .{ x1, y1 }, .{ x0, y1 },
+                    };
+                    for (pts, 0..) |pt, k| {
+                        const o = base + k * 6;
+                        v[o + 0] = pt[0];
+                        v[o + 1] = pt[1];
+                        v[o + 2] = col[0];
+                        v[o + 3] = col[1];
+                        v[o + 4] = col[2];
+                        v[o + 5] = col[3];
+                    }
+                    nq_ptr.* += 1;
+                }
+            }.run;
+
+            var runs: [512]sgtg2_core.BgRun = undefined;
+            for (0..rows) |y| {
+                const row_off = y * cols;
+                if (row_off + cols > cell_limit) break;
+                const row_cells = slot.cells[row_off .. row_off + cols];
+                const ry0 = oy + @as(f32, @floatFromInt(y)) * ch;
+                const ry1 = ry0 + ch;
+                if (ry1 < py) continue;
+                if (ry0 > py + pheight) break;
+
+                const nr = sgtg2_core.coalesceRowBg(row_cells, &runs);
+                for (runs[0..nr]) |run| {
+                    var c4 = sgtg2_core.unpackRgba(run.rgba);
+                    c4[3] *= opacity;
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, ox + @as(f32, @floatFromInt(run.x0)) * cw, ry0, ox + @as(f32, @floatFromInt(run.x1)) * cw, ry1, c4);
+                }
+                for (row_cells, 0..) |cell, x| {
+                    const ul = (cell.attrs & sgtg2.ATTR_UNDERLINE_MASK) >> sgtg2.ATTR_UNDERLINE_SHIFT;
+                    const st = (cell.attrs & sgtg2.ATTR_STRIKETHROUGH) != 0;
+                    const ov = (cell.attrs & sgtg2.ATTR_OVERLINE) != 0;
+                    if (ul == 0 and !st and !ov) continue;
+                    const span_w: f32 = if ((cell.attrs & sgtg2.ATTR_WIDE) != 0) 2.0 * cw else cw;
+                    const rx0 = ox + @as(f32, @floatFromInt(x)) * cw;
+                    const rx1 = rx0 + span_w;
+                    var fc = sgtg2_core.unpackRgba(cell.fg_rgba);
+                    fc[3] *= opacity;
+                    if (ul != 0) {
+                        const uy = ry0 + @as(f32, @floatFromInt(hdr.ul_pos));
+                        const ut = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1.0);
+                        pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, rx0, uy, rx1, uy + ut, fc);
+                    }
+                    if (st) {
+                        const sy = ry0 + @as(f32, @floatFromInt(hdr.st_pos));
+                        const sth = @max(@as(f32, @floatFromInt(hdr.st_th)), 1.0);
+                        pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, rx0, sy, rx1, sy + sth, fc);
+                    }
+                    if (ov) {
+                        const ot = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1.0);
+                        pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, rx0, ry0, rx1, ry0 + ot, fc);
+                    }
+                }
+            }
+
+            // Sub-pixel cursor
+            if ((meta.flags & sgtg2.FLAG_CURSOR_VIS) != 0 and meta.cursor_w_px > 0 and meta.cursor_h_px > 0) {
+                const cx0 = px + meta.cursor_x_px - scroll_x;
+                const cy0 = py + meta.cursor_y_px - scroll_y;
+                const cx1 = cx0 + meta.cursor_w_px;
+                const cy1 = cy0 + meta.cursor_h_px;
+                var cc = sgtg2_core.unpackRgba(meta.cursor_rgba);
+                cc[3] *= opacity;
+                const focused = (meta.flags & sgtg2.FLAG_FOCUSED) != 0;
+                const th = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1.0);
+                if (focused and meta.cursor_style == sgtg2.CURSOR_BLOCK) {
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx0, cy0, cx1, cy1, cc);
+                } else if (meta.cursor_style == sgtg2.CURSOR_BAR) {
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx0, cy0, cx0 + th, cy1, cc);
+                } else if (meta.cursor_style == sgtg2.CURSOR_UNDERLINE) {
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx0, cy1 - th, cx1, cy1, cc);
+                } else {
+                    const b = @max(th * 0.5, 1.0);
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx0, cy0, cx1, cy0 + b, cc);
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx0, cy1 - b, cx1, cy1, cc);
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx0, cy0, cx0 + b, cy1, cc);
+                    pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx1 - b, cy0, cx1, cy1, cc);
+                }
+            }
+            flushBg(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, nq);
+        }
+
+        // 4. below_text GPU images (inline varv-images & Kitty graphics)
+        drawImagesLayer(self, proj, px, py, scroll_x, scroll_y, opacity, snap.surface_id, slot.images[0..img_count], 1);
+
+        // 5. Batched monospace cell glyphs + proportional/styled TextSpans (layer 0..2)
+        const span_count = @min(@as(usize, meta.span_count), sgtg2.MAX_SPANS);
+        if (self.p_term_glyph.prog != 0) {
+            var has_color = false;
+            const font_px: u16 = @max(hdr.base_font_px, 6);
+
+            // Pre-rasterize cell glyphs
+            for (slot.cells[0..cell_limit]) |cell| {
+                if (cell.cp == 0 or cell.cp == ' ' or cell.cp == 0x10EEEE or cell.cp > 0x10FFFF) continue;
+                if ((cell.attrs & sgtg2.ATTR_SPACER) != 0) continue;
+                const style: u8 = @as(u8, if ((cell.attrs & sgtg2.ATTR_BOLD) != 0) 1 else 0) |
+                    @as(u8, if ((cell.attrs & sgtg2.ATTR_ITALIC) != 0) 2 else 0);
+                if (self.atlas.getGlyphStyled(@intCast(cell.cp), font_px, style)) |g| {
+                    if (g.color) has_color = true;
+                }
+            }
+            // Pre-rasterize TextSpan glyphs (and count invalid out-of-bounds spans)
+            for (slot.spans[0..span_count]) |*sp| {
+                const txt = sgtg2.spanText(slot, &meta, sp) orelse {
+                    self.audit.sgtg_invalid_frames += 1;
+                    continue;
+                };
+                const sp_px: u16 = @max(sp.font_px, 6);
+                var it = self.atlas.layoutStyled(txt, sp_px, sp.face_id);
+                while (it.next()) |pl| {
+                    if (pl.g.color) has_color = true;
+                }
+            }
+            self.atlas.syncGpu();
+
+            const GL_BATCH_QUADS = 256;
+            var gverts: [GL_BATCH_QUADS * 6 * 8]f32 = undefined;
+            const pass_count: usize = if (has_color and self.atlas.gl_tex_color != 0) 2 else 1;
+            const asc_f: f32 = @floatFromInt(hdr.asc);
+
+            const flushGl = struct {
+                fn run(prog: *const QuadProg, prj: [4]f32, clx: f32, cly: f32, clw: f32, clh: f32, rad: f32, tex_: c.GLuint, is_col: bool, v: []const f32, count: usize) void {
+                    if (count == 0) return;
+                    c.glUseProgram(prog.prog);
+                    c.glUniform4fv(prog.u_proj, 1, &prj);
+                    c.glUniform4f(prog.u_clip_rect, clx, cly, clw, clh);
+                    c.glUniform1f(prog.u_clip_radius, rad);
+                    c.glUniform1f(prog.u_is_color, if (is_col) 1.0 else 0.0);
+                    c.glActiveTexture(c.GL_TEXTURE0);
+                    c.glBindTexture(c.GL_TEXTURE_2D, tex_);
+                    c.glUniform1i(prog.u_atlas, 0);
+                    c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
+                    c.glEnableVertexAttribArray(0);
+                    c.glEnableVertexAttribArray(1);
+                    c.glEnableVertexAttribArray(2);
+                    c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 8 * @sizeOf(f32), v.ptr);
+                    c.glVertexAttribPointer(1, 2, c.GL_FLOAT, c.GL_FALSE, 8 * @sizeOf(f32), v.ptr + 2);
+                    c.glVertexAttribPointer(2, 4, c.GL_FLOAT, c.GL_FALSE, 8 * @sizeOf(f32), v.ptr + 4);
+                    c.glDrawArrays(c.GL_TRIANGLES, 0, @intCast(count * 6));
+                }
+            }.run;
+
+            for (0..pass_count) |pass_idx| {
+                const want_color = (pass_idx == 1);
+                const tex = if (want_color) self.atlas.gl_tex_color else self.atlas.gl_tex;
+                if (tex == 0) continue;
+                var gn: usize = 0;
+
+                // 5a. Monospace cell grid glyphs
+                for (0..rows) |y| {
+                    const row_off = y * cols;
+                    if (row_off + cols > cell_limit) break;
+                    const ry0 = oy + @as(f32, @floatFromInt(y)) * ch;
+                    if (ry0 + ch < py) continue;
+                    if (ry0 > py + pheight) break;
+                    const base_y = @round(ry0 + asc_f);
+                    const row_cells = slot.cells[row_off .. row_off + cols];
+                    for (row_cells, 0..) |cell, x| {
+                        if (cell.cp == 0 or cell.cp == ' ' or cell.cp == 0x10EEEE or cell.cp > 0x10FFFF) continue;
+                        if ((cell.attrs & sgtg2.ATTR_SPACER) != 0) continue;
+                        const style: u8 = @as(u8, if ((cell.attrs & sgtg2.ATTR_BOLD) != 0) 1 else 0) |
+                            @as(u8, if ((cell.attrs & sgtg2.ATTR_ITALIC) != 0) 2 else 0);
+                        const g = self.atlas.getGlyphStyled(@intCast(cell.cp), font_px, style) orelse continue;
+                        if (g.color != want_color or g.w <= 0 or g.h <= 0) continue;
+
+                        if (gn >= GL_BATCH_QUADS) {
+                            flushGl(&self.p_term_glyph, proj, px, py, pwidth, pheight, pradius, tex, want_color, &gverts, gn);
+                            gn = 0;
+                        }
+                        var fc = sgtg2_core.unpackRgba(cell.fg_rgba);
+                        fc[3] *= opacity;
+                        const gx0 = @round(ox + @as(f32, @floatFromInt(x)) * cw) + @as(f32, @floatFromInt(g.bearing_x));
+                        const gy0 = base_y - @as(f32, @floatFromInt(g.bearing_y));
+                        const gx1 = gx0 + @as(f32, @floatFromInt(g.w));
+                        const gy1 = gy0 + @as(f32, @floatFromInt(g.h));
+                        const base = gn * 48;
+                        const pts = [6][4]f32{
+                            .{ gx0, gy0, g.u0, g.v0 }, .{ gx1, gy0, g.u1, g.v0 }, .{ gx0, gy1, g.u0, g.v1 },
+                            .{ gx1, gy0, g.u1, g.v0 }, .{ gx1, gy1, g.u1, g.v1 }, .{ gx0, gy1, g.u0, g.v1 },
+                        };
+                        for (pts, 0..) |pt, k| {
+                            const o = base + k * 8;
+                            gverts[o + 0] = pt[0];
+                            gverts[o + 1] = pt[1];
+                            gverts[o + 2] = pt[2];
+                            gverts[o + 3] = pt[3];
+                            gverts[o + 4] = fc[0];
+                            gverts[o + 5] = fc[1];
+                            gverts[o + 6] = fc[2];
+                            gverts[o + 7] = fc[3];
+                        }
+                        gn += 1;
+                    }
+                }
+                flushGl(&self.p_term_glyph, proj, px, py, pwidth, pheight, pradius, tex, want_color, &gverts, gn);
+                gn = 0;
+
+                // 5b. Proportional / styled TextSpans (layer 0 content first, then sticky headers/popups)
+                for ([_]u8{ 0, 1, 2 }) |target_layer| {
+                    for (slot.spans[0..span_count]) |*sp| {
+                        if (sp.layer != target_layer) continue;
+                        const txt = sgtg2.spanText(slot, &meta, sp) orelse continue;
+                        const apply_scroll = (sp.layer == 0) and ((sp.flags & sgtg2.SPAN_APPLY_SCROLL) != 0);
+                        const sx0 = px + sp.x_px - (if (apply_scroll) scroll_x else 0.0);
+                        const sy0 = py + sp.y_px - (if (apply_scroll) scroll_y else 0.0);
+                        if (sy0 < py - 128.0 or sy0 > py + pheight + 128.0) continue;
+
+                        const clx = if (sp.clip_w > 0) px + @as(f32, @floatFromInt(sp.clip_x)) else px;
+                        const cly = if (sp.clip_h > 0) py + @as(f32, @floatFromInt(sp.clip_y)) else py;
+                        const clw = if (sp.clip_w > 0) @as(f32, @floatFromInt(sp.clip_w)) else pwidth;
+                        const clh = if (sp.clip_h > 0) @as(f32, @floatFromInt(sp.clip_h)) else pheight;
+                        const custom_clip = (sp.clip_w > 0 and sp.clip_h > 0);
+                        if (custom_clip and gn > 0) {
+                            flushGl(&self.p_term_glyph, proj, px, py, pwidth, pheight, pradius, tex, want_color, &gverts, gn);
+                            gn = 0;
+                        }
+
+                        var fc = sgtg2_core.unpackRgba(sp.fg_rgba);
+                        fc[3] *= opacity;
+                        const sp_px: u16 = @max(sp.font_px, 6);
+                        var it = self.atlas.layoutStyled(txt, sp_px, sp.face_id);
+                        while (it.next()) |pl| {
+                            const g = pl.g;
+                            if (g.color != want_color or g.w <= 0 or g.h <= 0) continue;
+                            if (gn >= GL_BATCH_QUADS) {
+                                flushGl(&self.p_term_glyph, proj, clx, cly, clw, clh, if (custom_clip) 0.0 else pradius, tex, want_color, &gverts, gn);
+                                gn = 0;
+                            }
+                            const gx0 = @round(sx0 + pl.pen_x) + @as(f32, @floatFromInt(g.bearing_x));
+                            const gy0 = @round(sy0) - @as(f32, @floatFromInt(g.bearing_y));
+                            const gx1 = gx0 + @as(f32, @floatFromInt(g.w));
+                            const gy1 = gy0 + @as(f32, @floatFromInt(g.h));
+                            const base = gn * 48;
+                            const pts = [6][4]f32{
+                                .{ gx0, gy0, g.u0, g.v0 }, .{ gx1, gy0, g.u1, g.v0 }, .{ gx0, gy1, g.u0, g.v1 },
+                                .{ gx1, gy0, g.u1, g.v0 }, .{ gx1, gy1, g.u1, g.v1 }, .{ gx0, gy1, g.u0, g.v1 },
+                            };
+                            for (pts, 0..) |pt, k| {
+                                const o = base + k * 8;
+                                gverts[o + 0] = pt[0];
+                                gverts[o + 1] = pt[1];
+                                gverts[o + 2] = pt[2];
+                                gverts[o + 3] = pt[3];
+                                gverts[o + 4] = fc[0];
+                                gverts[o + 5] = fc[1];
+                                gverts[o + 6] = fc[2];
+                                gverts[o + 7] = fc[3];
+                            }
+                            gn += 1;
+                        }
+                        if (custom_clip and gn > 0) {
+                            flushGl(&self.p_term_glyph, proj, clx, cly, clw, clh, 0.0, tex, want_color, &gverts, gn);
+                            gn = 0;
+                        }
+                    }
+                }
+                flushGl(&self.p_term_glyph, proj, px, py, pwidth, pheight, pradius, tex, want_color, &gverts, gn);
+            }
+        }
+
+        // 6. above_text GPU images & layer >= 1 sticky headers/overlays
+        drawImagesLayer(self, proj, px, py, scroll_x, scroll_y, opacity, snap.surface_id, slot.images[0..img_count], 2);
+
+        // Post-read seqlock validation (audit counter only; never panics compositor)
+        if (!sgtg2.validateSeq(snap.slab, snap.res.slot_idx, snap.res.seq)) {
+            self.audit.sgtg_invalid_frames += 1;
         }
 
         c.glDisableVertexAttribArray(2);

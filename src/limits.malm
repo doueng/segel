@@ -91,8 +91,13 @@
 (defconst ^u32 atlas-width 2048)
 (defconst ^u32 atlas-height 2048)
 
-;; Maximum cached glyph entries across font faces/sizes.
-(defconst ^usize glyph-cache-max 4096)
+;; Maximum cached glyph entries across font faces/sizes (mono + prose + italic + emoji).
+(defconst ^usize glyph-cache-max 8192)
+
+;; SGTG v2 static bounds (shared-memory surfaces and GPU image texture pool).
+(defconst ^usize sgtg2-surfaces-max 64)
+(defconst ^usize sgtg2-images-max 256)
+(defconst ^usize sgtg2-image-bytes-max (* 320 1024 1024))
 
 ;; Maximum simultaneous IPC control socket clients (segel ctl / event streams).
 (defconst ^usize ipc-clients-max 32)

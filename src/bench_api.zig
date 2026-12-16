@@ -10,3 +10,5 @@ pub const limits = @import("limits.zig");
 /// they replaced, measured side by side.
 pub const clip = @import("render/clip.zig");
 pub const clip_ref = @import("render/clip_ref.zig");
+pub const sgtg2 = @import("sgtg2");
+pub const sgtg2_core = @import("render/sgtg2_core.zig");

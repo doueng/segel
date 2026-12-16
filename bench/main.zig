@@ -150,5 +150,54 @@ pub fn main(init: std.process.Init) !u8 {
         var cut_ref: Cut(api.clip_ref, panels) = .{};
         try h.run(name ++ "-zig", .{ .max_allocs = 0 }, &cut_ref, Cut(api.clip_ref, panels).run);
     }
+    // SGTG v2 frame scan: wait-free seqlock + incremental row_dirty + span audit = 0 allocs.
+    {
+        const sgtg2 = api.sgtg2;
+        const sgtg2_core = api.sgtg2_core;
+        const slab = try init.gpa.create(sgtg2.Sgtg2Slab);
+        defer init.gpa.destroy(slab);
+        var writer = sgtg2.SlabWriter.init(slab, 1);
+        const slot = writer.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY | sgtg2.FLAG_FOCUSED | sgtg2.FLAG_OPAQUE;
+        slot.meta.cols = 120;
+        slot.meta.rows = 40;
+        slot.meta.cell_count = 120 * 40;
+        for (0..40) |y| {
+            slot.meta.markRowDirty(y);
+            for (0..120) |x| {
+                slot.cells[y * 120 + x] = .{
+                    .cp = 'a' + @as(u32, @intCast((x + y) % 26)),
+                    .fg_rgba = 0xFFE5E9F0,
+                    .bg_rgba = 0xFF1E222A,
+                    .attrs = if ((x & 3) == 0) sgtg2.ATTR_BG_CUSTOM else 0,
+                };
+            }
+        }
+        const prose = "SGTG v2 proportional heading and prose body";
+        @memcpy(slot.utf8_arena[0..prose.len], prose);
+        slot.meta.utf8_len = prose.len;
+        slot.meta.span_count = 16;
+        for (0..16) |i| {
+            slot.spans[i] = .{
+                .x_px = 16,
+                .y_px = @floatFromInt(32 + i * 28),
+                .utf8_off = 0,
+                .utf8_len = prose.len,
+                .font_px = 22,
+                .face_id = @intFromEnum(sgtg2.FontFaceId.prose_regular),
+                .fg_rgba = 0xFFE5E9F0,
+            };
+        }
+        _ = writer.commitFrame();
+        const ScanCtx = struct {
+            sl: *const sgtg2.Sgtg2Slab,
+            fn run(ctx: *@This()) void {
+                const res = sgtg2_core.scanFrameZeroAlloc(ctx.sl, 0);
+                bench.keep(res.bg_runs + res.valid_spans);
+            }
+        };
+        var sctx: ScanCtx = .{ .sl = slab };
+        try h.run("sgtg2/frame-scan-120x40", .{ .max_allocs = 0 }, &sctx, ScanCtx.run);
+    }
     return h.finish();
 }

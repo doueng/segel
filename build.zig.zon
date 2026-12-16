@@ -9,6 +9,7 @@
             .url = "git+https://github.com/doueng/virke#c6329026d0fa8f0aec6c1a96422534fced71a9c0",
             .hash = "virke-0.3.0-b-SBEmx2AQDVbJs9NVKAjOzN4WB36gDLwAG7QzvxULRX",
         },
+        .virke_sgtg2 = .{ .path = "deps/virke" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "specs", "test", "docs" },
 }

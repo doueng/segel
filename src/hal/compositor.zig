@@ -737,6 +737,7 @@ pub const Compositor = struct {
         self.socket_name_buf[sn] = 0;
         self.socket_name_len = sn;
         self.gpu.termgrid.init(self.socket_name_buf[0..sn]);
+        self.gpu.sgtg2.init(self.socket_name_buf[0..sn], c.wl_display_get_event_loop(display));
 
         if (!c.wlr_backend_start(backend)) return error.BackendStartFailed;
 
@@ -925,6 +926,7 @@ pub const Compositor = struct {
         self.ipc.acceptPending(now);
         self.ipc.drainClients(self, onIpcLine, now);
         self.ipcWatch();
+        if (self.gpu.sgtg2.step()) self.scheduleAllOutputs();
         self.drainGreetd();
 
         // D-Bus notifications: (re)connects while the bus is down, serves it while owned.
@@ -3549,6 +3551,7 @@ pub const Compositor = struct {
                 comp.scanout_feedback_surf = null;
             }
         }
+        comp.gpu.sgtg2.removeWindow(wid);
         comp.gpu.termgrid.remove(@intCast(wid));
         removeListener(&w.l_map);
         removeListener(&w.l_unmap);
@@ -3574,6 +3577,7 @@ pub const Compositor = struct {
         const w: *Window = @fieldParentPtr("l_set_title", @as(*c.wl_listener, @ptrCast(listener)));
         if (w.toplevel) |tl| Window.copyStr(&w.title, &w.title_len, tl.title);
         w.comp.gpu.termgrid.bindTag(@intCast(w.id), w.titleSlice());
+        w.comp.gpu.sgtg2.bindWindow(w.id, 0, w.titleSlice());
         w.comp.ftlUpdate(w);
         var ev = Event{ .kind = .window_title, .id = w.id };
         ev.setText(w.titleSlice());
@@ -3612,6 +3616,7 @@ pub const Compositor = struct {
         const w: *Window = @ptrCast(@alignCast(raw));
         Window.copyStr(&w.tag, &w.tag_len, ev.tag);
         self.gpu.termgrid.bindTag(@intCast(w.id), w.tagSlice());
+        self.gpu.sgtg2.bindWindow(w.id, 0, w.tagSlice());
         var qev = Event{ .kind = .window_tag, .id = w.id };
         qev.setText(w.tagSlice());
         self.events.push(qev);

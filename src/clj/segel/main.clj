@@ -217,6 +217,16 @@
     (broadcast-focus-if-changed! prev)
     {:ok true :home (str ws)}))
 
+(defn reconcile-kaj!
+  "Declarative Kaj tab-group reconciliation callable directly over segel.sock."
+  [spec]
+  (reconcile-rex! spec))
+
+(defn reconcile-kaj-auto!
+  "Single-round-trip atomic Kaj reconciliation (native SGTG v2 / Kaj panes)."
+  [spec]
+  (reconcile-rex-auto! spec))
+
 (defn set-layout!
   "Set an explicit declarative layout tree for workspace WS (defaults to active)."
   ([tree] (set-layout! (:active-ws @wm) tree))

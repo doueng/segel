@@ -23,6 +23,8 @@ pub const FrameAudit = struct {
     hole_frames: u64 = 0,
     reversal_frames: u64 = 0,
     grid_frames: u64 = 0,
+    sgtg2_frames: u64 = 0,
+    sgtg_invalid_frames: u64 = 0,
     base_mismatch_frames: u64 = 0,
     base_gap_frames: u64 = 0,
 

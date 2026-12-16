@@ -1969,3 +1969,74 @@ test "FrameAudit detects ui-desync, wallpaper hole, and A->B->A reversals and st
     audit.recordSceneFrame(&sc, 800 * 980, 1600, 1000, 1500);
     try std.testing.expectEqual(@as(u64, 1), audit.hole_frames);
 }
+
+test "SGTG v2 triple-buffer scan, incremental row_dirty, fuzz bounds, and LRU image budget" {
+    const sgtg2 = @import("sgtg2");
+    const core = @import("render/sgtg2_core.zig");
+
+    const slab = try std.heap.page_allocator.create(sgtg2.Sgtg2Slab);
+    defer std.heap.page_allocator.destroy(slab);
+    var writer = sgtg2.SlabWriter.init(slab, 7);
+
+    // Frame 1: full damage with 2 valid spans + 1 intentionally out-of-bounds span
+    {
+        const slot = writer.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY | sgtg2.FLAG_FULL_DAMAGE;
+        slot.meta.cols = 4;
+        slot.meta.rows = 3;
+        slot.meta.cell_count = 12;
+        slot.cells[0] = .{ .cp = 'K', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0xFF112233, .attrs = sgtg2.ATTR_BG_CUSTOM };
+        slot.cells[1] = .{ .cp = 'a', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0xFF112233, .attrs = sgtg2.ATTR_BG_CUSTOM };
+        const txt = "Inbox";
+        @memcpy(slot.utf8_arena[0..txt.len], txt);
+        slot.meta.utf8_len = txt.len;
+        slot.meta.span_count = 3;
+        slot.spans[0] = .{ .utf8_off = 0, .utf8_len = 5 };
+        slot.spans[1] = .{ .utf8_off = 2, .utf8_len = 3 };
+        slot.spans[2] = .{ .utf8_off = 4, .utf8_len = 99 }; // OOB! Must be counted, never crash
+        _ = writer.commitFrame();
+    }
+    const s1 = core.scanFrameZeroAlloc(slab, 0);
+    try std.testing.expect(s1.valid);
+    try std.testing.expectEqual(@as(u64, 1), s1.frame_gen);
+    try std.testing.expectEqual(@as(u32, 3), s1.dirty_rows);
+    try std.testing.expectEqual(@as(u32, 1), s1.bg_runs);
+    try std.testing.expectEqual(@as(u32, 2), s1.valid_spans);
+    try std.testing.expectEqual(@as(u32, 1), s1.invalid_spans);
+
+    // Frame 2: incremental single dirty row (row 2 only)
+    {
+        const slot = writer.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY;
+        slot.meta.cols = 4;
+        slot.meta.rows = 3;
+        slot.meta.cell_count = 12;
+        slot.meta.row_dirty = @splat(0);
+        slot.meta.markRowDirty(2);
+        slot.meta.span_count = 0;
+        slot.meta.utf8_len = 0;
+        _ = writer.commitFrame();
+    }
+    const s2 = core.scanFrameZeroAlloc(slab, 1);
+    try std.testing.expect(s2.valid);
+    try std.testing.expectEqual(@as(u64, 2), s2.frame_gen);
+    try std.testing.expectEqual(@as(u32, 1), s2.dirty_rows);
+
+    // Mutated bad magic -> safely rejected
+    slab.hdr.magic = 0xDEADBEEF;
+    try std.testing.expect(!core.scanFrameZeroAlloc(slab, 2).valid);
+
+    // LRU ImageBudget enforces 320 MiB global cap
+    var budget: core.ImageBudget = .{};
+    var ev: [16]usize = undefined;
+    const a1 = budget.acquire(1, 10, 120 * 1024 * 1024, 1, &ev).?;
+    try std.testing.expectEqual(@as(usize, 0), a1.evicted_len);
+    const a2 = budget.acquire(1, 11, 120 * 1024 * 1024, 2, &ev).?;
+    try std.testing.expectEqual(@as(usize, 0), a2.evicted_len);
+    const a3 = budget.acquire(1, 12, 120 * 1024 * 1024, 3, &ev).?;
+    try std.testing.expectEqual(@as(usize, 1), a3.evicted_len);
+    try std.testing.expect(budget.find(1, 10) == null);
+    try std.testing.expect(budget.find(1, 11) != null);
+    try std.testing.expect(budget.find(1, 12) != null);
+    try std.testing.expectEqual(@as(usize, 240 * 1024 * 1024), budget.total_bytes);
+}

@@ -19,6 +19,7 @@ pub const GlyphKey = packed struct(u64) {
     /// A Unicode code point, or for shaped glyphs `glyph_index_bit | index`.
     codepoint: u32,
     px_size: u16,
+    /// FontFaceId (0..8) or legacy bold flag (0/1).
     bold: u8,
     /// Index into FontAtlas.faces.
     face: u8 = 0,
@@ -68,6 +69,44 @@ const bold_candidates = [_][:0]const u8{
     "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
 };
 
+const italic_candidates = [_][:0]const u8{
+    "/run/current-system/profile/share/fonts/truetype/JetBrainsMono-Italic.ttf",
+    "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-Italic.ttf",
+    "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono-Oblique.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+};
+
+const bold_italic_candidates = [_][:0]const u8{
+    "/run/current-system/profile/share/fonts/truetype/JetBrainsMono-BoldItalic.ttf",
+    "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-BoldItalic.ttf",
+    "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono-BoldOblique.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+};
+
+const prose_candidates = [_][:0]const u8{
+    "/run/current-system/profile/share/fonts/truetype/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+};
+
+const prose_bold_candidates = [_][:0]const u8{
+    "/run/current-system/profile/share/fonts/truetype/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+};
+
+const prose_italic_candidates = [_][:0]const u8{
+    "/run/current-system/profile/share/fonts/truetype/DejaVuSans-Oblique.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+};
+
+const prose_bold_italic_candidates = [_][:0]const u8{
+    "/run/current-system/profile/share/fonts/truetype/DejaVuSans-BoldOblique.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf",
+};
+
 /// Tried when fontconfig names no colour emoji face.
 const emoji_candidates = [_][:0]const u8{
     "/run/current-system/profile/share/fonts/truetype/NotoColorEmoji.ttf",
@@ -77,9 +116,15 @@ const emoji_candidates = [_][:0]const u8{
 
 const face_regular = 0;
 const face_bold = 1;
-const face_emoji = 2;
-const face_fallback0 = 3;
-const faces_max = 8;
+const face_italic = 2;
+const face_bold_italic = 3;
+const face_prose_regular = 4;
+const face_prose_bold = 5;
+const face_prose_italic = 6;
+const face_prose_bold_italic = 7;
+const face_emoji = 8;
+const face_fallback0 = 9;
+const faces_max = 16;
 const missing_max = 64;
 
 const color_atlas_w: u32 = 1024;
@@ -227,6 +272,12 @@ pub const FontAtlas = struct {
         // greeter draws in its own face (Alegreya), from the store.
         self.faces[face_regular] = openEnvFont(self.ft_lib, "SEGEL_FONT") orelse openFirstFont(self.ft_lib, &font_candidates);
         self.faces[face_bold] = openEnvFont(self.ft_lib, "SEGEL_FONT_BOLD") orelse openFirstFont(self.ft_lib, &bold_candidates) orelse self.faces[face_regular];
+        self.faces[face_italic] = openFirstFontStrict(self.ft_lib, &italic_candidates) orelse self.faces[face_regular];
+        self.faces[face_bold_italic] = openFirstFontStrict(self.ft_lib, &bold_italic_candidates) orelse self.faces[face_bold];
+        self.faces[face_prose_regular] = openEnvFont(self.ft_lib, "SEGEL_FONT_PROSE") orelse openFirstFontStrict(self.ft_lib, &prose_candidates) orelse self.faces[face_regular];
+        self.faces[face_prose_bold] = openFirstFontStrict(self.ft_lib, &prose_bold_candidates) orelse self.faces[face_prose_regular];
+        self.faces[face_prose_italic] = openFirstFontStrict(self.ft_lib, &prose_italic_candidates) orelse self.faces[face_prose_regular];
+        self.faces[face_prose_bold_italic] = openFirstFontStrict(self.ft_lib, &prose_bold_italic_candidates) orelse self.faces[face_prose_bold];
     }
 
     pub fn deinit(self: *FontAtlas) void {
@@ -236,7 +287,14 @@ pub const FontAtlas = struct {
         self.hb_buf = null;
         for (self.faces, 0..) |face, i| {
             if (face == null) continue;
-            if (i == face_bold and face == self.faces[face_regular]) continue;
+            var dup = false;
+            for (0..i) |prev| {
+                if (self.faces[prev] == face) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
             _ = c.FT_Done_Face(face);
         }
         self.faces = @splat(null);
@@ -250,6 +308,14 @@ pub const FontAtlas = struct {
         const path = sys.getenv(name) orelse return null;
         var face: c.FT_Face = null;
         if (c.FT_New_Face(lib, path.ptr, 0, &face) == 0) return face;
+        return null;
+    }
+
+    fn openFirstFontStrict(lib: c.FT_Library, candidates: []const [:0]const u8) c.FT_Face {
+        for (candidates) |path| {
+            var face: c.FT_Face = null;
+            if (c.FT_New_Face(lib, path.ptr, 0, &face) == 0) return face;
+        }
         return null;
     }
 
@@ -353,9 +419,10 @@ pub const FontAtlas = struct {
     /// Faces the emoji segmenter asks about (emoji.zig's context).
     const Coverage = struct {
         atlas: *FontAtlas,
-        bold: bool,
+        style: u8,
         pub fn primaryHas(self: Coverage, cp: u21) bool {
-            return hasChar(self.atlas.faces[if (self.bold) face_bold else face_regular], cp);
+            const primary: u8 = if (self.style < face_emoji) self.style else face_regular;
+            return hasChar(self.atlas.faces[primary], cp);
         }
         pub fn emojiHas(self: Coverage, cp: u21) bool {
             self.atlas.ensureFallback();
@@ -363,10 +430,10 @@ pub const FontAtlas = struct {
         }
     };
 
-    /// The face that draws CP: the text face, else a fallback that covers it
+    /// The face that draws CP: the styled text face, else a fallback that covers it
     /// (asking fontconfig once per code point), else the text face's tofu.
-    fn faceFor(self: *FontAtlas, cp: u21, bold: bool) u8 {
-        const primary: u8 = if (bold) face_bold else face_regular;
+    fn faceForStyled(self: *FontAtlas, cp: u21, style: u8) u8 {
+        const primary: u8 = if (style < face_emoji) style else face_regular;
         if (cp < 0x80 or hasChar(self.faces[primary], cp)) return primary;
         var i: usize = face_fallback0;
         while (i < self.faces_len) : (i += 1) {
@@ -401,7 +468,7 @@ pub const FontAtlas = struct {
 
     fn hashKey(k: GlyphKey) usize {
         const raw: u64 = @bitCast(k);
-        return @intCast((raw *% 0x9e3779b97f4a7c15) >> 52);
+        return @intCast((raw *% 0x9e3779b97f4a7c15) >> 51);
     }
 
     fn cached(self: *FontAtlas, key: GlyphKey) struct { hit: ?GlyphInfo, slot: usize } {
@@ -426,8 +493,20 @@ pub const FontAtlas = struct {
 
     /// The text glyph for CODEPOINT, from whichever face covers it.
     pub fn getGlyph(self: *FontAtlas, codepoint: u32, px_size: u16, bold: bool) ?GlyphInfo {
-        const face = self.faceFor(@intCast(@min(codepoint, 0x10FFFF)), bold);
-        const key = GlyphKey{ .codepoint = codepoint, .px_size = px_size, .bold = if (bold) 1 else 0, .face = face };
+        return self.getGlyphStyled(codepoint, px_size, if (bold) face_bold else face_regular);
+    }
+
+    /// The text glyph for CODEPOINT using SGTG v2 FontFaceId (0..8).
+    pub fn getGlyphStyled(self: *FontAtlas, codepoint: u32, px_size: u16, style: u8) ?GlyphInfo {
+        if (style == face_emoji) {
+            self.ensureFallback();
+            if (self.faces[face_emoji]) |ef| {
+                const idx = c.FT_Get_Char_Index(ef, codepoint);
+                if (idx != 0) return self.getEmojiGlyph(idx, px_size);
+            }
+        }
+        const face = self.faceForStyled(@intCast(@min(codepoint, 0x10FFFF)), style);
+        const key = GlyphKey{ .codepoint = codepoint, .px_size = px_size, .bold = style, .face = face };
         const look = self.cached(key);
         if (look.hit) |g| return g;
         const index = c.FT_Get_Char_Index(self.faces[face], codepoint);
@@ -451,12 +530,11 @@ pub const FontAtlas = struct {
     fn setSize(self: *FontAtlas, face_i: u8, px: u16) void {
         if (face_i == face_emoji and self.emoji_strike_ppem != 0) return;
         if (self.cur_px[face_i] == px) return;
-        _ = c.FT_Set_Pixel_Sizes(self.faces[face_i], 0, px);
-        self.cur_px[face_i] = px;
-        // The bold face may be the regular one.
-        if (self.faces[face_bold] == self.faces[face_regular]) {
-            self.cur_px[face_regular] = px;
-            self.cur_px[face_bold] = px;
+        const target_face = self.faces[face_i];
+        _ = c.FT_Set_Pixel_Sizes(target_face, 0, px);
+        // Any aliased face slots sharing the same FT_Face handle share cur_px.
+        for (self.faces, 0..) |f, idx| {
+            if (f == target_face) self.cur_px[idx] = px;
         }
     }
 
@@ -567,14 +645,18 @@ pub const FontAtlas = struct {
     /// The glyphs of TEXT in order, each with its pen position: plain text
     /// code point by code point, emoji segments shaped by HarfBuzz.
     pub fn layout(self: *FontAtlas, text: []const u8, px_size: u16, bold: bool) RunIter {
-        return .{ .atlas = self, .text = text, .px = px_size, .bold = bold };
+        return self.layoutStyled(text, px_size, if (bold) face_bold else face_regular);
+    }
+
+    pub fn layoutStyled(self: *FontAtlas, text: []const u8, px_size: u16, style: u8) RunIter {
+        return .{ .atlas = self, .text = text, .px = px_size, .style = style };
     }
 
     pub const RunIter = struct {
         atlas: *FontAtlas,
         text: []const u8,
         px: u16,
-        bold: bool,
+        style: u8,
         pos: usize = 0,
         pen: f32 = 0,
         shaped: u32 = 0,
@@ -598,7 +680,7 @@ pub const FontAtlas = struct {
                     continue;
                 };
                 const cp = emoji.peek(it.text, it.pos);
-                const ctx = Coverage{ .atlas = a, .bold = it.bold };
+                const ctx = Coverage{ .atlas = a, .style = it.style };
                 const next_cp = emoji.peek(it.text, it.pos + len);
                 // ASCII only starts an emoji as a keycap (1️⃣, #️⃣), so plain text never
                 // asks about the emoji face.
@@ -617,7 +699,7 @@ pub const FontAtlas = struct {
                 }
                 it.pos += len;
                 if (cp == 0 or (cp >= 0x80 and emoji.isContinuation(cp))) continue;
-                const g = a.getGlyph(cp, it.px, it.bold) orelse continue;
+                const g = a.getGlyphStyled(cp, it.px, it.style) orelse continue;
                 return it.emit(g);
             }
         }
