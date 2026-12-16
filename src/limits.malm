@@ -1,0 +1,151 @@
+;; segel's limits, in Malm (T503): malm emit-module writes src/limits.zig
+;; from this file (build.zig malm_modules; check.sh gate 1a holds the two
+;; together), so every @import("limits.zig") is unchanged. src/limits_ref.zig
+;; keeps the hand-written Zig this replaced, the oracle of tests.zig's
+;; differential test (every constant: name, type and value).
+;;
+;; Hard bounds for every runtime table, queue, and render batch in segel.
+;; Follows TigerStyle (snabb/docs/style.md): every static structure has a
+;; named capacity chosen once, asserted at write and read sites, never
+;; resized silently on the hot frame path.
+
+;; Maximum simultaneously tracked Wayland toplevel windows. A toplevel past
+;; this gets a no_memory error rather than a configure that never comes.
+(defconst ^usize windows-max 1024)
+
+;; Maximum xdg_popups (menus, dropdowns, tooltips) tracked at once, across all
+;; windows, and drawn per frame. One past this is dismissed at once (popup_done)
+;; rather than left unconfigured holding a grab.
+(defconst ^usize popups-max 64)
+
+;; Maximum wl_subsurfaces tracked at once, across all windows, popups and
+;; layer surfaces (Chrome's bubbles: the bookmark star's, site info, the
+;; profile menu, the omnibox dropdown). Tracking is what damages the frame
+;; when one commits; one past this still draws, but its own commits add no
+;; damage.
+(defconst ^usize subsurfaces-max 128)
+
+;; Maximum subsurfaces drawn per window per frame, below and above it.
+(defconst ^usize subsurfaces-draw-max 32)
+
+;; Maximum layer-shell surfaces (e.g., slurp or third-party overlays).
+(defconst ^usize layers-max 32)
+
+;; Maximum idle inhibitors (idle-inhibit-unstable-v1): one per playing video.
+(defconst ^usize idle-inhibitors-max 32)
+
+;; Maximum workspaces (1..10, matching bindings.edn).
+(defconst ^usize workspaces-max 10)
+
+;; Maximum outputs (built-in eDP-1 + optional USB-C DP alt-mode displays).
+(defconst ^usize outputs-max 4)
+
+;; Maximum rectangles submitted by a single declarative layout commit.
+(defconst ^usize layout-rects-max 256)
+
+;; Maximum pending configure-serial barriers waiting for atomic frame flip.
+(defconst ^usize barrier-slots-max 32)
+
+;; Longest a layout change waits for its clients to draw their new sizes
+;; before it shows anyway (ms). Input, focus and overlays never wait on it.
+;; Long enough for Ghostty and Chrome to redraw at a new size.
+(defconst ^i64 barrier-timeout-ms 80)
+
+;; Longest a new window waits for Clojure to size its initial configure (ms)
+;; before it gets a 0x0 one (the client picks its size) instead.
+(defconst ^i64 initial-configure-ms 100)
+
+;; Maximum keybindings compiled into the flat Zig dispatch table.
+(defconst ^usize bindings-max 512)
+
+;; Maximum simultaneously active hold-to-talk key slots.
+(defconst ^usize active-holds-max 8)
+
+;; Maximum nodes in the Doom-style leader key prefix trie.
+(defconst ^usize leader-nodes-max 256)
+
+;; Maximum depth of a leader key sequence (e.g., Alt+Space w h).
+(defconst ^usize leader-depth-max 8)
+
+;; Maximum app-specific key routing rules (Chrome, Rex, Ghostty, etc.).
+(defconst ^usize app-routes-max 64)
+
+;; Maximum UI SDF quads (cards, pills, borders, shadows, progress bars) per frame.
+(defconst ^usize ui-quads-max 2048)
+
+;; Maximum glyph instances batched into the single GPU text draw call per frame.
+(defconst ^usize ui-glyphs-max 16384)
+
+;; Maximum UI declarative layout nodes per tree rebuild.
+(defconst ^usize ui-nodes-max 1024)
+
+;; Glass windows whose own commits one frame tracks apart (Scene.own_damage);
+;; past this they count as backdrop damage, which is only slower.
+(defconst ^usize own-damage-max 8)
+
+;; Live glass blurs kept at once (render/glass.zig): one per floating glass
+;; window, popup, layer surface or card on screen, least recently used out.
+(defconst ^usize glass-live-max 8)
+
+;; Glyph atlas dimensions (R8 texture, 2048x2048 = 4 MB GPU memory).
+(defconst ^u32 atlas-width 2048)
+(defconst ^u32 atlas-height 2048)
+
+;; Maximum cached glyph entries across font faces/sizes.
+(defconst ^usize glyph-cache-max 4096)
+
+;; Maximum simultaneous IPC control socket clients (segel ctl / event streams).
+(defconst ^usize ipc-clients-max 32)
+
+;; Listen backlog: connections wait here while every client slot is busy.
+;; (u31 in the hand Zig, what listen takes; Malm has no u31, and a
+;; comptime-known u32 of 64 coerces to it.)
+(defconst ^u32 ipc-listen-backlog 64)
+
+;; A full client table evicts its longest-idle client (no request in flight,
+;; nothing to write, not subscribed) once that client has been idle this long.
+(defconst ^i64 ipc-evict-idle-ms 100)
+
+;; Unwritten reply bytes per client. Past this the reader is not reading,
+;; and its connection is closed rather than sent part of a reply.
+(defconst ^usize ipc-reply-out-bytes-max (* 64 1024 1024))
+
+;; Stop reading a client's requests while this much of its replies is unwritten.
+(defconst ^usize ipc-read-pause-bytes (* 1024 1024))
+
+;; Unwritten event bytes per subscriber; past this its events are dropped
+;; and counted, then reported as `{:event :overflow :dropped N}`.
+(defconst ^usize ipc-subscriber-out-bytes-max (* 256 1024))
+
+;; An output buffer larger than this is freed once written.
+(defconst ^usize ipc-out-keep-bytes (* 64 1024))
+
+;; IPC requests allowed in the event queue at once; more wait in their
+;; client's buffer (backpressure) so input and window events keep room.
+(defconst ^usize ipc-events-max 128)
+
+;; Event queue: starts at `event_queue_initial` and doubles up to
+;; `event_queue_max`; an event past that is dropped and counted in perf.
+(defconst ^usize event-queue-initial 256)
+(defconst ^usize event-queue-max 16384)
+
+;; Events handed to Clojure per step; the rest wait for the next step.
+(defconst ^usize step-events-max 256)
+
+;; Maximum clipboard text snapshot stored in memory per selection event (1 MB).
+(defconst ^usize clipboard-bytes-max (* 1024 1024))
+
+;; Default M1 MacBook Air (J313) display geometry & exact rational scale (8/5).
+(defconst ^i32 m1-phys-width 2560)
+(defconst ^i32 m1-phys-height 1600)
+(defconst ^f32 m1-scale 1.6)
+(defconst ^u32 m1-scale-num 8)
+(defconst ^u32 m1-scale-den 5)
+(defconst ^i32 m1-logical-width 1600)
+(defconst ^i32 m1-logical-height 1000)
+
+;; Cursor inactivity auto-hide timeout (ms), matching hyprland.lua.
+(defconst ^i64 cursor-hide-ms 2000)
+
+;; Number of recent frame timings retained in the ring buffer for `(segel/perf)`.
+(defconst ^usize perf-ring-max 256)

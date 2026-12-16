@@ -1321,3 +1321,237 @@ test "Malm-generated presence rules behave as the hand-written Zig they replaced
     const di: presence.Inhibitor = .{ .mapped = true, .shown = true };
     try std.testing.expect(!di.lock_surface);
 }
+
+test "Malm-generated limits are the hand-written Zig's, name for name, type for type" {
+    // Differential (T503): limits.malm (generated to limits.zig) against
+    // limits_ref.zig: the same public constants, each of the same value and
+    // type, except ipc_listen_backlog, a u31 in the hand Zig (what listen
+    // takes; Malm has none), a u32 whose value a u31 holds.
+    const ref = @import("limits_ref.zig");
+    const ref_names = comptime std.meta.declarations(ref);
+    try std.testing.expectEqual(ref_names.len, comptime std.meta.declarations(limits).len);
+    inline for (ref_names) |name| {
+        try std.testing.expect(@hasDecl(limits, name));
+        const want = @field(ref, name);
+        const got = @field(limits, name);
+        if (comptime std.mem.eql(u8, name, "ipc_listen_backlog")) {
+            try std.testing.expect(@TypeOf(want) == u31 and @TypeOf(got) == u32);
+            try std.testing.expectEqual(@as(u32, want), got);
+        } else {
+            try std.testing.expect(@TypeOf(want) == @TypeOf(got));
+            try std.testing.expectEqual(want, got);
+        }
+    }
+}
+
+test "Malm-generated pill motion (Rect, spring, ease) is the hand-written Zig's, bit for bit" {
+    // Differential (T503): render/ui_motion.malm against
+    // render/ui_motion_ref.zig. Each case draws a policy: values from a
+    // boundary menu (zeros of both signs, the 0.05 same() line and its
+    // neighbours, pixel coordinates, huge, tiny, NaN, infinities) or a wide
+    // range, and t from its menu (0, 1, just inside and outside them, the
+    // overshoot near 0.42) or [-0.5, 1.5]. Every result is compared by its
+    // bits; the reach counts show both sides of each branch were taken.
+    const ref = @import("render/ui_motion_ref.zig");
+    const got = @import("render/ui_motion_malm.zig");
+    const seed: u64 = 0x5e9e1503;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const menu = [_]f32{ 0, -0.0, 0.05, -0.05, 0.049999997, 0.050000004, 1, -1, 0.5, 2, 120.25, 1600, -37.5, 1e-7, 3.0e38, -3.0e38, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) };
+    const t_menu = [_]f32{ 0, -0.0, 1, 0.99999994, 1.0000001, 1e-7, -1e-7, 0.42, 0.5, 0.25 };
+    var reach: [8]u32 = @splat(0); // same t/f, join a-empty/b-empty/both, spring <=0/>=1/inside
+    var case: u32 = 0;
+    while (case < 4000) : (case += 1) {
+        const menu_share = rnd.uintLessThan(u32, 4); // 0: wide only .. 3: mostly menu
+        const near = rnd.boolean(); // b drawn close to a, so same() goes both ways
+        const Draw = struct {
+            fn f(r: std.Random, share: u32) f32 {
+                if (r.uintLessThan(u32, 4) < share) return menu[r.uintLessThan(usize, menu.len)];
+                return (r.float(f32) - 0.5) * 4000;
+            }
+        };
+        var a: [4]f32 = undefined;
+        var b: [4]f32 = undefined;
+        for (&a, &b) |*x, *y| {
+            x.* = Draw.f(rnd, menu_share);
+            y.* = if (near) x.* + menu[rnd.uintLessThan(usize, 6)] else Draw.f(rnd, menu_share);
+        }
+        const ra = ref.Rect{ .x = a[0], .y = a[1], .w = a[2], .h = a[3] };
+        const rb = ref.Rect{ .x = b[0], .y = b[1], .w = b[2], .h = b[3] };
+        const ga = got.Rect{ .x = a[0], .y = a[1], .w = a[2], .h = a[3] };
+        const gb = got.Rect{ .x = b[0], .y = b[1], .w = b[2], .h = b[3] };
+        const t = if (rnd.boolean()) t_menu[rnd.uintLessThan(usize, t_menu.len)] else rnd.float(f32) * 2 - 0.5;
+        const Bits = struct {
+            fn r(x: anytype) [4]u32 {
+                return .{ @bitCast(x.x), @bitCast(x.y), @bitCast(x.w), @bitCast(x.h) };
+            }
+            fn f(x: f32) u32 {
+                return @bitCast(x);
+            }
+        };
+        try std.testing.expectEqual(Bits.r(ref.Rect.lerp(ra, rb, t)), Bits.r(got.Rect.lerp(ga, gb, t)));
+        try std.testing.expectEqual(ref.Rect.same(ra, rb), got.Rect.same(ga, gb));
+        try std.testing.expectEqual(Bits.r(ref.Rect.join(ra, rb)), Bits.r(got.Rect.join(ga, gb)));
+        try std.testing.expectEqual(Bits.r(ref.Rect.seed(ra)), Bits.r(got.Rect.seed(ga)));
+        try std.testing.expectEqual(Bits.r(ref.Rect.dot(ra)), Bits.r(got.Rect.dot(ga)));
+        try std.testing.expectEqual(Bits.f(ref.spring(t)), Bits.f(got.spring(t)));
+        inline for (.{ .move, .enter, .exit }) |k| {
+            try std.testing.expectEqual(Bits.f(ref.ease(k, t)), Bits.f(got.ease(k, t)));
+        }
+        reach[if (ref.Rect.same(ra, rb)) 0 else 1] += 1;
+        const a_empty = !(ra.w > 0 and ra.h > 0);
+        const b_empty = !(rb.w > 0 and rb.h > 0);
+        if (a_empty) reach[2] += 1;
+        if (!a_empty and b_empty) reach[3] += 1;
+        if (!a_empty and !b_empty) reach[4] += 1;
+        reach[if (t <= 0) 5 else if (t >= 1) 6 else 7] += 1;
+    }
+    for (reach, 0..) |n, i| {
+        if (n == 0) std.debug.print("ui_motion differential: reach {d} never taken (seed {x})\n", .{ i, seed });
+        try std.testing.expect(n > 0);
+    }
+}
+
+test "Malm-generated scene geometry is the hand-written Zig's, bit for bit" {
+    // Differential (T503): render/scene.malm against render/scene_ref.zig.
+    // Integers come from a boundary menu (0, +-1, a slot's size and its
+    // neighbours, i32 extremes) or a desktop's range, floats from theirs
+    // (zeros, halves that round away, the 1.6 and 2.0 scales, NaN,
+    // infinities, huge) or a wide range; each case draws how much of each.
+    // Inputs whose hand Zig would trap (an i32 sum that overflows, a float too
+    // big for i32) are skipped by a guard, the same on both sides. Every
+    // float result is compared by its bits.
+    const ref = @import("render/scene_ref.zig");
+    const got = @import("render/scene_malm.zig");
+    const seed: u64 = 0x5ce7e503;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const imenu = [_]i32{ 0, 1, -1, 2, 1600, 1599, 1601, 2560, -40, 32767, std.math.maxInt(i32), std.math.minInt(i32), std.math.maxInt(i32) - 1 };
+    const fmenu = [_]f32{ 0, -0.0, 0.5, -0.5, 1.5, 2.5, 1.6, 2.0, 0.3125, 1e-8, 1e9, -1e9, std.math.inf(f32), std.math.nan(f32), 1601.25 };
+    const S = struct {
+        share: u32,
+        r: std.Random,
+        fn int(s: @This()) i32 {
+            if (s.r.uintLessThan(u32, 4) < s.share) return imenu[s.r.uintLessThan(usize, imenu.len)];
+            return s.r.intRangeAtMost(i32, -100, 3000);
+        }
+        fn flt(s: @This()) f32 {
+            if (s.r.uintLessThan(u32, 4) < s.share) return fmenu[s.r.uintLessThan(usize, fmenu.len)];
+            return (s.r.float(f32) - 0.25) * 4000;
+        }
+        fn bits(x: anytype) [4]u32 {
+            return .{ @bitCast(x.x), @bitCast(x.y), @bitCast(x.w), @bitCast(x.h) };
+        }
+        /// Whether to_physical(v * scale) stays inside i32 (else both trap).
+        fn phys_ok(v: f32, scale: f32) bool {
+            const p = @round(v * scale);
+            return !std.math.isNan(p) and p > -2147483648.0 and p < 2147483520.0;
+        }
+        fn sum_ok(a: i32, b: i32) bool {
+            return @addWithOverflow(a, b)[1] == 0;
+        }
+    };
+    var reach: [12]u32 = @splat(0); // intersects t/f, union a-empty/b-empty/both, place none/exact/placed, uv default/scaled, same t/f
+    var case: u32 = 0;
+    while (case < 20000) : (case += 1) {
+        const s = S{ .share = rnd.uintLessThan(u32, 4), .r = rnd };
+        // Rect: intersects, covers, unionWith, on rects whose sums fit i32.
+        const a = ref.Rect{ .x = s.int(), .y = s.int(), .w = s.int(), .h = s.int() };
+        const b = ref.Rect{ .x = s.int(), .y = s.int(), .w = s.int(), .h = s.int() };
+        if (S.sum_ok(a.x, a.w) and S.sum_ok(a.y, a.h) and S.sum_ok(b.x, b.w) and S.sum_ok(b.y, b.h)) {
+            const ga = got.Rect{ .x = a.x, .y = a.y, .w = a.w, .h = a.h };
+            const gb = got.Rect{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+            try std.testing.expectEqual(ref.Rect.intersects(a, b), got.Rect.intersects(ga, gb));
+            try std.testing.expectEqual(ref.Rect.covers(a, b), got.Rect.covers(ga, gb));
+            const sub_ok = blk: {
+                // unionWith subtracts its corners: skip when that overflows
+                const x1 = @min(a.x, b.x);
+                const x2 = @max(a.x + a.w, b.x + b.w);
+                const y1 = @min(a.y, b.y);
+                const y2 = @max(a.y + a.h, b.y + b.h);
+                break :blk @subWithOverflow(x2, x1)[1] == 0 and @subWithOverflow(y2, y1)[1] == 0;
+            };
+            if (sub_ok or a.w <= 0 or a.h <= 0 or b.w <= 0 or b.h <= 0) {
+                const ru = ref.Rect.unionWith(a, b);
+                const gu = got.Rect.unionWith(ga, gb);
+                try std.testing.expectEqual([4]i32{ ru.x, ru.y, ru.w, ru.h }, [4]i32{ gu.x, gu.y, gu.w, gu.h });
+            }
+            reach[if (ref.Rect.intersects(a, b)) 0 else 1] += 1;
+            reach[if (a.w <= 0 or a.h <= 0) 2 else if (b.w <= 0 or b.h <= 0) 3 else 4] += 1;
+        }
+        // placeBuffer and popupRect, where every snap fits i32 and slot - 1 does not overflow.
+        const scale = s.flt();
+        // A quarter of the cases aim at a buffer that is its slot (within a
+        // pixel) with no offset, the exact case, or a pixel away from it.
+        const aim = rnd.uintLessThan(u32, 4) == 0;
+        const gw = s.int();
+        const gh = s.int();
+        const sw = if (aim) gw else s.int();
+        const sh = if (aim) gh else s.int();
+        const gx = if (aim) rnd.intRangeAtMost(i32, 0, 1) else s.int();
+        const gy = if (aim) rnd.intRangeAtMost(i32, 0, 1) else s.int();
+        const slot_w = if (aim) gw +| rnd.intRangeAtMost(i32, -2, 2) else s.int();
+        const slot_h = if (aim) gh +| rnd.intRangeAtMost(i32, -2, 2) else s.int();
+        const px = s.flt();
+        const py = s.flt();
+        const pw = s.flt();
+        const ph = s.flt();
+        const fits = S.phys_ok(@floatFromInt(gx), scale) and S.phys_ok(@floatFromInt(gy), scale) and
+            S.phys_ok(@floatFromInt(sw), scale) and S.phys_ok(@floatFromInt(sh), scale) and
+            S.phys_ok(0, scale) and @subWithOverflow(slot_w, 1)[1] == 0 and @subWithOverflow(slot_h, 1)[1] == 0;
+        const geo_w = if (gw > 0) gw else sw;
+        const geo_h = if (gh > 0) gh else sh;
+        const diffs = @subWithOverflow(geo_w, slot_w)[1] == 0 and @subWithOverflow(geo_h, slot_h)[1] == 0;
+        if (fits and diffs) {
+            const rp = ref.placeBuffer(sw, sh, gx, gy, gw, gh, slot_w, slot_h, px, py, pw, ph, scale);
+            const gp = got.place_buffer(sw, sh, gx, gy, gw, gh, slot_w, slot_h, px, py, pw, ph, scale);
+            try std.testing.expectEqual(S.bits(rp), S.bits(gp));
+            try std.testing.expectEqual(rp.clip, gp.clip);
+            try std.testing.expectEqual(rp.backdrop, gp.backdrop);
+            reach[if (sw <= 0 or sh <= 0) 5 else if (!rp.clip) 6 else 7] += 1;
+            const ox = s.flt();
+            const oy = s.flt();
+            if (S.phys_ok(@floatFromInt(@max(slot_w, 0)), scale) and S.phys_ok(@floatFromInt(@max(slot_h, 0)), scale)) {
+                try std.testing.expectEqual(S.bits(ref.popupRect(ox, oy, gx, gy, slot_w, slot_h, scale)), S.bits(got.popup_rect(ox, oy, gx, gy, slot_w, slot_h, scale)));
+            }
+        }
+        // sourceUv: f64 source boxes, any buffer size.
+        const sx: f64 = @floatCast(s.flt());
+        const sy: f64 = @floatCast(s.flt());
+        const ssw: f64 = @floatCast(s.flt());
+        const ssh: f64 = @floatCast(s.flt());
+        const bw = s.int();
+        const bh = s.int();
+        const ruv = ref.sourceUv(sx, sy, ssw, ssh, bw, bh);
+        const guv = got.source_uv(sx, sy, ssw, ssh, bw, bh);
+        try std.testing.expectEqual(@as([4]u32, @bitCast(ruv)), @as([4]u32, @bitCast(guv)));
+        reach[if (bw <= 0 or bh <= 0 or ssw <= 0 or ssh <= 0) 8 else 9] += 1;
+        // coverRect, easeOut, lerpRect, sameRect.
+        const ow = s.flt();
+        const oh = s.flt();
+        try std.testing.expectEqual(S.bits(ref.coverRect(bw, bh, ow, oh)), S.bits(got.cover_rect(bw, bh, ow, oh)));
+        const t = if (rnd.boolean()) s.flt() else rnd.float(f32) * 1.4 - 0.2;
+        try std.testing.expectEqual(@as(u32, @bitCast(ref.easeOut(t))), @as(u32, @bitCast(got.ease_out(t))));
+        const fa = ref.FRect{ .x = px, .y = py, .w = pw, .h = ph };
+        // Half the cases put B within about a hundredth of A on each side,
+        // so sameRect's 0.01 line is crossed both ways.
+        const near = rnd.boolean();
+        const fb = ref.FRect{ .x = near_or(s, near, px), .y = near_or(s, near, py), .w = near_or(s, near, pw), .h = near_or(s, near, ph) };
+        const gfa = got.FRect{ .x = fa.x, .y = fa.y, .w = fa.w, .h = fa.h };
+        const gfb = got.FRect{ .x = fb.x, .y = fb.y, .w = fb.w, .h = fb.h };
+        try std.testing.expectEqual(S.bits(ref.lerpRect(fa, fb, t)), S.bits(got.lerp_rect(gfa, gfb, t)));
+        try std.testing.expectEqual(ref.sameRect(fa, fb), got.same_rect(gfa, gfb));
+        reach[if (ref.sameRect(fa, fb)) 10 else 11] += 1;
+    }
+    for (reach, 0..) |n, i| {
+        if (n == 0) std.debug.print("scene differential: reach {d} never taken (seed {x})\n", .{ i, seed });
+        try std.testing.expect(n > 0);
+    }
+}
+
+/// Near: x moved by a delta around sameRect's 0.01 line; else a fresh value.
+fn near_or(s: anytype, near: bool, x: f32) f32 {
+    const deltas = [_]f32{ 0, 0.005, -0.005, 0.0099, 0.01, -0.01, 0.0101, 0.0105, -0.0105, 0.012 };
+    if (!near) return s.flt();
+    return x + deltas[s.r.uintLessThan(usize, deltas.len)];
+}

@@ -8,58 +8,26 @@
 //! it emits (Group). Only the drawn copies move: hits and the next commit use
 //! the solved rects. Nothing runs while nothing moves; a running motion damages
 //! only the rects it covers and asks for the next frame until it settles.
+//!
+//! Rect, the spring and the easing are Malm (render/ui_motion.malm, T503):
+//! zig build malm regenerates ui_motion_malm.zig from it, and check.sh fails
+//! when the two disagree.
 const std = @import("std");
 const ui = @import("ui.zig");
+const m = @import("ui_motion_malm.zig");
 
 pub const max_groups = 32;
 pub const max_parts = 4;
 
-pub const Rect = struct {
-    x: f32 = 0,
-    y: f32 = 0,
-    w: f32 = 0,
-    h: f32 = 0,
-
-    fn lerp(a: Rect, b: Rect, k: f32) Rect {
-        return .{ .x = a.x + (b.x - a.x) * k, .y = a.y + (b.y - a.y) * k, .w = @max(0, a.w + (b.w - a.w) * k), .h = @max(0, a.h + (b.h - a.h) * k) };
-    }
-
-    fn same(a: Rect, b: Rect) bool {
-        return @abs(a.x - b.x) < 0.05 and @abs(a.y - b.y) < 0.05 and @abs(a.w - b.w) < 0.05 and @abs(a.h - b.h) < 0.05;
-    }
-
-    fn join(a: Rect, b: Rect) Rect {
-        if (a.w <= 0 or a.h <= 0) return b;
-        if (b.w <= 0 or b.h <= 0) return a;
-        const x0 = @min(a.x, b.x);
-        const y0 = @min(a.y, b.y);
-        return .{ .x = x0, .y = y0, .w = @max(a.x + a.w, b.x + b.w) - x0, .h = @max(a.y + a.h, b.y + b.h) - y0 };
-    }
-
-    /// A small round pill at R's centre, what a new pill grows from.
-    fn seed(r: Rect) Rect {
-        const d = r.h * 0.5;
-        return .{ .x = r.x + (r.w - d) / 2, .y = r.y + (r.h - d) / 2, .w = d, .h = d };
-    }
-
-    /// Nothing, at R's centre: where a closed pill shrinks to.
-    fn dot(r: Rect) Rect {
-        return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2, .w = 0, .h = 0 };
-    }
-};
+/// A pill's rect: lerp, same, join, seed (what a new pill grows from) and
+/// dot (what a closed one shrinks to).
+pub const Rect = m.Rect;
 
 /// A damped spring from 0 to 1 over t in [0, 1]: past 1 by about 5 % near
 /// t = 0.42, then settled (within 0.2 %) by t = 1.
-pub fn spring(t: f32) f32 {
-    if (t <= 0) return 0;
-    if (t >= 1) return 1;
-    const zeta: f32 = 0.68;
-    const w: f32 = 10.0;
-    const wd = w * @sqrt(1 - zeta * zeta);
-    return 1 - @exp(-zeta * w * t) * (@cos(wd * t) + (zeta * w / wd) * @sin(wd * t));
-}
+pub const spring = m.spring;
 
-const Kind = enum { move, enter, exit };
+const Kind = m.Kind;
 
 const Entry = struct {
     id: u32,
@@ -234,7 +202,7 @@ pub const UiMotion = struct {
         for (self.entries[0..self.len]) |*e| {
             if (now_ms != 0 and e.start_ms == 0) e.start_ms = now_ms;
             const t: f32 = if (e.start_ms == 0) 0 else std.math.clamp(@as(f32, @floatFromInt(now_ms - e.start_ms)) / dur, 0, 1);
-            const k = if (e.kind == .exit) 1 - (1 - t) * (1 - t) * (1 - t) else spring(t);
+            const k = m.ease(e.kind, t);
             const r = Rect.lerp(e.from, e.to, k);
             bounds = bounds.join(Rect.join(e.from, e.frame)).join(r);
             switch (e.kind) {
