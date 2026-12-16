@@ -325,7 +325,9 @@
   without the focus until a reconcile names it or release-awaiting lets it
   show: tiled beside the tab group for a frame first, it would flicker."
   [st {:keys [id class title tag at]}]
-  (let [[slot restore] (take-restore (:restore st) (or class "") (or title ""))
+  (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
+        st (update st :pending-tags dissoc id)
+        [slot restore] (take-restore (:restore st) (or class "") (or title ""))
         st (if slot (assoc st :restore restore) st)
         rule (match-rule (:rules st) {:class class :title title :tag tag})
         ws (or (:ws slot) (:workspace rule) (:active-ws st))
@@ -415,6 +417,7 @@
                  (update-in [:ws-rex-tabs ws] #(prune-rex-tabs % id))
                  (update :ws-fullscreen #(if (= (get % ws) id) (dissoc % ws) %))
                  (update :awaiting dissoc id)
+                 (update :pending-tags dissoc id)
                  (update-in [:ws-tab-labels ws] dissoc id)
                  (forget-focus ws id))
           new-focus (if (= (:focused st) id)
@@ -453,7 +456,7 @@
 (defn update-tag [st id tag]
   (if (contains? (:windows st) id)
     (assoc-in st [:windows id :tag] (or tag ""))
-    st))
+    (assoc-in st [:pending-tags id] (or tag ""))))
 
 (defn mark-urgent [st id urgent?]
   (if (contains? (:windows st) id)

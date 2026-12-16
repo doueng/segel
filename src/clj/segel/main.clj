@@ -186,6 +186,37 @@
     (broadcast-focus-if-changed! prev)
     :ok))
 
+(defn reconcile-rex-auto!
+  "Single-round-trip atomic Rex reconciliation: resolves `home` workspace and
+  `ours?` focus ownership directly from live segel state inside one transaction,
+  eliminating multi-RTT hyprctl queries and TOCTOU races."
+  [{:keys [known ours remembered raise? tabs tiled] :as spec}]
+  (let [st @wm
+        wins-map (:windows st)
+        shown (vec (concat tabs tiled))
+        known-set (set known)
+        pick-home (fn [ids]
+                    (let [wss (keep #(get-in wins-map [% :ws]) ids)
+                          freqs (frequencies wss)]
+                      (when (seq wss)
+                        (reduce (fn [best w] (if (> (freqs w) (freqs best)) w best)) wss))))
+        ws (or (pick-home (filter known-set shown))
+               (when remembered (parse-long (str remembered)))
+               (pick-home shown)
+               (:active-ws st)
+               1)
+        f (:focused st)
+        ours-set (set ours)
+        ours? (boolean (or raise?
+                           (contains? ours-set f)
+                           (and (nil? f)
+                                (some #(= (:active-ws st) (get-in wins-map [% :ws])) ours-set))))
+        prev f]
+    (swap! wm state/reconcile-rex-tabs (assoc spec :workspace ws :ours? ours?))
+    (sync-scene!)
+    (broadcast-focus-if-changed! prev)
+    {:ok true :home (str ws)}))
+
 (defn set-layout!
   "Set an explicit declarative layout tree for workspace WS (defaults to active)."
   ([tree] (set-layout! (:active-ws @wm) tree))
@@ -740,7 +771,7 @@
   (try
     (case kind
       :window-new
-      (let [r (state/predict-window @wm {:id id :class text :title extra})]
+      (let [r (state/predict-window @wm {:id id :class text :title extra :tag (get-in @wm [:pending-tags id] "")})]
         (core/initial-configure! id (long (:w r 0)) (long (:h r 0))
                                  (boolean (and r (not (:floating r))))
                                  (boolean (:fullscreen r))))
@@ -757,7 +788,8 @@
       (let [prev (:focused @wm)]
         (swap! wm state/map-window {:id id :class text :title extra :at (System/currentTimeMillis)})
         (sync-scene!)
-        (core/ipc-broadcast! (str (pr-str {:event :window-map :id id :class text :title extra}) "\n"))
+        (let [tag (get-in @wm [:windows id :tag] "")]
+          (core/ipc-broadcast! (str (pr-str {:event :window-map :id id :class text :title extra :tag tag}) "\n")))
         (broadcast-focus-if-changed! prev))
 
       (:window-unmap :window-destroy)
@@ -769,7 +801,10 @@
 
       :window-title
       (do (swap! wm state/update-title id text)
-          (sync-scene!))
+          ;; When reconcile-rex! owns this window's tab label, skip redundant
+          ;; UI rebuilds caused by async OSC-2 title updates.
+          (when-not (some #(contains? % id) (vals (:ws-tab-labels @wm)))
+            (sync-scene!)))
 
       :window-class
       (do (swap! wm state/update-class id text)

@@ -10,7 +10,7 @@
         tab-groups (reduce (fn [acc tb]
                              (reduce #(assoc %1 %2 (:members tb)) acc (:members tb)))
                            {} (:tab-bars solved))]
-    (mapv (fn [{:keys [id class title ws floating]}]
+    (mapv (fn [{:keys [id class title tag ws floating]}]
             (let [r (get rect-by-id id)]
               {:address (format "0x%x" id)
                :mapped true
@@ -24,6 +24,7 @@
                :focusHistoryID (if (= id (:focused st)) 0 1)
                :class class
                :title title
+               :tag (or tag "")
                :grouped (mapv #(format "0x%x" %) (get tab-groups id []))}))
           (vals (:windows st)))))
 
