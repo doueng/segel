@@ -174,22 +174,22 @@ fn m_bit_2(slot_16: usize) u8 {
     return mshl(rt(u8, 1), @as(u8, @intCast(slot_16)));
 }
 fn m_outputs_of_3(box_18: ?Box, outputs_19: []const ?Box) u8 {
-    if (box_18) |b_21| { { var i_22: usize = rt(usize, 0); _ = &i_22; var m_23: u8 = rt(u8, 0); _ = &m_23; var _bd24: usize = if (comptime safe_mode) (@as(usize, (outputs_19).len) - i_22) else 0; _ = &_bd24; if (comptime safe_mode) { if (mneg(_bd24)) @panic("loop bound exceeded"); } lp24: while (true) { if ((i_22 < @as(usize, (outputs_19).len))) { { const t24_0 = (i_22 + rt(usize, 1)); const t24_1 = (if (msget(outputs_19, i_22)) |o_25| (if (m_overlaps_1(b_21, o_25)) (m_23 | m_bit_2(i_22)) else m_23) else m_23); i_22 = t24_0; m_23 = t24_1; if (comptime safe_mode) { const _nb24 = (@as(usize, (outputs_19).len) - i_22); if (mneg(_nb24) or _nb24 >= _bd24) @panic("loop bound exceeded"); _bd24 = _nb24; } continue :lp24; } } else { return m_23; } } } } else { return rt(u8, 0); }
+    if (box_18) |b_21| { { const n_22: usize = @min(@as(usize, (outputs_19).len), rt(usize, 8)); { var i_23: usize = rt(usize, 0); _ = &i_23; var m_24: u8 = rt(u8, 0); _ = &m_24; var _bd25: usize = if (comptime safe_mode) (n_22 - i_23) else 0; _ = &_bd25; if (comptime safe_mode) { if (mneg(_bd25)) @panic("loop bound exceeded"); } lp25: while (true) { if ((i_23 < n_22)) { { const t25_0 = (i_23 + rt(usize, 1)); const t25_1 = (if (msget(outputs_19, i_23)) |o_26| (if (m_overlaps_1(b_21, o_26)) (m_24 | m_bit_2(i_23)) else m_24) else m_24); i_23 = t25_0; m_24 = t25_1; if (comptime safe_mode) { const _nb25 = (n_22 - i_23); if (mneg(_nb25) or _nb25 >= _bd25) @panic("loop bound exceeded"); _bd25 = _nb25; } continue :lp25; } } else { return m_24; } } } } } else { return rt(u8, 0); }
 }
-fn m_change_none_4(self_26: Change) bool {
-    return (((self_26).enter == rt(u8, 0)) and ((self_26).leave == rt(u8, 0)));
+fn m_change_none_4(self_27: Change) bool {
+    return (((self_27).enter == rt(u8, 0)) and ((self_27).leave == rt(u8, 0)));
 }
-fn m_change_5(entered_28: u8, want_29: u8) Change {
-    return Change{ .enter = (want_29 & (entered_28 ^ rt(u8, 255))), .leave = (entered_28 & (want_29 ^ rt(u8, 255))) };
+fn m_change_5(entered_29: u8, want_30: u8) Change {
+    return Change{ .enter = (want_30 & (entered_29 ^ rt(u8, 255))), .leave = (entered_29 & (want_30 ^ rt(u8, 255))) };
 }
-fn m_activation_6(t_31: Token) Activation {
-    if (((t_31).seat and (t_31).from_focused)) { return Activation.focus; } else { return Activation.urgent; }
+fn m_activation_6(t_32: Token) Activation {
+    if (((t_32).seat and (t_32).from_focused)) { return Activation.focus; } else { return Activation.urgent; }
 }
-fn m_inhibitor_active_7(i_33: Inhibitor, locked_34: bool) bool {
-    if (!(i_33).mapped) { return rt(bool, false); } else { if (locked_34) { return (i_33).lock_surface; } else { return (i_33).shown; } }
+fn m_inhibitor_active_7(i_34: Inhibitor, locked_35: bool) bool {
+    if (!(i_34).mapped) { return rt(bool, false); } else { if (locked_35) { return (i_34).lock_surface; } else { return (i_34).shown; } }
 }
-fn m_idle_inhibited_8(inhibitors_36: []const Inhibitor, locked_37: bool) bool {
-    { var i_39: usize = rt(usize, 0); _ = &i_39; var _bd40: usize = if (comptime safe_mode) (@as(usize, (inhibitors_36).len) - i_39) else 0; _ = &_bd40; if (comptime safe_mode) { if (mneg(_bd40)) @panic("loop bound exceeded"); } lp40: while (true) { if ((i_39 < @as(usize, (inhibitors_36).len))) { if (m_inhibitor_active_7(msget(inhibitors_36, i_39), locked_37)) { return rt(bool, true); } else { { const t40_0 = (i_39 + rt(usize, 1)); i_39 = t40_0; if (comptime safe_mode) { const _nb40 = (@as(usize, (inhibitors_36).len) - i_39); if (mneg(_nb40) or _nb40 >= _bd40) @panic("loop bound exceeded"); _bd40 = _nb40; } continue :lp40; } } } else { return rt(bool, false); } } }
+fn m_idle_inhibited_8(inhibitors_37: []const Inhibitor, locked_38: bool) bool {
+    { var i_40: usize = rt(usize, 0); _ = &i_40; var _bd41: usize = if (comptime safe_mode) (@as(usize, (inhibitors_37).len) - i_40) else 0; _ = &_bd41; if (comptime safe_mode) { if (mneg(_bd41)) @panic("loop bound exceeded"); } lp41: while (true) { if ((i_40 < @as(usize, (inhibitors_37).len))) { if (m_inhibitor_active_7(msget(inhibitors_37, i_40), locked_38)) { return rt(bool, true); } else { { const t41_0 = (i_40 + rt(usize, 1)); i_40 = t41_0; if (comptime safe_mode) { const _nb41 = (@as(usize, (inhibitors_37).len) - i_40); if (mneg(_nb41) or _nb41 >= _bd41) @panic("loop bound exceeded"); _bd41 = _nb41; } continue :lp41; } } } else { return rt(bool, false); } } }
 }
 pub const overlaps = m_overlaps_1;
 pub const bit = m_bit_2;

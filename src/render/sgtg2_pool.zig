@@ -344,7 +344,7 @@ pub const Sgtg2Pool = struct {
                 if (p.kind == @intFromEnum(sgtg2.ImageFdKind.memfd)) {
                     _ = sgtg2.verifySealedMemfd(fds[0], bytes) catch return false;
                 }
-                var evicted: [16]usize = undefined;
+                var evicted: [limits.sgtg2_images_max]usize = undefined;
                 const acq = self.budget.acquire(p.surface_id, p.image_id, bytes, self.frame_counter, &evicted) orelse return false;
                 for (evicted[0..acq.evicted_len]) |ev_idx| {
                     self.destroyImageSlot(ev_idx);

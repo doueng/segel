@@ -218,10 +218,10 @@ fn m_insetBox_57(r_85: clip.Box, px_86: i32) clip.Box {
     return ret_87;
 }
 fn m_insideRim_58(r_89: clip.Box, scale_90: f32) clip.Box {
-    { const px_92: i32 = @as(i32, @intFromFloat(@ceil((rt(f32, 4.0) * scale_90)))); const b_93: i32 = @min(px_92, @divTrunc(@min((r_89).w, (r_89).h), rt(i32, 2))); return clip.Box{ .x = ((r_89).x + b_93), .y = ((r_89).y + b_93), .w = ((r_89).w - (rt(i32, 2) * b_93)), .h = ((r_89).h - (rt(i32, 2) * b_93)) }; }
+    if ((clip.box_empty(r_89) or !(scale_90 > rt(f32, 0.0)))) { return r_89; } else { { const half_92: i32 = @divTrunc(@min((r_89).w, (r_89).h), rt(i32, 2)); const px_93: i32 = (if ((scale_90 >= rt(f32, 1000000.0))) half_92 else @as(i32, @intFromFloat(@ceil((rt(f32, 4.0) * scale_90))))); const b_94: i32 = @max(rt(i32, 0), @min(px_93, half_92)); return clip.Box{ .x = ((r_89).x + b_94), .y = ((r_89).y + b_94), .w = ((r_89).w - (rt(i32, 2) * b_94)), .h = ((r_89).h - (rt(i32, 2) * b_94)) }; } }
 }
-fn m_configKey_59(buf_w_94: i32, buf_h_95: i32, fourcc_96: u32, modifier_97: u64, dst_98: clip.Box) u64 {
-    return blk_h: { var h = std.hash.Wyhash.init(0x7477); h.update(std.mem.asBytes(&[_]i64{ buf_w_94, buf_h_95, fourcc_96, @bitCast(modifier_97), (dst_98).w, (dst_98).h })); break :blk_h h.final(); };
+fn m_configKey_59(buf_w_95: i32, buf_h_96: i32, fourcc_97: u32, modifier_98: u64, dst_99: clip.Box) u64 {
+    return blk_h: { var h = std.hash.Wyhash.init(0x7477); h.update(std.mem.asBytes(&[_]i64{ buf_w_95, buf_h_96, fourcc_97, @bitCast(modifier_98), (dst_99).w, (dst_99).h })); break :blk_h h.final(); };
 }
 pub const isVideoFormat = m_isVideoFormat_51;
 pub const planeColourMatches = m_planeColourMatches_52;

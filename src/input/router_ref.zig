@@ -255,6 +255,10 @@ pub const Router = struct {
         return null;
     }
 
+    pub fn drainHoldRelease(self: *Router, keycode: u32) ?u32 {
+        return self.checkHoldRelease(keycode);
+    }
+
     fn checkHoldRelease(self: *Router, keycode: u32) ?u32 {
         const rel_mod = modBitForKeycode(keycode);
         for (&self.holds) |*h| {
@@ -317,7 +321,7 @@ pub const Router = struct {
         return .leader_cancel;
     }
 
-    fn handleAppRoute(self: *Router, focused_class: []const u8, mods: u8, keycode: u32) ?Decision {
+    fn handleAppRoute(self: *Router, focused_class: []const u8, mods: u8, keycode: u32, is_repeat: bool) ?Decision {
         for (self.app_routes[0..self.app_routes_len]) |*r| {
             if (r.keycode != keycode or r.mods != mods) continue;
             const cls = r.classSlice();
@@ -325,12 +329,12 @@ pub const Router = struct {
             if (cls.len == 0 or std.mem.eql(u8, cls, focused_class)) {
                 return switch (r.kind) {
                     .pass => .forward,
-                    .remap => .{ .remap_send = .{ .mods = r.out_mods, .keycode = r.out_keycode } },
-                    .leader => blk: {
+                    .remap => if (is_repeat) .swallow else .{ .remap_send = .{ .mods = r.out_mods, .keycode = r.out_keycode } },
+                    .leader => if (is_repeat) .swallow else blk: {
                         self.active_leader = r.leader_root;
                         break :blk .{ .leader_enter = r.leader_root };
                     },
-                    .action => .{ .bind_fire = r.action_id },
+                    .action => if (is_repeat) .swallow else .{ .bind_fire = r.action_id },
                 };
             }
         }
@@ -404,9 +408,9 @@ pub const Router = struct {
         // 4. Only key presses trigger app routes and global bindings.
         if (!pressed) return .forward;
 
-        // 5. App-scoped routes (ignored when locked or repeating).
-        if (!self.session_locked and !is_repeat) {
-            if (self.handleAppRoute(focused_class, mods, keycode)) |d| return d;
+        // 5. App-scoped routes (ignored when locked; repeats pass through :pass and swallow others).
+        if (!self.session_locked) {
+            if (self.handleAppRoute(focused_class, mods, keycode, is_repeat)) |d| return d;
         }
 
         // 6. Global bindings. Prefer exact modifier matches (more modifiers first if registered that way).

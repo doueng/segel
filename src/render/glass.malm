@@ -155,7 +155,7 @@
             kind src))
 
 (defn- ^Prog link-shader [^cstr frag]
-  (let [vs (compile-shader (zig-expr u32 "cmod.c.GL_VERTEX_SHADER") shaders/quad_vert)
+  (let [vs (compile-shader (zig-expr u32 "cmod.c.GL_VERTEX_SHADER") (zig-expr cstr "shaders.quad_vert"))
         fs (compile-shader (zig-expr u32 "cmod.c.GL_FRAGMENT_SHADER") frag)]
     (if (or (= vs 0u32) (= fs 0u32))
       (do (if (not= vs 0u32) (zig-expr void "cmod.c.glDeleteShader($0)" vs) (zig-expr void "{}"))

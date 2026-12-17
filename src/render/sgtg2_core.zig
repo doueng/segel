@@ -24,9 +24,10 @@ pub fn unpackRgba(rgba: u32) [4]f32 {
 
 /// Coalesce adjacent custom-background cells in one row into runs (zero alloc).
 pub fn coalesceRowBg(row_cells: []const sgtg2.TermCell, out: []BgRun) usize {
+    const len = @min(row_cells.len, @as(usize, std.math.maxInt(u16)));
     var n: usize = 0;
     var x: usize = 0;
-    while (x < row_cells.len) {
+    while (x < len) {
         const cell = row_cells[x];
         if ((cell.attrs & sgtg2.ATTR_BG_CUSTOM) == 0) {
             x += 1;
@@ -35,7 +36,7 @@ pub fn coalesceRowBg(row_cells: []const sgtg2.TermCell, out: []BgRun) usize {
         const rgba = cell.bg_rgba;
         const x0: u16 = @intCast(x);
         x += 1;
-        while (x < row_cells.len and
+        while (x < len and
             (row_cells[x].attrs & sgtg2.ATTR_BG_CUSTOM) != 0 and
             row_cells[x].bg_rgba == rgba)
         {
@@ -169,20 +170,22 @@ pub fn scanFrameZeroAlloc(slab: *const sgtg2.Sgtg2Slab, prev_gen: u64) FrameScan
     const meta = res.meta;
     const slot = res.slot;
 
-    const incremental = (prev_gen > 0 and meta.frame_gen == prev_gen + 1 and (meta.flags & sgtg2.FLAG_FULL_DAMAGE) == 0);
+    const incremental = (prev_gen > 0 and prev_gen < std.math.maxInt(u64) and meta.frame_gen == prev_gen + 1 and (meta.flags & sgtg2.FLAG_FULL_DAMAGE) == 0);
     const cols: usize = meta.cols;
     const rows: usize = meta.rows;
     var runs_buf: [512]BgRun = undefined;
 
     var dirty_rows: u32 = 0;
     var bg_runs: u32 = 0;
-    for (0..rows) |y| {
-        if (incremental and !meta.isRowDirty(y)) continue;
-        dirty_rows += 1;
-        const off = y * cols;
-        if (off + cols > meta.cell_count or off + cols > sgtg2.MAX_CELLS) break;
-        const nr = coalesceRowBg(slot.cells[off .. off + cols], &runs_buf);
-        bg_runs += @intCast(nr);
+    if (cols > 0) {
+        for (0..rows) |y| {
+            if (incremental and !meta.isRowDirty(y)) continue;
+            const off = y * cols;
+            if (off + cols > meta.cell_count or off + cols > sgtg2.MAX_CELLS) break;
+            dirty_rows += 1;
+            const nr = coalesceRowBg(slot.cells[off .. off + cols], &runs_buf);
+            bg_runs += @intCast(nr);
+        }
     }
 
     var valid_spans: u32 = 0;

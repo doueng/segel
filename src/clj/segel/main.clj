@@ -292,8 +292,16 @@
   (sync-scene!)
   :ok)
 
+;; Local notification IDs stay in 5000..9999 so (+ 20000 nid) stays inside
+;; the 20000..29999 notification click-id band and never collides with D-Bus IDs
+;; (1..4999) or launcher/winhint/HUD click-id ranges (>= 30000).
+(defonce ^:private local-notif-id (atom 4999))
+
+(defn- next-local-notif-id []
+  (swap! local-notif-id #(let [n (inc %)] (if (>= n 10000) 5000 n))))
+
 (defn notify! [summary body & {:keys [id urgency timeout-ms] :or {urgency 1 timeout-ms -1}}]
-  (let [nid (or id (long (mod (System/nanoTime) 1000000)))
+  (let [nid (or id (next-local-notif-id))
         effective-ms (cond
                        (nil? timeout-ms) 5000
                        (neg? timeout-ms) 5000

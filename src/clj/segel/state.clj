@@ -46,6 +46,20 @@
    {}
    rules))
 
+(defn- split-parts
+  "Destructure a 3-element [:hsplit a b] or 4-element [:hsplit meta a b] split node."
+  [node]
+  (let [[tag meta-or-a b maybe-c] node]
+    (if (map? meta-or-a)
+      [tag meta-or-a b maybe-c]
+      [tag nil meta-or-a b])))
+
+(defn- make-split [tag m a b]
+  (if m [tag m a b] [tag a b]))
+
+(defn- clamp-ws [ws]
+  (max 1 (min 10 (long ws))))
+
 (defn- tree-ids
   "Return the set of all window IDs referenced inside a declarative layout tree."
   [node]
@@ -55,10 +69,7 @@
       :dwindle (set (second node))
       :tabs (set (nth node 2))
       (:hsplit :vsplit)
-      (let [[_ meta-or-a b maybe-c] node
-            has-meta? (map? meta-or-a)
-            a (if has-meta? b meta-or-a)
-            b (if has-meta? maybe-c b)]
+      (let [[_ _ a b] (split-parts node)]
         (into (or (tree-ids a) #{}) (tree-ids b)))
       #{})))
 
@@ -97,12 +108,14 @@
   (set (map :id (:windows (solve-active st)))))
 
 (defn- floats-of
-  "WS's floating windows, bottom to top: in the order they opened, with the
-  workspace's focused window on top. Never in hash order, which an unrelated
-  window opening can reshuffle."
+  "WS's visible floating windows, bottom to top: in the order they opened, with
+  the workspace's focused window on top. Excludes explicitly hidden windows."
   [st ws]
   (let [f (get-in st [:ws-focus ws])
-        fl (filterv #(get-in st [:windows % :floating]) (get-in st [:ws-order ws] []))]
+        hidden (get-in st [:ws-hidden ws] #{})
+        fl (filterv #(and (get-in st [:windows % :floating])
+                          (not (contains? hidden %)))
+                    (get-in st [:ws-order ws] []))]
     (mapv #(get-in st [:windows %]) (cond-> (vec (remove #{f} fl)) (some #{f} fl) (conj f)))))
 
 (defn solve-active
@@ -161,7 +174,7 @@
               (seq tiled') [:dwindle tiled']
               :else nil)]
     (if pair
-      [:vsplit {:bottom-px (max 40 (long (:px pair 200)))} top [:win (:window pair)]]
+      [:vsplit {:bottom-px (max 40 (long (or (:px pair) 200)))} top [:win (:window pair)]]
       top)))
 
 (defn- activate-rex-tab
@@ -325,45 +338,47 @@
   without the focus until a reconcile names it or release-awaiting lets it
   show: tiled beside the tab group for a frame first, it would flicker."
   [st {:keys [id class title tag at]}]
-  (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
-        st (update st :pending-tags dissoc id)
-        [slot restore] (take-restore (:restore st) (or class "") (or title ""))
-        st (if slot (assoc st :restore restore) st)
-        rule (match-rule (:rules st) {:class class :title title :tag tag})
-        ws (or (:ws slot) (:workspace rule) (:active-ws st))
-        floating? (boolean (if slot (:floating slot) (:float rule)))
-        win {:id id
-             :class (or class "")
-             :title (or title "")
-             :tag (or tag "")
-             :ws ws
-             :floating floating?
-             :w (:w rule)
-             :h (:h rule)
-             :center (:center rule)
-             :border-w (:border-w rule 0)
-             :border-color (:border-color rule)
-             ;; true, false or a map of this window's own glass parameters.
-             :glass (:glass rule false)
-             :urgent false}
-        await? (and (:await-place rule) (not floating?))
-        st (cond-> (-> st
-                       (assoc-in [:windows id] win)
-                       (update-in [:ws-order ws] (fnil conj []) id))
-             await? (-> (update-in [:ws-hidden ws] (fnil conj #{}) id)
-                        (assoc-in [:awaiting id] (or at 0))))]
-    (cond
-      await? st
-      (and (= ws (:active-ws st)) (not (:no-focus rule)))
-      ;; A window opened over a fullscreen one would take the keys unseen: the
-      ;; fullscreen ends, as when focusing a window under it.
-      (-> st
-          (assoc :focused id)
-          (note-focus ws id)
-          (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
-      (and (= ws (:active-ws st)) (nil? (:focused st)))
-      (-> st (assoc :focused id) (note-focus ws id))
-      :else st)))
+  (if (contains? (:windows st) id)
+    st
+    (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
+          st (update st :pending-tags dissoc id)
+          [slot restore] (take-restore (:restore st) (or class "") (or title ""))
+          st (if slot (assoc st :restore restore) st)
+          rule (match-rule (:rules st) {:class class :title title :tag tag})
+          ws (clamp-ws (or (:ws slot) (:workspace rule) (:active-ws st)))
+          floating? (boolean (if slot (:floating slot) (:float rule)))
+          win {:id id
+               :class (or class "")
+               :title (or title "")
+               :tag (or tag "")
+               :ws ws
+               :floating floating?
+               :w (:w rule)
+               :h (:h rule)
+               :center (:center rule)
+               :border-w (:border-w rule 0)
+               :border-color (:border-color rule)
+               ;; true, false or a map of this window's own glass parameters.
+               :glass (:glass rule false)
+               :urgent false}
+          await? (and (:await-place rule) (not floating?))
+          st (cond-> (-> st
+                         (assoc-in [:windows id] win)
+                         (update-in [:ws-order ws] (fnil conj []) id))
+               await? (-> (update-in [:ws-hidden ws] (fnil conj #{}) id)
+                          (assoc-in [:awaiting id] (or at 0))))]
+      (cond
+        await? st
+        (and (= ws (:active-ws st)) (not (:no-focus rule)))
+        ;; A window opened over a fullscreen one would take the keys unseen: the
+        ;; fullscreen ends, as when focusing a window under it.
+        (-> st
+            (assoc :focused id)
+            (note-focus ws id)
+            (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
+        (and (= ws (:active-ws st)) (nil? (:focused st)))
+        (-> st (assoc :focused id) (note-focus ws id))
+        :else st))))
 
 (defn heir
   "The tab that shows once ACTIVE goes from OLD, the tab order it was in,
@@ -394,11 +409,11 @@
               (when (seq xs')
                 [:tabs (if (= (:active m) id) (assoc m :active (heir xs (:active m) xs')) m) xs']))
       (:hsplit :vsplit)
-      (let [[tag m a b] tree
+      (let [[tag m a b] (split-parts tree)
             a' (prune-tree a id)
             b' (prune-tree b id)]
         (cond
-          (and a' b') [tag m a' b']
+          (and a' b') (make-split tag m a' b')
           a' a'
           b' b'
           :else nil))
@@ -428,6 +443,8 @@
           (cond-> new-focus (note-focus (:active-ws st) new-focus))))
     st))
 
+(declare focus-window)
+
 (defn release-awaiting
   "Show the windows that waited for a reconcile longer than MS (at NOW):
   the hub that would place them is gone or late, and a window must not stay
@@ -436,12 +453,17 @@
   (let [late (keep (fn [[id at]] (when (>= (- now at) ms) id)) (:awaiting st))]
     (if (empty? late)
       st
-      (reduce (fn [s id]
-                (let [ws (get-in s [:windows id :ws])]
-                  (-> s
-                      (update :awaiting dissoc id)
-                      (update-in [:ws-hidden ws] #(disj (or % #{}) id)))))
-              st late))))
+      (let [st' (reduce (fn [s id]
+                          (let [ws (get-in s [:windows id :ws])]
+                            (-> s
+                                (update :awaiting dissoc id)
+                                (update-in [:ws-hidden ws] #(disj (or % #{}) id)))))
+                        st late)]
+        (if (and (nil? (:focused st')) (seq (visible-ids st')))
+          (if-let [nf (pick-focus st' (:active-ws st'))]
+            (focus-window st' nf)
+            st')
+          st')))))
 
 (defn update-title [st id title]
   (if (contains? (:windows st) id)
@@ -483,7 +505,7 @@
                             [:tabs (assoc m :active id) xs]
                             node))
                   (:hsplit :vsplit)
-                  (let [[tag m a b] node] [tag m (rec a) (rec b)])
+                  (let [[tag m a b] (split-parts node)] (make-split tag m (rec a) (rec b)))
                   node)))
             st' (-> st
                     (assoc :last-ws (if (= ws (:active-ws st)) (:last-ws st) (:active-ws st)))
@@ -546,8 +568,10 @@
       st)))
 
 (defn toggle-float [st id]
-  (if (contains? (:windows st) id)
-    (update-in st [:windows id :floating] not)
+  (if-let [w (get-in st [:windows id])]
+    (if (contains? (get-in st [:ws-hidden (:ws w)] #{}) id)
+      st
+      (update-in st [:windows id :floating] not))
     st))
 
 (defn- focus-fullscreen
@@ -601,7 +625,7 @@
                                       [:win (cond (= x cur) target (= x target) cur :else x)])
                                :dwindle [:dwindle (swap-in-vec (second node))]
                                :tabs (let [[_ m xs] node] [:tabs m (swap-in-vec xs)])
-                               (:hsplit :vsplit) (let [[t m a b] node] [t m (rec a) (rec b)])
+                               (:hsplit :vsplit) (let [[t m a b] (split-parts node)] (make-split t m (rec a) (rec b)))
                                node)))]
         (-> st
             (update-in [:ws-order ws] swap-in-vec)
@@ -620,7 +644,7 @@
   Tern pair, stacked under the tab group, h logical px high, with the gap
   between them, so each shows as its own glass pane."
   [st {:keys [workspace tabs active tiled hidden focus ours? raise? below tab-layouts labels] :or {ours? true}}]
-  (let [ws (or workspace (:active-ws st))
+  (let [ws (clamp-ws (or workspace (:active-ws st)))
         valid? #(contains? (:windows st) %)
         ;; What shows now, so a spec without a valid :active (sent while
         ;; Rex's view still had the closed tab) keeps it, or its heir.
@@ -673,14 +697,24 @@
                  (update :ws-trees dissoc ws)
                  (update :ws-hidden #(if (seq waiting) (assoc % ws waiting) (dissoc % ws)))
                  (update :ws-rex-tabs dissoc ws)))]
-    (cond
-      (and focus (valid? focus) (or raise? (and ours? (= ws (:active-ws st)))))
-      (focus-window st focus)
-      ;; The focused window became an inactive tab or a hidden pane: the keys
-      ;; go to what shows in its place, the group's active tab.
-      (and (= ws (:active-ws st)) (:focused st)
-           (not (contains? (visible-ids st) (:focused st))))
-      (let [f (:focused st)
-            nf (if (some #{f} tabs) active (pick-focus st ws))]
-        (if nf (focus-window st nf) st))
-      :else st)))
+    (let [st (if (and focus (valid? focus) (or raise? (and ours? (= ws (:active-ws st)))))
+               (focus-window st focus)
+               st)
+          vis (visible-ids st)]
+      (cond
+        ;; The focused window became an inactive tab or a hidden pane: keys go to
+        ;; what shows in its place (the group's active tab, or pick-focus, else nil).
+        (and (:focused st) (not (contains? vis (:focused st))))
+        (let [f (:focused st)
+              nf (or (when (and (= ws (:active-ws st)) (some #{f} tabs) (contains? vis active)) active)
+                     (pick-focus st (:active-ws st)))]
+          (if nf (focus-window st nf) (assoc st :focused nil)))
+
+        ;; Nothing was focused (e.g. workspace only had hidden/awaiting windows)
+        ;; and now at least one window shows on the active workspace.
+        (and (nil? (:focused st)) (seq vis))
+        (if-let [nf (pick-focus st (:active-ws st))]
+          (focus-window st nf)
+          st)
+
+        :else st))))

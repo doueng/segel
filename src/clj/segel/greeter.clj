@@ -39,10 +39,21 @@
 
 (defn parse-desktop
   "{:name :exec :desktop} from a wayland-sessions .desktop file's text, or nil
-  without Exec. Exec's field codes (%U, %f ...) are dropped."
+  without Exec. Exec's field codes (%U, %f ...) are dropped. Only reads the
+  [Desktop Entry] section (ignoring [Desktop Action ...] and other sections)."
   [text]
-  (let [kv (into {} (keep #(when-let [[_ k v] (re-matches #"([A-Za-z]+)=(.*)" (str/trim %))] [k v]))
-                 (str/split-lines text))
+  (let [lines (str/split-lines (or text ""))
+        has-entry? (some #(= "[Desktop Entry]" (str/trim %)) lines)
+        kv (:kv (reduce (fn [{:keys [in?] :as acc} line]
+                          (let [s (str/trim line)]
+                            (cond
+                              (re-matches #"\[.*\]" s) (assoc acc :in? (= s "[Desktop Entry]"))
+                              (not in?) acc
+                              :else (if-let [[_ k v] (re-matches #"([A-Za-z]+)=(.*)" s)]
+                                      (assoc-in acc [:kv k] v)
+                                      acc))))
+                        {:in? (not has-entry?) :kv {}}
+                        lines))
         argv (vec (remove #(re-matches #"%." %) (str/split (str/trim (get kv "Exec" "")) #"\s+")))]
     (when (seq (remove str/blank? argv))
       {:name (get kv "Name" (first argv))
@@ -178,18 +189,22 @@
          [[:send :post-auth-message-response nil]]])
       :success (start-session (assoc st :pending nil) now)
       :error (fail st (if (= subtype "auth_error") "Wrong password. Try again." (str "greetd: " text)))
-      [st []])
+      (fail st (str "Unexpected greetd reply: " (name kind))))
+
+    :answer
+    (case kind
+      :success (start-session (assoc st :pending nil :prompt nil :password "") now)
+      :error (fail st (if (= subtype "auth_error") "Wrong password. Try again." (str "greetd: " text)))
+      (fail st (str "Unexpected greetd reply while waiting for answer: " (name kind))))
 
     :starting
     (case kind
       :success [(assoc st :phase :done) [[:exit]]]
       :error (fail st (str "Could not start the session: " text))
-      [st []])
+      (fail st (str "Unexpected greetd reply while starting: " (name kind))))
 
     :cancelling
-    (if (#{:success :error} kind)
-      [(assoc st :phase :typing :focus :password) []]
-      [st []])
+    [(assoc st :phase :typing :focus :password :pending nil :prompt nil :password "") []]
 
     [st []]))
 

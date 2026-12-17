@@ -27,8 +27,9 @@
   \"Volume: 0.55 [MUTED]\", the percent clamped to 0-100, or nil."
   [text]
   (when-let [[_ level] (and text (re-find #"Volume:\s+([0-9.]+)" text))]
-    {:percent (clamp-percent (Math/round (* 100.0 (parse-double level))))
-     :muted? (str/includes? text "[MUTED]")}))
+    (when-let [v (parse-double level)]
+      {:percent (clamp-percent (Math/round (* 100.0 v)))
+       :muted? (str/includes? text "[MUTED]")})))
 
 (defn parse-brightnessctl
   "Percent from `brightnessctl -m` output (device,class,value,percent%,max)."

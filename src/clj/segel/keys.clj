@@ -78,15 +78,18 @@
 (defn parse-chord
   "Parse \"SUPER+SHIFT+M\" or \"CTRL+ALT+H\" -> {:mods bitmask :keycode int}."
   [chord-str]
-  (let [parts (->> (str/split (str/trim chord-str) #"\s*\+\s*")
-                   (remove str/blank?)
-                   (map str/upper-case))]
-    (loop [xs parts mods 0 code nil]
+  (let [trimmed (str/trim (or chord-str ""))
+        raw-parts (if (str/blank? trimmed) [] (str/split trimmed #"\s*\+\s*" -1))]
+    (when (or (empty? raw-parts) (some str/blank? raw-parts))
+      (throw (ex-info (str "Malformed chord: " chord-str) {:chord chord-str})))
+    (loop [xs (map str/upper-case raw-parts) mods 0 code nil]
       (if-let [p (first xs)]
         (if-let [mb (get mod-bits p)]
           (recur (rest xs) (bit-or mods mb) code)
           (if-let [kc (get keycodes p)]
-            (recur (rest xs) mods kc)
+            (if code
+              (throw (ex-info (str "Multiple keys in chord: " chord-str) {:chord chord-str}))
+              (recur (rest xs) mods kc))
             (throw (ex-info (str "Unknown key in chord: " p " (" chord-str ")") {:chord chord-str}))))
         (if code
           {:mods mods :keycode code}

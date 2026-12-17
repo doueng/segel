@@ -53,11 +53,12 @@
 (defn- alpha [material] (tok :glass material :alpha))
 
 (defn hex-alpha
-  "Append 2-digit hex alpha (0.0..1.0) to a #RRGGBB string."
+  "Append 2-digit hex alpha (0.0..1.0) to a #RRGGBB (or #RRGGBBAA) string."
   [hex a]
   (let [h (if (str/starts-with? hex "#") (subs hex 1) hex)
+        rgb (if (= 8 (count h)) (subs h 0 6) h)
         byte-v (max 0 (min 255 (long (Math/round (* 255.0 (double a))))))]
-    (format "#%s%02x" h byte-v)))
+    (format "#%s%02x" rgb byte-v)))
 
 ;; ---------------------------- fuzzy palette ranking ----------------------------
 

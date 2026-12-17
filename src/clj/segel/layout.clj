@@ -28,19 +28,45 @@
   [v]
   (long (Math/round (double v))))
 
+(defn- clamp-ratio [raw]
+  (let [d (double (if (number? raw) raw 0.5))]
+    (if (Double/isNaN d) 0.5 (max 0.0 (min 1.0 d)))))
+
 (defn- dwindle-tree
-  "Build a balanced dwindle spiral tree from a vector of window IDs,
-  matching Hyprland's dwindle (force_split = 2, preserve_split = true)."
-  [ids horiz?]
-  (let [n (count ids)]
-    (cond
-      (= n 0) nil
-      (= n 1) [:win (first ids)]
-      :else
-      [(if horiz? :hsplit :vsplit)
-       {:ratio 0.5}
-       [:win (first ids)]
-       (dwindle-tree (subvec (vec ids) 1) (not horiz?))])))
+  "Build a dwindle spiral tree from a vector of window IDs, matching Hyprland's
+  dwindle (force_split = 2, preserve_split = true). When remaining space W x H
+  minus GAP would collapse a 0.5 spiral below 2 px, falls back to a balanced
+  split so dense workspaces never overflow or overlap."
+  ([ids horiz?] (dwindle-tree ids horiz? 1600 1000 5))
+  ([ids horiz? w h gap]
+   (let [n (count ids)]
+     (cond
+       (= n 0) nil
+       (= n 1) [:win (first ids)]
+       (= n 2) [(if horiz? :hsplit :vsplit) {:ratio 0.5} [:win (first ids)] [:win (second ids)]]
+       :else
+       (let [depth (quot (dec n) 2)
+             g (max 0 gap)
+             ;; Each halving on an axis consumes g plus half the remainder.
+             spiral-ok? (and (>= w 4) (>= h 4)
+                             (< depth 20)
+                             (>= (min w h) (* (+ 2 g) (bit-shift-left 1 depth))))
+             avail-w (max 2 (- w (min g (max 0 (- w 2)))))
+             avail-h (max 2 (- h (min g (max 0 (- h 2)))))
+             lw (if horiz? (quot avail-w 2) w)
+             lh (if horiz? h (quot avail-h 2))
+             rw (if horiz? (- avail-w lw) w)
+             rh (if horiz? h (- avail-h lh))]
+         (if spiral-ok?
+           [(if horiz? :hsplit :vsplit)
+            {:ratio 0.5}
+            [:win (first ids)]
+            (dwindle-tree (subvec (vec ids) 1) (not horiz?) rw rh g)]
+           (let [half (quot n 2)]
+             [(if horiz? :hsplit :vsplit)
+              {:ratio 0.5}
+              (dwindle-tree (subvec (vec ids) 0 half) (not horiz?) lw lh g)
+              (dwindle-tree (subvec (vec ids) half) (not horiz?) rw rh g)])))))))
 
 (defn solve-node
   "Recursively solve a declarative layout node within rect {:x :y :w :h}.
@@ -70,40 +96,54 @@
         (let [ids (vec (second node))]
           (if (empty? ids)
             {:windows [] :tab-bars []}
-            (solve-node (dwindle-tree ids (>= w h)) {:x x :y y :w w :h h} opts)))
+            (solve-node (dwindle-tree ids (>= w h) w h gap) {:x x :y y :w w :h h} opts)))
 
         :hsplit
         (let [[_ meta-or-a b maybe-c] node
               has-meta? (map? meta-or-a)
-              ratio (double (if has-meta? (:ratio meta-or-a 0.5) 0.5))
+              ratio (clamp-ratio (if has-meta? (:ratio meta-or-a 0.5) 0.5))
               left-node (if has-meta? b meta-or-a)
-              right-node (if has-meta? maybe-c b)
-              avail (max 2 (- w gap))
-              lw (snap-coord (* avail ratio))
-              rw (max 1 (- avail lw))
-              lres (solve-node left-node {:x x :y y :w lw :h h} opts)
-              rres (solve-node right-node {:x (+ x lw gap) :y y :w rw :h h} opts)]
-          {:windows (into (:windows lres) (:windows rres))
-           :tab-bars (into (:tab-bars lres) (:tab-bars rres))})
+              right-node (if has-meta? maybe-c b)]
+          (if (< w 2)
+            (let [lres (solve-node left-node {:x x :y y :w w :h h} opts)
+                  rres (solve-node right-node {:x x :y y :w w :h h} opts)]
+              {:windows (into (:windows lres) (:windows rres))
+               :tab-bars (into (:tab-bars lres) (:tab-bars rres))})
+            (let [eff-gap (min (max 0 gap) (- w 2))
+                  avail (- w eff-gap)
+                  lw (max 1 (min (dec avail) (snap-coord (* avail ratio))))
+                  rw (- avail lw)
+                  lres (solve-node left-node {:x x :y y :w lw :h h} opts)
+                  rres (solve-node right-node {:x (+ x lw eff-gap) :y y :w rw :h h} opts)]
+              {:windows (into (:windows lres) (:windows rres))
+               :tab-bars (into (:tab-bars lres) (:tab-bars rres))})))
 
         :vsplit
         (let [[_ meta-or-a b maybe-c] node
               has-meta? (map? meta-or-a)
-              ratio (double (if has-meta? (:ratio meta-or-a 0.5) 0.5))
+              ratio (clamp-ratio (if has-meta? (:ratio meta-or-a 0.5) 0.5))
               top-node (if has-meta? b meta-or-a)
-              bot-node (if has-meta? maybe-c b)
-              avail (max 2 (- h gap))
-              ;; A fixed bottom (a terminal pane sized in rows, T415) keeps
-              ;; its height while the top takes the rest, at least a third.
-              bottom-px (when has-meta? (:bottom-px meta-or-a))
-              th (if bottom-px
-                   (max (snap-coord (/ avail 3)) (- avail (snap-coord bottom-px)))
-                   (snap-coord (* avail ratio)))
-              bh (max 1 (- avail th))
-              tres (solve-node top-node {:x x :y y :w w :h th} opts)
-              bres (solve-node bot-node {:x x :y (+ y th gap) :w w :h bh} opts)]
-          {:windows (into (:windows tres) (:windows bres))
-           :tab-bars (into (:tab-bars tres) (:tab-bars bres))})
+              bot-node (if has-meta? maybe-c b)]
+          (if (< h 2)
+            (let [tres (solve-node top-node {:x x :y y :w w :h h} opts)
+                  bres (solve-node bot-node {:x x :y y :w w :h h} opts)]
+              {:windows (into (:windows tres) (:windows bres))
+               :tab-bars (into (:tab-bars tres) (:tab-bars bres))})
+            (let [eff-gap (min (max 0 gap) (- h 2))
+                  avail (- h eff-gap)
+                  ;; A fixed bottom (a terminal pane sized in rows, T415) keeps
+                  ;; its height while the top takes the rest, at least a third.
+                  bottom-px (when has-meta? (:bottom-px meta-or-a))
+                  th (max 1 (min (dec avail)
+                                 (if bottom-px
+                                   (max (snap-coord (/ avail 3.0))
+                                        (- avail (max 1 (snap-coord bottom-px))))
+                                   (snap-coord (* avail ratio)))))
+                  bh (- avail th)
+                  tres (solve-node top-node {:x x :y y :w w :h th} opts)
+                  bres (solve-node bot-node {:x x :y (+ y th eff-gap) :w w :h bh} opts)]
+              {:windows (into (:windows tres) (:windows bres))
+               :tab-bars (into (:tab-bars tres) (:tab-bars bres))})))
 
         :tabs
         (let [[_ meta-map members] node
@@ -114,8 +154,10 @@
                            (:active meta-map)
                            (first members))
                   show-bar? (or (> (count members) 1) (:always-bar meta-map true))
-                  bar-h (if show-bar? (:bar-height meta-map (:tab-bar-height opts 18)) 0)
-                  bar-gap (if show-bar? (:tab-bar-gap opts 2) 0)
+                  raw-bar-h (max 0 (snap-coord (or (:bar-height meta-map) (:tab-bar-height opts 18))))
+                  raw-bar-gap (max 0 (snap-coord (:tab-bar-gap opts 2)))
+                  bar-h (if show-bar? (min raw-bar-h (max 0 (- h 1))) 0)
+                  bar-gap (if show-bar? (min raw-bar-gap (max 0 (- h bar-h 1))) 0)
                   win-y (+ y bar-h bar-gap)
                   win-h (max 1 (- h bar-h bar-gap))]
               {:windows [{:id active
@@ -128,7 +170,7 @@
                           :opacity 1.0
                           :floating false
                           :fullscreen false}]
-               :tab-bars (if show-bar?
+               :tab-bars (if (and show-bar? (pos? bar-h))
                            [{:id (:id meta-map :tabs)
                              :x (snap-coord x)
                              :y (snap-coord y)
@@ -151,7 +193,7 @@
   (let [opts (merge default-opts opts)]
     (if fullscreen-id
       {:windows [{:id fullscreen-id
-                  :x 0 :y 0 :w (snap-coord vw) :h (snap-coord vh)
+                  :x 0 :y 0 :w (max 1 (snap-coord vw)) :h (max 1 (snap-coord vh))
                   :radius 0 :border-w 0 :opacity 1.0
                   :floating false :fullscreen true}]
        :tab-bars []}
@@ -164,16 +206,18 @@
                                (= 1 (count (:windows tiled))))
             tiled (if solo-scanout?
                     {:windows [(assoc (first (:windows tiled))
-                                      :x 0 :y 0 :w (snap-coord vw) :h (snap-coord vh)
+                                      :x 0 :y 0 :w (max 1 (snap-coord vw)) :h (max 1 (snap-coord vh))
                                       :radius 0 :border-w 0)]
                      :tab-bars []}
                     tiled)
+            max-fw (max 1 (if (> vw 20) (- vw 20) vw))
+            max-fh (max 1 (if (> vh 20) (- vh 20) vh))
             float-rects
             (mapv (fn [{:keys [id x y w h center border-w border-color]}]
-                    (let [fw (min (or w 800) (- vw 20))
-                          fh (min (or h 500) (- vh 20))
-                          fx (if (or center (nil? x)) (quot (- vw fw) 2) x)
-                          fy (if (or center (nil? y)) (quot (- vh fh) 2) y)]
+                    (let [fw (max 1 (min (snap-coord (or w 800)) max-fw))
+                          fh (max 1 (min (snap-coord (or h 500)) max-fh))
+                          fx (if (or center (nil? x)) (max 0 (quot (- vw fw) 2)) x)
+                          fy (if (or center (nil? y)) (max 0 (quot (- vh fh) 2)) y)]
                       {:id id
                        :x (snap-coord fx)
                        :y (snap-coord fy)

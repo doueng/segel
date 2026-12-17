@@ -2135,6 +2135,9 @@ pub const Compositor = struct {
             },
             .hold_end => |id| {
                 self.events.push(.{ .kind = .hold_end, .id = id });
+                while (self.router.drainHoldRelease(keycode)) |hid| {
+                    self.events.push(.{ .kind = .hold_end, .id = hid });
+                }
             },
             .leader_enter => |nid| {
                 self.events.push(.{ .kind = .leader_enter, .id = nid });
@@ -3334,6 +3337,11 @@ pub const Compositor = struct {
             .width = ow,
             .height = oh,
         };
+        // Re-derive unconstrained geometry from rules before unconstraining:
+        // wlroots mutates scheduled.geometry in place, so a reactive popup
+        // previously shrunk/slid/flipped would otherwise stay constrained even
+        // after its window or parent popup moves into space where it fits.
+        c.wlr_xdg_positioner_rules_get_geometry(&popup.scheduled.rules, &popup.scheduled.geometry);
         c.wlr_xdg_popup_unconstrain_from_box(popup, &box);
     }
 

@@ -96,6 +96,9 @@ pub const Client = struct {
     /// until null. `scratch` holds the reply's strings until the next call.
     pub fn next(self: *Client, scratch: []u8) ?Reply {
         if (self.fd < 0) return null;
+        if (self.frameLen()) |flen| {
+            if (flen > frame_max) return self.lost();
+        }
         if (!self.hasFrame()) {
             const n = posix.read(self.fd, self.buf[self.len..]) catch |e| switch (e) {
                 error.WouldBlock => return null,

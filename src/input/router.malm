@@ -132,7 +132,8 @@
               :consumed (array-repeat KeySet 0) :forwarded (array-repeat KeySet 0)}
    :methods {:clearBindings clear-bindings :addBinding add-binding :addLeaderNode add-leader-node
              :addAppRoute add-app-route :activeHoldCount active-hold-count
-             :drainActiveHold drain-active-hold :processInhibited process-inhibited :process process}})
+             :drainActiveHold drain-active-hold :drainHoldRelease check-hold-release
+             :processInhibited process-inhibited :process process}})
 
 (defn ^void clear-bindings [^(&mut Router) r]
   (set! (. r :bindings-len) 0)
@@ -204,7 +205,8 @@
           (if (all (= keycode key-r) shift) (some :emergency-reload) nil))))))
 
 ;; A release ends the first active hold it triggers: its own key, or a
-;; modifier the hold's binding needs. The hold's binding id, else nil.
+;; modifier the hold's binding needs. Call repeatedly via drainHoldRelease
+;; after a .hold_end decision to end all holds sharing a released modifier.
 (defn- ^(? u32) check-hold-release [^(&mut Router) r ^u32 keycode]
   (let [rel-mod (mod-bit-for-keycode keycode)]
     (loop [^usize i 0] {:bound (- (len (. r :holds)) i)}
@@ -276,7 +278,7 @@
 ;; global-binding's run on every key, so they have no :bound (i rises to the
 ;; table's length): its check per element cost the keystroke bench a third
 ;; more instructions than the hand Zig.
-(defn- ^(? Decision) handle-app-route [^(&mut Router) r ^(slice u8) focused-class ^u8 mods ^u32 keycode]
+(defn- ^(? Decision) handle-app-route [^(&mut Router) r ^(slice u8) focused-class ^u8 mods ^u32 keycode ^bool is-repeat]
   (loop [^usize i 0]
     (if (< i (. r :app-routes-len))
       (if (all (= (. (aget (. r :app-routes) i) :keycode) keycode)
@@ -285,10 +287,12 @@
         (let [route (aget (. r :app-routes) i)]
           (some (match (. route :kind)
                   :pass :forward
-                  :remap [:remap-send (RemapSend (. route :out-mods) (. route :out-keycode))]
-                  :leader (do (set! (. r :active-leader) (some (. route :leader-root)))
-                              [:leader-enter (. route :leader-root)])
-                  :action [:bind-fire (. route :action-id)])))
+                  :remap (if is-repeat :swallow [:remap-send (RemapSend (. route :out-mods) (. route :out-keycode))])
+                  :leader (if is-repeat
+                            :swallow
+                            (do (set! (. r :active-leader) (some (. route :leader-root)))
+                                [:leader-enter (. route :leader-root)]))
+                  :action (if is-repeat :swallow [:bind-fire (. route :action-id)]))))
         (recur (+ i 1)))
       nil)))
 
@@ -333,9 +337,9 @@
           d
           (if (not pressed)
             :forward
-            (if-some [d (if (any (. r :session-locked) is-repeat)
+            (if-some [d (if (. r :session-locked)
                           nil
-                          (handle-app-route r focused-class mods keycode))]
+                          (handle-app-route r focused-class mods keycode is-repeat))]
               d
               (global-binding r mods keycode is-repeat))))))))
 

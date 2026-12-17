@@ -52,7 +52,7 @@ pub fn bit(slot: usize) Mask {
 pub fn outputsOf(box: ?Box, outputs: []const ?Box) Mask {
     const b = box orelse return 0;
     var m: Mask = 0;
-    for (outputs, 0..) |ob, i| {
+    for (outputs[0..@min(outputs.len, 8)], 0..) |ob, i| {
         const o = ob orelse continue;
         if (b.overlaps(o)) m |= bit(i);
     }

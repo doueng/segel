@@ -45,12 +45,13 @@
 ;; holds each slot's layout box, or nil for an unused or disabled slot.
 (defn ^u8 outputs-of [^(? Box) box ^(slice (? Box)) outputs]
   (if-some [b box]
-    (loop [^usize i 0 ^u8 m 0] {:bound (- (len outputs) i)}
-      (if (< i (len outputs))
-        (recur (+ i 1) (if-some [o (aget outputs i)]
-                         (if (overlaps b o) (bit-or m (bit i)) m)
-                         m))
-        m))
+    (let [n (min (len outputs) 8usize)]
+      (loop [^usize i 0 ^u8 m 0] {:bound (- n i)}
+        (if (< i n)
+          (recur (+ i 1) (if-some [o (aget outputs i)]
+                           (if (overlaps b o) (bit-or m (bit i)) m)
+                           m))
+          m)))
     0))
 
 ;; The enter and leave events that move a surface's entered set to WANT.

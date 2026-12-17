@@ -99,9 +99,12 @@
 
 ;; R inside its glass rim: 4 logical px inward feather.
 (defn ^clip/Box insideRim [^clip/Box r ^f32 scale]
-  (let [px (as i32 (ceil (* 4.0f32 scale)))
-        b (min px (quot (min (. r :w) (. r :h)) 2i32))]
-    (clip/Box (+ (. r :x) b) (+ (. r :y) b) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b)))))
+  (if (or (clip/box-empty r) (not (> scale 0.0f32)))
+    r
+    (let [half (quot (min (. r :w) (. r :h)) 2i32)
+          px (if (>= scale 1000000.0f32) half (as i32 (ceil (* 4.0f32 scale))))
+          b (max 0i32 (min px half))]
+      (clip/Box (+ (. r :x) b) (+ (. r :y) b) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b))))))
 
 ;; Config cache key for atomic test-only commits (Wyhash over buffer geometry + fourcc + modifier).
 (defn ^u64 configKey [^i32 buf_w ^i32 buf_h ^u32 fourcc ^u64 modifier ^clip/Box dst]

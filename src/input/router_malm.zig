@@ -233,6 +233,8 @@ pub const Router = struct {
 
     pub const drainActiveHold = m_drain_active_hold_8;
 
+    pub const drainHoldRelease = m_check_hold_release_10;
+
     pub const processInhibited = m_process_inhibited_23;
 
     pub const process = m_process_22;
@@ -285,65 +287,65 @@ fn m_handle_leader_13(r_88: *Router, current_89: u16, mods_90: u8, keycode_91: u
 fn m_class_matches_14(route_97: AppRoute, class_98: []const u8) bool {
     { const n_100: usize = @as(usize, @intCast((route_97).class_len)); return ((n_100 == rt(usize, 0)) or ((@as(usize, (class_98).len) == n_100) and blk21: { { var j_101: usize = rt(usize, 0); _ = &j_101; var _bd102: usize = if (comptime safe_mode) (n_100 - j_101) else 0; _ = &_bd102; if (comptime safe_mode) { if (mneg(_bd102)) @panic("loop bound exceeded"); } lp102: while (true) { if ((j_101 < n_100)) { if ((maget(&((route_97).class_buf), j_101) == msget(class_98, j_101))) { { const t102_0 = (j_101 + rt(usize, 1)); j_101 = t102_0; if (comptime safe_mode) { const _nb102 = (n_100 - j_101); if (mneg(_nb102) or _nb102 >= _bd102) @panic("loop bound exceeded"); _bd102 = _nb102; } continue :lp102; } } else { break :blk21 rt(bool, false); } } else { break :blk21 rt(bool, true); } } } })); }
 }
-fn m_handle_app_route_15(r_103: *Router, focused_class_104: []const u8, mods_105: u8, keycode_106: u32) ?Decision {
-    { var i_108: usize = rt(usize, 0); _ = &i_108; lp109: while (true) { if ((i_108 < (r_103.*).app_routes_len)) { if ((((maget(&((r_103.*).app_routes), i_108)).keycode == keycode_106) and (((maget(&((r_103.*).app_routes), i_108)).mods == mods_105) and m_class_matches_14(maget(&((r_103.*).app_routes), i_108), focused_class_104)))) { { const route_110: AppRoute = maget(&((r_103.*).app_routes), i_108); return @as(?Decision, (switch ((route_110).kind) { .pass => @as(Decision, .forward), .remap => Decision{ .remap_send = RemapSend{ .mods = (route_110).out_mods, .keycode = (route_110).out_keycode } }, .leader => blk22: { { const vblk23: ?u16 = @as(?u16, (route_110).leader_root); r_103.*.active_leader = vblk23; } break :blk22 Decision{ .leader_enter = (route_110).leader_root }; }, .action => Decision{ .bind_fire = (route_110).action_id } })); } } else { { const t109_0 = (i_108 + rt(usize, 1)); i_108 = t109_0; continue :lp109; } } } else { return @as(?Decision, null); } } }
+fn m_handle_app_route_15(r_103: *Router, focused_class_104: []const u8, mods_105: u8, keycode_106: u32, is_repeat_107: bool) ?Decision {
+    { var i_109: usize = rt(usize, 0); _ = &i_109; lp110: while (true) { if ((i_109 < (r_103.*).app_routes_len)) { if ((((maget(&((r_103.*).app_routes), i_109)).keycode == keycode_106) and (((maget(&((r_103.*).app_routes), i_109)).mods == mods_105) and m_class_matches_14(maget(&((r_103.*).app_routes), i_109), focused_class_104)))) { { const route_111: AppRoute = maget(&((r_103.*).app_routes), i_109); return @as(?Decision, (switch ((route_111).kind) { .pass => @as(Decision, .forward), .remap => (if (is_repeat_107) @as(Decision, .swallow) else Decision{ .remap_send = RemapSend{ .mods = (route_111).out_mods, .keycode = (route_111).out_keycode } }), .leader => (if (is_repeat_107) @as(Decision, .swallow) else blk22: { { const vblk23: ?u16 = @as(?u16, (route_111).leader_root); r_103.*.active_leader = vblk23; } break :blk22 Decision{ .leader_enter = (route_111).leader_root }; }), .action => (if (is_repeat_107) @as(Decision, .swallow) else Decision{ .bind_fire = (route_111).action_id }) })); } } else { { const t110_0 = (i_109 + rt(usize, 1)); i_109 = t110_0; continue :lp110; } } } else { return @as(?Decision, null); } } }
 }
-fn m_global_binding_16(r_111: *Router, mods_112: u8, keycode_113: u32, is_repeat_114: bool) Decision {
-    { var i_116: usize = rt(usize, 0); _ = &i_116; lp117: while (true) { if ((i_116 < (r_111.*).bindings_len)) { { const b_118: Binding = maget(&((r_111.*).bindings), i_116); if ((((b_118).keycode != keycode_113) or (((b_118).mods != mods_112) or ((r_111.*).session_locked and !(b_118).locked)))) { { const t117_0 = (i_116 + rt(usize, 1)); i_116 = t117_0; continue :lp117; } } else { if ((is_repeat_114 and !(b_118).repeating)) { return @as(Decision, .swallow); } else { if (std.meta.eql((b_118).kind, BindingKind.hold)) { if (m_has_hold_for_key_11(r_111, keycode_113)) { return @as(Decision, .swallow); } else { if (m_record_hold_12(r_111, b_118)) { return Decision{ .hold_start = (b_118).id }; } else { return @as(Decision, .swallow); } } } else { return Decision{ .bind_fire = (b_118).id }; } } } } } else { return @as(Decision, .forward); } } }
+fn m_global_binding_16(r_112: *Router, mods_113: u8, keycode_114: u32, is_repeat_115: bool) Decision {
+    { var i_117: usize = rt(usize, 0); _ = &i_117; lp118: while (true) { if ((i_117 < (r_112.*).bindings_len)) { { const b_119: Binding = maget(&((r_112.*).bindings), i_117); if ((((b_119).keycode != keycode_114) or (((b_119).mods != mods_113) or ((r_112.*).session_locked and !(b_119).locked)))) { { const t118_0 = (i_117 + rt(usize, 1)); i_117 = t118_0; continue :lp118; } } else { if ((is_repeat_115 and !(b_119).repeating)) { return @as(Decision, .swallow); } else { if (std.meta.eql((b_119).kind, BindingKind.hold)) { if (m_has_hold_for_key_11(r_112, keycode_114)) { return @as(Decision, .swallow); } else { if (m_record_hold_12(r_112, b_119)) { return Decision{ .hold_start = (b_119).id }; } else { return @as(Decision, .swallow); } } } else { return Decision{ .bind_fire = (b_119).id }; } } } } } else { return @as(Decision, .forward); } } }
 }
-fn m_leader_step_17(r_119: *Router, mods_120: u8, keycode_121: u32, pressed_122: bool) ?Decision {
-    if ((r_119.*).active_leader) |cur_124| { if ((r_119.*).session_locked) { { const vblk24: ?u16 = @as(?u16, null); r_119.*.active_leader = vblk24; } return @as(?Decision, null); } else { return @as(?Decision, m_handle_leader_13(r_119, cur_124, mods_120, keycode_121, pressed_122)); } } else { return @as(?Decision, null); }
+fn m_leader_step_17(r_120: *Router, mods_121: u8, keycode_122: u32, pressed_123: bool) ?Decision {
+    if ((r_120.*).active_leader) |cur_125| { if ((r_120.*).session_locked) { { const vblk24: ?u16 = @as(?u16, null); r_120.*.active_leader = vblk24; } return @as(?Decision, null); } else { return @as(?Decision, m_handle_leader_13(r_120, cur_125, mods_121, keycode_122, pressed_123)); } } else { return @as(?Decision, null); }
 }
-fn m_decide_18(r_125: *Router, focused_class_126: []const u8, mods_127: u8, keycode_128: u32, pressed_129: bool, is_repeat_130: bool) Decision {
-    if (m_check_escape_hatch_9(mods_127, keycode_128, pressed_129)) |d_132| { return d_132; } else { if ((if (pressed_129) @as(?u32, null) else m_check_hold_release_10(r_125, keycode_128))) |id_133| { return Decision{ .hold_end = id_133 }; } else { if (((r_125.*).overlay_grab and !(r_125.*).session_locked)) { return Decision{ .overlay_key = OverlayKey{ .mods = mods_127, .keycode = keycode_128, .pressed = pressed_129 } }; } else { if (m_leader_step_17(r_125, mods_127, keycode_128, pressed_129)) |d_134| { return d_134; } else { if (!pressed_129) { return @as(Decision, .forward); } else { if ((if (((r_125.*).session_locked or is_repeat_130)) @as(?Decision, null) else m_handle_app_route_15(r_125, focused_class_126, mods_127, keycode_128))) |d_135| { return d_135; } else { return m_global_binding_16(r_125, mods_127, keycode_128, is_repeat_130); } } } } } }
+fn m_decide_18(r_126: *Router, focused_class_127: []const u8, mods_128: u8, keycode_129: u32, pressed_130: bool, is_repeat_131: bool) Decision {
+    if (m_check_escape_hatch_9(mods_128, keycode_129, pressed_130)) |d_133| { return d_133; } else { if ((if (pressed_130) @as(?u32, null) else m_check_hold_release_10(r_126, keycode_129))) |id_134| { return Decision{ .hold_end = id_134 }; } else { if (((r_126.*).overlay_grab and !(r_126.*).session_locked)) { return Decision{ .overlay_key = OverlayKey{ .mods = mods_128, .keycode = keycode_129, .pressed = pressed_130 } }; } else { if (m_leader_step_17(r_126, mods_128, keycode_129, pressed_130)) |d_135| { return d_135; } else { if (!pressed_130) { return @as(Decision, .forward); } else { if ((if ((r_126.*).session_locked) @as(?Decision, null) else m_handle_app_route_15(r_126, focused_class_127, mods_128, keycode_129, is_repeat_131))) |d_136| { return d_136; } else { return m_global_binding_16(r_126, mods_128, keycode_129, is_repeat_131); } } } } } }
 }
-fn m_key_in_19(s_136: KeySet, k_137: u32) bool {
+fn m_key_in_19(s_137: KeySet, k_138: u32) bool {
     if (comptime safe_mode) {
-        if (!((k_137 < rt(u32, 768)))) @panic("precondition failed");
+        if (!((k_138 < rt(u32, 768)))) @panic("precondition failed");
     }
-    return ((maget(&(s_136), mshr(k_137, rt(u32, 6))) & mshl(rt(u64, 1), @as(u64, @intCast((k_137 & rt(u32, 63)))))) != rt(u64, 0));
+    return ((maget(&(s_137), mshr(k_138, rt(u32, 6))) & mshl(rt(u64, 1), @as(u64, @intCast((k_138 & rt(u32, 63)))))) != rt(u64, 0));
 }
-fn m_mark_key_20(r_139: *Router, k_140: u32, consumed_141: bool, forwarded_142: bool) void {
+fn m_mark_key_20(r_140: *Router, k_141: u32, consumed_142: bool, forwarded_143: bool) void {
     if (comptime safe_mode) {
-        if (!((k_140 < rt(u32, 768)))) @panic("precondition failed");
+        if (!((k_141 < rt(u32, 768)))) @panic("precondition failed");
     }
-    _ = blk25: { { const w_144: u32 = mshr(k_140, rt(u32, 6)); const b_145: u64 = mshl(rt(u64, 1), @as(u64, @intCast((k_140 & rt(u32, 63))))); const rest_146: u64 = (b_145 ^ rt(u64, 18446744073709551615)); { const iblk26_1: u32 = w_144; const vblk26: u64 = (if (consumed_141) (maget(&((r_139.*).consumed), w_144) | b_145) else (maget(&((r_139.*).consumed), w_144) & rest_146)); if (comptime safe_mode) { if (mneg(iblk26_1) or iblk26_1 >= 12) @panic("index out of bounds"); } r_139.*.consumed[@as(usize, @intCast(iblk26_1))] = vblk26; } break :blk25 blk27: { const iblk27_1: u32 = w_144; const vblk27: u64 = (if (forwarded_142) (maget(&((r_139.*).forwarded), w_144) | b_145) else (maget(&((r_139.*).forwarded), w_144) & rest_146)); if (comptime safe_mode) { if (mneg(iblk27_1) or iblk27_1 >= 12) @panic("index out of bounds"); } r_139.*.forwarded[@as(usize, @intCast(iblk27_1))] = vblk27; break :blk27 vblk27; }; } };
+    _ = blk25: { { const w_145: u32 = mshr(k_141, rt(u32, 6)); const b_146: u64 = mshl(rt(u64, 1), @as(u64, @intCast((k_141 & rt(u32, 63))))); const rest_147: u64 = (b_146 ^ rt(u64, 18446744073709551615)); { const iblk26_1: u32 = w_145; const vblk26: u64 = (if (consumed_142) (maget(&((r_140.*).consumed), w_145) | b_146) else (maget(&((r_140.*).consumed), w_145) & rest_147)); if (comptime safe_mode) { if (mneg(iblk26_1) or iblk26_1 >= 12) @panic("index out of bounds"); } r_140.*.consumed[@as(usize, @intCast(iblk26_1))] = vblk26; } break :blk25 blk27: { const iblk27_1: u32 = w_145; const vblk27: u64 = (if (forwarded_143) (maget(&((r_140.*).forwarded), w_145) | b_146) else (maget(&((r_140.*).forwarded), w_145) & rest_147)); if (comptime safe_mode) { if (mneg(iblk27_1) or iblk27_1 >= 12) @panic("index out of bounds"); } r_140.*.forwarded[@as(usize, @intCast(iblk27_1))] = vblk27; break :blk27 vblk27; }; } };
 }
-fn m_paired_release_21(r_147: *Router, keycode_148: u32) ?Decision {
+fn m_paired_release_21(r_148: *Router, keycode_149: u32) ?Decision {
     if (comptime safe_mode) {
-        if (!((keycode_148 < rt(u32, 768)))) @panic("precondition failed");
+        if (!((keycode_149 < rt(u32, 768)))) @panic("precondition failed");
     }
-    { const was_forwarded_150: bool = m_key_in_19((r_147.*).forwarded, keycode_148); if ((was_forwarded_150 or m_key_in_19((r_147.*).consumed, keycode_148))) { _ = m_mark_key_20(r_147, keycode_148, rt(bool, false), rt(bool, false)); return @as(?Decision, (if (m_check_hold_release_10(r_147, keycode_148)) |id_151| Decision{ .hold_end = id_151 } else (if (was_forwarded_150) @as(Decision, .forward) else @as(Decision, .swallow)))); } else { return @as(?Decision, null); } }
+    { const was_forwarded_151: bool = m_key_in_19((r_148.*).forwarded, keycode_149); if ((was_forwarded_151 or m_key_in_19((r_148.*).consumed, keycode_149))) { _ = m_mark_key_20(r_148, keycode_149, rt(bool, false), rt(bool, false)); return @as(?Decision, (if (m_check_hold_release_10(r_148, keycode_149)) |id_152| Decision{ .hold_end = id_152 } else (if (was_forwarded_151) @as(Decision, .forward) else @as(Decision, .swallow)))); } else { return @as(?Decision, null); } }
 }
-fn m_process_22(r_152: *Router, focused_class_153: []const u8, mods_154: u8, keycode_155: u32, pressed_156: bool, is_repeat_157: bool) Decision {
-    { const tracked_159: bool = (keycode_155 < rt(u32, 768)); if ((if ((!pressed_156 and tracked_159)) m_paired_release_21(r_152, keycode_155) else @as(?Decision, null))) |d_160| { return d_160; } else { { const d_161: Decision = m_decide_18(r_152, focused_class_153, mods_154, keycode_155, pressed_156, is_repeat_157); if ((pressed_156 and tracked_159)) { _ = (if (std.meta.eql(d_161, @as(Decision, .forward))) m_mark_key_20(r_152, keycode_155, rt(bool, false), rt(bool, true)) else m_mark_key_20(r_152, keycode_155, rt(bool, true), rt(bool, false))); return d_161; } else { return d_161; } } } }
+fn m_process_22(r_153: *Router, focused_class_154: []const u8, mods_155: u8, keycode_156: u32, pressed_157: bool, is_repeat_158: bool) Decision {
+    { const tracked_160: bool = (keycode_156 < rt(u32, 768)); if ((if ((!pressed_157 and tracked_160)) m_paired_release_21(r_153, keycode_156) else @as(?Decision, null))) |d_161| { return d_161; } else { { const d_162: Decision = m_decide_18(r_153, focused_class_154, mods_155, keycode_156, pressed_157, is_repeat_158); if ((pressed_157 and tracked_160)) { _ = (if (std.meta.eql(d_162, @as(Decision, .forward))) m_mark_key_20(r_153, keycode_156, rt(bool, false), rt(bool, true)) else m_mark_key_20(r_153, keycode_156, rt(bool, true), rt(bool, false))); return d_162; } else { return d_162; } } } }
 }
-fn m_process_inhibited_23(r_162: *Router, mods_163: u8, keycode_164: u32, pressed_165: bool) Decision {
-    if (m_check_escape_hatch_9(mods_163, keycode_164, pressed_165)) |d_167| { return d_167; } else { if ((if (pressed_165) @as(?u32, null) else m_check_hold_release_10(r_162, keycode_164))) |id_168| { return Decision{ .hold_end = id_168 }; } else { return @as(Decision, .forward); } }
+fn m_process_inhibited_23(r_163: *Router, mods_164: u8, keycode_165: u32, pressed_166: bool) Decision {
+    if (m_check_escape_hatch_9(mods_164, keycode_165, pressed_166)) |d_168| { return d_168; } else { if ((if (pressed_166) @as(?u32, null) else m_check_hold_release_10(r_163, keycode_165))) |id_169| { return Decision{ .hold_end = id_169 }; } else { return @as(Decision, .forward); } }
 }
 fn m_router_machine_init_24() Router {
     return Router{ .bindings = @as(Bindings, @splat(Binding{ .id = rt(u32, 0), .mods = rt(u8, 0), .keycode = rt(u32, 0), .kind = BindingKind.press, .locked = rt(bool, false), .repeating = rt(bool, false) })), .bindings_len = rt(usize, 0), .leader_nodes = @as(LeaderNodes, @splat(LeaderNode{ .id = rt(u16, 0), .parent_id = rt(u16, 0), .mods = rt(u8, 0), .keycode = rt(u32, 0), .allow_alt_held = rt(bool, true), .kind = LeaderNodeKind.root, .action_id = rt(u32, 0) })), .leader_nodes_len = rt(usize, 0), .app_routes = @as(AppRoutes, @splat(AppRoute{ .class_buf = @as(ClassBuf, @splat(rt(u8, 0))), .class_len = rt(u8, 0), .mods = rt(u8, 0), .keycode = rt(u32, 0), .kind = AppRouteKind.pass, .out_mods = rt(u8, 0), .out_keycode = rt(u32, 0), .leader_root = rt(u16, 0), .action_id = rt(u32, 0) })), .app_routes_len = rt(usize, 0), .holds = @as(Holds, @splat(ActiveHold{ .active = rt(bool, false), .binding_id = rt(u32, 0), .trigger_keycode = rt(u32, 0), .trigger_mods = rt(u8, 0) })), .active_leader = @as(?u16, null), .overlay_grab = rt(bool, false), .session_locked = rt(bool, false), .consumed = @as(KeySet, @splat(rt(u64, 0))), .forwarded = @as(KeySet, @splat(rt(u64, 0))) };
 }
-fn m_router_machine_inv_25(r_170: Router) bool {
-    return (((maget(&((r_170).consumed), rt(usize, 0)) & maget(&((r_170).forwarded), rt(usize, 0))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 1)) & maget(&((r_170).forwarded), rt(usize, 1))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 2)) & maget(&((r_170).forwarded), rt(usize, 2))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 3)) & maget(&((r_170).forwarded), rt(usize, 3))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 4)) & maget(&((r_170).forwarded), rt(usize, 4))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 5)) & maget(&((r_170).forwarded), rt(usize, 5))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 6)) & maget(&((r_170).forwarded), rt(usize, 6))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 7)) & maget(&((r_170).forwarded), rt(usize, 7))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 8)) & maget(&((r_170).forwarded), rt(usize, 8))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 9)) & maget(&((r_170).forwarded), rt(usize, 9))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 10)) & maget(&((r_170).forwarded), rt(usize, 10))) == rt(u64, 0)) and (((maget(&((r_170).consumed), rt(usize, 11)) & maget(&((r_170).forwarded), rt(usize, 11))) == rt(u64, 0)) and (!(r_170).session_locked or std.meta.eql((r_170).active_leader, @as(?u16, null)))))))))))))));
+fn m_router_machine_inv_25(r_171: Router) bool {
+    return (((maget(&((r_171).consumed), rt(usize, 0)) & maget(&((r_171).forwarded), rt(usize, 0))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 1)) & maget(&((r_171).forwarded), rt(usize, 1))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 2)) & maget(&((r_171).forwarded), rt(usize, 2))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 3)) & maget(&((r_171).forwarded), rt(usize, 3))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 4)) & maget(&((r_171).forwarded), rt(usize, 4))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 5)) & maget(&((r_171).forwarded), rt(usize, 5))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 6)) & maget(&((r_171).forwarded), rt(usize, 6))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 7)) & maget(&((r_171).forwarded), rt(usize, 7))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 8)) & maget(&((r_171).forwarded), rt(usize, 8))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 9)) & maget(&((r_171).forwarded), rt(usize, 9))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 10)) & maget(&((r_171).forwarded), rt(usize, 10))) == rt(u64, 0)) and (((maget(&((r_171).consumed), rt(usize, 11)) & maget(&((r_171).forwarded), rt(usize, 11))) == rt(u64, 0)) and (!(r_171).session_locked or std.meta.eql((r_171).active_leader, @as(?u16, null)))))))))))))));
 }
-fn m_router_mark_press_26(r_172: *Router, keycode_173: u32, consumed_174: bool) void {
+fn m_router_mark_press_26(r_173: *Router, keycode_174: u32, consumed_175: bool) void {
     if (comptime safe_mode) {
-        if (!((keycode_173 < rt(u32, 768)))) @panic("precondition failed");
+        if (!((keycode_174 < rt(u32, 768)))) @panic("precondition failed");
     }
-    _ = blk28: { if (consumed_174) { break :blk28 m_mark_key_20(r_172, keycode_173, rt(bool, true), rt(bool, false)); } else { break :blk28 m_mark_key_20(r_172, keycode_173, rt(bool, false), rt(bool, true)); } };
+    _ = blk28: { if (consumed_175) { break :blk28 m_mark_key_20(r_173, keycode_174, rt(bool, true), rt(bool, false)); } else { break :blk28 m_mark_key_20(r_173, keycode_174, rt(bool, false), rt(bool, true)); } };
 }
-fn m_router_mark_release_27(r_176: *Router, keycode_177: u32) ?Decision {
+fn m_router_mark_release_27(r_177: *Router, keycode_178: u32) ?Decision {
     if (comptime safe_mode) {
-        if (!((keycode_177 < rt(u32, 768)))) @panic("precondition failed");
+        if (!((keycode_178 < rt(u32, 768)))) @panic("precondition failed");
     }
-    return m_paired_release_21(r_176, keycode_177);
+    return m_paired_release_21(r_177, keycode_178);
 }
-fn m_router_lock_28(r_179: *Router) void {
-    _ = blk29: { { const vblk30: bool = rt(bool, true); r_179.*.session_locked = vblk30; } break :blk29 blk31: { const vblk31: ?u16 = @as(?u16, null); r_179.*.active_leader = vblk31; break :blk31 vblk31; }; };
+fn m_router_lock_28(r_180: *Router) void {
+    _ = blk29: { { const vblk30: bool = rt(bool, true); r_180.*.session_locked = vblk30; } break :blk29 blk31: { const vblk31: ?u16 = @as(?u16, null); r_180.*.active_leader = vblk31; break :blk31 vblk31; }; };
 }
-fn m_router_unlock_29(r_181: *Router) void {
-    _ = blk32: { break :blk32 blk33: { const vblk33: bool = rt(bool, false); r_181.*.session_locked = vblk33; break :blk33 vblk33; }; };
+fn m_router_unlock_29(r_182: *Router) void {
+    _ = blk32: { break :blk32 blk33: { const vblk33: bool = rt(bool, false); r_182.*.session_locked = vblk33; break :blk33 vblk33; }; };
 }
 pub const mod_bit_for_keycode = m_mod_bit_for_keycode_1;
 pub const is_modifier_keycode = m_is_modifier_keycode_2;
