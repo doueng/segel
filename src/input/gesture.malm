@@ -1,0 +1,214 @@
+;; Direct Apple M1 SPI Force Touch trackpad multitouch, palm rejection,
+;; Force Click hysteresis, adaptive pointer acceleration, and 1:1 mm gesture
+;; classifier in Malm (replaces libinput + 7 transitive libraries).
+
+(defconst ^usize max-slots 10usize)
+(defconst ^f32 palm-major-mm 18.0f32)
+(defconst ^f32 palm-area-mm2 220.0f32)
+(defconst ^f32 edge-zone-mm 12.0f32)
+(defconst ^i64 dwt-window-ms 200i64)
+(defconst ^i32 force-normal-thresh 60i32)
+(defconst ^i32 force-deep-thresh 180i32)
+(defconst ^i32 force-hysteresis 20i32)
+
+(defenum GestureKind u8
+  [:idle
+   :pointer
+   :scroll-2f
+   :pinch-2f
+   :swipe-3f
+   :swipe-4f
+   :force-click])
+
+(defstruct Contact
+  [^bool active
+   ^bool palm
+   ^i32 tracking-id
+   ^f32 x-mm
+   ^f32 y-mm
+   ^f32 start-x-mm
+   ^f32 start-y-mm
+   ^f32 major-mm
+   ^f32 minor-mm
+   ^i32 pressure]
+  {:defaults {:active false
+              :palm false
+              :tracking-id -1i32
+              :x-mm 0.0f32
+              :y-mm 0.0f32
+              :start-x-mm 0.0f32
+              :start-y-mm 0.0f32
+              :major-mm 0.0f32
+              :minor-mm 0.0f32
+              :pressure 0i32}})
+
+(defarray ContactArr max-slots Contact)
+
+(defstruct TouchpadState
+  [^ContactArr slots
+   ^usize active-count
+   ^GestureKind gesture
+   ^f32 width-mm
+   ^f32 height-mm
+   ^f32 prev-cx-mm
+   ^f32 prev-cy-mm
+   ^f32 prev-span-mm
+   ^bool deep-clicked
+   ^i64 last-key-ms
+   ^i64 tap-start-ms
+   ^u8 tap-max-fingers
+   ^bool tap-moved]
+  {:invariant [(<= active-count max-slots)]
+   :defaults {:slots (zeroes ContactArr)
+              :active-count 0usize
+              :gesture :idle
+              :width-mm 114.0f32
+              :height-mm 75.0f32
+              :prev-cx-mm 0.0f32
+              :prev-cy-mm 0.0f32
+              :prev-span-mm 0.0f32
+              :deep-clicked false
+              :last-key-ms 0i64
+              :tap-start-ms 0i64
+              :tap-max-fingers 0u8
+              :tap-moved false}})
+
+(defstruct FrameDelta
+  [^GestureKind gesture
+   ^f32 dx
+   ^f32 dy
+   ^f32 scale-delta
+   ^u8 fingers
+   ^bool force-click-edge
+   ^u8 tap-fingers]
+  {:defaults {:gesture :idle
+              :dx 0.0f32
+              :dy 0.0f32
+              :scale-delta 1.0f32
+              :fingers 0u8
+              :force-click-edge false
+              :tap-fingers 0u8}})
+
+;; True iff contact ellipse geometry or DWT edge-zone identifies a palm.
+(defn ^bool is-palm [^f32 x-mm ^f32 width-mm ^f32 major-mm ^f32 minor-mm ^i64 now-ms ^i64 last-key-ms ^bool dwt]
+  {:requires [(>= now-ms 0i64) (>= last-key-ms 0i64)]}
+  (let [^bool big-ellipse (or (> major-mm palm-major-mm) (> (* major-mm minor-mm) palm-area-mm2))
+        ^bool in-edge (or (< x-mm edge-zone-mm) (> x-mm (- width-mm edge-zone-mm)))
+        ^bool typing (and dwt (and (>= now-ms last-key-ms) (< (- now-ms last-key-ms) dwt-window-ms)))]
+    (or big-ellipse (and typing in-edge))))
+
+;; Force Touch deep-press detector with hysteresis to prevent chatter.
+(defn ^bool next-force-deep [^bool was-deep ^i32 max-pressure]
+  (if was-deep
+    (> max-pressure (- force-deep-thresh force-hysteresis))
+    (>= max-pressure force-deep-thresh)))
+
+;; Smooth M1 macOS-style adaptive pointer acceleration (mm -> logical px).
+;; speed-mm-s is instantaneous finger speed in mm/s.
+(defn ^f32 accel-gain [^f32 speed-mm-s ^f32 user-speed]
+  (let [^f32 base (+ 1.0f32 (* user-speed 0.6f32))
+        ^f32 clamped-base (if (< base 0.25f32) 0.25f32 (if (> base 2.5f32) 2.5f32 base))
+        ^f32 v (if (< speed-mm-s 0.0f32) 0.0f32 (if (> speed-mm-s 1200.0f32) 1200.0f32 speed-mm-s))
+        ;; Low speed precision (<25 mm/s): 0.65x..1.0x; cruise (25..180): 1.0x..2.6x; flick: up to 4.2x
+        ^f32 curve (if (< v 25.0f32)
+                     (+ 0.65f32 (* (/ v 25.0f32) 0.35f32))
+                     (if (< v 180.0f32)
+                       (+ 1.0f32 (* (/ (- v 25.0f32) 155.0f32) 1.6f32))
+                       (+ 2.6f32 (* (/ (- v 180.0f32) 1020.0f32) 1.6f32))))]
+    (* (* curve clamped-base) 5.5f32)))
+
+;; Recompute active non-palm finger count and centroid/span on SYN_REPORT.
+(defn ^FrameDelta commit-frame [^(&mut TouchpadState) st ^i64 now-ms ^f32 dt-s ^f32 user-speed ^bool dwt ^bool natural-scroll]
+  (let-mut [^usize n-valid 0usize
+            ^usize n-active 0usize
+            ^f32 sum-x 0.0f32
+            ^f32 sum-y 0.0f32
+            ^i32 max-p 0i32
+            ^f32 f0x 0.0f32
+            ^f32 f0y 0.0f32
+            ^f32 f1x 0.0f32
+            ^f32 f1y 0.0f32]
+    (for-range [i 0usize max-slots] {:max 10}
+      (let [c (aget-ref (. st :slots) i)]
+        (if (. c :active)
+          (do (set! n-active (+ n-active 1usize))
+              (if (not (. c :palm))
+                (do (if (= n-valid 0usize)
+                      (do (set! f0x (. c :x-mm)) (set! f0y (. c :y-mm)) false)
+                      (if (= n-valid 1usize)
+                        (do (set! f1x (. c :x-mm)) (set! f1y (. c :y-mm)) false)
+                        false))
+                    (set! sum-x (+ sum-x (. c :x-mm)))
+                    (set! sum-y (+ sum-y (. c :y-mm)))
+                    (if (> (. c :pressure) max-p) (do (set! max-p (. c :pressure)) false) false)
+                    (set! n-valid (+ n-valid 1usize))
+                    false)
+                false))
+          false)))
+    (set! (. st :active-count) n-active)
+
+    (let [^bool now-deep (next-force-deep (. st :deep-clicked) max-p)
+          ^bool deep-edge (and now-deep (not (. st :deep-clicked)))]
+      (set! (. st :deep-clicked) now-deep)
+
+      (if (= n-valid 0usize)
+        ;; All fingers lifted: check if this completes a tap-to-click
+        (let [^u8 tapped (if (and (> (. st :tap-max-fingers) 0u8)
+                                  (not (. st :tap-moved))
+                                  (>= now-ms (. st :tap-start-ms))
+                                  (< (- now-ms (. st :tap-start-ms)) 240i64))
+                           (. st :tap-max-fingers)
+                           0u8)]
+          (set! (. st :gesture) :idle)
+          (set! (. st :tap-max-fingers) 0u8)
+          (set! (. st :tap-moved) false)
+          (set! (. st :prev-span-mm) 0.0f32)
+          (FrameDelta :idle 0.0f32 0.0f32 1.0f32 0u8 false tapped))
+        (let [^f32 inv-n (/ 1.0f32 (as f32 (as u32 n-valid)))
+              ^f32 cx (* sum-x inv-n)
+              ^f32 cy (* sum-y inv-n)
+              ^u8 nf (if (> n-valid 10usize) 10u8 (as u8 n-valid))]
+          ;; Track tap onset
+          (if (= (. st :tap-max-fingers) 0u8)
+            (do (set! (. st :tap-start-ms) now-ms)
+                (set! (. st :tap-max-fingers) nf)
+                (set! (. st :tap-moved) false)
+                (set! (. st :prev-cx-mm) cx)
+                (set! (. st :prev-cy-mm) cy)
+                false)
+            (if (> nf (. st :tap-max-fingers))
+              (do (set! (. st :tap-max-fingers) nf) false)
+              false))
+
+          (let [^f32 dx-mm (- cx (. st :prev-cx-mm))
+                ^f32 dy-mm (- cy (. st :prev-cy-mm))
+                ^f32 dist-mm (sqrt (+ (* dx-mm dx-mm) (* dy-mm dy-mm)))]
+            (set! (. st :prev-cx-mm) cx)
+            (set! (. st :prev-cy-mm) cy)
+            (if (> dist-mm 1.2f32) (set! (. st :tap-moved) true) false)
+
+            (if (= n-valid 1usize)
+              (let [^f32 safe-dt (if (> dt-s 0.001f32) dt-s 0.008f32)
+                    ^f32 speed (/ dist-mm safe-dt)
+                    ^f32 gain (accel-gain speed user-speed)]
+                (set! (. st :gesture) :pointer)
+                (FrameDelta :pointer (* dx-mm gain) (* dy-mm gain) 1.0f32 1u8 deep-edge 0u8))
+              (if (= n-valid 2usize)
+                (let [^f32 sx (- f1x f0x)
+                      ^f32 sy (- f1y f0y)
+                      ^f32 span (sqrt (+ (* sx sx) (* sy sy)))
+                      ^f32 prev-sp (. st :prev-span-mm)
+                      ^f32 s-ratio (if (> prev-sp 4.0f32) (/ span prev-sp) 1.0f32)
+                      ^f32 s-diff (if (> s-ratio 1.0f32) (- s-ratio 1.0f32) (- 1.0f32 s-ratio))]
+                  (set! (. st :prev-span-mm) span)
+                  (if (or (= (. st :gesture) :pinch-2f) (and (> prev-sp 4.0f32) (> s-diff 0.035f32)))
+                    (do (set! (. st :gesture) :pinch-2f)
+                        (FrameDelta :pinch-2f dx-mm dy-mm s-ratio 2u8 deep-edge 0u8))
+                    (let [^f32 sign (if natural-scroll -1.0f32 1.0f32)]
+                      (set! (. st :gesture) :scroll-2f)
+                      (FrameDelta :scroll-2f (* (* dx-mm 8.0f32) sign) (* (* dy-mm 8.0f32) sign) 1.0f32 2u8 deep-edge 0u8))))
+                (if (= n-valid 3usize)
+                  (do (set! (. st :gesture) :swipe-3f)
+                      (FrameDelta :swipe-3f dx-mm dy-mm 1.0f32 3u8 deep-edge 0u8))
+                  (do (set! (. st :gesture) :swipe-4f)
+                      (FrameDelta :swipe-4f dx-mm dy-mm 1.0f32 nf deep-edge 0u8)))))))))))

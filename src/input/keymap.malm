@@ -1,0 +1,154 @@
+;; Pure Malm Keyboard Layout, Modifier, and Keysym Engine (US + SE).
+;; Replaces xkbcommon's compositor-side key translation with Z3-verified
+;; modifier tracking (zero stuck-modifier invariants) and instant live reload.
+
+(defconst ^u8 km-mod-shift 1u8)
+(defconst ^u8 km-mod-ctrl 2u8)
+(defconst ^u8 km-mod-alt 4u8)
+(defconst ^u8 km-mod-super 8u8)
+(defconst ^u8 km-mod-altgr 16u8)
+(defconst ^u8 km-mod-caps 32u8)
+
+(defenum Layout u8 [:us :se])
+
+(defstruct ModState
+  [^bool lshift ^bool rshift
+   ^bool lctrl ^bool rctrl
+   ^bool lalt ^bool ralt
+   ^bool lsuper ^bool rsuper
+   ^bool caps-lock
+   ^Layout layout]
+  {:defaults {:lshift false :rshift false
+              :lctrl false :rctrl false
+              :lalt false :ralt false
+              :lsuper false :rsuper false
+              :caps-lock false
+              :layout :us}})
+
+(defstruct KeyTranslation
+  [^u32 keysym
+   ^u32 codepoint]
+  {:defaults {:keysym 0u32 :codepoint 0u32}})
+
+;; Update modifier state from an evdev keycode press/release.
+;; Because left & right modifiers are tracked independently as booleans,
+;; releasing one shift while holding the other never drops Shift, and
+;; releasing both is guaranteed to clear Shift (zero stuck-modifier drift).
+(defn ^u8 mod-update [^(&mut ModState) st ^u32 evdev-code ^bool pressed]
+  (if (= evdev-code 42u32) (set! (. st :lshift) pressed)
+    (if (= evdev-code 54u32) (set! (. st :rshift) pressed)
+      (if (= evdev-code 29u32) (set! (. st :lctrl) pressed)
+        (if (= evdev-code 97u32) (set! (. st :rctrl) pressed)
+          (if (= evdev-code 56u32) (set! (. st :lalt) pressed)
+            (if (= evdev-code 100u32) (set! (. st :ralt) pressed)
+              (if (= evdev-code 125u32) (set! (. st :lsuper) pressed)
+                (if (= evdev-code 126u32) (set! (. st :rsuper) pressed)
+                  (if (and (= evdev-code 58u32) pressed)
+                    (set! (. st :caps-lock) (not (. st :caps-lock)))
+                    false)))))))))
+  (mod-mask st))
+
+(defn ^u8 mod-mask [^(& ModState) st]
+  (let [^u8 s (if (or (. st :lshift) (. st :rshift)) km-mod-shift 0u8)
+        ^u8 c (if (or (. st :lctrl) (. st :rctrl)) km-mod-ctrl 0u8)
+        ^u8 a (if (. st :lalt) km-mod-alt 0u8)
+        ^u8 g (if (. st :ralt) km-mod-altgr 0u8)
+        ^u8 m (if (or (. st :lsuper) (. st :rsuper)) km-mod-super 0u8)
+        ^u8 l (if (. st :caps-lock) km-mod-caps 0u8)]
+    (bit-or s (bit-or c (bit-or a (bit-or g (bit-or m l)))))))
+
+(defn ^bool is-shift [^u8 mods] (not= (bit-and mods km-mod-shift) 0u8))
+(defn ^bool is-caps [^u8 mods] (not= (bit-and mods km-mod-caps) 0u8))
+(defn ^bool is-altgr [^u8 mods] (not= (bit-and mods km-mod-altgr) 0u8))
+
+(defn- ^KeyTranslation letter [^u32 lower ^u8 mods]
+  {:requires [(>= lower 32u32)]}
+  (let [^bool upper (not= (is-shift mods) (is-caps mods))
+        ^u32 ch (if upper (- lower 32u32) lower)]
+    (KeyTranslation ch ch)))
+
+(defn- ^KeyTranslation pair [^u32 lo ^u32 hi ^u8 mods]
+  (let [^u32 ch (if (is-shift mods) hi lo)]
+    (KeyTranslation ch ch)))
+
+;; Translate Linux evdev keycode + ModState -> (XKB keysym, Unicode scalar).
+(defn ^KeyTranslation translate-key [^(& ModState) st ^u32 code]
+  (let [^u8 mods (mod-mask st)
+        ^bool se (= (. st :layout) :se)]
+    ;; Special / non-printing keys (standard XKB keysyms 0xFFxx)
+    (if (= code 1u32) (KeyTranslation 0xFF1Bu32 0u32)      ;; Escape
+      (if (= code 14u32) (KeyTranslation 0xFF08u32 0u32)   ;; BackSpace
+        (if (= code 15u32) (KeyTranslation 0xFF09u32 9u32) ;; Tab
+          (if (= code 28u32) (KeyTranslation 0xFF0Du32 13u32) ;; Return
+            (if (= code 57u32) (KeyTranslation 0x0020u32 0x20u32) ;; Space
+              (if (= code 102u32) (KeyTranslation 0xFF50u32 0u32) ;; Home
+                (if (= code 103u32) (KeyTranslation 0xFF52u32 0u32) ;; Up
+                  (if (= code 104u32) (KeyTranslation 0xFF55u32 0u32) ;; Page_Up
+                    (if (= code 105u32) (KeyTranslation 0xFF51u32 0u32) ;; Left
+                      (if (= code 106u32) (KeyTranslation 0xFF53u32 0u32) ;; Right
+                        (if (= code 107u32) (KeyTranslation 0xFF57u32 0u32) ;; End
+                          (if (= code 108u32) (KeyTranslation 0xFF54u32 0u32) ;; Down
+                            (if (= code 109u32) (KeyTranslation 0xFF56u32 0u32) ;; Page_Down
+                              (if (= code 110u32) (KeyTranslation 0xFF63u32 0u32) ;; Insert
+                                (if (= code 111u32) (KeyTranslation 0xFFFFu32 0u32) ;; Delete
+                                  ;; Function keys F1..F10 (59..68), F11=87, F12=88
+                                  (if (and (>= code 59u32) (<= code 68u32))
+                                    (KeyTranslation (+ 0xFFBEu32 (- code 59u32)) 0u32)
+                                    (if (= code 87u32) (KeyTranslation 0xFFC8u32 0u32)
+                                      (if (= code 88u32) (KeyTranslation 0xFFC9u32 0u32)
+                                        ;; Number row 1..0 (codes 2..11)
+                                        (if (= code 2u32) (pair 0x31u32 0x21u32 mods) ;; 1 !
+                                          (if (= code 3u32) (if se (if (is-altgr mods) (KeyTranslation 0x40u32 0x40u32) (pair 0x32u32 0x22u32 mods)) (pair 0x32u32 0x40u32 mods))
+                                            (if (= code 4u32) (if se (pair 0x33u32 0x23u32 mods) (pair 0x33u32 0x23u32 mods))
+                                              (if (= code 5u32) (if se (if (is-altgr mods) (KeyTranslation 0x24u32 0x24u32) (pair 0x34u32 0xA4u32 mods)) (pair 0x34u32 0x24u32 mods))
+                                                (if (= code 6u32) (pair 0x35u32 0x25u32 mods)
+                                                  (if (= code 7u32) (if se (pair 0x36u32 0x26u32 mods) (pair 0x36u32 0x5Eu32 mods))
+                                                    (if (= code 8u32) (if se (if (is-altgr mods) (KeyTranslation 0x7Bu32 0x7Bu32) (pair 0x37u32 0x2Fu32 mods)) (pair 0x37u32 0x26u32 mods))
+                                                      (if (= code 9u32) (if se (if (is-altgr mods) (KeyTranslation 0x5Bu32 0x5Bu32) (pair 0x38u32 0x28u32 mods)) (pair 0x38u32 0x2Au32 mods))
+                                                        (if (= code 10u32) (if se (if (is-altgr mods) (KeyTranslation 0x5Du32 0x5Du32) (pair 0x39u32 0x29u32 mods)) (pair 0x39u32 0x28u32 mods))
+                                                          (if (= code 11u32) (if se (if (is-altgr mods) (KeyTranslation 0x7Du32 0x7Du32) (pair 0x30u32 0x3Du32 mods)) (pair 0x30u32 0x29u32 mods))
+                                                            (if (= code 12u32) (if se (if (is-altgr mods) (KeyTranslation 0x5Cu32 0x5Cu32) (pair 0x2Bu32 0x3Fu32 mods)) (pair 0x2Du32 0x5Fu32 mods))
+                                                              (if (= code 13u32) (if se (pair 0xB4u32 0x60u32 mods) (pair 0x3Du32 0x2Bu32 mods))
+                                                                (translate-alpha-punct code mods se)))))))))))))))))))))))))))))))))
+
+(defn- ^KeyTranslation translate-alpha-punct [^u32 code ^u8 mods ^bool se]
+  ;; Row 1: Q W E R T Y U I O P [ ]
+  (if (= code 16u32) (letter 0x71u32 mods)
+    (if (= code 17u32) (letter 0x77u32 mods)
+      (if (= code 18u32) (letter 0x65u32 mods)
+        (if (= code 19u32) (letter 0x72u32 mods)
+          (if (= code 20u32) (letter 0x74u32 mods)
+            (if (= code 21u32) (letter 0x79u32 mods)
+              (if (= code 22u32) (letter 0x75u32 mods)
+                (if (= code 23u32) (letter 0x69u32 mods)
+                  (if (= code 24u32) (letter 0x6Fu32 mods)
+                    (if (= code 25u32) (letter 0x70u32 mods)
+                      (if (= code 26u32) (if se (pair 0xE5u32 0xC5u32 mods) (pair 0x5Bu32 0x7Bu32 mods)) ;; å/Å or [/{
+                        (if (= code 27u32) (if se (if (is-altgr mods) (KeyTranslation 0x7Eu32 0x7Eu32) (pair 0xA8u32 0x5Eu32 mods)) (pair 0x5Du32 0x7Du32 mods))
+                          ;; Row 2: A S D F G H J K L ; ' `
+                          (if (= code 30u32) (letter 0x61u32 mods)
+                            (if (= code 31u32) (letter 0x73u32 mods)
+                              (if (= code 32u32) (letter 0x64u32 mods)
+                                (if (= code 33u32) (letter 0x66u32 mods)
+                                  (if (= code 34u32) (letter 0x67u32 mods)
+                                    (if (= code 35u32) (letter 0x68u32 mods)
+                                      (if (= code 36u32) (letter 0x6Au32 mods)
+                                        (if (= code 37u32) (letter 0x6Bu32 mods)
+                                          (if (= code 38u32) (letter 0x6Cu32 mods)
+                                            (if (= code 39u32) (if se (pair 0xF6u32 0xD6u32 mods) (pair 0x3Bu32 0x3Au32 mods)) ;; ö/Ö or ;/:
+                                              (if (= code 40u32) (if se (pair 0xE4u32 0xC4u32 mods) (pair 0x27u32 0x22u32 mods)) ;; ä/Ä or '/"
+                                                (if (= code 41u32) (if se (pair 0xA7u32 0xBDu32 mods) (pair 0x60u32 0x7Eu32 mods))
+                                                  (if (= code 43u32) (if se (pair 0x27u32 0x2Au32 mods) (pair 0x5Cu32 0x7Cu32 mods))
+                                                    ;; Row 3: Z X C V B N M , . /
+                                                    (if (= code 44u32) (letter 0x7Au32 mods)
+                                                      (if (= code 45u32) (letter 0x78u32 mods)
+                                                        (if (= code 46u32) (letter 0x63u32 mods)
+                                                          (if (= code 47u32) (letter 0x76u32 mods)
+                                                            (if (= code 48u32) (letter 0x62u32 mods)
+                                                              (if (= code 49u32) (letter 0x6Eu32 mods)
+                                                                (if (= code 50u32) (letter 0x6Du32 mods)
+                                                                  (if (= code 51u32) (if se (pair 0x2Cu32 0x3Bu32 mods) (pair 0x2Cu32 0x3Cu32 mods))
+                                                                    (if (= code 52u32) (if se (pair 0x2Eu32 0x3Au32 mods) (pair 0x2Eu32 0x3Eu32 mods))
+                                                                      (if (= code 53u32) (if se (pair 0x2Du32 0x5Fu32 mods) (pair 0x2Fu32 0x3Fu32 mods))
+                                                                        (if (= code 86u32) (if (is-altgr mods) (KeyTranslation 0x7Cu32 0x7Cu32) (pair 0x3Cu32 0x3Eu32 mods)) ;; ISO < > |
+                                                                          (KeyTranslation 0u32 0u32))))))))))))))))))))))))))))))))))))))

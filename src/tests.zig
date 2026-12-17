@@ -3297,3 +3297,71 @@ test "Pure Zig/Malm TrueType rasterizer, GSUB emoji shaper, and CBDT PNG colour 
         try std.testing.expect(cg.width >= 64 and cg.height >= 64);
     } else |_| {}
 }
+
+test "Direct M1 evdev Force Touch trackpad, palm rejection, gestures, and Malm keymap" {
+    const evdev = @import("input/evdev.zig");
+    const km = @import("input/keymap_malm.zig");
+    const tp_mod = @import("input/touchpad.zig");
+
+    var dev: evdev.EvdevDevice = .{
+        .kind = .touchpad,
+        .cal_x = .{ .min = 0, .max = 10260, .res_per_mm = 90.0 },
+        .cal_y = .{ .min = 0, .max = 6750, .res_per_mm = 90.0 },
+    };
+    dev.tp.width_mm = dev.cal_x.spanMm();
+    dev.tp.height_mm = dev.cal_y.spanMm();
+    const cfg: tp_mod.Config = .{};
+    var out: [8]evdev.EmittedEvent = undefined;
+
+    // 1. Single finger pointer motion + Apple Force Touch deep click with hysteresis
+    const evs1 = [_]evdev.InputEvent{
+        .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_SLOT, .value = 0 },
+        .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = 10 },
+        .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 4500 },
+        .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = 3000 },
+        .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_PRESSURE, .value = 50 },
+        .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 },
+        // Move +10 mm X and press deep (Force Touch pressure = 210 >= 180)
+        .{ .tv_sec = 1, .tv_usec = 16000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 5400 },
+        .{ .tv_sec = 1, .tv_usec = 16000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_PRESSURE, .value = 210 },
+        .{ .tv_sec = 1, .tv_usec = 16000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 },
+    };
+    var saw_motion = false;
+    var saw_force = false;
+    for (evs1) |e| {
+        const n = dev.processEvent(e, cfg, 0.0, true, &out);
+        for (out[0..n]) |em| switch (em) {
+            .pointer_motion => |m| if (m.dx > 10.0) {
+                saw_motion = true;
+            },
+            .force_click => |fc| if (fc.fingers == 1) {
+                saw_force = true;
+            },
+            else => {},
+        };
+    }
+    try std.testing.expect(saw_motion);
+    try std.testing.expect(saw_force);
+
+    // 2. Lift finger, then palm contact (major = 25mm > 18mm) must be rejected
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = -1 }, cfg, 0, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 0, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0, true, &out);
+
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = 11 }, cfg, 0, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 4500 }, cfg, 0, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MAJOR, .value = 2250 }, cfg, 0, true, &out); // 25mm
+    const n_palm = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0, true, &out);
+    try std.testing.expectEqual(@as(usize, 0), n_palm);
+
+    // 3. Verified Malm keymap: US + SE layouts + zero stuck-modifier invariant
+    var mst: km.ModState = .{ .layout = .se };
+    _ = km.mod_update(&mst, 42, true); // LShift down
+    _ = km.mod_update(&mst, 54, true); // RShift down
+    _ = km.mod_update(&mst, 42, false); // LShift up -> Shift MUST still be active!
+    try std.testing.expect(km.is_shift(km.mod_mask(&mst)));
+    try std.testing.expectEqual(@as(u32, 0xC5), km.translate_key(&mst, 26).codepoint); // 'Å' in SE
+    _ = km.mod_update(&mst, 54, false); // RShift up -> Shift cleared
+    try std.testing.expect(!km.is_shift(km.mod_mask(&mst)));
+    try std.testing.expectEqual(@as(u32, 0xE5), km.translate_key(&mst, 26).codepoint); // 'å' in SE
+    try std.testing.expect(std.mem.indexOf(u8, evdev.minimalXkbKeymapText(.us), "xkb_keymap") != null);
+}

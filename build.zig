@@ -206,6 +206,8 @@ pub fn build(b: *std.Build) void {
 pub const malm_modules = [_][2][]const u8{
     .{ "src/render/clip.malm", "src/render/clip_malm.zig" },
     .{ "src/input/touchpad.malm", "src/input/touchpad_malm.zig" },
+    .{ "src/input/gesture.malm", "src/input/gesture_malm.zig" },
+    .{ "src/input/keymap.malm", "src/input/keymap_malm.zig" },
     .{ "src/hal/presence.malm", "src/hal/presence_malm.zig" },
     .{ "src/ring.malm", "src/ring_malm.zig" },
     .{ "src/render/ui_motion.malm", "src/render/ui_motion_malm.zig" },
