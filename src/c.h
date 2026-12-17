@@ -81,9 +81,4 @@
 #include <wlr/types/wlr_damage_ring.h>
 #include <wlr/types/wlr_single_pixel_buffer_v1.h>
 #include <wlr/util/log.h>
-#include <ft2build.h>
-#include <freetype/freetype.h>
-#include <fontconfig/fontconfig.h>
-#include <hb.h>
-#include <hb-ft.h>
 #include <stdio.h>

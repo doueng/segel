@@ -3239,3 +3239,61 @@ test "Pure Zig image decoder: valid PNG + corrupt JPEG/PNG rejection" {
     try std.testing.expectError(error.InvalidHeader, img.decodeRgb(std.testing.allocator, "not-an-image"));
     try std.testing.expectError(error.InvalidHeader, img.decodeJpegRgb(std.testing.allocator, &.{ 0xFF, 0xD8, 0xFF, 0xD9 }));
 }
+
+test "Pure Zig/Malm TrueType rasterizer, GSUB emoji shaper, and CBDT PNG colour strikes" {
+    const ttf = @import("render/ttf.zig");
+    const gpa = std.testing.allocator;
+
+    // Test real JetBrainsMono-Regular.ttf if present on host
+    if (sys.open("/run/current-system/profile/share/fonts/truetype/JetBrainsMono-Regular.ttf", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
+        defer sys.close(fd);
+        const st = try sys.fstat(fd);
+        const bytes = try gpa.alloc(u8, @intCast(st.size));
+        defer gpa.free(bytes);
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = try sys.pread(fd, bytes[off..], off);
+            if (n == 0) break;
+            off += n;
+        }
+        var face = ttf.FontFace.initFromBytes(bytes, false) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(face.is_scalable);
+        const gid_a = face.glyphIndex('A');
+        try std.testing.expect(gid_a != 0);
+        const ag = face.rasterizeAlpha(gpa, gid_a, 24) orelse return error.TestUnexpectedResult;
+        defer gpa.free(ag.pixels);
+        try std.testing.expect(ag.width >= 8 and ag.height >= 12);
+        try std.testing.expect(ag.advance_x > 8.0);
+        var nonzero: usize = 0;
+        for (ag.pixels) |p| if (p > 128) {
+            nonzero += 1;
+        };
+        try std.testing.expect(nonzero > 20);
+    } else |_| {}
+
+    // Test real NotoColorEmoji.ttf GSUB ZWJ/flag/keycap shaping + CBDT PNG decode
+    if (sys.open("/run/current-system/profile/share/fonts/truetype/NotoColorEmoji.ttf", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
+        defer sys.close(fd);
+        const st = try sys.fstat(fd);
+        const bytes = try gpa.alloc(u8, @intCast(st.size));
+        defer gpa.free(bytes);
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = try sys.pread(fd, bytes[off..], off);
+            if (n == 0) break;
+            off += n;
+        }
+        var ef = ttf.FontFace.initFromBytes(bytes, false) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ef.is_color);
+        try std.testing.expect(ef.best_strike_ppem >= 64);
+
+        // Flag sequence: Swedish flag 🇸🇪 (U+1F1F8 U+1F1EA) shapes via GSUB to 1 glyph
+        var flag_gids = [_]u16{ ef.glyphIndex(0x1F1F8), ef.glyphIndex(0x1F1EA) };
+        const n_flag = ef.shapeGsub(&flag_gids, 2);
+        try std.testing.expectEqual(@as(usize, 1), n_flag);
+
+        const cg = ef.loadColorBitmap(gpa, flag_gids[0]) orelse return error.TestUnexpectedResult;
+        defer gpa.free(cg.pixels);
+        try std.testing.expect(cg.width >= 64 and cg.height >= 64);
+    } else |_| {}
+}

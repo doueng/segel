@@ -97,9 +97,6 @@
            libxkbcommon
            pixman
            mesa
-           freetype
-           fontconfig
-           harfbuzz
            libdrm))
     (arguments
      (list

@@ -969,7 +969,7 @@ fn commitUiF(args: []Value) E!Value {
         comp.staged_ui_tree.reset();
         if (args[0] != .nil) {
             try buildUiNode(&comp.staged_ui_tree, -1, args[0], 0);
-            if (comp.gpu.atlas.ft_lib != null) comp.staged_ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
+            if (comp.gpu.atlas.isReady()) comp.staged_ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
             comp.staged_ui_tree.solve(lw, lh);
         }
         comp.has_staged_ui = true;
@@ -983,7 +983,7 @@ fn commitUiF(args: []Value) E!Value {
     comp.scene.ui_tree.reset();
     if (args[0] != .nil) {
         try buildUiNode(&comp.scene.ui_tree, -1, args[0], 0);
-        if (comp.gpu.atlas.ft_lib != null) comp.scene.ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
+        if (comp.gpu.atlas.isReady()) comp.scene.ui_tree.measure = .{ .ctx = &comp.gpu.atlas, .width = measureText };
         comp.scene.ui_tree.solve(lw, lh);
     }
     // Pills that moved spring from where they were (drawn so already).
