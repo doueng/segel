@@ -87,5 +87,3 @@
 #include <hb.h>
 #include <hb-ft.h>
 #include <stdio.h>
-#include <jpeglib.h>
-#include <dbus/dbus.h>

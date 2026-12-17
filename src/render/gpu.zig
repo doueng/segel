@@ -20,6 +20,7 @@ const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const shaders = @import("shaders.zig");
 const font = @import("font.zig");
+const image = @import("image.zig");
 const ui = @import("ui.zig");
 const scene_mod = @import("scene.zig");
 const glass_mod = @import("glass.zig");
@@ -914,47 +915,27 @@ pub const GpuRenderer = struct {
         self.pending_screenshot_len = n;
     }
 
-    /// Decode a JPEG wallpaper on CPU via libjpeg-turbo; uploaded to GPU on next frame.
+    /// Decode a JPEG or PNG wallpaper on CPU in pure Zig (zero libjpeg); uploaded on next frame.
     pub fn loadWallpaperJpeg(self: *GpuRenderer, path: []const u8) bool {
-        var path_z: [256]u8 = undefined;
-        if (path.len >= path_z.len) return false;
-        @memcpy(path_z[0..path.len], path);
-        path_z[path.len] = 0;
+        const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return false;
+        defer sys.close(fd);
+        const st = sys.fstat(fd) catch return false;
+        if (st.size <= 0 or st.size > 64 * 1024 * 1024) return false;
+        const size: usize = @intCast(st.size);
+        const file_bytes = std.heap.page_allocator.alloc(u8, size) catch return false;
+        defer std.heap.page_allocator.free(file_bytes);
 
-        const fp = c.fopen(&path_z, "rb") orelse return false;
-        defer _ = c.fclose(fp);
-
-        var cinfo: c.jpeg_decompress_struct = std.mem.zeroes(c.jpeg_decompress_struct);
-        var jerr: c.jpeg_error_mgr = std.mem.zeroes(c.jpeg_error_mgr);
-        cinfo.err = c.jpeg_std_error(&jerr);
-        c.jpeg_create_decompress(&cinfo);
-        defer c.jpeg_destroy_decompress(&cinfo);
-
-        c.jpeg_stdio_src(&cinfo, fp);
-        if (c.jpeg_read_header(&cinfo, 1) != c.JPEG_HEADER_OK) return false;
-        cinfo.out_color_space = c.JCS_RGB;
-        _ = c.jpeg_start_decompress(&cinfo);
-
-        const w: usize = cinfo.output_width;
-        const h: usize = cinfo.output_height;
-        const stride = w * 3;
-        if (w == 0 or h == 0 or w > 8192 or h > 8192) return false;
-
-        if (self.wp_rgb) |old| std.heap.page_allocator.free(old);
-        const buf = std.heap.page_allocator.alloc(u8, stride * h) catch return false;
-
-        var row: usize = 0;
-        while (cinfo.output_scanline < cinfo.output_height and row < h) {
-            var ptr: [*c]u8 = @ptrCast(&buf[row * stride]);
-            const read = c.jpeg_read_scanlines(&cinfo, &ptr, 1);
-            if (read == 0) break;
-            row += read;
+        var off: usize = 0;
+        while (off < size) {
+            const n = sys.pread(fd, file_bytes[off..], off) catch return false;
+            if (n == 0) break;
+            off += n;
         }
-        _ = c.jpeg_finish_decompress(&cinfo);
-
-        self.wp_rgb = buf;
-        self.wp_w = @intCast(w);
-        self.wp_h = @intCast(h);
+        const decoded = image.decodeRgb(std.heap.page_allocator, file_bytes[0..off]) catch return false;
+        if (self.wp_rgb) |old| std.heap.page_allocator.free(old);
+        self.wp_rgb = decoded.pixels;
+        self.wp_w = @intCast(decoded.width);
+        self.wp_h = @intCast(decoded.height);
         self.wp_needs_upload = true;
         return true;
     }

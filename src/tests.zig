@@ -3196,3 +3196,46 @@ test "PBT: Presence (>8 outputs), Plane (insideRim negative scale, cropToOutput,
     try std.testing.expect(reach_cropped > 0);
     try std.testing.expect(reach_culled > 0);
 }
+
+test "Pure Zig/Malm D-Bus wire framing bounds and alignment" {
+    const dw = @import("bridge/dbus_wire_malm.zig");
+    try std.testing.expectEqual(@as(usize, 0), dw.align4(0));
+    try std.testing.expectEqual(@as(usize, 4), dw.align4(1));
+    try std.testing.expectEqual(@as(usize, 8), dw.align8(5));
+    const fb = dw.frame_bounds('l', 1, 20, 12, 48);
+    try std.testing.expect(fb.valid);
+    try std.testing.expect(!fb.complete);
+    try std.testing.expectEqual(@as(usize, 36), fb.fields_end);
+    try std.testing.expectEqual(@as(usize, 40), fb.body_start);
+    try std.testing.expectEqual(@as(usize, 52), fb.total_len);
+    try std.testing.expect(dw.frame_bounds('l', 1, 20, 12, 52).complete);
+    try std.testing.expect(!dw.frame_bounds('B', 1, 20, 12, 64).valid);
+}
+
+test "Pure Zig image decoder: valid PNG + corrupt JPEG/PNG rejection" {
+    const img = @import("render/image.zig");
+    // Minimal 1x1 red RGBA PNG (67 bytes)
+    const png_1x1_red = [_]u8{
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+        0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+        0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    };
+    var dec = try img.decodeRgba(std.testing.allocator, &png_1x1_red);
+    defer dec.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1), dec.width);
+    try std.testing.expectEqual(@as(u32, 1), dec.height);
+    try std.testing.expectEqual(@as(u8, 255), dec.pixels[0]); // R
+    try std.testing.expectEqual(@as(u8, 0), dec.pixels[1]); // G
+    try std.testing.expectEqual(@as(u8, 0), dec.pixels[2]); // B
+    try std.testing.expectEqual(@as(u8, 255), dec.pixels[3]); // A
+
+    // Corrupt inputs must return an error, never abort/exit
+    try std.testing.expectError(error.InvalidHeader, img.decodeRgb(std.testing.allocator, "not-an-image"));
+    try std.testing.expectError(error.InvalidHeader, img.decodeJpegRgb(std.testing.allocator, &.{ 0xFF, 0xD8, 0xFF, 0xD9 }));
+}

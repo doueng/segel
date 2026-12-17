@@ -1,0 +1,73 @@
+;; Verified D-Bus binary wire-protocol framing and alignment math for segel.
+;; Replaces libdbus-1's framing bounds checks with Z3-proven arithmetic.
+
+(defconst ^usize dbus-max-msg-bytes 65536usize)
+(defconst ^u8 dbus-endian-le 0x6Cu8) ;; 'l'
+(defconst ^u8 dbus-proto-ver 1u8)
+
+(defconst ^u8 dbus-msg-method-call 1u8)
+(defconst ^u8 dbus-msg-method-return 2u8)
+(defconst ^u8 dbus-msg-error 3u8)
+(defconst ^u8 dbus-msg-signal 4u8)
+
+(defconst ^u8 dbus-hdr-path 1u8)
+(defconst ^u8 dbus-hdr-interface 2u8)
+(defconst ^u8 dbus-hdr-member 3u8)
+(defconst ^u8 dbus-hdr-error-name 4u8)
+(defconst ^u8 dbus-hdr-reply-serial 5u8)
+(defconst ^u8 dbus-hdr-destination 6u8)
+(defconst ^u8 dbus-hdr-sender 7u8)
+(defconst ^u8 dbus-hdr-signature 8u8)
+
+(defn ^usize align4 [^usize n]
+  {:requires [(<= n dbus-max-msg-bytes)]
+   :ensures [(>= % n) (<= % (+ n 3usize)) (= (rem % 4usize) 0usize)]}
+  (let [^usize r (rem n 4usize)]
+    (if (= r 0usize) n (+ n (- 4usize r)))))
+
+(defn ^usize align8 [^usize n]
+  {:requires [(<= n dbus-max-msg-bytes)]
+   :ensures [(>= % n) (<= % (+ n 7usize)) (= (rem % 8usize) 0usize)]}
+  (let [^usize r (rem n 8usize)]
+    (if (= r 0usize) n (+ n (- 8usize r)))))
+
+(defstruct FrameBounds
+  [^bool valid
+   ^bool complete
+   ^usize fields-end
+   ^usize body-start
+   ^usize total-len]
+  {:invariant [(<= fields-end body-start)
+               (<= body-start total-len)
+               (<= total-len dbus-max-msg-bytes)]
+   :defaults {:valid false
+              :complete false
+              :fields-end 0usize
+              :body-start 0usize
+              :total-len 0usize}})
+
+;; Given the fixed 16-byte prefix's fields_len and body_len plus currently
+;; buffered byte count `avail`, compute exact verified message boundaries.
+(defn ^FrameBounds frame-bounds [^u8 endian ^u8 ver ^u32 fields-len ^u32 body-len ^usize avail]
+  (if (or (not= endian dbus-endian-le) (not= ver dbus-proto-ver))
+    (FrameBounds false false 0usize 0usize 0usize)
+    (let [^usize fl (as usize fields-len)
+          ^usize bl (as usize body-len)]
+      (if (or (> fl 16384usize) (> bl dbus-max-msg-bytes))
+        (FrameBounds false false 0usize 0usize 0usize)
+        (let [^usize fe (+ 16usize fl)
+              ^usize bs (align8 fe)
+              ^usize tot (+ bs bl)]
+          (if (> tot dbus-max-msg-bytes)
+            (FrameBounds false false 0usize 0usize 0usize)
+            (FrameBounds true (>= avail tot) fe bs tot)))))))
+
+;; Safe cursor advance for a length-prefixed D-Bus string (u32 len + bytes + NUL).
+;; Returns 0 when out of bounds, else the offset immediately after the NUL byte.
+(defn ^usize next-after-string [^usize pos ^usize limit ^u32 str-len]
+  {:requires [(<= pos limit) (<= limit dbus-max-msg-bytes)]
+   :ensures [(or (= % 0usize) (and (> % pos) (<= % limit)))]}
+  (let [^usize sl (as usize str-len)]
+    (if (or (> sl dbus-max-msg-bytes) (< (- limit pos) (+ sl 1usize)))
+      0usize
+      (+ pos (+ sl 1usize)))))

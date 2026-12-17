@@ -100,9 +100,7 @@
            freetype
            fontconfig
            harfbuzz
-           libjpeg-turbo
-           libdrm
-           dbus))
+           libdrm))
     (arguments
      (list
       #:zig zig-0.17

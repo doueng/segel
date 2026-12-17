@@ -219,6 +219,7 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/render/emoji.malm", "src/render/emoji_malm.zig" },
     .{ "src/render/glass.malm", "src/render/glass_malm.zig" },
     .{ "src/bridge/codecs.malm", "src/bridge/codecs_malm.zig" },
+    .{ "src/bridge/dbus_wire.malm", "src/bridge/dbus_wire_malm.zig" },
     .{ "src/hal/roder.malm", "src/hal/roder_malm.zig" },
     .{ "src/hal/wl_hooks.malm", "src/hal/wl_hooks_malm.zig" },
 };
@@ -234,9 +235,7 @@ const system_libs = [_][]const u8{
     "freetype2",
     "fontconfig",
     "harfbuzz",
-    "libjpeg",
     "libdrm",
-    "dbus-1",
 };
 
 /// DIR:PATHS for core_id_sh.
