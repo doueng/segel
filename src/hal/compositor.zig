@@ -1281,6 +1281,11 @@ pub const Compositor = struct {
                 if (!any_overlap and placed.len > 0) {
                     const fade_ms = @min(self.scene.motion_ms, 90);
                     for (self.scene.active_wins[0..self.scene.active_len]) |old_pw| {
+                        // SGTG v2 / termgrid panes are translucent frosted-glass grids whose
+                        // shared-memory frames swap atomically; drawing a translucent
+                        // fade_ghost over an incoming glass pane doubles background alpha
+                        // (0.55 -> 0.80 -> 0.55) and flashes the screen darker.
+                        if (self.gpu.sgtg2.hasReadySurface(old_pw.win_id) or self.gpu.termgrid.hasReadyGrid(@intCast(old_pw.win_id))) continue;
                         if (self.getWindowById(old_pw.win_id)) |win| {
                             if (win.toplevel) |tl| {
                                 self.gpu.latchWindow(r, old_pw.win_id, tl.*.base.*.surface, old_pw, scale, .fade_ghost, fade_ms, true);
@@ -1322,10 +1327,12 @@ pub const Compositor = struct {
                 const wait_serial = if (resume_serial != 0) resume_serial else win.last_serial;
                 barriers[b_len] = .{ .win_id = pw.win_id, .serial = wait_serial, .acked = false };
                 b_len += 1;
-            } else if (was_suspended and win.mapped and resume_serial != 0 and b_len < limits.barrier_slots_max) {
-                // Atomic resume sync for ALL suspended windows (RexPane, Chrome,
+            } else if (was_suspended and win.mapped and resume_serial != 0 and b_len < limits.barrier_slots_max and !self.gpu.sgtg2.hasReadySurface(pw.win_id)) {
+                // Atomic resume sync for suspended clients (RexPane, Chrome,
                 // Ghostty, IntelliJ, mpv): wait up to barrier_timeout_ms for the
                 // client to ack unsuspend and attach a fresh buffer before flipping.
+                // SGTG v2 surfaces keep their sealed-memfd slab live at all times,
+                // so same-size tab resumes flip immediately at 0 ms.
                 barriers[b_len] = .{ .win_id = pw.win_id, .serial = resume_serial, .acked = false };
                 b_len += 1;
             }

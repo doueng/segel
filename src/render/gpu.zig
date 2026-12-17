@@ -2092,8 +2092,11 @@ pub const GpuRenderer = struct {
 
         // Disjoint tab / workspace switch crossfade ghosts drawn OVER active_wins
         // (and under the tab bar / popups) for exact linear mix(old, new, k).
+        // Skip while a layout barrier is still pending (active_wins still holds
+        // the outgoing window itself, so drawing its ghost over it double-blends).
         for (self.snaps.slots) |s| {
             if (!s.active or s.kind != .fade_ghost or s.tex == 0) continue;
+            if (s.hold_until_flip and scene.has_pending) continue;
             const k = scene_mod.easeOut(s.t);
             const alpha = (1.0 - k) * s.opacity;
             if (alpha <= 0.001) continue;
