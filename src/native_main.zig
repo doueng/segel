@@ -11,6 +11,7 @@ const wl_server = @import("native/wl_server.zig");
 const keymap = @import("input/keymap_malm.zig");
 const egl = @import("native/egl_gles.zig");
 const smoke = @import("native/smoke.zig");
+const drm_probe = @import("native/drm_probe.zig");
 
 var stop_requested: bool = false;
 
@@ -71,6 +72,28 @@ fn runSelfTest() !void {
 /// Render the smoke scene (native/smoke.zig) offscreen with `mode`, print
 /// what came out, optionally write it as a binary PPM, and fail unless the
 /// pixels show both the SHM window and the SGTG v2 frame.
+fn runDrmProbe(card: []const u8, frames: u64) !void {
+    if (!egl.enabled) {
+        writeStdout("segel-native drm probe: needs a -Dnative_gpu=true build\n");
+        return error.NoGpu;
+    }
+    const r = try drm_probe.run(card, if (frames == 0) 120 else frames);
+    var buf: [1024]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf,
+        "card={s} atomic={} connector={d} crtc={d} primary_plane={d} overlay_plane={d} mode={d}x{d}@{d}\n" ++
+            "modeset_ok={} frames={d} submitted={d} completed={d} failed={d}\n" ++
+            "in_fences={d} out_fences={d} out_fences_signaled={d} overlay_frames={d}\n" ++
+            "flip_seq={d}..{d} elapsed_ms={d}\n",
+        .{ card, r.atomic, r.connector_id, r.crtc_id, r.primary_plane, r.overlay_plane, r.width, r.height, r.refresh, r.modeset_ok, r.frames, r.submitted, r.completed, r.failed, r.in_fences, r.out_fences, r.out_fences_signaled, r.overlay_frames, r.first_seq, r.last_seq, r.elapsed_ms },
+    ) catch "segel-native drm probe: report overflow\n";
+    writeStdout(line);
+    if (!r.ok()) {
+        writeStdout("segel-native drm probe: FAIL\n");
+        return error.ProbeFailed;
+    }
+    writeStdout("segel-native drm probe: OK\n");
+}
+
 fn runRenderSmoke(mode: native_comp.RenderMode, width: u32, height: u32, dump_path: ?[]const u8) !void {
     if (width < smoke.MIN_W or height < smoke.MIN_H or width > 8192 or height > 8192) {
         writeStdout("segel-native render smoke: --size must be between 200x100 and 8192x8192\n");
@@ -146,6 +169,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var dump_path: ?[]const u8 = null;
     var smoke_w: u32 = 640;
     var smoke_h: u32 = 400;
+    var drm_probe_card: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -155,6 +179,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 "segel-native: pure Zig + Malm Wayland compositor (zero C libraries)\n" ++
                     "  --headless             headless mode (default)\n" ++
                     "  --drm [CARD]           bare-metal DRM/KMS + seatd + evdev\n" ++
+                    "  --drm-probe [CARD]     modeset + N page flips with fences on CARD (default /dev/dri/card2), report, exit\n" ++
                     "  --socket PATH          Wayland listening socket path\n" ++
                     "  --sgtg2-socket PATH    SGTG v2 socket path\n" ++
                     "  --layout us|se         keyboard layout\n" ++
@@ -180,6 +205,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var it = std.mem.splitScalar(u8, args[i], 'x');
             smoke_w = std.fmt.parseInt(u32, it.next() orelse "", 10) catch smoke_w;
             smoke_h = std.fmt.parseInt(u32, it.next() orelse "", 10) catch smoke_h;
+        } else if (std.mem.eql(u8, a, "--drm-probe")) {
+            drm_probe_card = "/dev/dri/card2";
+            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
+                i += 1;
+                drm_probe_card = args[i];
+            }
         } else if (std.mem.eql(u8, a, "--headless")) {
             headless = true;
         } else if (std.mem.eql(u8, a, "--drm")) {
@@ -205,6 +236,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     if (self_test) return runSelfTest();
     if (render_smoke) |m| return runRenderSmoke(m, smoke_w, smoke_h, dump_path);
+    if (drm_probe_card) |c| return runDrmProbe(c, max_frames);
 
     var default_wl_buf: [108]u8 = undefined;
     var default_sgtg2_buf: [256]u8 = undefined;

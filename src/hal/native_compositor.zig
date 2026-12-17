@@ -120,6 +120,10 @@ pub const FrameReport = struct {
     dropped: usize = 0,
     skipped: usize = 0,
     committed: bool = false,
+    /// The committed frame waited on a GPU sync_file (IN_FENCE_FD).
+    in_fence: bool = false,
+    /// The kernel returned an OUT_FENCE_PTR sync_file for the committed frame.
+    out_fence: bool = false,
 };
 
 /// Composes one output: builds a DrawList from mapped surfaces and SGTG v2
@@ -153,6 +157,8 @@ pub const OutputRenderer = struct {
     out_fences: [drm_dcp.ScanoutState.SLOTS]i32 = @splat(-1),
     out_fence_slot: i32 = -1,
     state: drm_dcp.ScanoutState = .{},
+    /// The overlay plane's content for scanout commits (off by default).
+    plan: drm_dcp.DcpPlanePlan = .{},
 
     const gpa = std.heap.page_allocator;
 
@@ -354,7 +360,7 @@ pub const OutputRenderer = struct {
         defer closeFd(&in_fence);
         if (in_fence < 0) self.gpu.finish();
         var out_fence: i32 = -1;
-        const frame: drm_dcp.FrameCommit = .{ .primary_fb_id = self.fb_ids[slot], .in_fence_fd = in_fence, .out_fence = &out_fence };
+        const frame: drm_dcp.FrameCommit = .{ .primary_fb_id = self.fb_ids[slot], .plan = self.plan, .in_fence_fd = in_fence, .out_fence = &out_fence };
         var batch: drm_dcp.AtomicBatch = .{};
         const built = if (self.state.needs_modeset)
             drm_dcp.buildModeset(&batch, pipe, self.mode_blob, frame)
@@ -362,6 +368,8 @@ pub const OutputRenderer = struct {
             drm_dcp.buildPageFlip(&batch, pipe, frame);
         if (built and drm.commitBatchUser(&batch, self.state.commitFlags(), slot)) {
             self.state.committed(slot);
+            rep.in_fence = in_fence >= 0;
+            rep.out_fence = out_fence >= 0;
             // The previous front leaves the screen when this frame's out-fence signals.
             if (self.state.front) |f| {
                 closeFd(&self.out_fences[f]);
