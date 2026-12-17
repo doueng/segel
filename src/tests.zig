@@ -2041,3 +2041,20 @@ test "SGTG v2 triple-buffer scan, incremental row_dirty, fuzz bounds, and LRU im
     try std.testing.expect(budget.find(1, 12) != null);
     try std.testing.expectEqual(@as(usize, 240 * 1024 * 1024), budget.total_bytes);
 }
+
+test "stage2 unified shaders: CPU sd_round_box and typed GLSL output" {
+    const sh = @import("render/shaders.zig");
+    // CPU execution of ^:dual sd_round_box matches analytic signed distance
+    const center = sh.sd_round_box(.{ 0.0, 0.0 }, .{ 50.0, 25.0 }, 8.0);
+    const outside_x = sh.sd_round_box(.{ 60.0, 0.0 }, .{ 50.0, 25.0 }, 8.0);
+    const corner = sh.sd_round_box(.{ 50.0, 25.0 }, .{ 50.0, 25.0 }, 8.0);
+    try std.testing.expectApproxEqAbs(@as(f32, -25.0), center, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), outside_x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0 * (@sqrt(2.0) - 1.0)), corner, 1e-4);
+    // All emitted shaders carry valid GLSL ES 1.00 headers and sd_round_box
+    try std.testing.expect(std.mem.indexOf(u8, sh.window_2d_frag, "#version 100") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh.window_2d_frag, "float sd_round_box(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh.window_ext_frag, "GL_OES_EGL_image_external") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh.ui_sdf_frag, "gl_FragColor =") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh.quad_vert, "gl_Position =") != null);
+}

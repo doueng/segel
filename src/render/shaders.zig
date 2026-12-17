@@ -2,6 +2,7 @@
 //! Migrated to Malm (src/render/shaders.malm -> shaders_malm.zig).
 const m = @import("shaders_malm.zig");
 
+pub const sd_round_box = m.sd_round_box;
 pub const quad_vert = m.quad_vert;
 pub const window_vert = m.window_vert;
 pub const window_2d_frag = m.window_2d_frag;

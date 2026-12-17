@@ -12,32 +12,29 @@
 
 (defopaque Clip "clip_zig.Clip")
 
-;; ---- Phase-2 defcomptime: single-source-of-truth GLSL + Prog + linker ----
+;; ---- Typed unified CPU+GPU Liquid Glass shaders (Stage 2, zero raw GLSL) ----
 
-(defcomptime glass-common []
-  (str "float sdRoundBox(vec2 p, vec2 b, float r) {\n"
-       "    vec2 q = abs(p) - b + vec2(r);\n"
-       "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
-       "}\n"
-       "vec3 grade(vec3 col, vec4 tint) {\n"
-       "    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));\n"
-       "    col = mix(vec3(lum), col, 1.35);\n"
-       "    col = mix(col, tint.rgb, tint.a);\n"
-       "    col *= 1.0 - 0.25 * smoothstep(0.55, 0.95, lum);\n"
-       "    col += 0.06 * (1.0 - smoothstep(0.1, 0.45, lum));\n"
-       "    return col;\n"
-       "}\n\n"))
+(defuniform GlassEdgeUniforms
+  {:layout :std140 :binding 0}
+  [^vec2 u-size
+   ^f32 u-radius
+   ^f32 u-bezel
+   ^f32 u-refr
+   ^f32 u-sharp-k
+   ^f32 u-spec
+   ^f32 u-opacity
+   ^f32 u-mode
+   ^vec4 u-blur-rect
+   ^vec4 u-sharp-rect
+   ^vec4 u-tint
+   ^vec2 u-light])
 
-(defcomptime def-glass-shader [sym prec varyings uniforms common? body]
-  (let [u-decls (apply str (for [[uname utype] uniforms]
-                             (str "uniform " utype " " (name uname) ";\n")))
-        v-decls (apply str (for [[vname vtype] varyings]
-                             (str "varying " vtype " " (name vname) ";\n")))
-        src (str "#version 100\nprecision " prec " float;\n"
-                 v-decls u-decls "\n"
-                 (when common? (glass-common))
-                 body)]
-    (list 'defconst (with-meta sym {:tag 'cstr}) src)))
+(defn ^:dual ^vec3 grade [^vec3 col ^vec4 tint]
+  (let [lum (dot col (vec3 0.2126f32 0.7152f32 0.0722f32))
+        c1 (mix (vec3 lum) col 1.35f32)
+        c2 (mix c1 (.rgb tint) (.a tint))
+        c3 (* c2 (- 1.0f32 (* 0.25f32 (smoothstep 0.55f32 0.95f32 lum))))]
+    (+ c3 (* 0.06f32 (- 1.0f32 (smoothstep 0.1f32 0.45f32 lum))))))
 
 (defcomptime def-glass-prog [all-uniforms]
   (let [fields (into [(with-meta 'prog {:tag 'u32})]
@@ -62,91 +59,91 @@
      :u_tint :u_spec :u_light :u_opacity :u_mode
      :u_tex :u_halfpixel :u_uvxf]))
 
-(comptime
-  (def-glass-shader 'edge_frag "highp"
-    [[:v_local "vec2"]]
-    [[:u_size "vec2"] [:u_radius "float"] [:u_blur "sampler2D"] [:u_blur_rect "vec4"]
-     [:u_sharp "sampler2D"] [:u_sharp_rect "vec4"] [:u_sharp_k "float"]
-     [:u_bezel "float"] [:u_refr "float"] [:u_tint "vec4"]
-     [:u_spec "float"] [:u_light "vec2"] [:u_opacity "float"] [:u_mode "float"]]
-    true
-    (str "void main() {\n"
-         "    vec2 h = u_size * 0.5;\n"
-         "    vec2 p = v_local - h;\n"
-         "    float r = min(u_radius, min(h.x, h.y));\n"
-         "    float d = sdRoundBox(p, h, r);\n"
-         "    float aa = 1.0 - smoothstep(-0.5, 0.5, d);\n"
-         "    if (aa <= 0.001) discard;\n"
-         "    float e = 1.0 - clamp(-d / u_bezel, 0.0, 1.0);\n"
-         "    vec2 q = abs(p) - h + vec2(r);\n"
-         "    vec2 sg = sign(p);\n"
-         "    vec2 n;\n"
-         "    if (q.x > 0.0 && q.y > 0.0) n = normalize(q) * sg;\n"
-         "    else n = (q.x > q.y) ? vec2(sg.x, 0.0) : vec2(0.0, sg.y);\n"
-         "    if (u_mode > 1.5) { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); return; }\n"
-         "    if (u_mode > 0.5) {\n"
-         "        float lit = max(dot(n, -u_light), 0.0);\n"
-         "        float back = max(dot(n, u_light), 0.0);\n"
-         "        vec2 lc = -sign(u_light) * h;\n"
-         "        float fall = 8.0 * u_bezel;\n"
-         "        float catchl = lit * lit * (0.2 + 0.8 * exp(-length(p - lc) / fall)) + 0.3 * back * back * exp(-length(p + lc) / fall);\n"
-         "        float line = 1.0 - smoothstep(0.0, 1.0, -d) + 0.3 * (1.0 - smoothstep(0.0, 3.0, -d));\n"
-         "        float hl = u_spec * catchl * (0.6 * line + 0.12 * e * e * e * e);\n"
-         "        vec3 bd = texture2D(u_blur, (gl_FragCoord.xy - u_blur_rect.xy) / u_blur_rect.zw).rgb;\n"
-         "        vec3 hue = bd / max(max(bd.r, bd.g), max(bd.b, 0.001));\n"
-         "        gl_FragColor = vec4(mix(vec3(1.0), hue, 0.35) * (hl * aa * u_opacity), 0.0);\n"
-         "        return;\n"
-         "    }\n"
-         "    float rf = min(u_refr, 0.45 * u_bezel);\n"
-         "    vec2 sp = gl_FragCoord.xy - n * (e * e) * rf;\n"
-         "    vec3 col = texture2D(u_blur, (sp - u_blur_rect.xy) / u_blur_rect.zw).rgb;\n"
-         "    if (u_sharp_k > 0.0) col = mix(col, texture2D(u_sharp, (sp - u_sharp_rect.xy) / u_sharp_rect.zw).rgb, u_sharp_k * e * e * e);\n"
-         "    gl_FragColor = vec4(grade(col, u_tint), 1.0) * (aa * u_opacity);\n"
-         "}\n")))
+(defshader edge_frag
+  {:stage :fragment :target :gles100 :precision :highp
+   :in [^vec2 v-local]
+   :uniforms GlassEdgeUniforms
+   :samplers [^sampler2d u-blur ^sampler2d u-sharp]}
+  (let [h (* u-size 0.5f32)
+        p (- v-local h)
+        r (min u-radius (min (.x h) (.y h)))
+        d (shaders/sd-round-box p h r)
+        aa (- 1.0f32 (smoothstep -0.5f32 0.5f32 d))]
+    (if (<= aa 0.001f32) (discard!))
+    (let [bz (max u-bezel 0.001f32)
+          e (- 1.0f32 (clamp (/ (- d) bz) 0.0f32 1.0f32))
+          q (+ (- (abs p) h) (vec2 r r))
+          sg (sign p)
+          n (if (and (> (.x q) 0.0f32) (> (.y q) 0.0f32))
+              (* (normalize q) sg)
+              (if (> (.x q) (.y q))
+                (vec2 (.x sg) 0.0f32)
+                (vec2 0.0f32 (.y sg))))]
+      (if (> u-mode 1.5f32)
+        (do (frag-color! (vec4 1.0f32 0.0f32 0.0f32 1.0f32))
+            (return!)))
+      (if (> u-mode 0.5f32)
+        (let [lit (max (dot n (- u-light)) 0.0f32)
+              back (max (dot n u-light) 0.0f32)
+              lc (* (- (sign u-light)) h)
+              fall (* 8.0f32 bz)
+              catchl (+ (* (* lit lit) (+ 0.2f32 (* 0.8f32 (exp (/ (- (length (- p lc))) fall)))))
+                        (* 0.3f32 (* (* back back) (exp (/ (- (length (+ p lc))) fall)))))
+              line (+ (- 1.0f32 (smoothstep 0.0f32 1.0f32 (- d)))
+                      (* 0.3f32 (- 1.0f32 (smoothstep 0.0f32 3.0f32 (- d)))))
+              e2 (* e e)
+              hl (* u-spec (* catchl (+ (* 0.6f32 line) (* 0.12f32 (* e2 e2)))))
+              bd (.rgb (tex2d u-blur (/ (- (.xy (frag-coord)) (.xy u-blur-rect)) (.zw u-blur-rect))))
+              hue (/ bd (max (max (.r bd) (.g bd)) (max (.b bd) 0.001f32)))]
+          (frag-color! (vec4 (* (mix (vec3 1.0f32) hue 0.35f32) (* hl (* aa u-opacity))) 0.0f32))
+          (return!)))
+      (let [rf (min u-refr (* 0.45f32 bz))
+            sp (- (.xy (frag-coord)) (* (* n (* e e)) rf))]
+        (let-mut [col (.rgb (tex2d u-blur (/ (- sp (.xy u-blur-rect)) (.zw u-blur-rect))))]
+          (if (> u-sharp-k 0.0f32)
+            (let [sc (.rgb (tex2d u-sharp (/ (- sp (.xy u-sharp-rect)) (.zw u-sharp-rect))))]
+              (set! col (mix col sc (* u-sharp-k (* e (* e e)))))))
+          (frag-color! (* (vec4 (grade col u-tint) 1.0f32) (* aa u-opacity))))))))
 
-(comptime
-  (def-glass-shader 'inner_frag "highp"
-    []
-    [[:u_blur "sampler2D"] [:u_blur_rect "vec4"] [:u_tint "vec4"] [:u_opacity "float"]]
-    true
-    (str "void main() {\n"
-         "    vec2 uv = (gl_FragCoord.xy - u_blur_rect.xy) / u_blur_rect.zw;\n"
-         "    gl_FragColor = vec4(grade(texture2D(u_blur, uv).rgb, u_tint), 1.0) * u_opacity;\n"
-         "}\n")))
+(defshader inner_frag
+  {:stage :fragment :target :gles100 :precision :highp
+   :uniforms [^vec4 u-blur-rect ^vec4 u-tint ^f32 u-opacity]
+   :samplers [^sampler2d u-blur]}
+  (let [uv (/ (- (.xy (frag-coord)) (.xy u-blur-rect)) (.zw u-blur-rect))
+        col (.rgb (tex2d u-blur uv))]
+    (frag-color! (* (vec4 (grade col u-tint) 1.0f32) u-opacity))))
 
-(comptime
-  (def-glass-shader 'down_frag "mediump"
-    [[:v_uv "vec2"]]
-    [[:u_tex "sampler2D"] [:u_halfpixel "highp vec2"] [:u_uvxf "highp vec4"]]
-    false
-    (str "void main() {\n"
-         "    highp vec2 uv = v_uv * u_uvxf.xy + u_uvxf.zw;\n"
-         "    highp vec2 o = u_halfpixel;\n"
-         "    vec4 s = texture2D(u_tex, uv) * 4.0;\n"
-         "    s += texture2D(u_tex, uv - o);\n"
-         "    s += texture2D(u_tex, uv + o);\n"
-         "    s += texture2D(u_tex, uv + vec2(o.x, -o.y));\n"
-         "    s += texture2D(u_tex, uv - vec2(o.x, -o.y));\n"
-         "    gl_FragColor = s * 0.125;\n"
-         "}\n")))
+(defshader down_frag
+  {:stage :fragment :target :gles100 :precision :mediump
+   :in [^vec2 v-uv]
+   :uniforms [^vec2 u-halfpixel ^vec4 u-uvxf]
+   :samplers [^sampler2d u-tex]
+   :prec-overrides {:u-halfpixel :highp :u-uvxf :highp}}
+  (let [uv (+ (* v-uv (.xy u-uvxf)) (.zw u-uvxf))
+        o u-halfpixel
+        s0 (* (tex2d u-tex uv) 4.0f32)
+        s1 (+ s0 (tex2d u-tex (- uv o)))
+        s2 (+ s1 (tex2d u-tex (+ uv o)))
+        s3 (+ s2 (tex2d u-tex (+ uv (vec2 (.x o) (- (.y o))))))
+        s4 (+ s3 (tex2d u-tex (- uv (vec2 (.x o) (- (.y o))))))]
+    (frag-color! (* s4 0.125f32))))
 
-(comptime
-  (def-glass-shader 'up_frag "mediump"
-    [[:v_uv "vec2"]]
-    [[:u_tex "sampler2D"] [:u_halfpixel "highp vec2"]]
-    false
-    (str "void main() {\n"
-         "    highp vec2 o = u_halfpixel;\n"
-         "    vec4 s = texture2D(u_tex, v_uv + vec2(-o.x * 2.0, 0.0));\n"
-         "    s += texture2D(u_tex, v_uv + vec2(-o.x, o.y)) * 2.0;\n"
-         "    s += texture2D(u_tex, v_uv + vec2(0.0, o.y * 2.0));\n"
-         "    s += texture2D(u_tex, v_uv + vec2(o.x, o.y)) * 2.0;\n"
-         "    s += texture2D(u_tex, v_uv + vec2(o.x * 2.0, 0.0));\n"
-         "    s += texture2D(u_tex, v_uv + vec2(o.x, -o.y)) * 2.0;\n"
-         "    s += texture2D(u_tex, v_uv + vec2(0.0, -o.y * 2.0));\n"
-         "    s += texture2D(u_tex, v_uv + vec2(-o.x, -o.y)) * 2.0;\n"
-         "    gl_FragColor = s / 12.0;\n"
-         "}\n")))
+(defshader up_frag
+  {:stage :fragment :target :gles100 :precision :mediump
+   :in [^vec2 v-uv]
+   :uniforms [^vec2 u-halfpixel]
+   :samplers [^sampler2d u-tex]
+   :prec-overrides {:u-halfpixel :highp}}
+  (let [o u-halfpixel
+        s0 (tex2d u-tex (+ v-uv (vec2 (* (- (.x o)) 2.0f32) 0.0f32)))
+        s1 (+ s0 (* (tex2d u-tex (+ v-uv (vec2 (- (.x o)) (.y o)))) 2.0f32))
+        s2 (+ s1 (tex2d u-tex (+ v-uv (vec2 0.0f32 (* (.y o) 2.0f32)))))
+        s3 (+ s2 (* (tex2d u-tex (+ v-uv (vec2 (.x o) (.y o)))) 2.0f32))
+        s4 (+ s3 (tex2d u-tex (+ v-uv (vec2 (* (.x o) 2.0f32) 0.0f32))))
+        s5 (+ s4 (* (tex2d u-tex (+ v-uv (vec2 (.x o) (- (.y o))))) 2.0f32))
+        s6 (+ s5 (tex2d u-tex (+ v-uv (vec2 0.0f32 (* (- (.y o)) 2.0f32)))))
+        s7 (+ s6 (* (tex2d u-tex (+ v-uv (vec2 (- (.x o)) (- (.y o))))) 2.0f32))]
+    (frag-color! (/ s7 12.0f32))))
 
 ;; ---- GLES2 C FFI wrappers ----
 
@@ -280,7 +277,31 @@
              :bandWidth bandWidth
              :reach reach
              :drawBackdrop glass-draw-backdrop
-             :drawRim glass-draw-rim}})
+             :drawRim glass-draw-rim
+             :reloadShaders glass-reload-shaders}})
+
+;; Live shader hot-swap: compiles new edge/inner GLSL programs and swaps only
+;; on link success, keeping previous GLuint programs untouched on failure.
+(defn- ^bool glass-reload-shaders [^(&mut Glass) self ^cstr new-edge ^cstr new-inner]
+  (let [pe (link-shader new-edge)
+        pi (link-shader new-inner)]
+    (if (and (not= (. pe :prog) 0u32) (not= (. pi :prog) 0u32))
+      (do (if (not= (. (. self :p-edge) :prog) 0u32)
+            (zig-expr void "cmod.c.glDeleteProgram($0)" (. (. self :p-edge) :prog))
+            (zig-expr void "{}"))
+          (if (not= (. (. self :p-inner) :prog) 0u32)
+            (zig-expr void "cmod.c.glDeleteProgram($0)" (. (. self :p-inner) :prog))
+            (zig-expr void "{}"))
+          (set! (. self :p-edge) pe)
+          (set! (. self :p-inner) pi)
+          true)
+      (do (if (not= (. pe :prog) 0u32)
+            (zig-expr void "cmod.c.glDeleteProgram($0)" (. pe :prog))
+            (zig-expr void "{}"))
+          (if (not= (. pi :prog) 0u32)
+            (zig-expr void "cmod.c.glDeleteProgram($0)" (. pi :prog))
+            (zig-expr void "{}"))
+          false))))
 
 (defn- ^bool glass-ensure [^(&mut Glass) self]
   (if (. self :tried)
