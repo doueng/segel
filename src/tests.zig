@@ -3463,7 +3463,9 @@ test "Native Wayland XML scanner, live socketpair Wayland server + SCM_RIGHTS, A
     try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &sv));
     defer _ = linux.close(sv[1]);
 
-    var srv: wl_server.NativeWaylandServer = .{};
+    const srv = try std.testing.allocator.create(wl_server.NativeWaylandServer);
+    defer std.testing.allocator.destroy(srv);
+    srv.* = .{};
     defer srv.deinit();
     _ = srv.addClientFd(sv[0]) orelse return error.TestUnexpectedResult;
 
@@ -3579,4 +3581,701 @@ test "Native Wayland XML scanner, live socketpair Wayland server + SCM_RIGHTS, A
     try std.testing.expectEqual(session.UeventAction.change, uev.action);
     try std.testing.expectEqualStrings("drm", uev.subsystem());
     try std.testing.expectEqualStrings("dri/card0", uev.devname());
+}
+
+test "wl_scanner emits typed RequestArgs/EventArgs structs and enums for layer-shell and output-power XML" {
+    const wl_scanner = @import("native/wl_scanner.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const files = [_]struct {
+        path: []const u8,
+        proto_name: []const u8,
+        must_have: []const []const u8,
+    }{
+        .{
+            .path = "protocols/wlr-layer-shell-unstable-v1.xml",
+            .proto_name = "wlr_layer_shell_unstable_v1",
+            .must_have = &.{
+                "pub const zwlr_layer_shell_v1 = struct",
+                "pub const RequestArgs = struct",
+                "pub const @\"get_layer_surface\" = struct",
+                "@\"namespace\": []const u8",
+                "pub const EventArgs = struct",
+                "pub const @\"configure\" = struct",
+                "pub const Enums = struct",
+                "pub const @\"layer\" = enum(u32)",
+                "pub const @\"anchor\" = struct",
+            },
+        },
+        .{
+            .path = "protocols/wlr-output-power-management-unstable-v1.xml",
+            .proto_name = "wlr_output_power_management_unstable_v1",
+            .must_have = &.{
+                "pub const zwlr_output_power_manager_v1 = struct",
+                "pub const zwlr_output_power_v1 = struct",
+                "pub const @\"set_mode\" = struct",
+                "pub const @\"mode\" = enum(u32)",
+                "@\"off\" = 0",
+                "@\"on\" = 1",
+                "pub const @\"failed\" = struct",
+            },
+        },
+    };
+
+    for (files) |f| {
+        const xfd = try sys.open(f.path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        defer sys.close(xfd);
+        const xst = try sys.fstat(xfd);
+        const xml = try arena.allocator().alloc(u8, @intCast(xst.size));
+        var off: usize = 0;
+        while (off < xml.len) {
+            const n = try sys.pread(xfd, xml[off..], off);
+            if (n == 0) break;
+            off += n;
+        }
+        const proto = try wl_scanner.parseProtocolXml(arena.allocator(), xml[0..off]);
+        try std.testing.expectEqualStrings(f.proto_name, proto.name);
+        const emitted = try wl_scanner.emitZigProtocol(std.testing.allocator, proto);
+        defer std.testing.allocator.free(emitted);
+        for (f.must_have) |needle| {
+            try std.testing.expect(std.mem.indexOf(u8, emitted, needle) != null);
+        }
+    }
+}
+
+test "evdev SE keymap completeness and multi-device EvdevManager epoll + hotplug hooks" {
+    const evdev = @import("input/evdev.zig");
+    const tp_mod = @import("input/touchpad.zig");
+    const linux = std.os.linux;
+
+    // 1. SE keymap must include full ASCII letters, digits, symbols, Swedish å/ä/ö, and modifiers
+    const se_map = evdev.minimalXkbKeymapText(.se);
+    for ([_][]const u8{
+        "key <AD01> { [ q, Q ] }",
+        "key <AC01> { [ a, A ] }",
+        "key <AB01> { [ z, Z ] }",
+        "key <AE01> { [ 1, exclam ] }",
+        "key <AE10>",
+        "key <AD11> { [ aring, Aring ] }",
+        "key <AC10> { [ odiaeresis, Odiaeresis ] }",
+        "key <AC11> { [ adiaeresis, Adiaeresis ] }",
+        "modifier_map Shift",
+        "modifier_map Control",
+        "modifier_map Mod1",
+        "modifier_map Mod4",
+        "modifier_map Mod5",
+    }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, se_map, needle) != null);
+    }
+
+    // 2. EvdevManager epoll multi-device polling + hotplug add/remove callbacks
+    var mgr = try evdev.EvdevManager.init();
+    defer mgr.deinit();
+
+    const HookState = struct { added: usize = 0, removed: usize = 0 };
+    var hs: HookState = .{};
+    mgr.setHotplugHooks(
+        &hs,
+        struct {
+            fn onAdd(ctx: ?*anyopaque, _: usize, _: evdev.DeviceKind, _: []const u8) void {
+                const s: *HookState = @ptrCast(@alignCast(ctx.?));
+                s.added += 1;
+            }
+        }.onAdd,
+        &hs,
+        struct {
+            fn onRem(ctx: ?*anyopaque, _: usize, _: evdev.DeviceKind, _: []const u8) void {
+                const s: *HookState = @ptrCast(@alignCast(ctx.?));
+                s.removed += 1;
+            }
+        }.onRem,
+    );
+
+    var kbd_pipe: [2]i32 = undefined;
+    var mse_pipe: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&kbd_pipe, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(kbd_pipe[1]);
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&mse_pipe, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(mse_pipe[1]);
+
+    var kdev: evdev.EvdevDevice = .{ .fd = kbd_pipe[0], .kind = .keyboard };
+    kdev.km.layout = .se;
+    const mdev: evdev.EvdevDevice = .{ .fd = mse_pipe[0], .kind = .mouse };
+    try std.testing.expect(mgr.addDevice(kdev, 1, "/dev/input/event0") != null);
+    try std.testing.expect(mgr.addDevice(mdev, 2, "/dev/input/event1") != null);
+    try std.testing.expectEqual(@as(usize, 2), mgr.activeCount());
+    try std.testing.expectEqual(@as(usize, 2), hs.added);
+
+    // Feed 'å' key press on keyboard + REL_X on mouse
+    const kev: evdev.InputEvent = .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_KEY, .code = 26, .value = 1 };
+    const mev: evdev.InputEvent = .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_REL, .code = evdev.REL_X, .value = 12 };
+    _ = linux.write(kbd_pipe[1], std.mem.asBytes(&kev).ptr, @sizeOf(evdev.InputEvent));
+    _ = linux.write(mse_pipe[1], std.mem.asBytes(&mev).ptr, @sizeOf(evdev.InputEvent));
+
+    var out: [8]evdev.EmittedEvent = undefined;
+    const n = mgr.pollEvents(0, tp_mod.Config{}, 0.0, true, &out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    var saw_aring = false;
+    var saw_rel = false;
+    for (out[0..n]) |em| switch (em) {
+        .key => |k| if (k.codepoint == 0xE5 and k.pressed) {
+            saw_aring = true;
+        },
+        .pointer_motion => |m| if (m.dx == 12.0) {
+            saw_rel = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_aring);
+    try std.testing.expect(saw_rel);
+
+    try std.testing.expect(mgr.removeDeviceByPath("/dev/input/event1"));
+    try std.testing.expectEqual(@as(usize, 1), mgr.activeCount());
+    try std.testing.expectEqual(@as(usize, 1), hs.removed);
+}
+
+test "E2E NativeCompositor: Wayland SHM/xdg/popup/layer/clipboard/dmabuf/screencopy, evdev, SGTG v2 FdWatcher, seatd VT switch, Phoenix roundtrip" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const wl_server = @import("native/wl_server.zig");
+    const wl_wire = @import("native/wl_wire_malm.zig");
+    const session = @import("native/session.zig");
+    const evdev = @import("input/evdev.zig");
+    const sgtg2 = @import("sgtg2");
+    const linux = std.os.linux;
+
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp);
+
+    var sg_path_buf: [128]u8 = undefined;
+    const sg_path = try std.fmt.bufPrint(&sg_path_buf, "/tmp/segel-native-e2e-sgtg2-{d}.sock", .{linux.getpid()});
+    try comp.initHeadless(.{
+        .output_w = 2560,
+        .output_h = 1600,
+        .output_scale = 2,
+        .output_scale_120 = 240,
+        .sgtg2_sock_path = sg_path,
+        .layout = .se,
+    });
+    defer comp.deinit();
+
+    // Helper: parse outgoing Wayland wire messages + SCM_RIGHTS fds from a client socket
+    const WireMsg = struct { obj_id: u32, opcode: u16, body: [256]u8 = @splat(0), body_len: usize = 0 };
+    const drainWire = struct {
+        fn f(fd: i32, out_msgs: []WireMsg, out_fds: []i32, out_fd_count: *usize) usize {
+            var raw: [16384]u8 = undefined;
+            var raw_len: usize = 0;
+            const CmsgHdr = extern struct { len: usize, level: i32, type: i32 };
+            while (raw_len < raw.len) {
+                var ctrl: [256]u8 align(@alignOf(usize)) = @splat(0);
+                var iov = [_]std.posix.iovec{.{ .base = raw[raw_len..].ptr, .len = raw.len - raw_len }};
+                var msg: linux.msghdr = .{
+                    .name = null,
+                    .namelen = 0,
+                    .iov = &iov,
+                    .iovlen = 1,
+                    .control = &ctrl,
+                    .controllen = ctrl.len,
+                    .flags = 0,
+                };
+                const rc = linux.recvmsg(fd, &msg, linux.MSG.DONTWAIT | linux.MSG.CMSG_CLOEXEC);
+                if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                raw_len += rc;
+                var off: usize = 0;
+                const clen: usize = msg.controllen;
+                while (off + @sizeOf(CmsgHdr) <= clen) {
+                    const chdr: *const CmsgHdr = @ptrCast(@alignCast(&ctrl[off]));
+                    if (chdr.len < @sizeOf(CmsgHdr) or off + chdr.len > clen) break;
+                    const data_off = off + ((@sizeOf(CmsgHdr) + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1));
+                    if (chdr.level == linux.SOL.SOCKET and chdr.type == 1) {
+                        var p = data_off;
+                        while (p + 4 <= off + chdr.len) : (p += 4) {
+                            const rfd = std.mem.readInt(i32, ctrl[p..][0..4], .little);
+                            if (out_fd_count.* < out_fds.len) {
+                                out_fds[out_fd_count.*] = rfd;
+                                out_fd_count.* += 1;
+                            } else {
+                                _ = linux.close(rfd);
+                            }
+                        }
+                    }
+                    off += (chdr.len + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+                }
+            }
+            var pos: usize = 0;
+            var n: usize = 0;
+            while (pos + 8 <= raw_len and n < out_msgs.len) {
+                const oid = std.mem.readInt(u32, raw[pos..][0..4], .little);
+                const sop = std.mem.readInt(u32, raw[pos + 4 ..][0..4], .little);
+                const hdr = wl_wire.parse_header(oid, sop, raw_len - pos);
+                if (!hdr.valid or !hdr.complete) break;
+                var m: WireMsg = .{ .obj_id = oid, .opcode = hdr.opcode };
+                const blen = @min(hdr.msg_bytes - 8, m.body.len);
+                @memcpy(m.body[0..blen], raw[pos + 8 .. pos + 8 + blen]);
+                m.body_len = blen;
+                out_msgs[n] = m;
+                n += 1;
+                pos += hdr.msg_bytes;
+            }
+            return n;
+        }
+    }.f;
+
+    const sendWl = struct {
+        fn f(fd: i32, bytes: []const u8) void {
+            _ = linux.write(fd, bytes.ptr, bytes.len);
+        }
+    }.f;
+
+    // Connect Client A (main app + clipboard source) & Client B (clipboard receiver)
+    var svA: [2]i32 = undefined;
+    var svB: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &svA));
+    defer _ = linux.close(svA[1]);
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &svB));
+    defer _ = linux.close(svB[1]);
+
+    const ciA = comp.wl.addClientFd(svA[0]) orelse return error.TestUnexpectedResult;
+    _ = comp.wl.addClientFd(svB[0]) orelse return error.TestUnexpectedResult;
+
+    // Client A: get_registry(2) and bind all protocols
+    var w: wl_server.WlWriter = .{};
+    w.putU32(2);
+    sendWl(svA[1], w.finish(1, 1));
+    _ = comp.stepOnce(0);
+
+    var msgs: [128]WireMsg = undefined;
+    var rx_fds: [16]i32 = @splat(-1);
+    var rx_fd_n: usize = 0;
+    const n_reg = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    try std.testing.expect(n_reg >= 13); // all 13 globals announced
+
+    const bindGlobal = struct {
+        fn f(fd: i32, reg_id: u32, gname: u32, iface: []const u8, ver: u32, new_id: u32) void {
+            var bw: wl_server.WlWriter = .{};
+            bw.putU32(gname);
+            bw.putString(iface);
+            bw.putU32(ver);
+            bw.putU32(new_id);
+            _ = linux.write(fd, bw.finish(reg_id, 0).ptr, bw.pos);
+        }
+    }.f;
+
+    bindGlobal(svA[1], 2, wl_server.GlobalId.compositor, "wl_compositor", 6, 3);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.subcompositor, "wl_subcompositor", 1, 4);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.shm, "wl_shm", 1, 5);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.xdg_wm_base, "xdg_wm_base", 6, 6);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.seat, "wl_seat", 9, 7);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.output, "wl_output", 4, 8);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.viewporter, "wp_viewporter", 1, 9);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.fractional_scale_manager, "wp_fractional_scale_manager_v1", 1, 10);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.xdg_decoration_manager, "zxdg_decoration_manager_v1", 1, 11);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.layer_shell, "zwlr_layer_shell_v1", 4, 12);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.data_device_manager, "wl_data_device_manager", 3, 13);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.linux_dmabuf, "zwp_linux_dmabuf_v1", 4, 14);
+    bindGlobal(svA[1], 2, wl_server.GlobalId.screencopy_manager, "zwlr_screencopy_manager_v1", 3, 15);
+    _ = comp.stepOnce(0);
+    _ = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+
+    // 1. SHM pool + buffer attach + commit + wl_buffer.release + wl_surface.enter + xdg_toplevel
+    w = .{};
+    w.putU32(20); // wl_surface = 20
+    sendWl(svA[1], w.finish(3, 0));
+
+    w = .{};
+    w.putU32(21); // xdg_surface = 21
+    w.putU32(20);
+    sendWl(svA[1], w.finish(6, 2));
+
+    w = .{};
+    w.putU32(22); // xdg_toplevel = 22
+    sendWl(svA[1], w.finish(21, 1));
+
+    w = .{};
+    w.putString("kaj");
+    sendWl(svA[1], w.finish(22, 2)); // set_title("kaj")
+
+    w = .{};
+    w.putU32(23); // wp_fractional_scale_v1 = 23
+    w.putU32(20);
+    sendWl(svA[1], w.finish(10, 1));
+
+    w = .{};
+    w.putU32(24); // zxdg_toplevel_decoration_v1 = 24
+    w.putU32(22);
+    sendWl(svA[1], w.finish(11, 1));
+
+    // Create real SHM memfd and pass via SCM_RIGHTS to wl_shm.create_pool(25, fd, 4096)
+    const shm_fd = try sgtg2.createSealedMemfd("test-shm", 4096);
+    defer _ = linux.close(shm_fd);
+    w = .{};
+    w.putU32(25); // shm_pool = 25
+    w.putI32(4096);
+    try std.testing.expect(session.sendWithOptionalFd(svA[1], w.finish(5, 0), shm_fd));
+
+    w = .{};
+    w.putU32(26); // wl_buffer = 26
+    w.putI32(0);
+    w.putI32(32);
+    w.putI32(32);
+    w.putI32(128);
+    w.putU32(0);
+    sendWl(svA[1], w.finish(25, 0));
+
+    w = .{};
+    w.putU32(26); // attach(buffer=26, 0, 0)
+    w.putI32(0);
+    w.putI32(0);
+    sendWl(svA[1], w.finish(20, 1));
+
+    w = .{};
+    sendWl(svA[1], w.finish(20, 6)); // commit(20)
+    _ = comp.stepOnce(0);
+
+    rx_fd_n = 0;
+    const n_c1 = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    var saw_buf_release = false;
+    var saw_surf_enter = false;
+    var saw_xdg_cfg = false;
+    var saw_frac_scale = false;
+    var saw_ssd = false;
+    for (msgs[0..n_c1]) |m| {
+        if (m.obj_id == 26 and m.opcode == 0) saw_buf_release = true;
+        if (m.obj_id == 20 and m.opcode == 0) saw_surf_enter = true;
+        if (m.obj_id == 21 and m.opcode == 0) saw_xdg_cfg = true;
+        if (m.obj_id == 23 and m.opcode == 0 and std.mem.readInt(u32, m.body[0..4], .little) == 240) saw_frac_scale = true;
+        if (m.obj_id == 24 and m.opcode == 0 and std.mem.readInt(u32, m.body[0..4], .little) == 2) saw_ssd = true;
+    }
+    try std.testing.expect(saw_buf_release);
+    try std.testing.expect(saw_surf_enter);
+    try std.testing.expect(saw_xdg_cfg);
+    try std.testing.expect(saw_frac_scale);
+    try std.testing.expect(saw_ssd);
+    try std.testing.expectEqual(@as(usize, 1), comp.scene.active_len);
+
+    // ack_configure + set_maximized + unset_maximized + set_fullscreen + ping/pong + close
+    const cfg_ser = comp.wl.toplevels[0].last_configure_serial;
+    w = .{};
+    w.putU32(cfg_ser);
+    sendWl(svA[1], w.finish(21, 4));
+    w = .{};
+    sendWl(svA[1], w.finish(22, 9)); // set_maximized
+    w = .{};
+    sendWl(svA[1], w.finish(22, 11)); // set_fullscreen
+    const ping_ser = comp.wl.sendXdgPing(ciA).?;
+    w = .{};
+    w.putU32(ping_ser);
+    sendWl(svA[1], w.finish(6, 3)); // pong
+    _ = comp.stepOnce(0);
+    try std.testing.expectEqual(cfg_ser, comp.wl.toplevels[0].acked_serial);
+    try std.testing.expect(comp.wl.toplevels[0].maximized);
+    try std.testing.expect(comp.wl.toplevels[0].fullscreen);
+    try std.testing.expectEqual(ping_ser, comp.wl.clients[ciA].last_pong_serial);
+    _ = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+
+    comp.wl.sendToplevelClose(0);
+    const n_close = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    try std.testing.expect(n_close >= 1 and msgs[0].obj_id == 22 and msgs[0].opcode == 1);
+
+    // 2. xdg_popup + xdg_positioner + zwlr_layer_shell_v1 + wl_subsurface + screencopy + dmabuf
+    w = .{};
+    w.putU32(30); // positioner = 30
+    sendWl(svA[1], w.finish(6, 1));
+    w = .{};
+    w.putI32(220);
+    w.putI32(140);
+    sendWl(svA[1], w.finish(30, 1)); // set_size
+    w = .{};
+    w.putI32(10);
+    w.putI32(20);
+    w.putI32(40);
+    w.putI32(20);
+    sendWl(svA[1], w.finish(30, 2)); // set_anchor_rect
+    w = .{};
+    w.putI32(5);
+    w.putI32(5);
+    sendWl(svA[1], w.finish(30, 6)); // set_offset
+
+    w = .{};
+    w.putU32(31); // popup wl_surface = 31
+    sendWl(svA[1], w.finish(3, 0));
+    w = .{};
+    w.putU32(32); // popup xdg_surface = 32
+    w.putU32(31);
+    sendWl(svA[1], w.finish(6, 2));
+    w = .{};
+    w.putU32(33); // xdg_popup = 33
+    w.putU32(21); // parent = 21
+    w.putU32(30); // positioner = 30
+    sendWl(svA[1], w.finish(32, 2));
+    w = .{};
+    sendWl(svA[1], w.finish(31, 6)); // commit popup surface
+
+    // Layer surface
+    w = .{};
+    w.putU32(34); // layer wl_surface = 34
+    sendWl(svA[1], w.finish(3, 0));
+    w = .{};
+    w.putU32(35); // zwlr_layer_surface_v1 = 35
+    w.putU32(34);
+    w.putU32(8); // output
+    w.putU32(2); // top layer
+    w.putString("segel-bar");
+    sendWl(svA[1], w.finish(12, 0));
+    w = .{};
+    w.putU32(1280);
+    w.putU32(28);
+    sendWl(svA[1], w.finish(35, 0)); // set_size
+    w = .{};
+    sendWl(svA[1], w.finish(34, 6)); // commit layer surface
+
+    // Subsurface + Viewporter + Linux DMABUF (SCM_RIGHTS) + Screencopy
+    w = .{};
+    w.putU32(37); // child wl_surface = 37
+    sendWl(svA[1], w.finish(3, 0));
+    w = .{};
+    w.putU32(38); // wl_subsurface = 38
+    w.putU32(37);
+    w.putU32(20); // parent = 20
+    sendWl(svA[1], w.finish(4, 1));
+    w = .{};
+    w.putI32(12);
+    w.putI32(24);
+    sendWl(svA[1], w.finish(38, 1)); // set_position(12, 24)
+
+    w = .{};
+    w.putU32(39); // wp_viewport = 39
+    w.putU32(20);
+    sendWl(svA[1], w.finish(9, 1));
+    w = .{};
+    w.putI32(640);
+    w.putI32(480);
+    sendWl(svA[1], w.finish(39, 2)); // set_destination(640, 480)
+
+    const dma_fd = try sgtg2.createSealedMemfd("test-dmabuf", 4096);
+    defer _ = linux.close(dma_fd);
+    w = .{};
+    w.putU32(42); // zwp_linux_buffer_params_v1 = 42
+    sendWl(svA[1], w.finish(14, 1));
+    w = .{};
+    w.putU32(0); // plane_idx
+    w.putU32(0); // offset
+    w.putU32(512); // stride
+    w.putU32(0); // mod_hi
+    w.putU32(0); // mod_lo
+    try std.testing.expect(session.sendWithOptionalFd(svA[1], w.finish(42, 1), dma_fd));
+    w = .{};
+    w.putU32(43); // dmabuf wl_buffer = 43
+    w.putI32(128);
+    w.putI32(128);
+    w.putU32(0x34325258); // XRGB8888
+    w.putU32(0);
+    sendWl(svA[1], w.finish(42, 3)); // create_immed
+
+    // Screencopy capture_output(36) -> copy(26)
+    w = .{};
+    w.putU32(36);
+    w.putI32(1);
+    w.putU32(8);
+    sendWl(svA[1], w.finish(15, 0));
+    w = .{};
+    w.putU32(26);
+    sendWl(svA[1], w.finish(36, 0));
+
+    _ = comp.stepOnce(0);
+    try std.testing.expect(comp.wl.popups[0].used and comp.wl.popups[0].configured);
+    try std.testing.expectEqual(@as(i32, 15), comp.wl.popups[0].x);
+    try std.testing.expectEqual(@as(i32, 220), comp.wl.popups[0].width);
+    try std.testing.expect(comp.wl.layer_surfaces[0].used and comp.wl.layer_surfaces[0].configured);
+    try std.testing.expectEqualStrings("segel-bar", comp.wl.layer_surfaces[0].namespace());
+    try std.testing.expect(comp.wl.subsurfaces[0].used and comp.wl.subsurfaces[0].x == 12 and comp.wl.subsurfaces[0].y == 24);
+    try std.testing.expectEqual(@as(i32, 640), comp.wl.surfaces[0].pending.viewport_dst_w);
+    try std.testing.expect(comp.wl.buffers[1].used and comp.wl.buffers[1].kind == .dmabuf and comp.wl.buffers[1].dmabuf_plane_count == 1);
+    try std.testing.expect(comp.wl.screencopy_frames[0].ready_sent);
+    _ = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+
+    // Destroy popup & verify wl_display.delete_id emitted
+    w = .{};
+    sendWl(svA[1], w.finish(33, 0));
+    _ = comp.stepOnce(0);
+    try std.testing.expect(!comp.wl.popups[0].used);
+    const n_del = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    var saw_del33 = false;
+    for (msgs[0..n_del]) |m| {
+        if (m.obj_id == 1 and m.opcode == 1 and std.mem.readInt(u32, m.body[0..4], .little) == 33) saw_del33 = true;
+    }
+    try std.testing.expect(saw_del33);
+
+    // 3. Keyboard & pointer events via EvdevManager + keymap_malm -> wl_keyboard/wl_pointer wire events
+    w = .{};
+    w.putU32(40); // wl_pointer = 40
+    sendWl(svA[1], w.finish(7, 0));
+    w = .{};
+    w.putU32(41); // wl_keyboard = 41 (receives keymap SCM_RIGHTS fd + repeat_info)
+    sendWl(svA[1], w.finish(7, 1));
+    _ = comp.stepOnce(0);
+    rx_fd_n = 0;
+    const n_seat = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    try std.testing.expect(rx_fd_n >= 1); // XKB keymap memfd received via SCM_RIGHTS!
+    for (rx_fds[0..rx_fd_n]) |rfd| _ = linux.close(rfd);
+    var saw_repeat_info = false;
+    for (msgs[0..n_seat]) |m| if (m.obj_id == 41 and m.opcode == 5) {
+        saw_repeat_info = true;
+    };
+    try std.testing.expect(saw_repeat_info);
+
+    var kp: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&kp, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(kp[1]);
+    var kdev: evdev.EvdevDevice = .{ .fd = kp[0], .kind = .keyboard };
+    kdev.km.layout = .se;
+    try std.testing.expect(comp.evdev_mgr.addDevice(kdev, 10, "/dev/input/event9") != null);
+    const key_press: evdev.InputEvent = .{ .tv_sec = 2, .tv_usec = 0, .type = evdev.EV_KEY, .code = 26, .value = 1 };
+    const btn_press: evdev.InputEvent = .{ .tv_sec = 2, .tv_usec = 0, .type = evdev.EV_KEY, .code = 0x110, .value = 1 };
+    _ = linux.write(kp[1], std.mem.asBytes(&key_press).ptr, @sizeOf(evdev.InputEvent));
+    _ = linux.write(kp[1], std.mem.asBytes(&btn_press).ptr, @sizeOf(evdev.InputEvent));
+    const st_in = comp.stepOnce(0);
+    try std.testing.expectEqual(@as(usize, 2), st_in.input_events);
+
+    rx_fd_n = 0;
+    const n_in_wire = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    var saw_wl_key = false;
+    var saw_wl_btn = false;
+    for (msgs[0..n_in_wire]) |m| {
+        if (m.obj_id == 41 and m.opcode == 3) saw_wl_key = true;
+        if (m.obj_id == 40 and m.opcode == 3) saw_wl_btn = true;
+    }
+    try std.testing.expect(saw_wl_key);
+    try std.testing.expect(saw_wl_btn);
+
+    // 4. Clipboard transfer (wl_data_device_manager): Client A sets selection -> Client B receives via SCM_RIGHTS pipe!
+    w = .{};
+    w.putU32(2);
+    sendWl(svB[1], w.finish(1, 1)); // Client B get_registry(2)
+    _ = comp.stepOnce(0);
+    _ = drainWire(svB[1], &msgs, &rx_fds, &rx_fd_n);
+    bindGlobal(svB[1], 2, wl_server.GlobalId.seat, "wl_seat", 9, 3);
+    bindGlobal(svB[1], 2, wl_server.GlobalId.data_device_manager, "wl_data_device_manager", 3, 4);
+    w = .{};
+    w.putU32(5); // Client B wl_data_device = 5
+    w.putU32(3); // seat
+    sendWl(svB[1], w.finish(4, 1));
+
+    w = .{};
+    w.putU32(50); // Client A wl_data_source = 50
+    sendWl(svA[1], w.finish(13, 0));
+    w = .{};
+    w.putString("text/plain;charset=utf-8");
+    sendWl(svA[1], w.finish(50, 0)); // offer
+    w = .{};
+    w.putU32(51); // Client A wl_data_device = 51
+    w.putU32(7);
+    sendWl(svA[1], w.finish(13, 1));
+    w = .{};
+    w.putU32(50); // set_selection(50, serial)
+    w.putU32(1);
+    sendWl(svA[1], w.finish(51, 1));
+    _ = comp.stepOnce(0);
+
+    rx_fd_n = 0;
+    const n_clip_b = drainWire(svB[1], &msgs, &rx_fds, &rx_fd_n);
+    var offer_id_b: u32 = 0;
+    for (msgs[0..n_clip_b]) |m| {
+        if (m.obj_id == 5 and m.opcode == 5) { // wl_data_device.selection
+            offer_id_b = std.mem.readInt(u32, m.body[0..4], .little);
+        }
+    }
+    try std.testing.expect(offer_id_b >= wl_wire.wl_server_id_min);
+    _ = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+
+    var cpipe: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&cpipe, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(cpipe[0]);
+    defer _ = linux.close(cpipe[1]);
+    w = .{};
+    w.putString("text/plain;charset=utf-8");
+    try std.testing.expect(session.sendWithOptionalFd(svB[1], w.finish(offer_id_b, 1), cpipe[1])); // receive(mime, write_fd)
+    _ = comp.stepOnce(0);
+
+    rx_fd_n = 0;
+    const n_send_a = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    try std.testing.expect(n_send_a >= 1 and rx_fd_n == 1);
+    const clip_text = "hej åäö";
+    _ = linux.write(rx_fds[0], clip_text.ptr, clip_text.len);
+    _ = linux.close(rx_fds[0]);
+    var clip_out: [32]u8 = @splat(0);
+    const cn = linux.read(cpipe[0], &clip_out, clip_out.len);
+    try std.testing.expectEqualStrings(clip_text, clip_out[0..cn]);
+
+    // 5. SGTG v2 slab attach via EpollFdWatcher (zero wayland-server!)
+    const sg_sock = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expect(@as(isize, @bitCast(sg_sock)) >= 0);
+    const sg_cfd: i32 = @intCast(sg_sock);
+    defer _ = linux.close(sg_cfd);
+    var sg_addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(sg_addr.path[0..sg_path.len], sg_path);
+    try std.testing.expectEqual(@as(usize, 0), linux.connect(sg_cfd, @ptrCast(&sg_addr), @sizeOf(linux.sockaddr.un)));
+
+    const slab_fd = try sgtg2.createSealedMemfd("e2e-slab", @sizeOf(sgtg2.Sgtg2Slab));
+    defer _ = linux.close(slab_fd);
+    const wake_efd = try sgtg2.createWakeEventfd();
+    defer _ = linux.close(wake_efd);
+    const slab_rw = try sgtg2.mmapSlabReadWrite(slab_fd);
+    defer sgtg2.munmapSlab(slab_rw);
+    var writer = sgtg2.SlabWriter.init(slab_rw, 99);
+    const frame_slot = writer.beginFrame();
+    frame_slot.meta.cols = 80;
+    frame_slot.meta.rows = 24;
+    frame_slot.meta.cell_count = 0;
+    frame_slot.meta.flags = sgtg2.FLAG_READY | sgtg2.FLAG_FULL_DAMAGE;
+    const committed_gen = writer.commitFrame();
+    sgtg2.signalWake(wake_efd);
+
+    var ap: sgtg2.AttachSurfacePayload = .{ .surface_id = 99, .wl_surface_id = 20 };
+    @memcpy(ap.tag[0..3], "kaj");
+    try sgtg2.sendMsgWithFds(sg_cfd, .{ .opcode = @intFromEnum(sgtg2.KajOp.attach_surface) }, std.mem.asBytes(&ap), &.{ slab_fd, wake_efd });
+    const st_sg = comp.stepOnce(0);
+    try std.testing.expect(st_sg.sgtg2_woke);
+    try std.testing.expect(comp.sgtg2_watcher.registered_count >= 3); // listen + client + wake_efd
+    const snap_v2 = comp.sgtg2.snapshotFor(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(committed_gen, snap_v2.res.meta.frame_gen);
+
+    // 6. seatd VT-switch suspend/resume wired into NativeCompositor epoll loop
+    var seat_sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &seat_sv));
+    defer _ = linux.close(seat_sv[1]);
+    comp.attachSeatFd(seat_sv[0]);
+    const dis_hdr: session.SeatMsgHdr = .{ .opcode = @intFromEnum(session.SeatOpcode.server_disable_seat), .size = 0 };
+    try std.testing.expect(session.sendWithOptionalFd(seat_sv[1], std.mem.asBytes(&dis_hdr), null));
+    const st_dis = comp.stepOnce(0);
+    try std.testing.expect(st_dis.session_changed and !comp.session_active);
+    const en_hdr: session.SeatMsgHdr = .{ .opcode = @intFromEnum(session.SeatOpcode.server_enable_seat), .size = 0 };
+    try std.testing.expect(session.sendWithOptionalFd(seat_sv[1], std.mem.asBytes(&en_hdr), null));
+    const st_en = comp.stepOnce(0);
+    try std.testing.expect(st_en.session_changed and comp.session_active);
+
+    // 7. PhoenixSnapshot export + import roundtrip preserves live client fds without disconnect!
+    const phx = comp.exportPhoenix();
+    try std.testing.expectEqual(@as(u32, 2), phx.client_count);
+    comp.wl.detachFdsWithoutClosing();
+
+    const comp2 = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp2);
+    try comp2.importPhoenix(phx);
+    defer comp2.deinit();
+
+    // Send wl_display.sync(99) on original Client A socket -> comp2 answers wl_callback.done!
+    _ = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    w = .{};
+    w.putU32(99);
+    sendWl(svA[1], w.finish(1, 0));
+    _ = comp2.stepOnce(0);
+    rx_fd_n = 0;
+    const n_sync = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
+    var saw_cb99 = false;
+    for (msgs[0..n_sync]) |m| if (m.obj_id == 99 and m.opcode == 0) {
+        saw_cb99 = true;
+    };
+    try std.testing.expect(saw_cb99);
 }

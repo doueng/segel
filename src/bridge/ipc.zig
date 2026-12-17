@@ -19,7 +19,7 @@ const sys = @import("sys");
 const posix = std.posix;
 const limits = @import("../limits.zig");
 
-const alloc = std.heap.c_allocator;
+const alloc = if (@import("builtin").link_libc) std.heap.c_allocator else std.heap.page_allocator;
 
 /// Bytes queued for one client and not yet written. Grows on the heap; a
 /// message goes in whole or not at all.

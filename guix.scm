@@ -37,26 +37,24 @@
 (define zig-0.17 (primitive-load (string-append %snabb-dir "/zig.scm")))
 (define zig-cache (primitive-load (string-append %snabb-dir "/zig-cache.scm")))
 
-;; virke (github.com/doueng/virke), the Zig modules segel shares with snabb, Tern and skal,
-;; at the commit build.zig.zon pins: its source under src/zig, where
-;; zig-build-system's unpack-dependencies finds it and points build.zig.zon
-;; at the store copy. virke's own guix.scm runs its tests.
-(define virke
-  (let ((commit "c6329026d0fa8f0aec6c1a96422534fced71a9c0"))
-    (package
-      (name "virke")
-      (version "0.3.0")
-      (source (origin
-                (method git-fetch)
-                (uri (git-reference (url "https://github.com/doueng/virke") (commit commit)))
-                (file-name (git-file-name name version))
-                (sha256 (base32 "0c1g5ijabd73pvpbvi5d94pvwwwpr2nhc1jcxs18gr805bkj1pcr"))))
-      (build-system zig-build-system)
-      (arguments (list #:zig zig-0.17 #:skip-build? #t #:tests? #f))
-      (home-page "https://github.com/doueng/virke")
-      (synopsis "Zig modules shared by snabb, Tern, segel and skal")
-      (description "virke's source, for zig-build-system.")
-      (license license:expat))))
+;; virke: deps/virke when the checkout links one, else VIRKE_DIR, else ../virke.
+(define %virke-dir
+  (canonicalize-path
+   (let ((linked (string-append %source-dir "/deps/virke")))
+     (cond ((file-exists? linked) linked)
+           ((getenv "VIRKE_DIR") => identity)
+           (else (string-append (dirname %source-dir) "/virke"))))))
+
+(define (virke-file? file _stat)
+  (or (string=? file %virke-dir)
+      (let ((rel (string-drop file (+ 1 (string-length %virke-dir)))))
+        (not (or (string-prefix? ".git" rel)
+                 (string-prefix? ".jj" rel)
+                 (string-prefix? ".zig-cache" rel)
+                 (string-prefix? "zig-out" rel))))))
+
+(define virke-src
+  (local-file %virke-dir "virke-checkout" #:recursive? #t #:select? virke-file?))
 
 ;; What the build reads from a checkout, and nothing else, so a commit to
 ;; the docs, tests or specs rebuilds nothing.
@@ -87,7 +85,7 @@
     (source (local-file %source-dir "segel-checkout" #:recursive? #t #:select? source-file?))
     (build-system zig-build-system)
     (native-inputs
-     (list pkg-config wayland wayland-protocols virke))
+     (list pkg-config wayland wayland-protocols))
     (inputs
      ;; wlroots-0.20.pc requires libliftoff and libdrm in Requires.private,
      ;; so pkg-config needs them in inputs even though segel does not link libdrm directly.
@@ -118,9 +116,7 @@
       #:install-source? #f
       #:zig-build-flags
       #~(list "-Dstrip=true"
-              "-Dpcre2=/tmp/pcre2-src/pcre2-10.47"
-              "-Dsqlite=/tmp/sqlite-src"
-              "-Dzlib=/tmp/zlib-src")
+              "-Dsqlite=/tmp/sqlite-src")
       #:phases
       #~(modify-phases %standard-phases
           (add-after 'configure 'warm-zig-cache
@@ -134,14 +130,15 @@
                                               #:recursive? #t
                                               #:select? snabb-file?)
                                 "deps/snabb")))
-          (add-after 'unpack 'unpack-pcre2
+          (add-after 'unpack-dependencies 'add-local-virke
             (lambda _
-              (mkdir-p "/tmp/pcre2-src")
-              (invoke "tar" "xf" #$(package-source pcre2) "-C" "/tmp/pcre2-src")))
-          (add-after 'unpack 'unpack-zlib
-            (lambda _
-              (mkdir-p "/tmp/zlib-src")
-              (invoke "tar" "xf" #$(package-source zlib) "-C" "/tmp/zlib-src" "--strip-components=1")))
+              (unless (file-exists? "deps/virke")
+                (mkdir-p "deps")
+                (copy-recursively #$virke-src "deps/virke"
+                                  #:log (%make-void-port "w")))
+              (unless (file-exists? "deps/snabb/deps/virke")
+                (mkdir-p "deps/snabb/deps")
+                (symlink "../../virke" "deps/snabb/deps/virke"))))
           (add-after 'unpack 'unpack-sqlite
             (lambda _
               (mkdir-p "/tmp/sqlite-src")

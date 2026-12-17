@@ -11,6 +11,11 @@ const std = @import("std");
 // Dynamic glibc linkage is required for Mesa (asahi_dri.so) and wlroots-0.20.
 // pie = false fixes the main executable's addresses so snabb's pre-booted
 // core image (--dump-image) maps in ~1 ms without pointer fix-ups.
+const Backend = enum {
+    wlroots,
+    native,
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{
         // Native, so the host's glibc version is detected: Zig 0.17 links
@@ -18,26 +23,15 @@ pub fn build(b: *std.Build) void {
         .default_target = .{ .cpu_model = .native },
     });
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
+    const backend = b.option(Backend, "backend", "Compositor backend: wlroots (default) or native (pure Zig+Malm, zero C libs)") orelse .wlroots;
     const home = b.graph.environ_map.get("HOME") orelse "/";
-    const pcre2_dir = b.option([]const u8, "pcre2", "unpacked pcre2 source directory") orelse
-        b.pathJoin(&.{ home, ".cache/snabb/src/pcre2-10.47" });
     const sqlite_dir = b.option([]const u8, "sqlite", "unpacked sqlite-autoconf source directory") orelse
         b.pathJoin(&.{ home, ".cache/snabb/src/sqlite-autoconf-3530400" });
     const strip = b.option(bool, "strip", "strip debug info before appending image (default false)");
     const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
     const cdeps = b.option([]const u8, "cdeps", "prebuilt libsnabbc.a (snabb's zig build cdeps)");
-
     const tracy = b.option(bool, "tracy", "Tracy zones (virke's trace module)") orelse false;
-    const snabb_dep = b.dependency("snabb", .{
-        .target = target,
-        .release = optimize != .debug,
-        .pcre2 = pcre2_dir,
-        .sqlite = sqlite_dir,
-        // The same virke as segel's below, or sys exists twice.
-        .tracy = tracy,
-        .cdeps = cdeps,
-    });
-    const snabb = snabb_dep.module("snabb");
+
     // sys, the posix wrappers, is virke's (github.com/doueng/virke), shared
     // with snabb, Tern and skal; build.zig.zon pins it.
     // -Dprofile keeps symbols and frame pointers (perf, samply); -Dtracy
@@ -47,114 +41,152 @@ pub fn build(b: *std.Build) void {
     const virke = b.dependency("virke", .{ .target = target, .optimize = optimize, .tracy = tracy });
     const virke_sgtg2 = b.dependency("virke_sgtg2", .{ .target = target, .optimize = optimize });
     const sys = virke.module("sys");
+    const native_sys = virke_sgtg2.module("sys");
     const trace = virke.module("trace");
     const sgtg2 = virke_sgtg2.module("sgtg2");
 
-    // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
-    // xdg-shell-enum.h and other staging enums itself, but still includes this header).
-    const scan_layer = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
-    scan_layer.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
-    const layer_hdr = scan_layer.addOutputFileArg("wlr-layer-shell-unstable-v1-protocol.h");
-
-    // And for wlr-output-power-management-unstable-v1 (DPMS, T399), which
-    // wlroots' wlr_output_power_management_v1.h includes the same way.
-    const scan_power = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
-    scan_power.addFileArg(b.path("protocols/wlr-output-power-management-unstable-v1.xml"));
-    const power_hdr = scan_power.addOutputFileArg("wlr-output-power-management-unstable-v1-protocol.h");
-
-    const gen_headers = b.addWriteFiles();
-    _ = gen_headers.addCopyFile(layer_hdr, "wlr-layer-shell-unstable-v1-protocol.h");
-    _ = gen_headers.addCopyFile(power_hdr, "wlr-output-power-management-unstable-v1-protocol.h");
-
-    const mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+    // Standalone pure-Zig + Malm compositor binary (`segel-native`, zero C libs,
+    // link_libc = false). Installed by default when `-Dbackend=native` or built
+    // on demand via `zig build build-native`.
+    const native_mod = b.createModule(.{
+        .root_source_file = b.path("src/native_main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
-        .stack_protector = false,
+        .link_libc = false,
         .strip = if (prof) |p| p.strip else strip,
         .omit_frame_pointer = if (prof) |p| p.omit_frame_pointer else null,
     });
-    mod.addImport("trace", trace);
-    mod.addImport("snabb", snabb);
-    mod.addImport("sys", sys);
-    mod.addImport("sgtg2", sgtg2);
-    mod.addIncludePath(gen_headers.getDirectory());
-    mod.addCMacro("WLR_USE_UNSTABLE", "1");
-
-    // Zig 0.17 has no @cImport: src/c.h is translated here, with the
-    // libraries' pkg-config include paths, into the module src/c.zig re-exports.
-    const tc = b.addTranslateC(.{
-        .root_source_file = b.path("src/c.h"),
-        .target = target,
-        .optimize = optimize,
+    native_mod.addImport("sys", native_sys);
+    native_mod.addImport("trace", trace);
+    native_mod.addImport("sgtg2", sgtg2);
+    const native_exe = b.addExecutable(.{
+        .name = "segel-native",
+        .root_module = native_mod,
+        .linkage = .static,
     });
-    tc.addIncludePath(gen_headers.getDirectory());
-    for (system_libs) |lib| tc.linkSystemLibrary(lib, .{});
-    mod.addImport("segel_c", tc.createModule());
+    const build_native_step = b.step("build-native", "Build standalone segel-native (pure Zig+Malm, zero C libraries)");
+    const install_native = b.addInstallArtifact(native_exe, .{ .dest_dir = .{ .override = .prefix } });
+    build_native_step.dependOn(&install_native.step);
 
-    linkSystemLibs(mod);
-    // A non-native target gets no RUNPATH from the library paths (Guix's own
-    // Zig is patched to add one; the release Zig 0.17 is not), so a package
-    // build names them: -Drpath=dir:dir:...
-    const rpath_opt = b.option([]const u8, "rpath", "Colon-separated RUNPATH directories");
-    if (rpath_opt) |rpath| {
-        var dirs = std.mem.tokenizeScalar(u8, rpath, ':');
-        while (dirs.next()) |dir| mod.addRPath(.{ .cwd_relative = dir });
-    }
-
-    // The core id names everything compiled into segel's executable except its
-    // own Clojure (src/clj), which segel reload can swap into a running segel:
-    // two builds with one core id differ only there (segel --build-info). A
-    // step that always runs hashes each tree's files by their relative paths,
-    // so a checkout and its Guix store copy get the same id. The libraries'
-    // directories (-Drpath, the inputs' store paths in a Guix build) count too.
-    const core_id = b.addSystemCommand(&.{ "sh", "-c", core_id_sh, "_" });
-    core_id.has_side_effects = true;
-    const core_id_zig = core_id.addOutputFileArg("build_info.zig");
-    core_id.addArgs(&.{
-        rpath_opt orelse "",
-        treeArg(b, b.root, "src protocols build.zig build.zig.zon"),
-        treeArg(b, snabb_dep.builder.root, "runtime build.zig build.zig.zon"),
-        treeArg(b, virke.builder.root, "src build.zig build.zig.zon"),
-    });
-    mod.addAnonymousImport("build_info", .{ .root_source_file = core_id_zig });
-
-    const exe = b.addExecutable(.{
-        .name = "segel",
-        .root_module = mod,
-    });
-    // Fix executable load address so snabb's --dump-image native pointers
-    // remain valid across launches while still dynamically linking Mesa/wlroots.
-    exe.pie = false;
-
-    if (with_image) {
-        const dump = b.addRunArtifact(exe);
-        dump.addArg("--dump-image");
-        const img = dump.addOutputFileArg("segel.img");
-        const join = b.addSystemCommand(&.{
-            "sh",
-            "-c",
-            "cp \"$1\" \"$3\" && chmod u+w \"$3\" && truncate -s %65536 \"$3\" && cat \"$2\" >> \"$3\"",
-            "_",
-        });
-        join.addArtifactArg(exe);
-        join.addFileArg(img);
-        const out = join.addOutputFileArg("segel");
-        b.getInstallStep().dependOn(&b.addInstallFileWithDir(out, .prefix, "segel").step);
+    if (backend == .native) {
+        b.getInstallStep().dependOn(&install_native.step);
     } else {
-        b.getInstallStep().dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .prefix } }).step);
+        const snabb_dep = b.dependency("snabb", .{
+            .target = target,
+            .release = optimize != .debug,
+            .sqlite = sqlite_dir,
+            // The same virke as segel's below, or sys exists twice.
+            .tracy = tracy,
+            .cdeps = cdeps,
+        });
+        const snabb = snabb_dep.module("snabb");
+
+        // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
+        // xdg-shell-enum.h and other staging enums itself, but still includes this header).
+        const scan_layer = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
+        scan_layer.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
+        const layer_hdr = scan_layer.addOutputFileArg("wlr-layer-shell-unstable-v1-protocol.h");
+
+        // And for wlr-output-power-management-unstable-v1 (DPMS, T399), which
+        // wlroots' wlr_output_power_management_v1.h includes the same way.
+        const scan_power = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
+        scan_power.addFileArg(b.path("protocols/wlr-output-power-management-unstable-v1.xml"));
+        const power_hdr = scan_power.addOutputFileArg("wlr-output-power-management-unstable-v1-protocol.h");
+
+        const gen_headers = b.addWriteFiles();
+        _ = gen_headers.addCopyFile(layer_hdr, "wlr-layer-shell-unstable-v1-protocol.h");
+        _ = gen_headers.addCopyFile(power_hdr, "wlr-output-power-management-unstable-v1-protocol.h");
+
+        const mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .stack_protector = false,
+            .strip = if (prof) |p| p.strip else strip,
+            .omit_frame_pointer = if (prof) |p| p.omit_frame_pointer else null,
+        });
+        mod.addImport("trace", snabb.import_table.get("trace").?);
+        mod.addImport("snabb", snabb);
+        mod.addImport("sys", snabb.import_table.get("sys").?);
+        mod.addImport("sgtg2", sgtg2);
+        mod.addIncludePath(gen_headers.getDirectory());
+        mod.addCMacro("WLR_USE_UNSTABLE", "1");
+
+        // Zig 0.17 has no @cImport: src/c.h is translated here, with the
+        // libraries' pkg-config include paths, into the module src/c.zig re-exports.
+        const tc = b.addTranslateC(.{
+            .root_source_file = b.path("src/c.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        tc.addIncludePath(gen_headers.getDirectory());
+        for (system_libs) |lib| tc.linkSystemLibrary(lib, .{});
+        mod.addImport("segel_c", tc.createModule());
+
+        linkSystemLibs(mod);
+        // A non-native target gets no RUNPATH from the library paths (Guix's own
+        // Zig is patched to add one; the release Zig 0.17 is not), so a package
+        // build names them: -Drpath=dir:dir:...
+        const rpath_opt = b.option([]const u8, "rpath", "Colon-separated RUNPATH directories");
+        if (rpath_opt) |rpath| {
+            var dirs = std.mem.tokenizeScalar(u8, rpath, ':');
+            while (dirs.next()) |dir| mod.addRPath(.{ .cwd_relative = dir });
+        }
+
+        // The core id names everything compiled into segel's executable except its
+        // own Clojure (src/clj), which segel reload can swap into a running segel:
+        // two builds with one core id differ only there (segel --build-info). A
+        // step that always runs hashes each tree's files by their relative paths,
+        // so a checkout and its Guix store copy get the same id. The libraries'
+        // directories (-Drpath, the inputs' store paths in a Guix build) count too.
+        const core_id = b.addSystemCommand(&.{ "sh", "-c", core_id_sh, "_" });
+        core_id.has_side_effects = true;
+        const core_id_zig = core_id.addOutputFileArg("build_info.zig");
+        core_id.addArgs(&.{
+            rpath_opt orelse "",
+            treeArg(b, b.root, "src protocols build.zig build.zig.zon"),
+            treeArg(b, snabb_dep.builder.root, "runtime build.zig build.zig.zon"),
+            treeArg(b, virke.builder.root, "src build.zig build.zig.zon"),
+        });
+        mod.addAnonymousImport("build_info", .{ .root_source_file = core_id_zig });
+
+        const exe = b.addExecutable(.{
+            .name = "segel",
+            .root_module = mod,
+        });
+        // Fix executable load address so snabb's --dump-image native pointers
+        // remain valid across launches while still dynamically linking Mesa/wlroots.
+        exe.pie = false;
+
+        if (with_image) {
+            const dump = b.addRunArtifact(exe);
+            dump.addArg("--dump-image");
+            const img = dump.addOutputFileArg("segel.img");
+            const join = b.addSystemCommand(&.{
+                "sh",
+                "-c",
+                "cp \"$1\" \"$3\" && chmod u+w \"$3\" && truncate -s %65536 \"$3\" && cat \"$2\" >> \"$3\"",
+                "_",
+            });
+            join.addArtifactArg(exe);
+            join.addFileArg(img);
+            const out = join.addOutputFileArg("segel");
+            b.getInstallStep().dependOn(&b.addInstallFileWithDir(out, .prefix, "segel").step);
+        } else {
+            b.getInstallStep().dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .prefix } }).step);
+        }
     }
 
-    // Zig unit and invariant tests (pure modules: key router, scene, flexbox UI —
-    // zero display server required).
+    // Zig unit and invariant tests (pure modules: key router, scene, flexbox UI,
+    // native Wayland/DRM/seatd/evdev/SGTG v2/hotswap — zero display server required).
     const tmod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .link_libc = (backend != .native),
     });
-    tmod.addImport("sys", sys);
+    tmod.addImport("sys", if (backend == .native) native_sys else sys);
     tmod.addImport("trace", trace);
     tmod.addImport("sgtg2", sgtg2);
     const tests = b.addTest(.{ .root_module = tmod });
@@ -163,6 +195,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
     // deps/snabb and deps/virke until pinned packages are pushed.
     test_step.dependOn(@import("virke").guard(b, virke, &.{ "deps/snabb", "deps/virke" }));
+
+    // Zero-libc native test suite (verifies pure Zig+Malm core without libc or C libs).
+    const native_tmod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    native_tmod.addImport("sys", native_sys);
+    native_tmod.addImport("trace", trace);
+    native_tmod.addImport("sgtg2", sgtg2);
+    const native_tests = b.addTest(.{ .root_module = native_tmod });
+    const run_native_tests = b.addRunArtifact(native_tests);
+    const native_test_step = b.step("native-test", "Pure Zig+Malm unit and E2E tests with link_libc = false (zero C libraries)");
+    native_test_step.dependOn(&run_native_tests.step);
 
     // The benchmarks (bench/main.zig) on the scene's frame path as segel
     // ships it: zig build bench, perf, check-allocations and profile

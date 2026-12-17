@@ -399,7 +399,6 @@ pub const HotplugMonitor = struct {
         const fd: i32 = @intCast(rc);
         var addr: linux.sockaddr.nl = .{
             .family = linux.AF.NETLINK,
-            .pad = 0,
             .pid = 0,
             .groups = 1, // kernel uevents multicast group
         };
