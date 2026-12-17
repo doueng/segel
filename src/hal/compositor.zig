@@ -927,12 +927,33 @@ pub const Compositor = struct {
         self.ipc.drainClients(self, onIpcLine, now);
         self.ipcWatch();
         if (self.gpu.sgtg2.step()) {
-            for (&self.windows) |*w| {
-                if (!w.used) continue;
-                if (w.tag_len > 0) self.gpu.sgtg2.bindWindow(w.id, 0, w.tagSlice());
-                if (w.title_len > 0) self.gpu.sgtg2.bindWindow(w.id, 0, w.titleSlice());
+            const topo = self.gpu.sgtg2.takeTopologyChanged();
+            if (topo or self.gpu.sgtg2.hasUnboundSurface()) {
+                for (&self.windows) |*w| {
+                    if (!w.used) continue;
+                    if (w.tag_len > 0) self.gpu.sgtg2.bindWindow(w.id, 0, w.tagSlice());
+                    if (w.title_len > 0) self.gpu.sgtg2.bindWindow(w.id, 0, w.titleSlice());
+                }
             }
-            self.scheduleAllOutputs();
+            if (topo) {
+                self.scheduleAllOutputs();
+            } else {
+                const scale: f32 = if (self.client_scale > 0) self.client_scale else limits.m1_scale;
+                const pad: i32 = 2;
+                var any_visible = false;
+                for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
+                    if (!self.gpu.sgtg2.hasNeedsRepaint(pw.win_id)) continue;
+                    const slot = scene_mod.Rect{
+                        .x = scene_mod.toPhysical(@floatFromInt(pw.x), scale) - pad,
+                        .y = scene_mod.toPhysical(@floatFromInt(pw.y), scale) - pad,
+                        .w = scene_mod.toPhysical(@floatFromInt(pw.w), scale) + 2 * pad,
+                        .h = scene_mod.toPhysical(@floatFromInt(pw.h), scale) + 2 * pad,
+                    };
+                    if (pw.glass) self.scene.addOwnDamage(pw.win_id, slot) else self.scene.addDamage(slot);
+                    any_visible = true;
+                }
+                if (any_visible) self.scheduleDamaged();
+            }
         }
         self.drainGreetd();
 
@@ -1245,9 +1266,11 @@ pub const Compositor = struct {
                         if (old_pw.win_id == new_pw.win_id) {
                             any_overlap = true;
                             if (old_pw.w != new_pw.w or old_pw.h != new_pw.h) {
-                                if (self.getWindowById(old_pw.win_id)) |win| {
-                                    if (win.toplevel) |tl| {
-                                        self.gpu.latchWindow(r, old_pw.win_id, tl.*.base.*.surface, old_pw, scale, .resize_morph, self.scene.motion_ms, false);
+                                if (!self.gpu.sgtg2.hasReadySurface(old_pw.win_id) and !self.gpu.termgrid.hasReadyGrid(@intCast(old_pw.win_id))) {
+                                    if (self.getWindowById(old_pw.win_id)) |win| {
+                                        if (win.toplevel) |tl| {
+                                            self.gpu.latchWindow(r, old_pw.win_id, tl.*.base.*.surface, old_pw, scale, .resize_morph, self.scene.motion_ms, false);
+                                        }
                                     }
                                 }
                             }
@@ -1433,6 +1456,7 @@ pub const Compositor = struct {
         for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
             const w = self.getWindowById(pw.win_id) orelse continue;
             if (!w.mapped) continue;
+            if (self.gpu.sgtg2.hasReadySurface(w.id)) continue;
             const tl = w.toplevel orelse continue;
             const g = tl.*.base.*.geometry;
             const surf = tl.*.base.*.surface;
@@ -1443,6 +1467,7 @@ pub const Compositor = struct {
                 self.scene.perf.mismatch_frames += 1;
                 for (self.scene.active_wins[0..self.scene.active_len]) |q| {
                     const v = self.getWindowById(q.win_id) orelse continue;
+                    if (self.gpu.sgtg2.hasReadySurface(v.id)) continue;
                     const vt = v.toplevel orelse continue;
                     if (!v.mapped) continue;
                     const vs = vt.*.base.*.surface;

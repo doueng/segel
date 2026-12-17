@@ -1957,6 +1957,11 @@ pub const GpuRenderer = struct {
 
             // SGTG v2 typed shared-memory scene/grid surface path (kaj, tern, skal).
             if (self.sgtg2.snapshotFor(pw.win_id)) |v2| {
+                if (self.snaps.findResizeMorph(pw.win_id)) |msnap| {
+                    msnap.new_ready = true;
+                    msnap.active = false;
+                    msnap.kind = .none;
+                }
                 self.audit.grid_frames += 1;
                 self.audit.sgtg2_frames += 1;
                 const glass_src = self.glassSource(fr, plan, pw.win_id, clip);
@@ -1974,6 +1979,11 @@ pub const GpuRenderer = struct {
             // from brygga-panes' lock-free shared-memory grid with zero dma-bufs
             // and 0ms instant resume. Falls through cleanly when HAS_IMAGES is set.
             if (self.termgrid.snapshotFor(@intCast(pw.win_id))) |gsnap| {
+                if (self.snaps.findResizeMorph(pw.win_id)) |msnap| {
+                    msnap.new_ready = true;
+                    msnap.active = false;
+                    msnap.kind = .none;
+                }
                 self.audit.grid_frames += 1;
                 const glass_src = self.glassSource(fr, plan, pw.win_id, clip);
                 if (glass_src) |gs| self.glass.drawBackdrop(gs.src, clip, phys_w, phys_h, gs.el.rect, gs.el.radius, gs.el.opacity, gs.el.prm, scale);

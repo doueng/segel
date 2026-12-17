@@ -79,6 +79,7 @@ pub const Sgtg2Pool = struct {
     images: [limits.sgtg2_images_max]ImageTex = @splat(.{}),
     frame_counter: u64 = 0,
     any_wake: bool = false,
+    topology_changed: bool = false,
 
     pub fn init(self: *Sgtg2Pool, wayland_display: []const u8, loop: ?*c.wl_event_loop) void {
         self.* = .{};
@@ -230,6 +231,7 @@ pub const Sgtg2Pool = struct {
                     },
                 };
                 if (self.handleMsg(ci, res.hdr, payload_buf[0..res.payload_len], fds[0..res.fd_count])) {
+                    self.topology_changed = true;
                     woke = true;
                 }
             }
@@ -443,6 +445,26 @@ pub const Sgtg2Pool = struct {
                 s.win_id = 0;
             }
         }
+    }
+
+    pub fn takeTopologyChanged(self: *Sgtg2Pool) bool {
+        const v = self.topology_changed;
+        self.topology_changed = false;
+        return v;
+    }
+
+    pub fn hasUnboundSurface(self: *const Sgtg2Pool) bool {
+        for (self.surfaces) |s| {
+            if (s.used and s.win_id == 0) return true;
+        }
+        return false;
+    }
+
+    pub fn hasNeedsRepaint(self: *const Sgtg2Pool, win_id: u64) bool {
+        for (self.surfaces) |s| {
+            if (s.used and s.win_id == win_id and s.needs_repaint) return true;
+        }
+        return false;
     }
 
     pub fn hasReadySurface(self: *const Sgtg2Pool, win_id: u64) bool {
