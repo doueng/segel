@@ -358,6 +358,7 @@
 ;; The release of a tracked key whose press the router saw goes where the
 ;; press went (ending a hold it triggers); nil for any other release.
 (defn- ^(? Decision) paired-release [^(&mut Router) r ^u32 keycode]
+  {:requires [(< keycode keys-tracked)]}
   (let [was-forwarded (key-in (. r :forwarded) keycode)]
     (if (any was-forwarded (key-in (. r :consumed) keycode))
       (do (mark-key r keycode false false)
@@ -388,3 +389,60 @@
     (if-some [id (if pressed nil (check-hold-release r keycode))]
       [:hold-end id]
       :forward)))
+
+;; Single-source &mut defmachine verifying Router's key-pairing disjointness
+;; (64-bit KeySet across all 12 words = 768 keys) and lock/leader invariants.
+(defn- ^Router router-machine-init []
+  (Router (array-repeat Bindings (Binding 0u32 0u8 0u32 :press false false)) 0usize
+          (array-repeat LeaderNodes (LeaderNode 0u16 0u16 0u8 0u32 true :root 0u32)) 0usize
+          (array-repeat AppRoutes (AppRoute (array-repeat ClassBuf 0u8) 0u8 0u8 0u32 :pass 0u8 0u32 0u16 0u32)) 0usize
+          (array-repeat Holds (ActiveHold false 0u32 0u32 0u8))
+          nil false false
+          (array-repeat KeySet 0u64) (array-repeat KeySet 0u64)))
+
+(defn- ^bool router-machine-inv [^Router r]
+  (all (= (bit-and (aget (. r :consumed) 0usize) (aget (. r :forwarded) 0usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 1usize) (aget (. r :forwarded) 1usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 2usize) (aget (. r :forwarded) 2usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 3usize) (aget (. r :forwarded) 3usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 4usize) (aget (. r :forwarded) 4usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 5usize) (aget (. r :forwarded) 5usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 6usize) (aget (. r :forwarded) 6usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 7usize) (aget (. r :forwarded) 7usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 8usize) (aget (. r :forwarded) 8usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 9usize) (aget (. r :forwarded) 9usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 10usize) (aget (. r :forwarded) 10usize)) 0u64)
+       (= (bit-and (aget (. r :consumed) 11usize) (aget (. r :forwarded) 11usize)) 0u64)
+       (or (not (. r :session-locked)) (= (. r :active-leader) nil))))
+
+(defn- ^void router-mark-press [^(&mut Router) r ^u32 keycode ^bool consumed]
+  {:requires [(< keycode keys-tracked)]}
+  (if consumed
+    (mark-key r keycode true false)
+    (mark-key r keycode false true)))
+
+(defn- ^(? Decision) router-mark-release [^(&mut Router) r ^u32 keycode]
+  {:requires [(< keycode keys-tracked)]}
+  (paired-release r keycode))
+
+(defn- ^void router-lock [^(&mut Router) r]
+  (set! (. r :session-locked) true)
+  (set! (. r :active-leader) nil))
+
+(defn- ^void router-unlock [^(&mut Router) r]
+  (set! (. r :session-locked) false))
+
+(defmachine RouterMachine
+  {:state Router
+   :init router-machine-init
+   :invariant [router-machine-inv]
+   :actions {:press router-mark-press
+             :release router-mark-release
+             :clear clear-bindings
+             :drain drain-active-hold
+             :inhibited process-inhibited
+             :lock router-lock
+             :unlock router-unlock}
+   :domains {:press [[1 14 19 59 125 300 767] [true false]]
+             :release [[1 14 19 59 125 300 767]]
+             :inhibited [[0 6 7] [1 14 19 59] [true false]]}})
