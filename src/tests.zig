@@ -9,6 +9,8 @@ const emoji_mod = @import("render/emoji.zig");
 test {
     _ = @import("render/plane.zig");
     _ = @import("hotswap.zig");
+    _ = @import("native/session.zig");
+    _ = @import("native/drm_dcp.zig");
 }
 const touchpad = @import("input/touchpad.zig");
 

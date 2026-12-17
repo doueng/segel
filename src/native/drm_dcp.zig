@@ -11,14 +11,24 @@ const plane = @import("../render/plane.zig");
 
 // Linux DRM ioctl command numbers (aarch64/generic _IO/_IOW/_IOR/_IOWR 'd')
 pub const DRM_IOCTL_SET_CLIENT_CAP: u32 = 0x4010_640D;
+pub const DRM_IOCTL_PRIME_HANDLE_TO_FD: u32 = 0xC00C_642D;
+pub const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = 0xC00C_642E;
 pub const DRM_IOCTL_MODE_GETRESOURCES: u32 = 0xC040_64A0;
 pub const DRM_IOCTL_MODE_GETCRTC: u32 = 0xC068_64A1;
 pub const DRM_IOCTL_MODE_GETCONNECTOR: u32 = 0xC050_64A7;
+pub const DRM_IOCTL_MODE_GETPROPERTY: u32 = 0xC040_64AA;
+pub const DRM_IOCTL_MODE_RMFB: u32 = 0xC004_64AF;
 pub const DRM_IOCTL_MODE_GETPLANERESOURCES: u32 = 0xC010_64B5;
 pub const DRM_IOCTL_MODE_GETPLANE: u32 = 0xC020_64B6;
+pub const DRM_IOCTL_MODE_ADDFB2: u32 = 0xC068_64B8;
+pub const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u32 = 0xC020_64B9;
 pub const DRM_IOCTL_MODE_ATOMIC: u32 = 0xC038_64BC;
 pub const DRM_IOCTL_MODE_CREATEPROPBLOB: u32 = 0xC010_64BD;
 pub const DRM_IOCTL_MODE_DESTROYPROPBLOB: u32 = 0xC004_64BE;
+pub const DRM_IOCTL_SYNCOBJ_CREATE: u32 = 0xC008_64BF;
+pub const DRM_IOCTL_SYNCOBJ_DESTROY: u32 = 0xC008_64C0;
+pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u32 = 0xC010_64C1;
+pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u32 = 0xC010_64C2;
 pub const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u32 = 0xC030_64CA;
 
 pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
@@ -28,11 +38,236 @@ pub const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
 pub const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
 pub const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0400;
 pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+pub const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+
+pub const DRM_MODE_OBJECT_CRTC: u32 = 0xCCCC_CCCC;
+pub const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xC0C0_C0C0;
+pub const DRM_MODE_OBJECT_PLANE: u32 = 0xEEEE_EEEE;
+
+pub const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
+pub const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
+pub const DRM_PLANE_TYPE_CURSOR: u64 = 2;
+
+pub const DRM_EVENT_VBLANK: u32 = 0x01;
+pub const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
+pub const DRM_EVENT_CRTC_SEQUENCE: u32 = 0x03;
+
+pub const DRM_SYNCOBJ_CREATE_SIGNALED: u32 = 1 << 0;
+pub const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1 << 0;
+pub const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE: u32 = 1 << 0;
 
 pub const DrmSetClientCap = extern struct {
     capability: u64,
     value: u64,
 };
+
+pub const DrmModeModeInfo = extern struct {
+    clock: u32 = 0,
+    hdisplay: u16 = 0,
+    hsync_start: u16 = 0,
+    hsync_end: u16 = 0,
+    htotal: u16 = 0,
+    hskew: u16 = 0,
+    vdisplay: u16 = 0,
+    vsync_start: u16 = 0,
+    vsync_end: u16 = 0,
+    vtotal: u16 = 0,
+    vscan: u16 = 0,
+    vrefresh: u32 = 0,
+    flags: u32 = 0,
+    type: u32 = 0,
+    name: [32]u8 = @splat(0),
+};
+
+pub const DrmModeCardRes = extern struct {
+    fb_id_ptr: u64 = 0,
+    crtc_id_ptr: u64 = 0,
+    connector_id_ptr: u64 = 0,
+    encoder_id_ptr: u64 = 0,
+    count_fbs: u32 = 0,
+    count_crtcs: u32 = 0,
+    count_connectors: u32 = 0,
+    count_encoders: u32 = 0,
+    min_width: u32 = 0,
+    max_width: u32 = 0,
+    min_height: u32 = 0,
+    max_height: u32 = 0,
+};
+
+pub const DrmModeCrtc = extern struct {
+    set_connectors_ptr: u64 = 0,
+    count_connectors: u32 = 0,
+    crtc_id: u32 = 0,
+    fb_id: u32 = 0,
+    x: u32 = 0,
+    y: u32 = 0,
+    gamma_size: u32 = 0,
+    mode_valid: u32 = 0,
+    mode: DrmModeModeInfo = .{},
+};
+
+pub const DrmModeGetConnector = extern struct {
+    encoders_ptr: u64 = 0,
+    modes_ptr: u64 = 0,
+    props_ptr: u64 = 0,
+    prop_values_ptr: u64 = 0,
+    count_modes: u32 = 0,
+    count_props: u32 = 0,
+    count_encoders: u32 = 0,
+    encoder_id: u32 = 0,
+    connector_id: u32 = 0,
+    connector_type: u32 = 0,
+    connector_type_id: u32 = 0,
+    connection: u32 = 0,
+    mm_width: u32 = 0,
+    mm_height: u32 = 0,
+    subpixel: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const DrmModeGetPlaneRes = extern struct {
+    plane_id_ptr: u64 = 0,
+    count_planes: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const DrmModeGetPlane = extern struct {
+    plane_id: u32 = 0,
+    crtc_id: u32 = 0,
+    fb_id: u32 = 0,
+    possible_crtcs: u32 = 0,
+    gamma_size: u32 = 0,
+    count_format_types: u32 = 0,
+    format_type_ptr: u64 = 0,
+};
+
+pub const DrmModeObjGetProperties = extern struct {
+    props_ptr: u64 = 0,
+    prop_values_ptr: u64 = 0,
+    count_props: u32 = 0,
+    obj_id: u32 = 0,
+    obj_type: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const DrmModeGetProperty = extern struct {
+    values_ptr: u64 = 0,
+    enum_blob_ptr: u64 = 0,
+    prop_id: u32 = 0,
+    flags: u32 = 0,
+    name: [32]u8 = @splat(0),
+    count_values: u32 = 0,
+    count_enum_blobs: u32 = 0,
+};
+
+pub const DrmModeFbCmd2 = extern struct {
+    fb_id: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    pixel_format: u32 = 0,
+    flags: u32 = 0,
+    handles: [4]u32 = @splat(0),
+    pitches: [4]u32 = @splat(0),
+    offsets: [4]u32 = @splat(0),
+    pad: u32 = 0,
+    modifier: [4]u64 = @splat(0),
+};
+
+pub const DrmPrimeHandle = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    fd: i32 = -1,
+};
+
+pub const DrmSyncobjCreate = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+};
+
+pub const DrmSyncobjDestroy = extern struct {
+    handle: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const DrmSyncobjHandle = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    fd: i32 = -1,
+    pad: u32 = 0,
+};
+
+pub const DrmEventHdr = extern struct {
+    type: u32,
+    length: u32,
+};
+
+pub const DrmEventVblank = extern struct {
+    base: DrmEventHdr,
+    user_data: u64,
+    tv_sec: u32,
+    tv_usec: u32,
+    sequence: u32,
+    crtc_id: u32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(DrmModeCardRes) == 64);
+    std.debug.assert(@sizeOf(DrmModeCrtc) == 104);
+    std.debug.assert(@sizeOf(DrmModeGetConnector) == 80);
+    std.debug.assert(@sizeOf(DrmModeGetPlaneRes) == 16);
+    std.debug.assert(@sizeOf(DrmModeGetPlane) == 32);
+    std.debug.assert(@sizeOf(DrmModeObjGetProperties) == 32);
+    std.debug.assert(@sizeOf(DrmModeGetProperty) == 64);
+    std.debug.assert(@sizeOf(DrmModeFbCmd2) == 104);
+    std.debug.assert(@sizeOf(DrmPrimeHandle) == 12);
+    std.debug.assert(@sizeOf(DrmSyncobjCreate) == 8);
+    std.debug.assert(@sizeOf(DrmSyncobjDestroy) == 8);
+    std.debug.assert(@sizeOf(DrmSyncobjHandle) == 16);
+    std.debug.assert(@sizeOf(DrmEventVblank) == 32);
+}
+
+pub const DrmEvent = union(enum) {
+    vblank: struct { user_data: u64, tv_sec: u32, tv_usec: u32, sequence: u32, crtc_id: u32 },
+    flip_complete: struct { user_data: u64, tv_sec: u32, tv_usec: u32, sequence: u32, crtc_id: u32 },
+    unknown: struct { event_type: u32, length: u32 },
+};
+
+/// Parse one or more Linux kernel `drm_event` records from raw read bytes.
+pub fn parseDrmEvents(raw: []const u8, out: []DrmEvent) usize {
+    var pos: usize = 0;
+    var n: usize = 0;
+    while (pos + @sizeOf(DrmEventHdr) <= raw.len and n < out.len) {
+        var hdr: DrmEventHdr = undefined;
+        @memcpy(std.mem.asBytes(&hdr), raw[pos .. pos + @sizeOf(DrmEventHdr)]);
+        if (hdr.length < @sizeOf(DrmEventHdr) or pos + hdr.length > raw.len) break;
+        if ((hdr.type == DRM_EVENT_VBLANK or hdr.type == DRM_EVENT_FLIP_COMPLETE) and hdr.length >= @sizeOf(DrmEventVblank)) {
+            var vb: DrmEventVblank = undefined;
+            @memcpy(std.mem.asBytes(&vb), raw[pos .. pos + @sizeOf(DrmEventVblank)]);
+            if (hdr.type == DRM_EVENT_FLIP_COMPLETE) {
+                out[n] = .{ .flip_complete = .{
+                    .user_data = vb.user_data,
+                    .tv_sec = vb.tv_sec,
+                    .tv_usec = vb.tv_usec,
+                    .sequence = vb.sequence,
+                    .crtc_id = vb.crtc_id,
+                } };
+            } else {
+                out[n] = .{ .vblank = .{
+                    .user_data = vb.user_data,
+                    .tv_sec = vb.tv_sec,
+                    .tv_usec = vb.tv_usec,
+                    .sequence = vb.sequence,
+                    .crtc_id = vb.crtc_id,
+                } };
+            }
+        } else {
+            out[n] = .{ .unknown = .{ .event_type = hdr.type, .length = hdr.length } };
+        }
+        n += 1;
+        pos += hdr.length;
+    }
+    return n;
+}
 
 pub const DrmModeAtomic = extern struct {
     flags: u32,
@@ -56,6 +291,85 @@ pub const DrmCreateBlob = extern struct {
     data: u64,
     length: u32,
     blob_id: u32 = 0,
+};
+
+pub const DrmPlaneInfo = struct {
+    plane_id: u32 = 0,
+    crtc_id: u32 = 0,
+    possible_crtcs: u32 = 0,
+    plane_type: u64 = DRM_PLANE_TYPE_OVERLAY,
+    prop_fb_id: u32 = 0,
+    prop_crtc_id: u32 = 0,
+    prop_src_x: u32 = 0,
+    prop_src_y: u32 = 0,
+    prop_src_w: u32 = 0,
+    prop_src_h: u32 = 0,
+    prop_crtc_x: u32 = 0,
+    prop_crtc_y: u32 = 0,
+    prop_crtc_w: u32 = 0,
+    prop_crtc_h: u32 = 0,
+};
+
+pub const DrmCrtcInfo = struct {
+    crtc_id: u32 = 0,
+    gamma_size: u32 = 0,
+    mode_valid: bool = false,
+    width: u32 = 0,
+    height: u32 = 0,
+    vrefresh: u32 = 60,
+    prop_active: u32 = 0,
+    prop_mode_id: u32 = 0,
+    prop_gamma_lut: u32 = 0,
+};
+
+pub const DrmConnectorInfo = struct {
+    connector_id: u32 = 0,
+    connector_type: u32 = 0,
+    connected: bool = false,
+    mm_width: u32 = 0,
+    mm_height: u32 = 0,
+    pref_w: u32 = 0,
+    pref_h: u32 = 0,
+    pref_vrefresh: u32 = 60,
+    prop_crtc_id: u32 = 0,
+};
+
+pub const DrmTopology = struct {
+    connectors: [8]DrmConnectorInfo = @splat(.{}),
+    connector_count: usize = 0,
+    crtcs: [4]DrmCrtcInfo = @splat(.{}),
+    crtc_count: usize = 0,
+    planes: [16]DrmPlaneInfo = @splat(.{}),
+    plane_count: usize = 0,
+    primary_plane_idx: ?usize = null,
+    overlay_plane_idx: ?usize = null,
+};
+
+/// Fixed-capacity atomic property commit builder (zero heap allocations).
+pub const AtomicBatch = struct {
+    objs: [8]u32 = @splat(0),
+    prop_counts: [8]u32 = @splat(0),
+    props: [64]u32 = @splat(0),
+    values: [64]u64 = @splat(0),
+    obj_len: usize = 0,
+    prop_len: usize = 0,
+
+    pub fn beginObj(self: *AtomicBatch, obj_id: u32) bool {
+        if (obj_id == 0 or self.obj_len >= self.objs.len) return false;
+        self.objs[self.obj_len] = obj_id;
+        self.prop_counts[self.obj_len] = 0;
+        self.obj_len += 1;
+        return true;
+    }
+
+    pub fn addProp(self: *AtomicBatch, prop_id: u32, value: u64) bool {
+        if (self.obj_len == 0 or prop_id == 0 or self.prop_len >= self.props.len) return false;
+        self.props[self.prop_len] = prop_id;
+        self.values[self.prop_len] = value;
+        self.prop_len += 1;
+        self.prop_counts[self.obj_len - 1] += 1;
+        return true;
+    }
 };
 
 /// Parsed EDID 1.4 summary (replaces `libdisplay-info` for Apple Retina + DP/HDMI).
@@ -182,15 +496,221 @@ pub fn planAppleDcpPlanes(
 pub const DrmDevice = struct {
     fd: i32 = -1,
     atomic_enabled: bool = false,
+    topology: DrmTopology = .{},
 
     pub fn init(fd: i32) DrmDevice {
         var dev: DrmDevice = .{ .fd = fd };
+        if (fd < 0) return dev;
         var cap_u: DrmSetClientCap = .{ .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1 };
         _ = linux.ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, @intFromPtr(&cap_u));
         var cap_a: DrmSetClientCap = .{ .capability = DRM_CLIENT_CAP_ATOMIC, .value = 1 };
         const rc = linux.ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, @intFromPtr(&cap_a));
         dev.atomic_enabled = (@as(isize, @bitCast(rc)) >= 0);
         return dev;
+    }
+
+    pub fn close(self: *DrmDevice) void {
+        if (self.fd >= 0) _ = linux.close(self.fd);
+        self.fd = -1;
+        self.atomic_enabled = false;
+    }
+
+    /// Query a DRM object's atomic property ID and current value by name.
+    pub fn findObjProp(self: *const DrmDevice, obj_id: u32, obj_type: u32, target_name: []const u8) ?struct { prop_id: u32, value: u64 } {
+        if (self.fd < 0) return null;
+        var prop_ids: [32]u32 = @splat(0);
+        var prop_vals: [32]u64 = @splat(0);
+        var req: DrmModeObjGetProperties = .{
+            .props_ptr = @intFromPtr(&prop_ids),
+            .prop_values_ptr = @intFromPtr(&prop_vals),
+            .count_props = prop_ids.len,
+            .obj_id = obj_id,
+            .obj_type = obj_type,
+        };
+        if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, @intFromPtr(&req)))) < 0) return null;
+        const count = @min(@as(usize, req.count_props), prop_ids.len);
+        for (0..count) |i| {
+            var gp: DrmModeGetProperty = .{ .prop_id = prop_ids[i] };
+            if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_MODE_GETPROPERTY, @intFromPtr(&gp)))) < 0) continue;
+            const pname = std.mem.sliceTo(&gp.name, 0);
+            if (std.mem.eql(u8, pname, target_name)) {
+                return .{ .prop_id = prop_ids[i], .value = prop_vals[i] };
+            }
+        }
+        return null;
+    }
+
+    /// Discover DRM connectors, CRTCs, planes, and atomic property IDs directly via kernel ioctls.
+    pub fn discoverTopology(self: *DrmDevice) DrmTopology {
+        var topo: DrmTopology = .{};
+        if (self.fd < 0) return topo;
+
+        // 1. Card resources (connectors & CRTCs)
+        var crtc_ids: [4]u32 = @splat(0);
+        var conn_ids: [8]u32 = @splat(0);
+        var res: DrmModeCardRes = .{
+            .crtc_id_ptr = @intFromPtr(&crtc_ids),
+            .connector_id_ptr = @intFromPtr(&conn_ids),
+            .count_crtcs = crtc_ids.len,
+            .count_connectors = conn_ids.len,
+        };
+        if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_MODE_GETRESOURCES, @intFromPtr(&res)))) >= 0) {
+            const n_crtcs = @min(@as(usize, res.count_crtcs), topo.crtcs.len);
+            for (0..n_crtcs) |i| {
+                var crtc: DrmModeCrtc = .{ .crtc_id = crtc_ids[i] };
+                if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_MODE_GETCRTC, @intFromPtr(&crtc)))) < 0) continue;
+                var ci: DrmCrtcInfo = .{
+                    .crtc_id = crtc.crtc_id,
+                    .gamma_size = crtc.gamma_size,
+                    .mode_valid = crtc.mode_valid != 0,
+                    .width = crtc.mode.hdisplay,
+                    .height = crtc.mode.vdisplay,
+                    .vrefresh = if (crtc.mode.vrefresh > 0) crtc.mode.vrefresh else 60,
+                };
+                if (self.findObjProp(crtc.crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE")) |p| ci.prop_active = p.prop_id;
+                if (self.findObjProp(crtc.crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID")) |p| ci.prop_mode_id = p.prop_id;
+                if (self.findObjProp(crtc.crtc_id, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT")) |p| ci.prop_gamma_lut = p.prop_id;
+                topo.crtcs[topo.crtc_count] = ci;
+                topo.crtc_count += 1;
+            }
+
+            const n_conns = @min(@as(usize, res.count_connectors), topo.connectors.len);
+            for (0..n_conns) |i| {
+                var modes: [16]DrmModeModeInfo = @splat(.{});
+                var conn: DrmModeGetConnector = .{
+                    .connector_id = conn_ids[i],
+                    .modes_ptr = @intFromPtr(&modes),
+                    .count_modes = modes.len,
+                };
+                if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_MODE_GETCONNECTOR, @intFromPtr(&conn)))) < 0) continue;
+                var info: DrmConnectorInfo = .{
+                    .connector_id = conn.connector_id,
+                    .connector_type = conn.connector_type,
+                    .connected = conn.connection == 1, // DRM_MODE_CONNECTED = 1
+                    .mm_width = conn.mm_width,
+                    .mm_height = conn.mm_height,
+                };
+                if (conn.count_modes > 0) {
+                    info.pref_w = modes[0].hdisplay;
+                    info.pref_h = modes[0].vdisplay;
+                    info.pref_vrefresh = if (modes[0].vrefresh > 0) modes[0].vrefresh else 60;
+                }
+                if (self.findObjProp(conn.connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID")) |p| info.prop_crtc_id = p.prop_id;
+                topo.connectors[topo.connector_count] = info;
+                topo.connector_count += 1;
+            }
+        }
+
+        // 2. Universal planes (Primary + Hardware Overlay for Apple M1 DCP)
+        var plane_ids: [16]u32 = @splat(0);
+        var pres: DrmModeGetPlaneRes = .{
+            .plane_id_ptr = @intFromPtr(&plane_ids),
+            .count_planes = plane_ids.len,
+        };
+        if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_MODE_GETPLANERESOURCES, @intFromPtr(&pres)))) >= 0) {
+            const n_planes = @min(@as(usize, pres.count_planes), topo.planes.len);
+            for (0..n_planes) |i| {
+                var pl: DrmModeGetPlane = .{ .plane_id = plane_ids[i] };
+                if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_MODE_GETPLANE, @intFromPtr(&pl)))) < 0) continue;
+                var pi: DrmPlaneInfo = .{
+                    .plane_id = pl.plane_id,
+                    .crtc_id = pl.crtc_id,
+                    .possible_crtcs = pl.possible_crtcs,
+                };
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "type")) |p| pi.plane_type = p.value;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID")) |p| pi.prop_fb_id = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID")) |p| pi.prop_crtc_id = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X")) |p| pi.prop_src_x = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y")) |p| pi.prop_src_y = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W")) |p| pi.prop_src_w = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H")) |p| pi.prop_src_h = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X")) |p| pi.prop_crtc_x = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y")) |p| pi.prop_crtc_y = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W")) |p| pi.prop_crtc_w = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H")) |p| pi.prop_crtc_h = p.prop_id;
+
+                const idx = topo.plane_count;
+                topo.planes[idx] = pi;
+                topo.plane_count += 1;
+                if (pi.plane_type == DRM_PLANE_TYPE_PRIMARY and topo.primary_plane_idx == null) topo.primary_plane_idx = idx;
+                if (pi.plane_type == DRM_PLANE_TYPE_OVERLAY and topo.overlay_plane_idx == null) topo.overlay_plane_idx = idx;
+            }
+        }
+        self.topology = topo;
+        return topo;
+    }
+
+    pub fn primeFdToHandle(self: *const DrmDevice, dmabuf_fd: i32) ?u32 {
+        if (self.fd < 0 or dmabuf_fd < 0) return null;
+        var req: DrmPrimeHandle = .{ .fd = dmabuf_fd };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, @intFromPtr(&req));
+        if (@as(isize, @bitCast(rc)) < 0) return null;
+        return req.handle;
+    }
+
+    pub fn addFb2(
+        self: *const DrmDevice,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        handles: [4]u32,
+        pitches: [4]u32,
+        offsets: [4]u32,
+        modifiers: [4]u64,
+        flags: u32,
+    ) ?u32 {
+        if (self.fd < 0 or width == 0 or height == 0) return null;
+        var req: DrmModeFbCmd2 = .{
+            .width = width,
+            .height = height,
+            .pixel_format = pixel_format,
+            .flags = flags,
+            .handles = handles,
+            .pitches = pitches,
+            .offsets = offsets,
+            .modifier = modifiers,
+        };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_ADDFB2, @intFromPtr(&req));
+        if (@as(isize, @bitCast(rc)) < 0) return null;
+        return req.fb_id;
+    }
+
+    pub fn rmFb(self: *const DrmDevice, fb_id: u32) bool {
+        if (self.fd < 0 or fb_id == 0) return false;
+        var id: u32 = fb_id;
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_RMFB, @intFromPtr(&id));
+        return @as(isize, @bitCast(rc)) >= 0;
+    }
+
+    pub fn syncobjCreate(self: *const DrmDevice, flags: u32) ?u32 {
+        if (self.fd < 0) return null;
+        var req: DrmSyncobjCreate = .{ .flags = flags };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_CREATE, @intFromPtr(&req));
+        if (@as(isize, @bitCast(rc)) < 0) return null;
+        return req.handle;
+    }
+
+    pub fn syncobjDestroy(self: *const DrmDevice, handle: u32) bool {
+        if (self.fd < 0 or handle == 0) return false;
+        var req: DrmSyncobjDestroy = .{ .handle = handle };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_DESTROY, @intFromPtr(&req));
+        return @as(isize, @bitCast(rc)) >= 0;
+    }
+
+    pub fn syncobjFdToHandle(self: *const DrmDevice, sync_fd: i32, flags: u32) ?u32 {
+        if (self.fd < 0 or sync_fd < 0) return null;
+        var req: DrmSyncobjHandle = .{ .fd = sync_fd, .flags = flags };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, @intFromPtr(&req));
+        if (@as(isize, @bitCast(rc)) < 0) return null;
+        return req.handle;
+    }
+
+    pub fn syncobjHandleToFd(self: *const DrmDevice, handle: u32, flags: u32) ?i32 {
+        if (self.fd < 0 or handle == 0) return null;
+        var req: DrmSyncobjHandle = .{ .handle = handle, .flags = flags };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, @intFromPtr(&req));
+        if (@as(isize, @bitCast(rc)) < 0) return null;
+        return req.fd;
     }
 
     pub fn createGammaBlob(self: *const DrmDevice, lut: []const DrmColorLut) ?u32 {
@@ -202,6 +722,13 @@ pub const DrmDevice = struct {
         const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_CREATEPROPBLOB, @intFromPtr(&req));
         if (@as(isize, @bitCast(rc)) < 0) return null;
         return req.blob_id;
+    }
+
+    pub fn destroyPropBlob(self: *const DrmDevice, blob_id: u32) bool {
+        if (self.fd < 0 or blob_id == 0) return false;
+        var id: u32 = blob_id;
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, @intFromPtr(&id));
+        return @as(isize, @bitCast(rc)) >= 0;
     }
 
     pub fn atomicCommit(
@@ -224,4 +751,88 @@ pub const DrmDevice = struct {
         const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_ATOMIC, @intFromPtr(&req));
         return @as(isize, @bitCast(rc)) >= 0;
     }
+
+    pub fn commitBatch(self: *const DrmDevice, batch: *const AtomicBatch, flags: u32) bool {
+        return self.atomicCommit(
+            batch.objs[0..batch.obj_len],
+            batch.prop_counts[0..batch.obj_len],
+            batch.props[0..batch.prop_len],
+            batch.values[0..batch.prop_len],
+            flags,
+        );
+    }
+
+    /// Non-blocking read of pending DRM page-flip / vblank completion events from `self.fd`.
+    pub fn readEvents(self: *const DrmDevice, out: []DrmEvent) usize {
+        if (self.fd < 0 or out.len == 0) return 0;
+        var buf: [1024]u8 = undefined;
+        const rc = linux.read(self.fd, &buf, buf.len);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return 0;
+        return parseDrmEvents(buf[0..rc], out);
+    }
 };
+
+// =========================================================================
+// Headless mock tests: DRM page-flip event reader + AtomicBatch + ioctl ABI
+// =========================================================================
+
+test "drm_dcp: headless mock DrmEvent page-flip/vblank reader and AtomicBatch" {
+    var pfd: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&pfd, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(pfd[0]);
+    defer _ = linux.close(pfd[1]);
+
+    // Write a synthetic FLIP_COMPLETE and a VBLANK event into the pipe
+    const flip_ev: DrmEventVblank = .{
+        .base = .{ .type = DRM_EVENT_FLIP_COMPLETE, .length = @sizeOf(DrmEventVblank) },
+        .user_data = 0xCAFEBABE,
+        .tv_sec = 100,
+        .tv_usec = 16667,
+        .sequence = 42,
+        .crtc_id = 31,
+    };
+    const vb_ev: DrmEventVblank = .{
+        .base = .{ .type = DRM_EVENT_VBLANK, .length = @sizeOf(DrmEventVblank) },
+        .user_data = 0x1234,
+        .tv_sec = 100,
+        .tv_usec = 33333,
+        .sequence = 43,
+        .crtc_id = 31,
+    };
+    _ = linux.write(pfd[1], std.mem.asBytes(&flip_ev).ptr, @sizeOf(DrmEventVblank));
+    _ = linux.write(pfd[1], std.mem.asBytes(&vb_ev).ptr, @sizeOf(DrmEventVblank));
+
+    var mock_dev: DrmDevice = .{ .fd = pfd[0], .atomic_enabled = false };
+    var events: [4]DrmEvent = undefined;
+    const n = mock_dev.readEvents(&events);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    switch (events[0]) {
+        .flip_complete => |fc| {
+            try std.testing.expectEqual(@as(u64, 0xCAFEBABE), fc.user_data);
+            try std.testing.expectEqual(@as(u32, 42), fc.sequence);
+            try std.testing.expectEqual(@as(u32, 31), fc.crtc_id);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (events[1]) {
+        .vblank => |vb| {
+            try std.testing.expectEqual(@as(u32, 43), vb.sequence);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Headless pipe fails ioctls cleanly without panicking
+    try std.testing.expectEqual(@as(?u32, null), mock_dev.syncobjCreate(0));
+    try std.testing.expectEqual(@as(?u32, null), mock_dev.primeFdToHandle(pfd[1]));
+    const topo = mock_dev.discoverTopology();
+    try std.testing.expectEqual(@as(usize, 0), topo.connector_count);
+
+    // AtomicBatch packs properties cleanly
+    var batch: AtomicBatch = .{};
+    try std.testing.expect(batch.beginObj(40));
+    try std.testing.expect(batch.addProp(10, 55));
+    try std.testing.expect(batch.addProp(11, 31));
+    try std.testing.expectEqual(@as(usize, 1), batch.obj_len);
+    try std.testing.expectEqual(@as(u32, 2), batch.prop_counts[0]);
+    try std.testing.expectEqual(@as(usize, 2), batch.prop_len);
+}

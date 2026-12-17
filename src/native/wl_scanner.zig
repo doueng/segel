@@ -202,7 +202,50 @@ pub fn parseProtocolXml(arena: std.mem.Allocator, xml: []const u8) !Protocol {
     return proto;
 }
 
-/// Emit a zero-dependency Zig protocol constants & opcodes module from `proto`.
+fn argZigType(arg: Arg) []const u8 {
+    return switch (arg.arg_type) {
+        .int => "i32",
+        .uint => "u32",
+        .fixed => "i32",
+        .string => if (arg.allow_null) "?[]const u8" else "[]const u8",
+        .object => "u32",
+        .new_id => "u32",
+        .array => "[]const u8",
+        .fd => "i32",
+    };
+}
+
+fn hasDuplicateEnumValues(entries: []const EnumEntry) bool {
+    for (entries, 0..) |a, i| {
+        const av = std.fmt.parseInt(i64, a.value, 0) catch continue;
+        for (entries[i + 1 ..]) |b| {
+            const bv = std.fmt.parseInt(i64, b.value, 0) catch continue;
+            if (av == bv) return true;
+        }
+    }
+    return false;
+}
+
+fn appendMsgArgStructs(gpa: std.mem.Allocator, out: *std.ArrayList(u8), container_name: []const u8, msgs: []const Message) !void {
+    const open_s = try std.fmt.allocPrint(gpa, "    pub const {s} = struct {{\n", .{container_name});
+    defer gpa.free(open_s);
+    try out.appendSlice(gpa, open_s);
+    for (msgs) |m| {
+        const mhdr = try std.fmt.allocPrint(gpa, "        pub const @\"{s}\" = struct {{\n", .{m.name});
+        defer gpa.free(mhdr);
+        try out.appendSlice(gpa, mhdr);
+        for (m.args) |arg| {
+            const field = try std.fmt.allocPrint(gpa, "            @\"{s}\": {s},\n", .{ arg.name, argZigType(arg) });
+            defer gpa.free(field);
+            try out.appendSlice(gpa, field);
+        }
+        try out.appendSlice(gpa, "        };\n");
+    }
+    try out.appendSlice(gpa, "    };\n");
+}
+
+/// Emit a zero-dependency Zig protocol module (opcodes, enums, and typed
+/// RequestArgs/EventArgs structs) from `proto`.
 pub fn emitZigProtocol(gpa: std.mem.Allocator, proto: Protocol) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -222,6 +265,36 @@ pub fn emitZigProtocol(gpa: std.mem.Allocator, proto: Protocol) ![]u8 {
             const line = try std.fmt.allocPrint(gpa, "        @\"{s}\" = {d},\n", .{ ev.name, ev.opcode });
             defer gpa.free(line);
             try out.appendSlice(gpa, line);
+        }
+        try out.appendSlice(gpa, "    };\n");
+
+        try appendMsgArgStructs(gpa, &out, "RequestArgs", ifc.requests);
+        try appendMsgArgStructs(gpa, &out, "EventArgs", ifc.events);
+
+        try out.appendSlice(gpa, "    pub const Enums = struct {\n");
+        for (ifc.enums) |en| {
+            const emit_struct = en.bitfield or hasDuplicateEnumValues(en.entries);
+            if (emit_struct) {
+                const ehdr = try std.fmt.allocPrint(gpa, "        pub const @\"{s}\" = struct {{\n", .{en.name});
+                defer gpa.free(ehdr);
+                try out.appendSlice(gpa, ehdr);
+                for (en.entries) |ent| {
+                    const line = try std.fmt.allocPrint(gpa, "            pub const @\"{s}\": u32 = {s};\n", .{ ent.name, ent.value });
+                    defer gpa.free(line);
+                    try out.appendSlice(gpa, line);
+                }
+                try out.appendSlice(gpa, "        };\n");
+            } else {
+                const ehdr = try std.fmt.allocPrint(gpa, "        pub const @\"{s}\" = enum(u32) {{\n", .{en.name});
+                defer gpa.free(ehdr);
+                try out.appendSlice(gpa, ehdr);
+                for (en.entries) |ent| {
+                    const line = try std.fmt.allocPrint(gpa, "            @\"{s}\" = {s},\n", .{ ent.name, ent.value });
+                    defer gpa.free(line);
+                    try out.appendSlice(gpa, line);
+                }
+                try out.appendSlice(gpa, "            _,\n        };\n");
+            }
         }
         try out.appendSlice(gpa, "    };\n};\n");
     }

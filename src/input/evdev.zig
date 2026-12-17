@@ -337,6 +337,164 @@ pub const EvdevDevice = struct {
     }
 };
 
+/// Multi-device Linux `evdev` manager backed by a single `epoll` fd with
+/// hotplug add/remove hooks (zero libinput / libudev).
+pub const EvdevManager = struct {
+    pub const MAX_DEVICES: usize = 16;
+
+    pub const Slot = struct {
+        used: bool = false,
+        dev_id: i32 = -1,
+        path_buf: [128]u8 = @splat(0),
+        path_len: usize = 0,
+        dev: EvdevDevice = .{},
+
+        pub fn path(self: *const Slot) []const u8 {
+            return self.path_buf[0..self.path_len];
+        }
+    };
+
+    pub const HotplugHook = *const fn (ctx: ?*anyopaque, slot_idx: usize, kind: DeviceKind, path: []const u8) void;
+
+    epoll_fd: i32 = -1,
+    slots: [MAX_DEVICES]Slot = @splat(.{}),
+    on_add_ctx: ?*anyopaque = null,
+    on_add: ?HotplugHook = null,
+    on_remove_ctx: ?*anyopaque = null,
+    on_remove: ?HotplugHook = null,
+
+    pub fn init() !EvdevManager {
+        const rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+        if (@as(isize, @bitCast(rc)) < 0) return error.EpollCreateFailed;
+        return .{ .epoll_fd = @intCast(rc) };
+    }
+
+    pub fn deinit(self: *EvdevManager) void {
+        for (0..MAX_DEVICES) |i| {
+            if (self.slots[i].used) self.removeDevice(i);
+        }
+        if (self.epoll_fd >= 0) {
+            _ = linux.close(self.epoll_fd);
+            self.epoll_fd = -1;
+        }
+    }
+
+    pub fn setHotplugHooks(
+        self: *EvdevManager,
+        add_ctx: ?*anyopaque,
+        add_fn: ?HotplugHook,
+        rem_ctx: ?*anyopaque,
+        rem_fn: ?HotplugHook,
+    ) void {
+        self.on_add_ctx = add_ctx;
+        self.on_add = add_fn;
+        self.on_remove_ctx = rem_ctx;
+        self.on_remove = rem_fn;
+    }
+
+    pub fn activeCount(self: *const EvdevManager) usize {
+        var c: usize = 0;
+        for (self.slots) |s| if (s.used) {
+            c += 1;
+        };
+        return c;
+    }
+
+    pub fn findByPath(self: *const EvdevManager, path: []const u8) ?usize {
+        for (&self.slots, 0..) |*s, i| {
+            if (s.used and std.mem.eql(u8, s.path(), path)) return i;
+        }
+        return null;
+    }
+
+    /// Add an already-configured `EvdevDevice` (supports both live evdev fds and test pipes/socketpairs).
+    pub fn addDevice(self: *EvdevManager, dev: EvdevDevice, dev_id: i32, path: []const u8) ?usize {
+        if (dev.fd < 0) return null;
+        if (path.len > 0) {
+            if (self.findByPath(path)) |existing| return existing;
+        }
+        for (&self.slots, 0..) |*s, i| {
+            if (!s.used) {
+                s.* = .{ .used = true, .dev_id = dev_id, .dev = dev };
+                const n = @min(path.len, s.path_buf.len);
+                @memcpy(s.path_buf[0..n], path[0..n]);
+                s.path_len = n;
+                if (self.epoll_fd >= 0) {
+                    var ev: linux.epoll_event = .{
+                        .events = linux.EPOLL.IN | linux.EPOLL.ERR | linux.EPOLL.HUP,
+                        .data = .{ .u64 = i },
+                    };
+                    _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, dev.fd, &ev);
+                }
+                if (self.on_add) |cb| cb(self.on_add_ctx, i, s.dev.kind, s.path());
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// Classify and attach a freshly opened `/dev/input/eventN` fd.
+    pub fn addDeviceFd(self: *EvdevManager, fd: i32, dev_id: i32, path: []const u8) ?usize {
+        const dev = EvdevDevice.initFromFd(fd);
+        return self.addDevice(dev, dev_id, path);
+    }
+
+    pub fn removeDevice(self: *EvdevManager, slot_idx: usize) void {
+        if (slot_idx >= MAX_DEVICES or !self.slots[slot_idx].used) return;
+        const s = &self.slots[slot_idx];
+        const kind = s.dev.kind;
+        var pbuf: [128]u8 = s.path_buf;
+        const plen = s.path_len;
+        if (self.epoll_fd >= 0 and s.dev.fd >= 0) {
+            _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, s.dev.fd, null);
+        }
+        s.dev.close();
+        s.* = .{};
+        if (self.on_remove) |cb| cb(self.on_remove_ctx, slot_idx, kind, pbuf[0..plen]);
+    }
+
+    pub fn removeDeviceByPath(self: *EvdevManager, path: []const u8) bool {
+        const idx = self.findByPath(path) orelse return false;
+        self.removeDevice(idx);
+        return true;
+    }
+
+    /// Poll all registered evdev fds via `epoll_wait`, decode raw `InputEvent`s,
+    /// and append semantic `EmittedEvent`s into `out`.
+    pub fn pollEvents(
+        self: *EvdevManager,
+        timeout_ms: i32,
+        tp_cfg: touchpad.Config,
+        user_speed: f32,
+        natural_scroll: bool,
+        out: []EmittedEvent,
+    ) usize {
+        if (self.epoll_fd < 0 or out.len == 0) return 0;
+        var events: [MAX_DEVICES]linux.epoll_event = undefined;
+        const rc = linux.epoll_wait(self.epoll_fd, &events, MAX_DEVICES, timeout_ms);
+        if (@as(isize, @bitCast(rc)) <= 0) return 0;
+        const n_ready: usize = @intCast(rc);
+
+        var total: usize = 0;
+        var raw_buf: [64]InputEvent = undefined;
+        for (events[0..n_ready]) |ev| {
+            const idx: usize = @intCast(ev.data.u64);
+            if (idx >= MAX_DEVICES or !self.slots[idx].used) continue;
+            if ((ev.events & linux.EPOLL.IN) != 0) {
+                const count = self.slots[idx].dev.readEvents(&raw_buf);
+                for (raw_buf[0..count]) |ie| {
+                    if (total >= out.len) break;
+                    total += self.slots[idx].dev.processEvent(ie, tp_cfg, user_speed, natural_scroll, out[total..]);
+                }
+            }
+            if ((ev.events & (linux.EPOLL.HUP | linux.EPOLL.ERR)) != 0) {
+                self.removeDevice(idx);
+            }
+        }
+        return total;
+    }
+};
+
 /// Minimal self-contained XKB v1 keymap text blob sent to Wayland clients over
 /// `wl_keyboard.keymap` so legacy Wayland apps decode keycodes without linking
 /// libxkbcommon in the compositor.
@@ -360,9 +518,15 @@ const xkb_keymap_us =
     \\    <AC08> = 45; <AC09> = 46; <AC10> = 47; <AC11> = 48; <TLDE> = 49; <LFSH> = 50;
     \\    <BKSL> = 51; <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;
     \\    <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61; <RTSH> = 62;
-    \\    <LALT> = 64; <SPCE> = 65; <CAPS> = 66; <RCTL> = 105; <RALT> = 108; <LWIN> = 133;
+    \\    <LALT> = 64; <SPCE> = 65; <CAPS> = 66;
+    \\    <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71; <FK06> = 72;
+    \\    <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76; <FK11> = 95; <FK12> = 96;
+    \\    <LSGT> = 94; <RCTL> = 105; <RALT> = 108; <HOME> = 110; <UP> = 111; <PGUP> = 112;
+    \\    <LEFT> = 113; <RGHT> = 114; <END> = 115; <DOWN> = 116; <PGDN> = 117;
+    \\    <INS> = 118; <DELE> = 119; <LWIN> = 133; <RWIN> = 134;
     \\  };
     \\  xkb_types "complete" {
+    \\    type "ONE_LEVEL" { modifiers = none; };
     \\    type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; };
     \\    type "ALPHABETIC" { modifiers = Shift+Lock; map[Shift] = Level2; map[Lock] = Level2; };
     \\  };
@@ -370,16 +534,35 @@ const xkb_keymap_us =
     \\  xkb_symbols "pc+us" {
     \\    key <ESC> { [ Escape ] }; key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab ] };
     \\    key <RTRN> { [ Return ] }; key <SPCE> { [ space ] };
+    \\    key <HOME> { [ Home ] }; key <UP> { [ Up ] }; key <PGUP> { [ Prior ] };
+    \\    key <LEFT> { [ Left ] }; key <RGHT> { [ Right ] }; key <END> { [ End ] };
+    \\    key <DOWN> { [ Down ] }; key <PGDN> { [ Next ] }; key <INS> { [ Insert ] }; key <DELE> { [ Delete ] };
+    \\    key <FK01> { [ F1 ] }; key <FK02> { [ F2 ] }; key <FK03> { [ F3 ] }; key <FK04> { [ F4 ] };
+    \\    key <FK05> { [ F5 ] }; key <FK06> { [ F6 ] }; key <FK07> { [ F7 ] }; key <FK08> { [ F8 ] };
+    \\    key <FK09> { [ F9 ] }; key <FK10> { [ F10 ] }; key <FK11> { [ F11 ] }; key <FK12> { [ F12 ] };
+    \\    key <TLDE> { [ grave, asciitilde ] };
+    \\    key <AE01> { [ 1, exclam ] }; key <AE02> { [ 2, at ] }; key <AE03> { [ 3, numbersign ] };
+    \\    key <AE04> { [ 4, dollar ] }; key <AE05> { [ 5, percent ] }; key <AE06> { [ 6, asciicircum ] };
+    \\    key <AE07> { [ 7, ampersand ] }; key <AE08> { [ 8, asterisk ] }; key <AE09> { [ 9, parenleft ] };
+    \\    key <AE10> { [ 0, parenright ] }; key <AE11> { [ minus, underscore ] }; key <AE12> { [ equal, plus ] };
     \\    key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] };
     \\    key <AD04> { [ r, R ] }; key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] };
     \\    key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] }; key <AD09> { [ o, O ] }; key <AD10> { [ p, P ] };
+    \\    key <AD11> { [ bracketleft, braceleft ] }; key <AD12> { [ bracketright, braceright ] };
     \\    key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] };
     \\    key <AC04> { [ f, F ] }; key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] };
     \\    key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] }; key <AC09> { [ l, L ] };
+    \\    key <AC10> { [ semicolon, colon ] }; key <AC11> { [ apostrophe, quotedbl ] };
+    \\    key <BKSL> { [ backslash, bar ] }; key <LSGT> { [ less, greater ] };
     \\    key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] };
     \\    key <AB04> { [ v, V ] }; key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] }; key <AB07> { [ m, M ] };
+    \\    key <AB08> { [ comma, less ] }; key <AB09> { [ period, greater ] }; key <AB10> { [ slash, question ] };
+    \\    key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] };
+    \\    key <LCTL> { [ Control_L ] }; key <RCTL> { [ Control_R ] };
+    \\    key <LALT> { [ Alt_L ] }; key <RALT> { [ Alt_R ] };
+    \\    key <LWIN> { [ Super_L ] }; key <RWIN> { [ Super_R ] }; key <CAPS> { [ Caps_Lock ] };
     \\    modifier_map Shift { <LFSH>, <RTSH> }; modifier_map Control { <LCTL>, <RCTL> };
-    \\    modifier_map Mod1 { <LALT> }; modifier_map Mod4 { <LWIN> }; modifier_map Lock { <CAPS> };
+    \\    modifier_map Mod1 { <LALT>, <RALT> }; modifier_map Mod4 { <LWIN>, <RWIN> }; modifier_map Lock { <CAPS> };
     \\  };
     \\};
     \\
@@ -389,18 +572,82 @@ const xkb_keymap_se =
     \\xkb_keymap {
     \\  xkb_keycodes "evdev" {
     \\    minimum = 8; maximum = 255;
-    \\    <ESC> = 9; <BKSP> = 22; <TAB> = 23; <RTRN> = 36; <SPCE> = 65;
-    \\    <AD11> = 34; <AC10> = 47; <AC11> = 48; <LFSH> = 50; <RTSH> = 62;
-    \\    <LCTL> = 37; <RCTL> = 105; <LALT> = 64; <RALT> = 108; <LWIN> = 133; <CAPS> = 66;
+    \\    <ESC> = 9; <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;
+    \\    <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19; <AE11> = 20;
+    \\    <AE12> = 21; <BKSP> = 22; <TAB> = 23; <AD01> = 24; <AD02> = 25; <AD03> = 26;
+    \\    <AD04> = 27; <AD05> = 28; <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32;
+    \\    <AD10> = 33; <AD11> = 34; <AD12> = 35; <RTRN> = 36; <LCTL> = 37; <AC01> = 38;
+    \\    <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42; <AC06> = 43; <AC07> = 44;
+    \\    <AC08> = 45; <AC09> = 46; <AC10> = 47; <AC11> = 48; <TLDE> = 49; <LFSH> = 50;
+    \\    <BKSL> = 51; <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;
+    \\    <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61; <RTSH> = 62;
+    \\    <LALT> = 64; <SPCE> = 65; <CAPS> = 66;
+    \\    <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71; <FK06> = 72;
+    \\    <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76; <FK11> = 95; <FK12> = 96;
+    \\    <LSGT> = 94; <RCTL> = 105; <RALT> = 108; <HOME> = 110; <UP> = 111; <PGUP> = 112;
+    \\    <LEFT> = 113; <RGHT> = 114; <END> = 115; <DOWN> = 116; <PGDN> = 117;
+    \\    <INS> = 118; <DELE> = 119; <LWIN> = 133; <RWIN> = 134;
     \\  };
     \\  xkb_types "complete" {
+    \\    virtual_modifiers LevelThree;
+    \\    type "ONE_LEVEL" { modifiers = none; };
+    \\    type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; };
     \\    type "ALPHABETIC" { modifiers = Shift+Lock; map[Shift] = Level2; map[Lock] = Level2; };
+    \\    type "FOUR_LEVEL" {
+    \\      modifiers = Shift+LevelThree;
+    \\      map[Shift] = Level2;
+    \\      map[LevelThree] = Level3;
+    \\      map[Shift+LevelThree] = Level4;
+    \\    };
     \\  };
-    \\  xkb_compatibility "complete" { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); }; };
+    \\  xkb_compatibility "complete" {
+    \\    virtual_modifiers LevelThree;
+    \\    interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier = LevelThree; action = SetMods(modifiers=LevelThree); };
+    \\    interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+    \\  };
     \\  xkb_symbols "pc+se" {
-    \\    key <AD11> { [ aring, Aring ] }; key <AC10> { [ odiaeresis, Odiaeresis ] }; key <AC11> { [ adiaeresis, Adiaeresis ] };
+    \\    key <ESC> { [ Escape ] }; key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab ] };
+    \\    key <RTRN> { [ Return ] }; key <SPCE> { [ space ] };
+    \\    key <HOME> { [ Home ] }; key <UP> { [ Up ] }; key <PGUP> { [ Prior ] };
+    \\    key <LEFT> { [ Left ] }; key <RGHT> { [ Right ] }; key <END> { [ End ] };
+    \\    key <DOWN> { [ Down ] }; key <PGDN> { [ Next ] }; key <INS> { [ Insert ] }; key <DELE> { [ Delete ] };
+    \\    key <FK01> { [ F1 ] }; key <FK02> { [ F2 ] }; key <FK03> { [ F3 ] }; key <FK04> { [ F4 ] };
+    \\    key <FK05> { [ F5 ] }; key <FK06> { [ F6 ] }; key <FK07> { [ F7 ] }; key <FK08> { [ F8 ] };
+    \\    key <FK09> { [ F9 ] }; key <FK10> { [ F10 ] }; key <FK11> { [ F11 ] }; key <FK12> { [ F12 ] };
+    \\    key <TLDE> { [ section, onehalf ] };
+    \\    key <AE01> { [ 1, exclam ] };
+    \\    key <AE02> { type="FOUR_LEVEL", [ 2, quotedbl, at, at ] };
+    \\    key <AE03> { type="FOUR_LEVEL", [ 3, numbersign, sterling, sterling ] };
+    \\    key <AE04> { type="FOUR_LEVEL", [ 4, currency, dollar, dollar ] };
+    \\    key <AE05> { [ 5, percent ] };
+    \\    key <AE06> { [ 6, ampersand ] };
+    \\    key <AE07> { type="FOUR_LEVEL", [ 7, slash, braceleft, braceleft ] };
+    \\    key <AE08> { type="FOUR_LEVEL", [ 8, parenleft, bracketleft, bracketleft ] };
+    \\    key <AE09> { type="FOUR_LEVEL", [ 9, parenright, bracketright, bracketright ] };
+    \\    key <AE10> { type="FOUR_LEVEL", [ 0, equal, braceright, braceright ] };
+    \\    key <AE11> { type="FOUR_LEVEL", [ plus, question, backslash, backslash ] };
+    \\    key <AE12> { [ dead_acute, dead_grave ] };
+    \\    key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] };
+    \\    key <AD04> { [ r, R ] }; key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] };
+    \\    key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] }; key <AD09> { [ o, O ] }; key <AD10> { [ p, P ] };
+    \\    key <AD11> { [ aring, Aring ] };
+    \\    key <AD12> { type="FOUR_LEVEL", [ dead_diaeresis, dead_circumflex, asciitilde, asciitilde ] };
+    \\    key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] };
+    \\    key <AC04> { [ f, F ] }; key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] };
+    \\    key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] }; key <AC09> { [ l, L ] };
+    \\    key <AC10> { [ odiaeresis, Odiaeresis ] }; key <AC11> { [ adiaeresis, Adiaeresis ] };
+    \\    key <BKSL> { [ apostrophe, asterisk ] };
+    \\    key <LSGT> { type="FOUR_LEVEL", [ less, greater, bar, bar ] };
+    \\    key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] };
+    \\    key <AB04> { [ v, V ] }; key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] }; key <AB07> { [ m, M ] };
+    \\    key <AB08> { [ comma, semicolon ] }; key <AB09> { [ period, colon ] }; key <AB10> { [ minus, underscore ] };
+    \\    key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] };
+    \\    key <LCTL> { [ Control_L ] }; key <RCTL> { [ Control_R ] };
+    \\    key <LALT> { [ Alt_L ] }; key <RALT> { [ ISO_Level3_Shift ] };
+    \\    key <LWIN> { [ Super_L ] }; key <RWIN> { [ Super_R ] }; key <CAPS> { [ Caps_Lock ] };
     \\    modifier_map Shift { <LFSH>, <RTSH> }; modifier_map Control { <LCTL>, <RCTL> };
-    \\    modifier_map Mod1 { <LALT> }; modifier_map Mod4 { <LWIN> }; modifier_map Lock { <CAPS> };
+    \\    modifier_map Mod1 { <LALT> }; modifier_map Mod5 { <RALT> };
+    \\    modifier_map Mod4 { <LWIN>, <RWIN> }; modifier_map Lock { <CAPS> };
     \\  };
     \\};
     \\
