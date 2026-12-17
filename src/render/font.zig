@@ -18,6 +18,7 @@ const limits = @import("../limits.zig");
 const emoji = @import("emoji.zig");
 const ttf = @import("ttf.zig");
 const tm = @import("ttf_math_malm.zig");
+const font_scan = @import("font_scan.zig");
 
 pub const GlyphKey = packed struct(u64) {
     /// A Unicode code point, or for shaped glyphs `glyph_index_bit | index`.
@@ -115,12 +116,6 @@ const emoji_candidates = [_][:0]const u8{
     "/run/current-system/profile/share/fonts/truetype/NotoColorEmoji.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-};
-
-const fallback_dirs = [_][]const u8{
-    "/run/current-system/profile/share/fonts/truetype",
-    "/run/current-system/profile/share/fonts",
-    "/usr/share/fonts",
 };
 
 const face_regular = 0;
@@ -296,34 +291,7 @@ pub const FontAtlas = struct {
         self.rgba.free();
     }
 
-    fn loadFontFile(path: []const u8) ?*ttf.FontFace {
-        const gpa = std.heap.page_allocator;
-        const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
-        defer sys.close(fd);
-        const st = sys.fstat(fd) catch return null;
-        if (st.size <= 12 or st.size > tm.max_font_bytes) return null;
-        const size: usize = @intCast(st.size);
-        const buf = gpa.alloc(u8, size) catch return null;
-        var off: usize = 0;
-        while (off < size) {
-            const n = sys.pread(fd, buf[off..], off) catch {
-                gpa.free(buf);
-                return null;
-            };
-            if (n == 0) break;
-            off += n;
-        }
-        const parsed = ttf.FontFace.initFromBytes(buf[0..off], true) orelse {
-            gpa.free(buf);
-            return null;
-        };
-        const ptr = gpa.create(ttf.FontFace) catch {
-            gpa.free(buf);
-            return null;
-        };
-        ptr.* = parsed;
-        return ptr;
-    }
+    const loadFontFile = font_scan.loadFontFile;
 
     fn openEnvFont(name: []const u8) ?*ttf.FontFace {
         const path = sys.getenv(name) orelse return null;
@@ -343,54 +311,9 @@ pub const FontAtlas = struct {
         return null;
     }
 
-    /// Deterministic directory scanner replacing fontconfig: finds either the
-    /// colour emoji face or any non-colour face whose `cmap` covers `need_cp`.
     fn findFontInDirs(need_cp: ?u21, want_color: bool) ?*ttf.FontFace {
-        const gpa = std.heap.page_allocator;
-        var env_dirs_buf: [2][256]u8 = undefined;
-        var extra_dirs: [5][]const u8 = undefined;
-        var n_dirs: usize = 0;
-        if (sys.getenv("GUIX_ENVIRONMENT")) |ge| {
-            if (std.fmt.bufPrint(&env_dirs_buf[0], "{s}/share/fonts", .{ge})) |s| {
-                extra_dirs[n_dirs] = s;
-                n_dirs += 1;
-            } else |_| {}
-        }
-        if (sys.getenv("HOME")) |home| {
-            if (std.fmt.bufPrint(&env_dirs_buf[1], "{s}/.guix-home/profile/share/fonts", .{home})) |s| {
-                extra_dirs[n_dirs] = s;
-                n_dirs += 1;
-            } else |_| {}
-        }
-        for (fallback_dirs) |d| {
-            if (n_dirs < extra_dirs.len) {
-                extra_dirs[n_dirs] = d;
-                n_dirs += 1;
-            }
-        }
-
-        for (extra_dirs[0..n_dirs]) |dir_path| {
-            var dir = std.Io.Dir.openDirAbsolute(sys.io(), dir_path, .{ .iterate = true }) catch continue;
-            defer dir.close(sys.io());
-            var walker = dir.walk(gpa) catch continue;
-            defer walker.deinit();
-            var checked: usize = 0;
-            while (checked < 256) : (checked += 1) {
-                const entry = (walker.next(sys.io()) catch break) orelse break;
-                if (entry.kind != .file) continue;
-                if (!std.mem.endsWith(u8, entry.path, ".ttf") and !std.mem.endsWith(u8, entry.path, ".otf")) continue;
-                if (want_color and std.mem.indexOf(u8, entry.path, "Emoji") == null and std.mem.indexOf(u8, entry.path, "emoji") == null) continue;
-                var pbuf: [512]u8 = undefined;
-                const full = std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ dir_path, entry.path }) catch continue;
-                const f = loadFontFile(full) orelse continue;
-                const color_ok = if (want_color) f.is_color else !f.is_color;
-                const cp_ok = if (need_cp) |cp| f.hasChar(cp) else true;
-                if (color_ok and cp_ok) return f;
-                f.deinit(gpa);
-                gpa.destroy(f);
-            }
-        }
-        return null;
+        var dirs: font_scan.Dirs = .{};
+        return font_scan.findFontInDirs(dirs.fromEnv(), need_cp, want_color);
     }
 
     // ------------------------------------------------------------ fallback

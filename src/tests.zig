@@ -3287,6 +3287,20 @@ test "Pure Zig image decoder: valid PNG + corrupt JPEG/PNG rejection" {
     try std.testing.expectError(error.InvalidHeader, img.decodeJpegRgb(std.testing.allocator, &.{ 0xFF, 0xD8, 0xFF, 0xD9 }));
 }
 
+test "font fallback scan finds a face for a glyph the primary font lacks in symlinked Guix font dirs" {
+    const scan = @import("render/font_scan.zig");
+    // Guix profiles expose fonts only as symlinks into /gnu/store; the scanner must follow them.
+    const dir = "/run/current-system/profile/share/fonts/truetype";
+    const probe = dir ++ "/DejaVuSansMono.ttf";
+    const pf = scan.loadFontFile(probe) orelse return; // host without DejaVu: nothing to check
+    defer scan.destroy(pf);
+    if (!pf.hasChar(0x25D0)) return;
+    // U+25D0 ◐ is varv's working spinner; JetBrains Mono has no glyph for it.
+    const f = scan.findFontInDirs(&.{dir}, 0x25D0, false) orelse return error.TestUnexpectedResult;
+    defer scan.destroy(f);
+    try std.testing.expect(f.hasChar(0x25D0));
+}
+
 test "Pure Zig/Malm TrueType rasterizer, GSUB emoji shaper, and CBDT PNG colour strikes" {
     const ttf = @import("render/ttf.zig");
     const gpa = std.testing.allocator;
