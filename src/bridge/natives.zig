@@ -1254,6 +1254,7 @@ fn hotswapStatusF(args: []Value) E!Value {
 }
 
 pub fn define() !void {
+    try codecs.initKeywordCache();
     const n = try api.ns.findOrCreateNs(try api.ns.intern(null, "segel.core"));
     try defN(n, "step!", stepF);
     try defN(n, "running?", runningF);

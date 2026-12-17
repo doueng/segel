@@ -1,13 +1,11 @@
-;; Phase-2 defcomptime + (type-info T) EDN <-> struct/enum codecs for segel's
-;; snabb native bridge (Wave 3). Eliminates hand-written string<->enum switches
-;; and repetitive mapGet/field decoding in src/bridge/natives.zig.
+;; Declarative malm.snabb EDN <-> struct/enum codecs for segel's snabb bridge (Stage 3).
+;; Zero hand-written zig-expr snabb.api.value blocks: defcodec generates bidirectional
+;; decoders & encoders backed by a pre-interned keyword cache (initKeywordCache).
 (use "../render/scene.malm" :as scene :zig "../render/scene_malm.zig")
 (use "../render/ui.malm" :as ui :zig "../render/ui_malm.zig")
 (use "../input/touchpad.malm" :as touchpad :zig "../input/touchpad_malm.zig")
 (use "../input/router.malm" :as router :zig "../input/router_malm.zig")
 (zig-import "snabb" :as snabb)
-
-(defopaque Value "snabb.api.value.Value")
 
 ;; Compositor -> Clojure event kinds (single source of truth shared with compositor.zig).
 (defenum EventKind u8
@@ -19,11 +17,10 @@
    :notification :notification-close :ipc-eval :emergency-reload
    :window-new :output-change :greetd])
 
-(deferror CodecError [:InvalidTapButtonMap :InvalidDragLock :ExpectedNumber :ApiError])
+(deferror CodecError [:InvalidTapButtonMap :InvalidDragLock :ExpectedNumber :ExpectedEnum :ApiError])
 
-;; ---- Phase-2 defcomptime generators powered by (type-info T) ----
+;; ---- Phase-2 comptime enum name & parser generators ----
 
-;; Generates `fn(EnumT) cstr` mapping every enum variant to its kebab-case name.
 (defcomptime gen-enum-name-fn [enum-sym fn-sym]
   (let [info (type-info enum-sym)
         arms (mapcat (fn [v] [v (name v)]) (:variants info))]
@@ -31,7 +28,6 @@
           [(with-meta 'k {:tag enum-sym})]
           (apply list 'match 'k arms))))
 
-;; Generates `fn((slice u8)) (? EnumT)` parsing any kebab-case string into EnumT.
 (defcomptime gen-enum-parser [enum-sym fn-sym]
   (let [info (type-info enum-sym)
         body (reduce (fn [else-form v]
@@ -44,120 +40,6 @@
           [(with-meta 's {:tag '(slice u8)})]
           body)))
 
-;; Generates a struct decoder `fn(Value) (! StructT CodecError)` by reflecting
-;; on `(type-info StructT)`: handles :bool, :f32, and enum fields automatically.
-(defcomptime gen-touchpad-decoder []
-  (let [info (type-info 'touchpad/Config)
-        stmts (vec
-               (for [f (:fields info)
-                     :let [fname (:name f)
-                           ftype (:type f)
-                           kstr (name fname)]]
-                 (cond
-                   (= ftype :bool)
-                   (list 'let ['v (list 'try! (list 'edn-get 'm kstr))]
-                         (list 'if (list 'not (list 'val-nil? 'v))
-                               (list 'do (list 'set! (list '. 'cfg fname) (list 'val-bool 'v)) false)
-                               false))
-                   (= ftype :touchpad/TapButtonMap)
-                   (list 'let ['v (list 'try! (list 'edn-get 'm kstr))]
-                         (list 'if (list 'not (list 'val-nil? 'v))
-                               (list 'if-some ['ev (list 'parse-tap-map-val 'v)]
-                                     (list 'do (list 'set! (list '. 'cfg fname) 'ev) false)
-                                     (list 'do (list 'try! (list 'fail-codec :InvalidTapButtonMap)) false))
-                               false))
-                   (= ftype :touchpad/DragLock)
-                   (list 'let ['v (list 'try! (list 'edn-get 'm kstr))]
-                         (list 'if (list 'not (list 'val-nil? 'v))
-                               (list 'if-some ['ev (list 'parse-drag-lock-val 'v)]
-                                     (list 'do (list 'set! (list '. 'cfg fname) 'ev) false)
-                                     (list 'do (list 'try! (list 'fail-codec :InvalidDragLock)) false))
-                               false))
-                   :else false)))]
-    (list 'defn (with-meta 'decodeTouchpadConfig {:tag '(! touchpad/Config CodecError)})
-          [(with-meta 'm {:tag 'Value})]
-          (apply list 'let-mut ['cfg (list 'touchpad/Config true :lrm true :off true)]
-                 (conj stmts (list 'ok 'cfg))))))
-
-;; Generates GlassOverride decoder by reflecting on `(type-info 'scene/GlassOverride)`.
-(defcomptime gen-glass-override-decoder []
-  (let [info (type-info 'scene/GlassOverride)
-        float-fields (filter (fn [f]
-                               (let [s (name (:name f))]
-                                 (not (and (>= (count s) 5) (= (subs s 0 5) "tint-")))))
-                             (:fields info))
-        f-stmts (vec
-                 (for [f float-fields
-                       :let [fname (:name f)
-                             kstr (name fname)
-                             clamp? (= fname :sharp)]]
-                   (list 'let ['v (list 'try! (list 'edn-get 'm kstr))]
-                         (list 'if (list 'not (list 'val-nil? 'v))
-                               (let [fv (list 'try! (list 'val-float 'v))
-                                     val (if clamp? (list 'max 0.0 (list 'min fv 1.0)) fv)]
-                                 (list 'do (list 'set! (list '. 'o fname) val) false))
-                               false))))]
-    (list 'defn (with-meta 'decodeGlassOverride {:tag '(! scene/GlassOverride CodecError)})
-          [(with-meta 'm {:tag 'Value})]
-          (apply list 'let-mut ['o (list 'scene/GlassOverride
-                                         '(nan f32) '(nan f32) '(nan f32) '(nan f32)
-                                         '(nan f32) '(nan f32) '(nan f32) '(nan f32))]
-                 (concat f-stmts
-                         [(list 'let ['tv (list 'try! (list 'edn-get 'm "tint"))]
-                                (list 'if (list 'val-str? 'tv)
-                                      (list 'let ['tc (list 'parse-color-val 'tv)]
-                                            (list 'set! (list '. 'o :tint-r) (list '. 'tc :r))
-                                            (list 'set! (list '. 'o :tint-g) (list '. 'tc :g))
-                                            (list 'set! (list '. 'o :tint-b) (list '. 'tc :b))
-                                            false)
-                                      false))
-                          (list 'let ['ta (list 'try! (list 'edn-get 'm "tint-alpha"))]
-                                (list 'if (list 'not (list 'val-nil? 'ta))
-                                      (list 'do (list 'set! (list '. 'o :tint-a)
-                                                      (list 'max 0.0 (list 'min (list 'try! (list 'val-float 'ta)) 1.0)))
-                                            false)
-                                      false))
-                          (list 'ok 'o)])))))
-
-;; ---- snabb Value bridge helpers ----
-
-(defn- ^bool val-nil? [^Value v]
-  (zig-expr bool "($0 == .nil)" v))
-
-(defn- ^bool val-bool [^Value v]
-  (zig-expr bool "($0 != .nil and $0 != .false)" v))
-
-(defn- ^bool val-str? [^Value v]
-  (zig-expr bool "($0).is(.string)" v))
-
-(defn- ^(! f32 CodecError) val-float [^Value v]
-  (if (zig-expr bool "($0).isFix()" v)
-    (ok (zig-expr f32 "@as(f32, @floatFromInt(($0).fix()))" v))
-    (if (zig-expr bool "($0).is(.double)" v)
-      (ok (zig-expr f32 "@as(f32, @floatCast(($0).as(snabb.api.value.Double).v))" v))
-      (err :ExpectedNumber))))
-
-(defn- ^(! Value CodecError) edn-get [^Value m ^cstr k]
-  (if (zig-expr bool "($0 == .nil or !snabb.api.coll.isMap($0))" m)
-    (ok (zig-expr Value "snabb.api.value.Value.nil"))
-    (zig-expr (! Value CodecError)
-              "blk_eg: { const kw = snabb.api.ns.kw($1) catch break :blk_eg CodecError.ApiError; break :blk_eg snabb.api.coll.mapGet($0, kw, .nil) catch CodecError.ApiError; }"
-              m k)))
-
-(defn- ^(! bool CodecError) fail-codec [^CodecError e]
-  (err e))
-
-(defn- ^(? touchpad/TapButtonMap) parse-tap-map-val [^Value v]
-  (parseTapButtonMap (zig-expr (slice u8) "blk_vb: { if (($0).is(.string)) break :blk_vb snabb.api.str.bytesOf($0); if (($0).is(.keyword)) break :blk_vb snabb.api.str.bytesOf(($0).as(snabb.api.value.Keyword).sym.name); break :blk_vb \"\"; }" v)))
-
-(defn- ^(? touchpad/DragLock) parse-drag-lock-val [^Value v]
-  (parseDragLock (zig-expr (slice u8) "blk_vb: { if (($0).is(.string)) break :blk_vb snabb.api.str.bytesOf($0); if (($0).is(.keyword)) break :blk_vb snabb.api.str.bytesOf(($0).as(snabb.api.value.Keyword).sym.name); break :blk_vb \"\"; }" v)))
-
-(defn- ^ui/Color parse-color-val [^Value v]
-  (ui/color-parse-hex (zig-expr (slice u8) "snabb.api.str.bytesOf($0)" v) 1.0f32))
-
-;; ---- Expand all Phase-2 type-info generators ----
-
 (comptime (gen-enum-name-fn 'EventKind 'eventKindName))
 (comptime (gen-enum-parser 'ui/NodeKind 'parseNodeKind))
 (comptime (gen-enum-parser 'ui/Align 'parseAlignRaw))
@@ -166,8 +48,22 @@
 (comptime (gen-enum-parser 'router/AppRouteKind 'parseAppRouteKind))
 (comptime (gen-enum-parser 'touchpad/TapButtonMap 'parseTapButtonMap))
 (comptime (gen-enum-parser 'touchpad/DragLock 'parseDragLock))
-(comptime (gen-touchpad-decoder))
-(comptime (gen-glass-override-decoder))
+
+;; ---- Declarative bidirectional EDN codecs (pre-interned keyword cache) ----
+
+(defcodec touchpad/Config
+  {:decode decodeTouchpadConfig
+   :encode encodeTouchpadConfig
+   :defaults {:tap true :tap-map :lrm :natural true :drag-lock :off :dwt true}
+   :enum-errors {:tap-map :InvalidTapButtonMap :drag-lock :InvalidDragLock}})
+
+(defcodec scene/GlassOverride
+  {:decode decodeGlassOverride
+   :encode encodeGlassOverride
+   :missing :nan
+   :clamps {:sharp [0.0f32 1.0f32] :tint-a [0.0f32 1.0f32]}
+   :aliases {:tint-a :tint-alpha}
+   :custom {:tint ui/color-parse-hex}})
 
 ;; Align parser supporting :right alias for :end (matching natives.zig parseAlign).
 (defn ^ui/Align parseAlign [^(slice u8) s]

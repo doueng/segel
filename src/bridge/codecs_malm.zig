@@ -2,67 +2,143 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const safe_mode = builtin.mode == .debug or builtin.mode == .safe;
-fn rt(comptime T: type, v: T) T {
-    var x: T = v;
-    _ = &x;
-    return x;
+fn rt(comptime m__T: type, m__v: m__T) m__T {
+    var m__x: m__T = m__v;
+    _ = &m__x;
+    return m__x;
 }
-fn mneg(v: anytype) bool {
-    if (comptime @typeInfo(@TypeOf(v)).int.signedness == .signed) return v < 0;
+fn mneg(m__v: anytype) bool {
+    if (comptime @typeInfo(@TypeOf(m__v)).int.signedness == .signed) return m__v < 0;
     return false;
 }
 /// Malm's rem is total apart from a zero divisor: a signed divisor of -1
 /// gives 0. Zig's @rem(MIN, -1) is LLVM srem's undefined case, which
 /// ReleaseSafe does not check (T500: it printed garbage or hung).
-fn mrem(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    if (comptime @typeInfo(@TypeOf(a)).int.signedness == .signed) {
-        if (b == -1) return 0;
+fn mrem(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    if (comptime @typeInfo(@TypeOf(m__a)).int.signedness == .signed) {
+        if (m__b == -1) return 0;
     }
-    return @rem(a, b);
+    return @rem(m__a, m__b);
 }
-fn mshl(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshl(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a << @as(std.math.Log2Int(T), @intCast(b));
+    return m__a << @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-fn mshr(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshr(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a >> @as(std.math.Log2Int(T), @intCast(b));
+    return m__a >> @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-inline fn maget(a: anytype, idx: anytype) @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+inline fn maget(m__a: anytype, m__idx: anytype) @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    return a[@as(usize, @intCast(idx))];
+    return m__a[@as(usize, @intCast(m__idx))];
+}
+/// A pointer to an array's element at idx (aget-ref), index checked as maget.
+inline fn magetp(m__a: anytype, m__idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
+    if (comptime safe_mode) {
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
+    }
+    return &m__a[@as(usize, @intCast(m__idx))];
 }
 /// A slice's element at idx: Malm's index check, under safe_mode only.
-inline fn msget(s: anytype, idx: anytype) @typeInfo(@TypeOf(s)).pointer.child {
+inline fn msget(m__s: anytype, m__idx: anytype) @typeInfo(@TypeOf(m__s)).pointer.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= s.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(idx))];
+    return m__s[@as(usize, @intCast(m__idx))];
 }
 /// Elements lo up to hi of s: lo <= hi <= s.len, checked under safe_mode.
-inline fn msub(comptime T: type, s: []const T, lo: anytype, hi: anytype) []const T {
+inline fn msub(comptime m__T: type, m__s: []const m__T, m__lo: anytype, m__hi: anytype) []const m__T {
     if (comptime safe_mode) {
-        if (mneg(lo) or mneg(hi) or lo > hi or hi > s.len) @panic("index out of bounds");
+        if (mneg(m__lo) or mneg(m__hi) or m__lo > m__hi or m__hi > m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(lo))..@as(usize, @intCast(hi))];
+    return m__s[@as(usize, @intCast(m__lo))..@as(usize, @intCast(m__hi))];
 }
-inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) @TypeOf(a) {
-    if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+/// Struct invariants of everything *p holds, innermost first: what malm
+/// checks at calls and returns (malm.interp/check-deep-inv). A struct with
+/// an :invariant declares it as malm_inv.
+fn mcarries(comptime m__T: type) bool {
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            if (@hasDecl(m__T, "malm_inv")) return true;
+            inline for (m__s.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
+            return false;
+        },
+        .@"union" => |m__u| {
+            inline for (m__u.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
+            return false;
+        },
+        .array => |m__a| return mcarries(m__a.child),
+        .optional => |m__o| return mcarries(m__o.child),
+        .error_union => |m__e| return mcarries(m__e.payload),
+        else => return false,
     }
-    var out_a = a;
-    out_a[@as(usize, @intCast(idx))] = v;
-    return out_a;
+}
+fn mdeep(m__p: anytype) void {
+    const m__T = @TypeOf(m__p.*);
+    if (comptime !mcarries(m__T)) return;
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            inline for (m__s.field_names) |m__fname| mdeep(&@field(m__p.*, m__fname));
+            if (comptime @hasDecl(m__T, "malm_inv")) m__T.malm_inv(m__p);
+        },
+        .@"union" => switch (m__p.*) {
+            inline else => |*m__x| mdeep(m__x),
+        },
+        .array => for (m__p) |*m__x| mdeep(m__x),
+        .optional => if (m__p.*) |*m__x| mdeep(m__x),
+        .error_union => if (m__p.*) |*m__x| mdeep(m__x) else |_| {},
+        else => {},
+    }
+}
+fn mchk(m__v: anytype) @TypeOf(m__v) {
+    if (comptime safe_mode) mdeep(&m__v);
+    return m__v;
+}
+fn mchkp(m__p: anytype) @TypeOf(m__p) {
+    if (comptime safe_mode) mdeep(m__p);
+    return m__p;
+}
+inline fn maset(m__a: anytype, m__idx: anytype, m__v: @typeInfo(@TypeOf(m__a)).array.child) @TypeOf(m__a) {
+    if (comptime safe_mode) {
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
+    }
+    var m__out_a = m__a;
+    m__out_a[@as(usize, @intCast(m__idx))] = m__v;
+    return m__out_a;
+}
+inline fn mlength(m__v: anytype) @typeInfo(@TypeOf(m__v)).vector.child {
+    return @sqrt(@reduce(.Add, m__v * m__v));
+}
+inline fn mnormalize(m__v: anytype) @TypeOf(m__v) {
+    const m__l = mlength(m__v);
+    const m__T = @TypeOf(m__v);
+    return m__v / @as(m__T, @splat(if (m__l > 0.0) m__l else 1.0));
+}
+inline fn msign(m__x: anytype) @TypeOf(m__x) {
+    const m__T = @TypeOf(m__x);
+    if (comptime @typeInfo(m__T) == .vector) {
+        const m__info = @typeInfo(m__T).vector;
+        var m__out: m__T = @splat(0.0);
+        inline for (0..m__info.len) |m__i| {
+            m__out[m__i] = if (m__x[m__i] > 0.0) 1.0 else if (m__x[m__i] < 0.0) -1.0 else 0.0;
+        }
+        return m__out;
+    }
+    return if (m__x > 0.0) 1.0 else if (m__x < 0.0) -1.0 else 0.0;
+}
+inline fn msmoothstep(m__e0: f32, m__e1: f32, m__x: f32) f32 {
+    const m__t = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (m__x - m__e0) / (m__e1 - m__e0)));
+    return m__t * m__t * (3.0 - 2.0 * m__t);
 }
 const scene = @import("../render/scene_malm.zig");
 const ui = @import("../render/ui_malm.zig");
@@ -70,79 +146,190 @@ const touchpad = @import("../input/touchpad_malm.zig");
 const router = @import("../input/router_malm.zig");
 const snabb = @import("snabb");
 pub const EventKind = enum(u8) { window_map, window_unmap, window_destroy, window_title, window_class, window_tag, window_urgent, window_fullscreen_req, window_focus, bind_fire, hold_start, hold_end, leader_enter, leader_fire, leader_cancel, overlay_key, ui_click, lid_toggle, notification, notification_close, ipc_eval, emergency_reload, window_new, output_change, greetd };
-pub const CodecError = error { InvalidTapButtonMap, InvalidDragLock, ExpectedNumber, ApiError };
-fn m_val_nil__577(v_598: snabb.api.value.Value) bool {
-    return (v_598 == .nil);
+pub const CodecError = error { InvalidTapButtonMap, InvalidDragLock, ExpectedNumber, ExpectedEnum, ApiError };
+fn m_parseAlign_597(s_607: []const u8) ui.Align {
+    if (std.mem.eql(u8, s_607, @as([]const u8, "right"))) { return ui.Align.end; } else { return ((m_parseAlignRaw_601(s_607)) orelse (ui.Align.start)); }
 }
-fn m_val_bool_578(v_600: snabb.api.value.Value) bool {
-    return (v_600 != .nil and v_600 != .false);
+fn m_uiBounds_598(tree_609: *const ui.UiTree) ?scene.FRect {
+    { var x0_611: f32 = std.math.inf(f32); _ = &x0_611; var y0_612: f32 = std.math.inf(f32); _ = &y0_612; var x1_613: f32 = -std.math.inf(f32); _ = &x1_613; var y1_614: f32 = -std.math.inf(f32); _ = &y1_614; _ = blk1: { { var i_615: usize = rt(usize, 0); _ = &i_615; var _bd616: usize = if (comptime safe_mode) ((tree_609.*).quads_len - i_615) else 0; _ = &_bd616; if (comptime safe_mode) { if (mneg(_bd616)) @panic("loop bound exceeded"); } lp616: while (true) { if ((i_615 < (tree_609.*).quads_len)) { { const q_617: ui.Quad = maget(&((tree_609.*).quads), i_615); const pad_618: f32 = (if (((q_617).shadow_sigma > rt(f32, 0.5))) ((q_617).shadow_sigma * rt(f32, 2.5)) else rt(f32, 0.0)); { const vblk2: f32 = @min(x0_611, ((q_617).x - pad_618)); x0_611 = vblk2; } { const vblk3: f32 = @min(y0_612, ((q_617).y - pad_618)); y0_612 = vblk3; } { const vblk4: f32 = @max(x1_613, (((q_617).x + (q_617).w) + pad_618)); x1_613 = vblk4; } { const vblk5: f32 = @max(y1_614, (((q_617).y + (q_617).h) + pad_618)); y1_614 = vblk5; } { const t616_0 = (i_615 + rt(usize, 1)); i_615 = t616_0; if (comptime safe_mode) { const _nb616 = ((tree_609.*).quads_len - i_615); if (mneg(_nb616) or _nb616 >= _bd616) @panic("loop bound exceeded"); _bd616 = _nb616; } continue :lp616; } } } else { break :blk1 rt(bool, false); } } } }; _ = blk6: { { var i_619: usize = rt(usize, 0); _ = &i_619; var _bd620: usize = if (comptime safe_mode) ((tree_609.*).runs_len - i_619) else 0; _ = &_bd620; if (comptime safe_mode) { if (mneg(_bd620)) @panic("loop bound exceeded"); } lp620: while (true) { if ((i_619 < (tree_609.*).runs_len)) { { const r_621: ui.TextRun = maget(&((tree_609.*).runs), i_619); { const vblk7: f32 = @min(x0_611, (r_621).x); x0_611 = vblk7; } { const vblk8: f32 = @min(y0_612, (r_621).y); y0_612 = vblk8; } { const vblk9: f32 = @max(x1_613, ((r_621).x + (r_621).w)); x1_613 = vblk9; } { const vblk10: f32 = @max(y1_614, ((r_621).y + (r_621).h)); y1_614 = vblk10; } { const t620_0 = (i_619 + rt(usize, 1)); i_619 = t620_0; if (comptime safe_mode) { const _nb620 = ((tree_609.*).runs_len - i_619); if (mneg(_nb620) or _nb620 >= _bd620) @panic("loop bound exceeded"); _bd620 = _nb620; } continue :lp620; } } } else { break :blk6 rt(bool, false); } } } }; if (((x1_613 < x0_611) or (y1_614 < y0_612))) { return @as(?scene.FRect, null); } else { { const m_622: f32 = rt(f32, 8.0); return @as(?scene.FRect, scene.FRect{ .x = (x0_611 - m_622), .y = (y0_612 - m_622), .w = ((x1_613 - x0_611) + (rt(f32, 2.0) * m_622)), .h = ((y1_614 - y0_612) + (rt(f32, 2.0) * m_622)) }); } } }
 }
-fn m_val_str__579(v_602: snabb.api.value.Value) bool {
-    return (v_602).is(.string);
+fn m_eventKindName_599(k_623: EventKind) [:0]const u8 {
+    switch (k_623) { .window_map => { return @as([:0]const u8, "window-map"); }, .window_unmap => { return @as([:0]const u8, "window-unmap"); }, .window_destroy => { return @as([:0]const u8, "window-destroy"); }, .window_title => { return @as([:0]const u8, "window-title"); }, .window_class => { return @as([:0]const u8, "window-class"); }, .window_tag => { return @as([:0]const u8, "window-tag"); }, .window_urgent => { return @as([:0]const u8, "window-urgent"); }, .window_fullscreen_req => { return @as([:0]const u8, "window-fullscreen-req"); }, .window_focus => { return @as([:0]const u8, "window-focus"); }, .bind_fire => { return @as([:0]const u8, "bind-fire"); }, .hold_start => { return @as([:0]const u8, "hold-start"); }, .hold_end => { return @as([:0]const u8, "hold-end"); }, .leader_enter => { return @as([:0]const u8, "leader-enter"); }, .leader_fire => { return @as([:0]const u8, "leader-fire"); }, .leader_cancel => { return @as([:0]const u8, "leader-cancel"); }, .overlay_key => { return @as([:0]const u8, "overlay-key"); }, .ui_click => { return @as([:0]const u8, "ui-click"); }, .lid_toggle => { return @as([:0]const u8, "lid-toggle"); }, .notification => { return @as([:0]const u8, "notification"); }, .notification_close => { return @as([:0]const u8, "notification-close"); }, .ipc_eval => { return @as([:0]const u8, "ipc-eval"); }, .emergency_reload => { return @as([:0]const u8, "emergency-reload"); }, .window_new => { return @as([:0]const u8, "window-new"); }, .output_change => { return @as([:0]const u8, "output-change"); }, .greetd => { return @as([:0]const u8, "greetd"); }, }
 }
-fn m_val_float_580(v_604: snabb.api.value.Value) CodecError!f32 {
-    if ((v_604).isFix()) { return @as(CodecError!f32, @as(f32, @floatFromInt((v_604).fix()))); } else { if ((v_604).is(.double)) { return @as(CodecError!f32, @as(f32, @floatCast((v_604).as(snabb.api.value.Double).v))); } else { return @as(CodecError!f32, CodecError.ExpectedNumber); } }
+fn m_parseNodeKind_600(s_625: []const u8) ?ui.NodeKind {
+    if (std.mem.eql(u8, s_625, @as([]const u8, "column"))) { return @as(?ui.NodeKind, ui.NodeKind.column); } else { if (std.mem.eql(u8, s_625, @as([]const u8, "row"))) { return @as(?ui.NodeKind, ui.NodeKind.row); } else { if (std.mem.eql(u8, s_625, @as([]const u8, "box"))) { return @as(?ui.NodeKind, ui.NodeKind.box); } else { if (std.mem.eql(u8, s_625, @as([]const u8, "text"))) { return @as(?ui.NodeKind, ui.NodeKind.text); } else { if (std.mem.eql(u8, s_625, @as([]const u8, "progress"))) { return @as(?ui.NodeKind, ui.NodeKind.progress); } else { if (std.mem.eql(u8, s_625, @as([]const u8, "input"))) { return @as(?ui.NodeKind, ui.NodeKind.input); } else { return @as(?ui.NodeKind, null); } } } } } }
 }
-fn m_edn_get_581(m_606: snabb.api.value.Value, k_607: [:0]const u8) CodecError!snabb.api.value.Value {
-    if ((m_606 == .nil or !snabb.api.coll.isMap(m_606))) { return @as(CodecError!snabb.api.value.Value, snabb.api.value.Value.nil); } else { return blk_eg: { const kw = snabb.api.ns.kw(k_607) catch break :blk_eg CodecError.ApiError; break :blk_eg snabb.api.coll.mapGet(m_606, kw, .nil) catch CodecError.ApiError; }; }
+fn m_parseAlignRaw_601(s_627: []const u8) ?ui.Align {
+    if (std.mem.eql(u8, s_627, @as([]const u8, "start"))) { return @as(?ui.Align, ui.Align.start); } else { if (std.mem.eql(u8, s_627, @as([]const u8, "center"))) { return @as(?ui.Align, ui.Align.center); } else { if (std.mem.eql(u8, s_627, @as([]const u8, "end"))) { return @as(?ui.Align, ui.Align.end); } else { return @as(?ui.Align, null); } } }
 }
-fn m_fail_codec_582(e_609: CodecError) CodecError!bool {
-    return @as(CodecError!bool, e_609);
+fn m_parseBindingKind_602(s_629: []const u8) ?router.BindingKind {
+    if (std.mem.eql(u8, s_629, @as([]const u8, "press"))) { return @as(?router.BindingKind, router.BindingKind.press); } else { if (std.mem.eql(u8, s_629, @as([]const u8, "hold"))) { return @as(?router.BindingKind, router.BindingKind.hold); } else { return @as(?router.BindingKind, null); } }
 }
-fn m_parse_tap_map_val_583(v_611: snabb.api.value.Value) ?touchpad.TapButtonMap {
-    return m_parseTapButtonMap_594(blk_vb: { if ((v_611).is(.string)) break :blk_vb snabb.api.str.bytesOf(v_611); if ((v_611).is(.keyword)) break :blk_vb snabb.api.str.bytesOf((v_611).as(snabb.api.value.Keyword).sym.name); break :blk_vb ""; });
+fn m_parseLeaderNodeKind_603(s_631: []const u8) ?router.LeaderNodeKind {
+    if (std.mem.eql(u8, s_631, @as([]const u8, "root"))) { return @as(?router.LeaderNodeKind, router.LeaderNodeKind.root); } else { if (std.mem.eql(u8, s_631, @as([]const u8, "prefix"))) { return @as(?router.LeaderNodeKind, router.LeaderNodeKind.prefix); } else { if (std.mem.eql(u8, s_631, @as([]const u8, "leaf"))) { return @as(?router.LeaderNodeKind, router.LeaderNodeKind.leaf); } else { return @as(?router.LeaderNodeKind, null); } } }
 }
-fn m_parse_drag_lock_val_584(v_613: snabb.api.value.Value) ?touchpad.DragLock {
-    return m_parseDragLock_595(blk_vb: { if ((v_613).is(.string)) break :blk_vb snabb.api.str.bytesOf(v_613); if ((v_613).is(.keyword)) break :blk_vb snabb.api.str.bytesOf((v_613).as(snabb.api.value.Keyword).sym.name); break :blk_vb ""; });
+fn m_parseAppRouteKind_604(s_633: []const u8) ?router.AppRouteKind {
+    if (std.mem.eql(u8, s_633, @as([]const u8, "pass"))) { return @as(?router.AppRouteKind, router.AppRouteKind.pass); } else { if (std.mem.eql(u8, s_633, @as([]const u8, "remap"))) { return @as(?router.AppRouteKind, router.AppRouteKind.remap); } else { if (std.mem.eql(u8, s_633, @as([]const u8, "leader"))) { return @as(?router.AppRouteKind, router.AppRouteKind.leader); } else { if (std.mem.eql(u8, s_633, @as([]const u8, "action"))) { return @as(?router.AppRouteKind, router.AppRouteKind.action); } else { return @as(?router.AppRouteKind, null); } } } }
 }
-fn m_parse_color_val_585(v_615: snabb.api.value.Value) ui.Color {
-    return ui.color_parse_hex(snabb.api.str.bytesOf(v_615), rt(f32, 1.0));
+fn m_parseTapButtonMap_605(s_635: []const u8) ?touchpad.TapButtonMap {
+    if (std.mem.eql(u8, s_635, @as([]const u8, "lrm"))) { return @as(?touchpad.TapButtonMap, touchpad.TapButtonMap.lrm); } else { if (std.mem.eql(u8, s_635, @as([]const u8, "lmr"))) { return @as(?touchpad.TapButtonMap, touchpad.TapButtonMap.lmr); } else { return @as(?touchpad.TapButtonMap, null); } }
 }
-fn m_parseAlign_586(s_617: []const u8) ui.Align {
-    if (std.mem.eql(u8, s_617, @as([]const u8, "right"))) { return ui.Align.end; } else { return ((m_parseAlignRaw_590(s_617)) orelse (ui.Align.start)); }
+fn m_parseDragLock_606(s_637: []const u8) ?touchpad.DragLock {
+    if (std.mem.eql(u8, s_637, @as([]const u8, "off"))) { return @as(?touchpad.DragLock, touchpad.DragLock.off); } else { if (std.mem.eql(u8, s_637, @as([]const u8, "timeout"))) { return @as(?touchpad.DragLock, touchpad.DragLock.timeout); } else { if (std.mem.eql(u8, s_637, @as([]const u8, "sticky"))) { return @as(?touchpad.DragLock, touchpad.DragLock.sticky); } else { return @as(?touchpad.DragLock, null); } } }
 }
-fn m_uiBounds_587(tree_619: *const ui.UiTree) ?scene.FRect {
-    { var x0_621: f32 = std.math.inf(f32); _ = &x0_621; var y0_622: f32 = std.math.inf(f32); _ = &y0_622; var x1_623: f32 = -std.math.inf(f32); _ = &x1_623; var y1_624: f32 = -std.math.inf(f32); _ = &y1_624; _ = blk1: { { var i_625: usize = rt(usize, 0); _ = &i_625; var _bd626: usize = if (comptime safe_mode) ((tree_619.*).quads_len - i_625) else 0; _ = &_bd626; if (comptime safe_mode) { if (mneg(_bd626)) @panic("loop bound exceeded"); } lp626: while (true) { if ((i_625 < (tree_619.*).quads_len)) { { const q_627: ui.Quad = maget(&((tree_619.*).quads), i_625); const pad_628: f32 = (if (((q_627).shadow_sigma > rt(f32, 0.5))) ((q_627).shadow_sigma * rt(f32, 2.5)) else rt(f32, 0.0)); { const vblk2: f32 = @min(x0_621, ((q_627).x - pad_628)); x0_621 = vblk2; } { const vblk3: f32 = @min(y0_622, ((q_627).y - pad_628)); y0_622 = vblk3; } { const vblk4: f32 = @max(x1_623, (((q_627).x + (q_627).w) + pad_628)); x1_623 = vblk4; } { const vblk5: f32 = @max(y1_624, (((q_627).y + (q_627).h) + pad_628)); y1_624 = vblk5; } { const t626_0 = (i_625 + rt(usize, 1)); i_625 = t626_0; if (comptime safe_mode) { const _nb626 = ((tree_619.*).quads_len - i_625); if (mneg(_nb626) or _nb626 >= _bd626) @panic("loop bound exceeded"); _bd626 = _nb626; } continue :lp626; } } } else { break :blk1 rt(bool, false); } } } }; _ = blk6: { { var i_629: usize = rt(usize, 0); _ = &i_629; var _bd630: usize = if (comptime safe_mode) ((tree_619.*).runs_len - i_629) else 0; _ = &_bd630; if (comptime safe_mode) { if (mneg(_bd630)) @panic("loop bound exceeded"); } lp630: while (true) { if ((i_629 < (tree_619.*).runs_len)) { { const r_631: ui.TextRun = maget(&((tree_619.*).runs), i_629); { const vblk7: f32 = @min(x0_621, (r_631).x); x0_621 = vblk7; } { const vblk8: f32 = @min(y0_622, (r_631).y); y0_622 = vblk8; } { const vblk9: f32 = @max(x1_623, ((r_631).x + (r_631).w)); x1_623 = vblk9; } { const vblk10: f32 = @max(y1_624, ((r_631).y + (r_631).h)); y1_624 = vblk10; } { const t630_0 = (i_629 + rt(usize, 1)); i_629 = t630_0; if (comptime safe_mode) { const _nb630 = ((tree_619.*).runs_len - i_629); if (mneg(_nb630) or _nb630 >= _bd630) @panic("loop bound exceeded"); _bd630 = _nb630; } continue :lp630; } } } else { break :blk6 rt(bool, false); } } } }; if (((x1_623 < x0_621) or (y1_624 < y0_622))) { return @as(?scene.FRect, null); } else { { const m_632: f32 = rt(f32, 8.0); return @as(?scene.FRect, scene.FRect{ .x = (x0_621 - m_632), .y = (y0_622 - m_632), .w = ((x1_623 - x0_621) + (rt(f32, 2.0) * m_632)), .h = ((y1_624 - y0_622) + (rt(f32, 2.0) * m_632)) }); } } }
+pub const parseAlign = m_parseAlign_597;
+pub const uiBounds = m_uiBounds_598;
+pub const eventKindName = m_eventKindName_599;
+pub const parseNodeKind = m_parseNodeKind_600;
+pub const parseAlignRaw = m_parseAlignRaw_601;
+pub const parseBindingKind = m_parseBindingKind_602;
+pub const parseLeaderNodeKind = m_parseLeaderNodeKind_603;
+pub const parseAppRouteKind = m_parseAppRouteKind_604;
+pub const parseTapButtonMap = m_parseTapButtonMap_605;
+pub const parseDragLock = m_parseDragLock_606;
+
+// ---- malm.snabb: pre-interned keyword cache & declarative EDN codecs ----
+var _sb_kw_cache: [20]snabb.api.value.Value = @splat(.nil);
+pub fn initKeywordCache() !void {
+    _sb_kw_cache[0] = try snabb.api.ns.kw("tap");
+    _sb_kw_cache[1] = try snabb.api.ns.kw("tap-button-map");
+    _sb_kw_cache[2] = try snabb.api.ns.kw("tap-drag");
+    _sb_kw_cache[3] = try snabb.api.ns.kw("drag-lock");
+    _sb_kw_cache[4] = try snabb.api.ns.kw("dwt");
+    _sb_kw_cache[5] = try snabb.api.ns.kw("lrm");
+    _sb_kw_cache[6] = try snabb.api.ns.kw("lmr");
+    _sb_kw_cache[7] = try snabb.api.ns.kw("off");
+    _sb_kw_cache[8] = try snabb.api.ns.kw("timeout");
+    _sb_kw_cache[9] = try snabb.api.ns.kw("sticky");
+    _sb_kw_cache[10] = try snabb.api.ns.kw("refraction");
+    _sb_kw_cache[11] = try snabb.api.ns.kw("bezel");
+    _sb_kw_cache[12] = try snabb.api.ns.kw("sharp");
+    _sb_kw_cache[13] = try snabb.api.ns.kw("highlight");
+    _sb_kw_cache[14] = try snabb.api.ns.kw("tint-alpha");
+    _sb_kw_cache[15] = try snabb.api.ns.kw("tint");
+    _sb_kw_cache[16] = try snabb.api.ns.kw("tint-r");
+    _sb_kw_cache[17] = try snabb.api.ns.kw("tint-g");
+    _sb_kw_cache[18] = try snabb.api.ns.kw("tint-b");
+    _sb_kw_cache[19] = try snabb.api.ns.kw("tint-a");
 }
-fn m_eventKindName_588(k_633: EventKind) [:0]const u8 {
-    switch (k_633) { .window_map => { return @as([:0]const u8, "window-map"); }, .window_unmap => { return @as([:0]const u8, "window-unmap"); }, .window_destroy => { return @as([:0]const u8, "window-destroy"); }, .window_title => { return @as([:0]const u8, "window-title"); }, .window_class => { return @as([:0]const u8, "window-class"); }, .window_tag => { return @as([:0]const u8, "window-tag"); }, .window_urgent => { return @as([:0]const u8, "window-urgent"); }, .window_fullscreen_req => { return @as([:0]const u8, "window-fullscreen-req"); }, .window_focus => { return @as([:0]const u8, "window-focus"); }, .bind_fire => { return @as([:0]const u8, "bind-fire"); }, .hold_start => { return @as([:0]const u8, "hold-start"); }, .hold_end => { return @as([:0]const u8, "hold-end"); }, .leader_enter => { return @as([:0]const u8, "leader-enter"); }, .leader_fire => { return @as([:0]const u8, "leader-fire"); }, .leader_cancel => { return @as([:0]const u8, "leader-cancel"); }, .overlay_key => { return @as([:0]const u8, "overlay-key"); }, .ui_click => { return @as([:0]const u8, "ui-click"); }, .lid_toggle => { return @as([:0]const u8, "lid-toggle"); }, .notification => { return @as([:0]const u8, "notification"); }, .notification_close => { return @as([:0]const u8, "notification-close"); }, .ipc_eval => { return @as([:0]const u8, "ipc-eval"); }, .emergency_reload => { return @as([:0]const u8, "emergency-reload"); }, .window_new => { return @as([:0]const u8, "window-new"); }, .output_change => { return @as([:0]const u8, "output-change"); }, .greetd => { return @as([:0]const u8, "greetd"); }, }
+inline fn sbKw(comptime idx: usize, comptime name: []const u8) CodecError!snabb.api.value.Value {
+    if (_sb_kw_cache[idx] == .nil) {
+        _sb_kw_cache[idx] = snabb.api.ns.kw(name) catch return CodecError.ApiError;
+    }
+    return _sb_kw_cache[idx];
 }
-fn m_parseNodeKind_589(s_635: []const u8) ?ui.NodeKind {
-    if (std.mem.eql(u8, s_635, @as([]const u8, "column"))) { return @as(?ui.NodeKind, ui.NodeKind.column); } else { if (std.mem.eql(u8, s_635, @as([]const u8, "row"))) { return @as(?ui.NodeKind, ui.NodeKind.row); } else { if (std.mem.eql(u8, s_635, @as([]const u8, "box"))) { return @as(?ui.NodeKind, ui.NodeKind.box); } else { if (std.mem.eql(u8, s_635, @as([]const u8, "text"))) { return @as(?ui.NodeKind, ui.NodeKind.text); } else { if (std.mem.eql(u8, s_635, @as([]const u8, "progress"))) { return @as(?ui.NodeKind, ui.NodeKind.progress); } else { if (std.mem.eql(u8, s_635, @as([]const u8, "input"))) { return @as(?ui.NodeKind, ui.NodeKind.input); } else { return @as(?ui.NodeKind, null); } } } } } }
+inline fn sbMapGet(m: snabb.api.value.Value, comptime idx: usize, comptime name: []const u8) CodecError!snabb.api.value.Value {
+    if (m == .nil or !snabb.api.coll.isMap(m)) return snabb.api.value.Value.nil;
+    const kw = try sbKw(idx, name);
+    return snabb.api.coll.mapGet(m, kw, .nil) catch return CodecError.ApiError;
 }
-fn m_parseAlignRaw_590(s_637: []const u8) ?ui.Align {
-    if (std.mem.eql(u8, s_637, @as([]const u8, "start"))) { return @as(?ui.Align, ui.Align.start); } else { if (std.mem.eql(u8, s_637, @as([]const u8, "center"))) { return @as(?ui.Align, ui.Align.center); } else { if (std.mem.eql(u8, s_637, @as([]const u8, "end"))) { return @as(?ui.Align, ui.Align.end); } else { return @as(?ui.Align, null); } } }
+inline fn sbNameBytes(v: snabb.api.value.Value) []const u8 {
+    if (v.is(.string)) return snabb.api.str.bytesOf(v);
+    if (v.is(.keyword)) return snabb.api.str.bytesOf(v.as(snabb.api.value.Keyword).sym.name);
+    return "";
 }
-fn m_parseBindingKind_591(s_639: []const u8) ?router.BindingKind {
-    if (std.mem.eql(u8, s_639, @as([]const u8, "press"))) { return @as(?router.BindingKind, router.BindingKind.press); } else { if (std.mem.eql(u8, s_639, @as([]const u8, "hold"))) { return @as(?router.BindingKind, router.BindingKind.hold); } else { return @as(?router.BindingKind, null); } }
+inline fn sbReadFloat(comptime F: type, v: snabb.api.value.Value) CodecError!F {
+    if (v.isFix()) return @as(F, @floatFromInt(v.fix()));
+    if (v.is(.double)) return @as(F, @floatCast(v.as(snabb.api.value.Double).v));
+    return CodecError.ExpectedNumber;
 }
-fn m_parseLeaderNodeKind_592(s_641: []const u8) ?router.LeaderNodeKind {
-    if (std.mem.eql(u8, s_641, @as([]const u8, "root"))) { return @as(?router.LeaderNodeKind, router.LeaderNodeKind.root); } else { if (std.mem.eql(u8, s_641, @as([]const u8, "prefix"))) { return @as(?router.LeaderNodeKind, router.LeaderNodeKind.prefix); } else { if (std.mem.eql(u8, s_641, @as([]const u8, "leaf"))) { return @as(?router.LeaderNodeKind, router.LeaderNodeKind.leaf); } else { return @as(?router.LeaderNodeKind, null); } } }
+inline fn sbReadInt(comptime I: type, v: snabb.api.value.Value) CodecError!I {
+    if (!v.isFix()) return CodecError.ExpectedNumber;
+    const raw = v.fix();
+    if (raw < std.math.minInt(I) or raw > std.math.maxInt(I)) return CodecError.ExpectedNumber;
+    return @intCast(raw);
 }
-fn m_parseAppRouteKind_593(s_643: []const u8) ?router.AppRouteKind {
-    if (std.mem.eql(u8, s_643, @as([]const u8, "pass"))) { return @as(?router.AppRouteKind, router.AppRouteKind.pass); } else { if (std.mem.eql(u8, s_643, @as([]const u8, "remap"))) { return @as(?router.AppRouteKind, router.AppRouteKind.remap); } else { if (std.mem.eql(u8, s_643, @as([]const u8, "leader"))) { return @as(?router.AppRouteKind, router.AppRouteKind.leader); } else { if (std.mem.eql(u8, s_643, @as([]const u8, "action"))) { return @as(?router.AppRouteKind, router.AppRouteKind.action); } else { return @as(?router.AppRouteKind, null); } } } }
+pub fn decodeTouchpadConfig(m: snabb.api.value.Value) CodecError!touchpad.Config {
+    var out: touchpad.Config = .{};
+    out.tap = true;
+    out.drag_lock = .off;
+    out.dwt = true;
+    {
+        const _v = try sbMapGet(m, 0, "tap");
+        if (_v != .nil) {
+            out.tap = (_v != .nil and _v != .false);
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 1, "tap-button-map");
+        if (_v != .nil) {
+            out.tap_button_map = blk_en: { const _s = sbNameBytes(_v); if (std.mem.eql(u8, _s, "lrm")) break :blk_en touchpad.TapButtonMap.lrm; if (std.mem.eql(u8, _s, "lmr")) break :blk_en touchpad.TapButtonMap.lmr; return CodecError.ExpectedEnum; };
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 2, "tap-drag");
+        if (_v != .nil) {
+            out.tap_drag = (_v != .nil and _v != .false);
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 3, "drag-lock");
+        if (_v != .nil) {
+            out.drag_lock = blk_en: { const _s = sbNameBytes(_v); if (std.mem.eql(u8, _s, "off")) break :blk_en touchpad.DragLock.off; if (std.mem.eql(u8, _s, "timeout")) break :blk_en touchpad.DragLock.timeout; if (std.mem.eql(u8, _s, "sticky")) break :blk_en touchpad.DragLock.sticky; return CodecError.InvalidDragLock; };
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 4, "dwt");
+        if (_v != .nil) {
+            out.dwt = (_v != .nil and _v != .false);
+        }
+    }
+    return out;
 }
-fn m_parseTapButtonMap_594(s_645: []const u8) ?touchpad.TapButtonMap {
-    if (std.mem.eql(u8, s_645, @as([]const u8, "lrm"))) { return @as(?touchpad.TapButtonMap, touchpad.TapButtonMap.lrm); } else { if (std.mem.eql(u8, s_645, @as([]const u8, "lmr"))) { return @as(?touchpad.TapButtonMap, touchpad.TapButtonMap.lmr); } else { return @as(?touchpad.TapButtonMap, null); } }
+pub fn encodeTouchpadConfig(v: touchpad.Config) CodecError!snabb.api.value.Value {
+    return blk_es: { var _mb = snabb.api.collections.MapBuilder.init(); _mb.put(try sbKw(0, "tap"), snabb.api.value.Value.makeBool((v).tap)) catch return CodecError.ApiError; _mb.put(try sbKw(1, "tap-button-map"), blk_ee: { switch ((v).tap_button_map) { .lrm => break :blk_ee try sbKw(5, "lrm"), .lmr => break :blk_ee try sbKw(6, "lmr"), } }) catch return CodecError.ApiError; _mb.put(try sbKw(2, "tap-drag"), snabb.api.value.Value.makeBool((v).tap_drag)) catch return CodecError.ApiError; _mb.put(try sbKw(3, "drag-lock"), blk_ee: { switch ((v).drag_lock) { .off => break :blk_ee try sbKw(7, "off"), .timeout => break :blk_ee try sbKw(8, "timeout"), .sticky => break :blk_ee try sbKw(9, "sticky"), } }) catch return CodecError.ApiError; _mb.put(try sbKw(4, "dwt"), snabb.api.value.Value.makeBool((v).dwt)) catch return CodecError.ApiError; break :blk_es _mb.finish() catch return CodecError.ApiError; };
 }
-fn m_parseDragLock_595(s_647: []const u8) ?touchpad.DragLock {
-    if (std.mem.eql(u8, s_647, @as([]const u8, "off"))) { return @as(?touchpad.DragLock, touchpad.DragLock.off); } else { if (std.mem.eql(u8, s_647, @as([]const u8, "timeout"))) { return @as(?touchpad.DragLock, touchpad.DragLock.timeout); } else { if (std.mem.eql(u8, s_647, @as([]const u8, "sticky"))) { return @as(?touchpad.DragLock, touchpad.DragLock.sticky); } else { return @as(?touchpad.DragLock, null); } } }
+pub fn decodeGlassOverride(m: snabb.api.value.Value) CodecError!scene.GlassOverride {
+    var out: scene.GlassOverride = .{};
+    out.refraction = std.math.nan(f32);
+    out.bezel = std.math.nan(f32);
+    out.sharp = std.math.nan(f32);
+    out.highlight = std.math.nan(f32);
+    out.tint_r = std.math.nan(f32);
+    out.tint_g = std.math.nan(f32);
+    out.tint_b = std.math.nan(f32);
+    out.tint_a = std.math.nan(f32);
+    {
+        const _v = try sbMapGet(m, 10, "refraction");
+        if (_v != .nil) {
+            out.refraction = (try sbReadFloat(f32, _v));
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 11, "bezel");
+        if (_v != .nil) {
+            out.bezel = (try sbReadFloat(f32, _v));
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 12, "sharp");
+        if (_v != .nil) {
+            out.sharp = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (try sbReadFloat(f32, _v))));
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 13, "highlight");
+        if (_v != .nil) {
+            out.highlight = (try sbReadFloat(f32, _v));
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 14, "tint-alpha");
+        if (_v != .nil) {
+            out.tint_a = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (try sbReadFloat(f32, _v))));
+        }
+    }
+    {
+        const _cv = try sbMapGet(m, 15, "tint");
+        if (_cv.is(.string)) {
+            const _tc = ui.color_parse_hex(snabb.api.str.bytesOf(_cv), 1.0);
+            out.tint_r = _tc.r;
+            out.tint_g = _tc.g;
+            out.tint_b = _tc.b;
+        }
+    }
+    return out;
 }
-fn m_decodeTouchpadConfig_596(m_649: snabb.api.value.Value) CodecError!touchpad.Config {
-    { var cfg_651: touchpad.Config = touchpad.Config{ .tap = rt(bool, true), .tap_button_map = touchpad.TapButtonMap.lrm, .tap_drag = rt(bool, true), .drag_lock = touchpad.DragLock.off, .dwt = rt(bool, true) }; _ = &cfg_651; _ = blk11: { { const v_652: snabb.api.value.Value = (try m_edn_get_581(m_649, @as([:0]const u8, "tap"))); if (!m_val_nil__577(v_652)) { { const vblk12: bool = m_val_bool_578(v_652); cfg_651.tap = vblk12; } break :blk11 rt(bool, false); } else { break :blk11 rt(bool, false); } } }; _ = blk13: { { const v_653: snabb.api.value.Value = (try m_edn_get_581(m_649, @as([:0]const u8, "tap-button-map"))); if (!m_val_nil__577(v_653)) { if (m_parse_tap_map_val_583(v_653)) |ev_654| { { const vblk14: touchpad.TapButtonMap = ev_654; cfg_651.tap_button_map = vblk14; } break :blk13 rt(bool, false); } else { _ = (try m_fail_codec_582(CodecError.InvalidTapButtonMap)); break :blk13 rt(bool, false); } } else { break :blk13 rt(bool, false); } } }; _ = blk15: { { const v_655: snabb.api.value.Value = (try m_edn_get_581(m_649, @as([:0]const u8, "tap-drag"))); if (!m_val_nil__577(v_655)) { { const vblk16: bool = m_val_bool_578(v_655); cfg_651.tap_drag = vblk16; } break :blk15 rt(bool, false); } else { break :blk15 rt(bool, false); } } }; _ = blk17: { { const v_656: snabb.api.value.Value = (try m_edn_get_581(m_649, @as([:0]const u8, "drag-lock"))); if (!m_val_nil__577(v_656)) { if (m_parse_drag_lock_val_584(v_656)) |ev_657| { { const vblk18: touchpad.DragLock = ev_657; cfg_651.drag_lock = vblk18; } break :blk17 rt(bool, false); } else { _ = (try m_fail_codec_582(CodecError.InvalidDragLock)); break :blk17 rt(bool, false); } } else { break :blk17 rt(bool, false); } } }; _ = blk19: { { const v_658: snabb.api.value.Value = (try m_edn_get_581(m_649, @as([:0]const u8, "dwt"))); if (!m_val_nil__577(v_658)) { { const vblk20: bool = m_val_bool_578(v_658); cfg_651.dwt = vblk20; } break :blk19 rt(bool, false); } else { break :blk19 rt(bool, false); } } }; return @as(CodecError!touchpad.Config, cfg_651); }
+pub fn encodeGlassOverride(v: scene.GlassOverride) CodecError!snabb.api.value.Value {
+    return blk_es: { var _mb = snabb.api.collections.MapBuilder.init(); _mb.put(try sbKw(10, "refraction"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).refraction))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(11, "bezel"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).bezel))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(12, "sharp"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).sharp))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(13, "highlight"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).highlight))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(16, "tint-r"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_r))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(17, "tint-g"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_g))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(18, "tint-b"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_b))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(19, "tint-a"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_a))) catch return CodecError.ApiError)) catch return CodecError.ApiError; break :blk_es _mb.finish() catch return CodecError.ApiError; };
 }
-fn m_decodeGlassOverride_597(m_659: snabb.api.value.Value) CodecError!scene.GlassOverride {
-    { var o_661: scene.GlassOverride = scene.GlassOverride{ .refraction = std.math.nan(f32), .bezel = std.math.nan(f32), .sharp = std.math.nan(f32), .highlight = std.math.nan(f32), .tint_r = std.math.nan(f32), .tint_g = std.math.nan(f32), .tint_b = std.math.nan(f32), .tint_a = std.math.nan(f32) }; _ = &o_661; _ = blk21: { { const v_662: snabb.api.value.Value = (try m_edn_get_581(m_659, @as([:0]const u8, "refraction"))); if (!m_val_nil__577(v_662)) { { const vblk22: f32 = (try m_val_float_580(v_662)); o_661.refraction = vblk22; } break :blk21 rt(bool, false); } else { break :blk21 rt(bool, false); } } }; _ = blk23: { { const v_663: snabb.api.value.Value = (try m_edn_get_581(m_659, @as([:0]const u8, "bezel"))); if (!m_val_nil__577(v_663)) { { const vblk24: f32 = (try m_val_float_580(v_663)); o_661.bezel = vblk24; } break :blk23 rt(bool, false); } else { break :blk23 rt(bool, false); } } }; _ = blk25: { { const v_664: snabb.api.value.Value = (try m_edn_get_581(m_659, @as([:0]const u8, "sharp"))); if (!m_val_nil__577(v_664)) { { const vblk26: f32 = @max(rt(f32, 0.0), @min((try m_val_float_580(v_664)), rt(f32, 1.0))); o_661.sharp = vblk26; } break :blk25 rt(bool, false); } else { break :blk25 rt(bool, false); } } }; _ = blk27: { { const v_665: snabb.api.value.Value = (try m_edn_get_581(m_659, @as([:0]const u8, "highlight"))); if (!m_val_nil__577(v_665)) { { const vblk28: f32 = (try m_val_float_580(v_665)); o_661.highlight = vblk28; } break :blk27 rt(bool, false); } else { break :blk27 rt(bool, false); } } }; _ = blk29: { { const tv_666: snabb.api.value.Value = (try m_edn_get_581(m_659, @as([:0]const u8, "tint"))); if (m_val_str__579(tv_666)) { { const tc_667: ui.Color = m_parse_color_val_585(tv_666); { const vblk30: f32 = (tc_667).r; o_661.tint_r = vblk30; } { const vblk31: f32 = (tc_667).g; o_661.tint_g = vblk31; } { const vblk32: f32 = (tc_667).b; o_661.tint_b = vblk32; } break :blk29 rt(bool, false); } } else { break :blk29 rt(bool, false); } } }; _ = blk33: { { const ta_668: snabb.api.value.Value = (try m_edn_get_581(m_659, @as([:0]const u8, "tint-alpha"))); if (!m_val_nil__577(ta_668)) { { const vblk34: f32 = @max(rt(f32, 0.0), @min((try m_val_float_580(ta_668)), rt(f32, 1.0))); o_661.tint_a = vblk34; } break :blk33 rt(bool, false); } else { break :blk33 rt(bool, false); } } }; return @as(CodecError!scene.GlassOverride, o_661); }
-}
-pub const parseAlign = m_parseAlign_586;
-pub const uiBounds = m_uiBounds_587;
-pub const eventKindName = m_eventKindName_588;
-pub const parseNodeKind = m_parseNodeKind_589;
-pub const parseAlignRaw = m_parseAlignRaw_590;
-pub const parseBindingKind = m_parseBindingKind_591;
-pub const parseLeaderNodeKind = m_parseLeaderNodeKind_592;
-pub const parseAppRouteKind = m_parseAppRouteKind_593;
-pub const parseTapButtonMap = m_parseTapButtonMap_594;
-pub const parseDragLock = m_parseDragLock_595;
-pub const decodeTouchpadConfig = m_decodeTouchpadConfig_596;
-pub const decodeGlassOverride = m_decodeGlassOverride_597;
