@@ -138,7 +138,7 @@
                           w)))
                     wins)))))
 
-(declare map-window)
+(declare map-window focus-fullscreen)
 
 (defn solve-ws
   "Compute {:windows [...] :tab-bars [...]} for workspace WS as if it showed."
@@ -336,7 +336,9 @@
   was, over a rule's workspace and float. One a rule says to :await-place
   (a Rex pane window the hub has not placed yet, T440) maps hidden and
   without the focus until a reconcile names it or release-awaiting lets it
-  show: tiled beside the tab group for a frame first, it would flicker."
+  show: tiled beside the tab group for a frame first, it would flicker. One a
+  rule says to :fullscreen (a tiled window) covers its workspace's output from
+  its first frame, with no gaps, border or glass."
   [st {:keys [id class title tag at]}]
   (if (contains? (:windows st) id)
     st
@@ -367,18 +369,21 @@
                          (update-in [:ws-order ws] (fnil conj []) id))
                await? (-> (update-in [:ws-hidden ws] (fnil conj #{}) id)
                           (assoc-in [:awaiting id] (or at 0))))]
-      (cond
-        await? st
-        (and (= ws (:active-ws st)) (not (:no-focus rule)))
-        ;; A window opened over a fullscreen one would take the keys unseen: the
-        ;; fullscreen ends, as when focusing a window under it.
-        (-> st
-            (assoc :focused id)
-            (note-focus ws id)
-            (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
-        (and (= ws (:active-ws st)) (nil? (:focused st)))
-        (-> st (assoc :focused id) (note-focus ws id))
-        :else st))))
+      (let [st (cond
+                 await? st
+                 (and (= ws (:active-ws st)) (not (:no-focus rule)))
+                 ;; A window opened over a fullscreen one would take the keys
+                 ;; unseen: the fullscreen ends, as when focusing a window under it.
+                 (-> st
+                     (assoc :focused id)
+                     (note-focus ws id)
+                     (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
+                 (and (= ws (:active-ws st)) (nil? (:focused st)))
+                 (-> st (assoc :focused id) (note-focus ws id))
+                 :else st)]
+        (if (and (:fullscreen rule) (not floating?) (not await?))
+          (-> st (assoc-in [:ws-fullscreen ws] id) (focus-fullscreen id))
+          st)))))
 
 (defn heir
   "The tab that shows once ACTIVE goes from OLD, the tab order it was in,

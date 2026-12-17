@@ -495,6 +495,23 @@
     (testing "A window that goes fullscreen takes the focus"
       (let [st (state/toggle-fullscreen st 1)]
         (is (= 1 (:focused st)))))
+    (testing "A :fullscreen rule's window covers its workspace's output from its first frame"
+      (let [st (state/set-rule st {:name "yt" :class #"^yt$" :workspace 5 :fullscreen true})
+            st (state/map-window st {:id 7 :class "yt"})
+            r (state/predict-window st {:id 8 :class "yt"})
+            [shown] (:windows (state/solve-ws st 5))]
+        (is (= 7 (get-in st [:ws-fullscreen 5])))
+        (is (= {:id 7 :x 0 :y 0 :w 1600 :h 1000 :border-w 0 :fullscreen true}
+               (select-keys shown [:id :x :y :w :h :border-w :fullscreen])))
+        (is (not (:glass shown)) "no glass, gaps or border around it")
+        (is (= [1600 1000 true] [(:w r) (:h r) (:fullscreen r)]) "its initial configure is fullscreen")
+        (is (= 1 (:active-ws st)) "mapping it on another workspace does not switch to it")
+        (is (= [1 2] (mapv :id (:windows (state/solve-active st)))) "the shown workspace keeps its tiling")))
+    (testing "A :fullscreen rule does not make a floating window fullscreen"
+      (let [st (-> st
+                   (state/set-rule {:name "f" :class #"^f$" :float true :fullscreen true})
+                   (state/map-window {:id 9 :class "f"}))]
+        (is (nil? (get-in st [:ws-fullscreen 1])))))
     (testing "A window moved onto the shown workspace with nothing focused takes the focus"
       (let [st (-> (fx/rules-state)
                    (state/map-window {:id 6 :class "foot"})
