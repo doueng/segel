@@ -1087,6 +1087,7 @@ fn frameAuditF(args: []Value) E!Value {
         try kwV("enabled"),         if (a.enabled) Value.true else Value.false,
         try kwV("frames-audited"),  Value.makeFix(@intCast(a.frames_audited)),
         try kwV("ui-desync"),       Value.makeFix(@intCast(a.ui_desync_frames)),
+        try kwV("tab-leak"),        Value.makeFix(@intCast(a.tab_leak_frames)),
         try kwV("blank-pane"),      Value.makeFix(@intCast(a.blank_pane_frames)),
         try kwV("hole"),            Value.makeFix(@intCast(a.hole_frames)),
         try kwV("reversal"),        Value.makeFix(@intCast(a.reversal_frames)),

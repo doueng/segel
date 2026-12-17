@@ -19,6 +19,7 @@ pub const FrameAudit = struct {
     enabled: bool = false,
     frames_audited: u64 = 0,
     ui_desync_frames: u64 = 0,
+    tab_leak_frames: u64 = 0,
     blank_pane_frames: u64 = 0,
     hole_frames: u64 = 0,
     reversal_frames: u64 = 0,
@@ -90,6 +91,27 @@ pub const FrameAudit = struct {
                     self.ui_desync_frames += 1;
                     break;
                 }
+            }
+        }
+
+        // 1b. Tab-indicator containment check: on EVERY frame (including mid-spring),
+        //     every sliding tab indicator must stay horizontally within its bar's pill groups
+        //     (uses `groups` rather than `quads` because the active pill itself is transparent).
+        for (scene.ui_tree.quads[0..scene.ui_tree.quads_len]) |ind| {
+            if (ind.anim_id == 0 or ind.anim_id >= 100 or ind.opacity <= 0.05) continue;
+            var min_x: f32 = 1e9;
+            var max_x: f32 = -1e9;
+            var found_pill = false;
+            for (scene.ui_tree.groups[0..scene.ui_tree.groups_len]) |g| {
+                if (g.id < 100) continue;
+                if (@abs(g.y - ind.y) >= 2.0) continue;
+                min_x = @min(min_x, g.x);
+                max_x = @max(max_x, g.x + g.w);
+                found_pill = true;
+            }
+            if (found_pill and (ind.x < min_x - 0.5 or ind.x + ind.w > max_x + 0.5)) {
+                self.tab_leak_frames += 1;
+                break;
             }
         }
 

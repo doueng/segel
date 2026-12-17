@@ -300,6 +300,53 @@ test "tab pills do not move with :tab-ms 0 or when the bar is another (T440)" {
     try std.testing.expect(!m.active());
 }
 
+test "sliding active tab indicator never leaks outside tab 1 (left) or last tab (right) and damage covers overshoot" {
+    var m = motion_mod.UiMotion{ .ms = 200 };
+    const t = &motion_tree;
+    // Bar spans [8, 1590] with 4 tabs + sliding indicator (id=1) starting on tab 4 (x=1200, w=390)
+    setPills(t, &.{ .{ 1, 1200, 390 }, .{ 101, 8, 390 }, .{ 102, 405, 390 }, .{ 103, 802, 390 }, .{ 104, 1200, 390 } });
+    m.capture(t);
+    m.start(t);
+
+    // Move active indicator to tab 1 (x=8): at peak spring (t~0.42), unclamped x would be ~-56 px!
+    m.capture(t);
+    setPills(t, &.{ .{ 1, 8, 390 }, .{ 101, 8, 390 }, .{ 102, 405, 390 }, .{ 103, 802, 390 }, .{ 104, 1200, 390 } });
+    m.start(t);
+    try std.testing.expect(m.active());
+    var ms: i64 = 1000;
+    while (ms <= 1200) : (ms += 10) {
+        _ = m.apply(t, ms);
+        try std.testing.expect(t.quads[0].x >= 8.0);
+        try std.testing.expect(t.quads[0].x + t.quads[0].w <= 1590.001);
+    }
+    try std.testing.expect(!m.active());
+
+    // Move active indicator back to tab 4 (x=1200): must never leak right of 1590
+    m.capture(t);
+    setPills(t, &.{ .{ 1, 1200, 390 }, .{ 101, 8, 390 }, .{ 102, 405, 390 }, .{ 103, 802, 390 }, .{ 104, 1200, 390 } });
+    m.start(t);
+    ms = 2000;
+    while (ms <= 2200) : (ms += 10) {
+        _ = m.apply(t, ms);
+        try std.testing.expect(t.quads[0].x >= 8.0);
+        try std.testing.expect(t.quads[0].x + t.quads[0].w <= 1590.001);
+    }
+
+    // Move active indicator to middle tab 2 (x=405): spring bounces left of 405, and final damage must still cover peak min_x
+    m.capture(t);
+    setPills(t, &.{ .{ 1, 405, 390 }, .{ 101, 8, 390 }, .{ 102, 405, 390 }, .{ 103, 802, 390 }, .{ 104, 1200, 390 } });
+    m.start(t);
+    var min_x: f32 = 1e9;
+    var final_bounds: ?motion_mod.Rect = null;
+    ms = 3000;
+    while (ms <= 3200) : (ms += 10) {
+        if (m.apply(t, ms)) |b| final_bounds = b;
+        min_x = @min(min_x, t.quads[0].x);
+    }
+    try std.testing.expect(min_x < 405.0);
+    try std.testing.expect(final_bounds.?.x <= min_x + 0.01);
+}
+
 test "easeOut runs from 0 to 1, fast first" {
     try std.testing.expectEqual(@as(f32, 0), scene_mod.easeOut(0));
     try std.testing.expectEqual(@as(f32, 1), scene_mod.easeOut(1));
