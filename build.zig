@@ -84,6 +84,7 @@ pub fn build(b: *std.Build) void {
     mod.addImport("sgtg2", sgtg2);
     mod.addIncludePath(gen_headers.getDirectory());
     mod.addCMacro("WLR_USE_UNSTABLE", "1");
+    mod.addCSourceFile(.{ .file = b.path("src/hotswap_guard.c"), .flags = &.{"-std=c11"} });
 
     // Zig 0.17 has no @cImport: src/c.h is translated here, with the
     // libraries' pkg-config include paths, into the module src/c.zig re-exports.
@@ -160,6 +161,7 @@ pub fn build(b: *std.Build) void {
     tmod.addImport("sys", sys);
     tmod.addImport("trace", trace);
     tmod.addImport("sgtg2", sgtg2);
+    tmod.addCSourceFile(.{ .file = b.path("src/hotswap_guard.c"), .flags = &.{"-std=c11"} });
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Zig unit and invariant tests, and that segel reaches into no other project");

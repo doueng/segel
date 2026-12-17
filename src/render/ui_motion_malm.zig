@@ -2,128 +2,128 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const safe_mode = builtin.mode == .debug or builtin.mode == .safe;
-fn rt(comptime T: type, v: T) T {
-    var x: T = v;
-    _ = &x;
-    return x;
+fn rt(comptime m__T: type, m__v: m__T) m__T {
+    var m__x: m__T = m__v;
+    _ = &m__x;
+    return m__x;
 }
-fn mneg(v: anytype) bool {
-    if (comptime @typeInfo(@TypeOf(v)).int.signedness == .signed) return v < 0;
+fn mneg(m__v: anytype) bool {
+    if (comptime @typeInfo(@TypeOf(m__v)).int.signedness == .signed) return m__v < 0;
     return false;
 }
 /// Malm's rem is total apart from a zero divisor: a signed divisor of -1
 /// gives 0. Zig's @rem(MIN, -1) is LLVM srem's undefined case, which
 /// ReleaseSafe does not check (T500: it printed garbage or hung).
-fn mrem(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    if (comptime @typeInfo(@TypeOf(a)).int.signedness == .signed) {
-        if (b == -1) return 0;
+fn mrem(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    if (comptime @typeInfo(@TypeOf(m__a)).int.signedness == .signed) {
+        if (m__b == -1) return 0;
     }
-    return @rem(a, b);
+    return @rem(m__a, m__b);
 }
-fn mshl(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshl(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a << @as(std.math.Log2Int(T), @intCast(b));
+    return m__a << @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-fn mshr(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshr(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a >> @as(std.math.Log2Int(T), @intCast(b));
+    return m__a >> @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-inline fn maget(a: anytype, idx: anytype) @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+inline fn maget(m__a: anytype, m__idx: anytype) @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    return a[@as(usize, @intCast(idx))];
+    return m__a[@as(usize, @intCast(m__idx))];
 }
 /// A pointer to an array's element at idx (aget-ref), index checked as maget.
-inline fn magetp(a: anytype, idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+inline fn magetp(m__a: anytype, m__idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    return &a[@as(usize, @intCast(idx))];
+    return &m__a[@as(usize, @intCast(m__idx))];
 }
 /// A slice's element at idx: Malm's index check, under safe_mode only.
-inline fn msget(s: anytype, idx: anytype) @typeInfo(@TypeOf(s)).pointer.child {
+inline fn msget(m__s: anytype, m__idx: anytype) @typeInfo(@TypeOf(m__s)).pointer.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= s.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(idx))];
+    return m__s[@as(usize, @intCast(m__idx))];
 }
 /// Elements lo up to hi of s: lo <= hi <= s.len, checked under safe_mode.
-inline fn msub(comptime T: type, s: []const T, lo: anytype, hi: anytype) []const T {
+inline fn msub(comptime m__T: type, m__s: []const m__T, m__lo: anytype, m__hi: anytype) []const m__T {
     if (comptime safe_mode) {
-        if (mneg(lo) or mneg(hi) or lo > hi or hi > s.len) @panic("index out of bounds");
+        if (mneg(m__lo) or mneg(m__hi) or m__lo > m__hi or m__hi > m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(lo))..@as(usize, @intCast(hi))];
+    return m__s[@as(usize, @intCast(m__lo))..@as(usize, @intCast(m__hi))];
 }
 /// Struct invariants of everything *p holds, innermost first: what malm
 /// checks at calls and returns (malm.interp/check-deep-inv). A struct with
 /// an :invariant declares it as malm_inv.
-fn mcarries(comptime T: type) bool {
-    switch (@typeInfo(T)) {
-        .@"struct" => |s| {
-            if (@hasDecl(T, "malm_inv")) return true;
-            inline for (s.field_types) |ft| if (comptime mcarries(ft)) return true;
+fn mcarries(comptime m__T: type) bool {
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            if (@hasDecl(m__T, "malm_inv")) return true;
+            inline for (m__s.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
             return false;
         },
-        .@"union" => |u| {
-            inline for (u.field_types) |ft| if (comptime mcarries(ft)) return true;
+        .@"union" => |m__u| {
+            inline for (m__u.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
             return false;
         },
-        .array => |a| return mcarries(a.child),
-        .optional => |o| return mcarries(o.child),
-        .error_union => |e| return mcarries(e.payload),
+        .array => |m__a| return mcarries(m__a.child),
+        .optional => |m__o| return mcarries(m__o.child),
+        .error_union => |m__e| return mcarries(m__e.payload),
         else => return false,
     }
 }
-fn mdeep(p: anytype) void {
-    const T = @TypeOf(p.*);
-    if (comptime !mcarries(T)) return;
-    switch (@typeInfo(T)) {
-        .@"struct" => |s| {
-            inline for (s.field_names) |fname| mdeep(&@field(p.*, fname));
-            if (comptime @hasDecl(T, "malm_inv")) T.malm_inv(p);
+fn mdeep(m__p: anytype) void {
+    const m__T = @TypeOf(m__p.*);
+    if (comptime !mcarries(m__T)) return;
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            inline for (m__s.field_names) |m__fname| mdeep(&@field(m__p.*, m__fname));
+            if (comptime @hasDecl(m__T, "malm_inv")) m__T.malm_inv(m__p);
         },
-        .@"union" => switch (p.*) {
-            inline else => |*x| mdeep(x),
+        .@"union" => switch (m__p.*) {
+            inline else => |*m__x| mdeep(m__x),
         },
-        .array => for (p) |*x| mdeep(x),
-        .optional => if (p.*) |*x| mdeep(x),
-        .error_union => if (p.*) |*x| mdeep(x) else |_| {},
+        .array => for (m__p) |*m__x| mdeep(m__x),
+        .optional => if (m__p.*) |*m__x| mdeep(m__x),
+        .error_union => if (m__p.*) |*m__x| mdeep(m__x) else |_| {},
         else => {},
     }
 }
-fn mchk(v: anytype) @TypeOf(v) {
-    if (comptime safe_mode) mdeep(&v);
-    return v;
+fn mchk(m__v: anytype) @TypeOf(m__v) {
+    if (comptime safe_mode) mdeep(&m__v);
+    return m__v;
 }
-fn mchkp(p: anytype) @TypeOf(p) {
-    if (comptime safe_mode) mdeep(p);
-    return p;
+fn mchkp(m__p: anytype) @TypeOf(m__p) {
+    if (comptime safe_mode) mdeep(m__p);
+    return m__p;
 }
-inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) @TypeOf(a) {
+inline fn maset(m__a: anytype, m__idx: anytype, m__v: @typeInfo(@TypeOf(m__a)).array.child) @TypeOf(m__a) {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    var out_a = a;
-    out_a[@as(usize, @intCast(idx))] = v;
-    return out_a;
+    var m__out_a = m__a;
+    m__out_a[@as(usize, @intCast(m__idx))] = m__v;
+    return m__out_a;
 }
 const ui = @import("ui_malm.zig");
 const limits = @import("../limits.zig");
-pub const Kind = enum { move, enter, exit };
+pub const Kind = enum(u8) { move, enter, exit };
 pub const max_groups: usize = 32;
 pub const max_parts: usize = 4;
 pub const max_entries: usize = 64;
 pub const max_ghosts: usize = 128;
-pub const Rect = struct {
+pub const Rect = extern struct {
     x: f32 = 0.0,
     y: f32 = 0.0,
     w: f32 = 0.0,
@@ -139,7 +139,7 @@ pub const Rect = struct {
 
     pub const dot = m_rect_dot_293;
 };
-pub const Entry = struct {
+pub const Entry = extern struct {
     id: u32 = 0,
     kind: Kind = .move,
     from: Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
@@ -153,13 +153,13 @@ pub const Entry = struct {
     runs: PartRuns = undefined,
     nr: usize = 0,
 };
-pub const Seen = struct {
+pub const Seen = extern struct {
     id: u32 = 0,
     drawn: Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
     quads: PartQuads = undefined,
     nq: usize = 0,
 };
-pub const UiMotion = struct {
+pub const UiMotion = extern struct {
     ms: u32 = 0,
     entries: EntryArr = undefined,
     len: usize = 0,
@@ -236,3 +236,64 @@ pub const rect_seed = m_rect_seed_292;
 pub const rect_dot = m_rect_dot_293;
 pub const spring = m_spring_294;
 pub const ease = m_ease_295;
+pub const MalmModuleHeader = extern struct {
+    magic: u32 = 0x4D4C4D31,
+    abi_version: u32 = 1,
+    schema_hash: u64,
+    vtable_size: u32,
+    module_name: [*:0]const u8,
+    build_seq: u64,
+    vtable_ptr: *const anyopaque,
+};
+pub const UiMotionVTable_abi_version: u32 = 1;
+pub const UiMotionVTable_schema_hash: u64 = 0xef76bd81618802a7;
+pub const UiMotionVTable = extern struct {
+    lerp: *const fn (Rect, Rect, f32) callconv(.c) Rect,
+    same: *const fn (Rect, Rect) callconv(.c) bool,
+    join: *const fn (Rect, Rect) callconv(.c) Rect,
+    seed: *const fn (Rect) callconv(.c) Rect,
+    dot: *const fn (Rect) callconv(.c) Rect,
+    spring: *const fn (f32) callconv(.c) f32,
+    ease: *const fn (Kind, f32) callconv(.c) f32,
+    active: *const fn (*const UiMotion) callconv(.c) bool,
+};
+fn hs_wrap_UiMotionVTable_lerp(a0: Rect, a1: Rect, a2: f32) callconv(.c) Rect {
+    return m_rect_lerp_289(a0, a1, a2);
+}
+fn hs_wrap_UiMotionVTable_same(a0: Rect, a1: Rect) callconv(.c) bool {
+    return m_rect_same_290(a0, a1);
+}
+fn hs_wrap_UiMotionVTable_join(a0: Rect, a1: Rect) callconv(.c) Rect {
+    return m_rect_join_291(a0, a1);
+}
+fn hs_wrap_UiMotionVTable_seed(a0: Rect) callconv(.c) Rect {
+    return m_rect_seed_292(a0);
+}
+fn hs_wrap_UiMotionVTable_dot(a0: Rect) callconv(.c) Rect {
+    return m_rect_dot_293(a0);
+}
+fn hs_wrap_UiMotionVTable_spring(a0: f32) callconv(.c) f32 {
+    return m_spring_294(a0);
+}
+fn hs_wrap_UiMotionVTable_ease(a0: Kind, a1: f32) callconv(.c) f32 {
+    return m_ease_295(a0, a1);
+}
+fn hs_wrap_UiMotionVTable_active(a0: *const UiMotion) callconv(.c) bool {
+    return m_motion_active_296(a0);
+}
+pub const UiMotionVTable_default: UiMotionVTable = .{
+    .lerp = &hs_wrap_UiMotionVTable_lerp,
+    .same = &hs_wrap_UiMotionVTable_same,
+    .join = &hs_wrap_UiMotionVTable_join,
+    .seed = &hs_wrap_UiMotionVTable_seed,
+    .dot = &hs_wrap_UiMotionVTable_dot,
+    .spring = &hs_wrap_UiMotionVTable_spring,
+    .ease = &hs_wrap_UiMotionVTable_ease,
+    .active = &hs_wrap_UiMotionVTable_active,
+};
+comptime {
+    if (@typeInfo(Rect).@"struct".layout != .@"extern") @compileError("hotswap state must be extern struct");
+    _ = @sizeOf(Rect);
+    if (@typeInfo(UiMotion).@"struct".layout != .@"extern") @compileError("hotswap state must be extern struct");
+    _ = @sizeOf(UiMotion);
+}

@@ -24,6 +24,7 @@ const ui_mod = @import("../render/ui.zig");
 const db_mod = @import("db.zig");
 const greetd_mod = @import("greetd.zig");
 const codecs = @import("codecs_malm.zig");
+const hotswap = @import("../hotswap.zig");
 
 var comp_bytes: [@sizeOf(comp_mod.Compositor)]u8 align(@alignOf(comp_mod.Compositor)) = @splat(0);
 pub const comp: *comp_mod.Compositor = @ptrCast(&comp_bytes);
@@ -1216,6 +1217,42 @@ fn defN(n: *api.value.Namespace, name: []const u8, f: *const fn ([]Value) E!Valu
     _ = try api.ns.defNative(n, name, try api.builtins.makeNative(s, f));
 }
 
+fn hotswapLoadF(args: []Value) E!Value {
+    try arity(args, 2, "hotswap-load!");
+    const slot_name = if (args[0].isKeyword()) args[0].asKeyword().name else if (args[0].isString()) args[0].asString().slice() else return fail("hotswap-load!: slot must be keyword or string", .{});
+    if (!args[1].isString()) return fail("hotswap-load!: path must be string", .{});
+    const path = args[1].asString().slice();
+    const id = hotswap.slotIdByName(slot_name) orelse return fail("hotswap-load!: unknown slot {s}", .{slot_name});
+    const seq = hotswap.loadSlot(id, path) catch |err| return fail("hotswap-load!: {s}", .{@errorName(err)});
+    return Value.makeInt(@intCast(seq));
+}
+
+fn hotswapSchemaF(args: []Value) E!Value {
+    try arity(args, 1, "hotswap-schema");
+    const slot_name = if (args[0].isKeyword()) args[0].asKeyword().name else if (args[0].isString()) args[0].asString().slice() else return fail("hotswap-schema: slot must be keyword or string", .{});
+    const id = hotswap.slotIdByName(slot_name) orelse return Value.nil;
+    var buf: [16]u8 = undefined;
+    const hex = std.fmt.bufPrint(&buf, "{x:0>16}", .{hotswap.hot_slots[id].expected_schema_hash}) catch unreachable;
+    return api.value.makeString(hex);
+}
+
+fn hotswapStatusF(args: []Value) E!Value {
+    try arity(args, 1, "hotswap-status");
+    const slot_name = if (args[0].isKeyword()) args[0].asKeyword().name else if (args[0].isString()) args[0].asString().slice() else return fail("hotswap-status: slot must be keyword or string", .{});
+    const id = hotswap.slotIdByName(slot_name) orelse return Value.nil;
+    const s = &hotswap.hot_slots[id];
+    var hex_buf: [16]u8 = undefined;
+    const hex = std.fmt.bufPrint(&hex_buf, "{x:0>16}", .{s.expected_schema_hash}) catch unreachable;
+    var m = api.collections.MapBuilder.init();
+    try m.put(try api.ns.kw("schema-hash"), try api.value.makeString(hex));
+    try m.put(try api.ns.kw("active-seq"), Value.makeInt(@intCast(s.active_seq)));
+    try m.put(try api.ns.kw("swap-count"), Value.makeInt(@intCast(s.swap_count)));
+    try m.put(try api.ns.kw("rollback-count"), Value.makeInt(@intCast(s.rollback_count)));
+    try m.put(try api.ns.kw("needs-reapply"), Value.makeBool(s.needs_reapply));
+    try m.put(try api.ns.kw("last-fault"), try api.value.makeString(s.lastFaultSlice()));
+    return m.finish();
+}
+
 pub fn define() !void {
     const n = try api.ns.findOrCreateNs(try api.ns.intern(null, "segel.core"));
     try defN(n, "step!", stepF);
@@ -1279,4 +1316,7 @@ pub fn define() !void {
     try defN(n, "db-open!", db_mod.dbOpenF);
     try defN(n, "db-exec!", db_mod.dbExecF);
     try defN(n, "db-query", db_mod.dbQueryF);
+    try defN(n, "hotswap-load!", hotswapLoadF);
+    try defN(n, "hotswap-schema", hotswapSchemaF);
+    try defN(n, "hotswap-status", hotswapStatusF);
 }

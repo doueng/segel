@@ -14,7 +14,8 @@
 ;; A pill's rect in logical pixels. :methods make Rect.lerp(a, b, k) and
 ;; friends Zig methods.
 (defstruct Rect [^f32 x ^f32 y ^f32 w ^f32 h]
-  {:defaults {:x 0.0 :y 0.0 :w 0.0 :h 0.0}
+  {:extern true
+   :defaults {:x 0.0 :y 0.0 :w 0.0 :h 0.0}
    :methods {:lerp rect-lerp :same rect-same :join rect-join :seed rect-seed :dot rect-dot}})
 
 ;; A at k = 0, B at k = 1; past 1 (the spring's overshoot) the size never
@@ -55,7 +56,7 @@
 
 ;; A damped spring from 0 to 1 over t in [0, 1]: past 1 by about 5 % near
 ;; t = 0.42, then settled (within 0.2 %) by t = 1.
-(defn ^f32 spring [^f32 t]
+(defn ^:verify-pbt ^f32 spring [^f32 t]
   (if (<= t 0.0f32)
     0.0f32
     (if (>= t 1.0f32)
@@ -67,7 +68,7 @@
                      (+ (cos (* wd t)) (* (/ (* zeta w) wd) (sin (* wd t))))))))))
 
 ;; How a pill moves: to a new place, in as a new pill, or out as a closed one.
-(defenum Kind [:move :enter :exit])
+(defenum Kind u8 [:move :enter :exit])
 
 ;; How far along a pill of KIND is at time t in [0, 1]: a closed one eases
 ;; out (1 - (1 - t)^3), the others spring.
@@ -90,13 +91,15 @@
 (defstruct Entry [^u32 id ^Kind kind ^Rect from ^Rect to ^Rect frame
                   ^i64 start-ms ^usize q0 ^usize r0
                   ^PartQuads quads ^usize nq ^PartRuns runs ^usize nr]
-  {:defaults {:id 0u32 :kind :move :from (Rect 0.0f32 0.0f32 0.0f32 0.0f32)
+  {:extern true
+   :defaults {:id 0u32 :kind :move :from (Rect 0.0f32 0.0f32 0.0f32 0.0f32)
               :to (Rect 0.0f32 0.0f32 0.0f32 0.0f32) :frame (Rect 0.0f32 0.0f32 0.0f32 0.0f32)
               :start-ms 0i64 :q0 0usize :r0 0usize
               :quads (uninit PartQuads) :nq 0usize :runs (uninit PartRuns) :nr 0usize}})
 
 (defstruct Seen [^u32 id ^Rect drawn ^PartQuads quads ^usize nq]
-  {:defaults {:id 0u32 :drawn (Rect 0.0f32 0.0f32 0.0f32 0.0f32)
+  {:extern true
+   :defaults {:id 0u32 :drawn (Rect 0.0f32 0.0f32 0.0f32 0.0f32)
               :quads (uninit PartQuads) :nq 0usize}})
 
 (defarray EntryArr max-entries Entry)
@@ -106,10 +109,23 @@
 (defstruct UiMotion [^u32 ms ^EntryArr entries ^usize len
                      ^usize base-quads ^usize shift
                      ^SeenArr seen ^usize seen-len]
-  {:defaults {:ms 0u32 :entries (uninit EntryArr) :len 0usize
+  {:extern true
+   :defaults {:ms 0u32 :entries (uninit EntryArr) :len 0usize
               :base-quads 0usize :shift 0usize
               :seen (uninit SeenArr) :seen-len 0usize}
    :methods {:active motion-active :capture motion-capture :start motion-start :apply motion-apply}})
+
+(defhotswap UiMotionVTable
+  {:version 1
+   :state [Rect UiMotion]
+   :exports {:lerp rect-lerp
+             :same rect-same
+             :join rect-join
+             :seed rect-seed
+             :dot rect-dot
+             :spring spring
+             :ease ease
+             :active motion-active}})
 
 (defn- ^bool motion-active [^(& UiMotion) self]
   (> (. self :len) 0usize))

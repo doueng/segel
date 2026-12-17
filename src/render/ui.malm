@@ -8,7 +8,8 @@
 (defopaque Measure "ui_meas.Measure")
 
 (defstruct Color [^f32 r ^f32 g ^f32 b ^f32 a]
-  {:defaults {:r 0.0f32 :g 0.0f32 :b 0.0f32 :a 0.0f32}
+  {:extern true
+   :defaults {:r 0.0f32 :g 0.0f32 :b 0.0f32 :a 0.0f32}
    :methods {:fromRgbaU32 color-from-rgba-u32 :parseHex color-parse-hex}})
 
 (defn ^Color color-from-rgba-u32 [^u32 rgba]
@@ -99,12 +100,14 @@
 (defstruct Quad [^f32 x ^f32 y ^f32 w ^f32 h ^f32 radius ^f32 border-w
                  ^Color fill ^Color border ^f32 shadow-sigma ^bool blur
                  ^geo/GlassOverride glass ^u32 anim-id ^f32 opacity]
-  {:defaults {:glass (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
+  {:extern true
+   :defaults {:glass (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
                                         (nan f32) (nan f32) (nan f32) (nan f32))
               :anim-id 0u32 :opacity 1.0f32}})
 
 (defstruct TextRun [^f32 x ^f32 y ^f32 w ^f32 h ^u32 text-off ^u16 text-len
-                    ^f32 font-size ^Color color ^Align align-h ^bool bold])
+                    ^f32 font-size ^Color color ^Align align-h ^bool bold]
+  {:extern true})
 
 (defstruct Group [^u32 id ^f32 x ^f32 y ^f32 w ^f32 h ^usize q0 ^usize q1 ^usize r0 ^usize r1])
 

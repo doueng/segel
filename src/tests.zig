@@ -8,6 +8,7 @@ const emoji_mod = @import("render/emoji.zig");
 
 test {
     _ = @import("render/plane.zig");
+    _ = @import("hotswap.zig");
 }
 const touchpad = @import("input/touchpad.zig");
 

@@ -645,6 +645,24 @@
      (resync!)
      r)))
 
+(defn hotswap-load!
+  "Live-swaps a pre-flighted Malm .so into native HotSlot SLOT at the next frame boundary."
+  [slot so-path]
+  (let [seq-n (core/hotswap-load! slot so-path)]
+    (when (:needs-reapply (core/hotswap-status slot))
+      (resync!))
+    {:ok true :slot slot :seq seq-n}))
+
+(defn hotswap-schema
+  "Returns the expected 64-bit hex schema_hash for native HotSlot SLOT."
+  [slot]
+  (core/hotswap-schema slot))
+
+(defn hotswap-status
+  "Returns live telemetry for native HotSlot SLOT."
+  [slot]
+  (core/hotswap-status slot))
+
 (defonce restart-requested (atom false))
 
 ;; ---------------------------- restore after a restart ----------------------------

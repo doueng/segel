@@ -158,7 +158,8 @@
 
 (defstruct GlassOverride [^f32 refraction ^f32 bezel ^f32 sharp ^f32 highlight
                           ^f32 tint-r ^f32 tint-g ^f32 tint-b ^f32 tint-a]
-  {:defaults {:refraction (nan f32) :bezel (nan f32) :sharp (nan f32) :highlight (nan f32)
+  {:extern true
+   :defaults {:refraction (nan f32) :bezel (nan f32) :sharp (nan f32) :highlight (nan f32)
               :tint-r (nan f32) :tint-g (nan f32) :tint-b (nan f32) :tint-a (nan f32)}
    :methods {:apply glass-override-apply}})
 
