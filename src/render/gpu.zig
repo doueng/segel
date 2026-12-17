@@ -762,7 +762,40 @@ pub const GpuRenderer = struct {
     force_frame: bool = false,
     last_pixel_hash: u64 = 0,
 
+    fn sgtg2UploadRgba(width: u32, height: u32, pixels: [*]const u8) u32 {
+        var tex: c.GLuint = 0;
+        c.glGenTextures(1, &tex);
+        if (tex == 0) return 0;
+        c.glBindTexture(c.GL_TEXTURE_2D, tex);
+        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        c.glTexImage2D(
+            c.GL_TEXTURE_2D,
+            0,
+            c.GL_RGBA,
+            @intCast(width),
+            @intCast(height),
+            0,
+            c.GL_RGBA,
+            c.GL_UNSIGNED_BYTE,
+            pixels,
+        );
+        return tex;
+    }
+
+    fn sgtg2DeleteTex(tex: u32) void {
+        var t: c.GLuint = tex;
+        c.glDeleteTextures(1, &t);
+    }
+
     pub fn init(self: *GpuRenderer) void {
+        self.sgtg2.setTexOps(.{
+            .uploadRgba = sgtg2UploadRgba,
+            .deleteTex = sgtg2DeleteTex,
+        });
         self.atlas.init();
         self.audit.init();
         self.initialized = true;

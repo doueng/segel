@@ -231,7 +231,6 @@ const system_libs = [_][]const u8{
     "pixman-1",
     "glesv2",
     "egl",
-    "libdrm",
 };
 
 /// DIR:PATHS for core_id_sh.

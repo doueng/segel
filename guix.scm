@@ -89,7 +89,8 @@
     (native-inputs
      (list pkg-config wayland wayland-protocols virke))
     (inputs
-     ;; wlroots-0.20.pc requires libliftoff, so pkg-config needs it here too.
+     ;; wlroots-0.20.pc requires libliftoff and libdrm in Requires.private,
+     ;; so pkg-config needs them in inputs even though segel does not link libdrm directly.
      (list wlroots-with-liftoff
            libliftoff
            wayland

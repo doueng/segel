@@ -5,14 +5,40 @@
 //! rings via SCM_RIGHTS, and uploads GPU image textures on demand within the 320 MiB
 //! LRU cap. Zero heap allocations on the 60 Hz frame path.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const sys = @import("sys");
 const sgtg2 = @import("sgtg2");
-const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const core = @import("sgtg2_core.zig");
 
 pub const MAX_CLIENTS: usize = 32;
+pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+
+pub const WatchHandle = ?*anyopaque;
+
+/// Backend-neutral file-descriptor readability watcher.
+/// Implemented via `wl_event_loop` in `compositor.zig` and Linux `epoll`
+/// in `native_compositor.zig`, decoupling SGTG v2 completely from `wayland-server`.
+pub const FdWatcher = struct {
+    ctx: ?*anyopaque = null,
+    addFd: *const fn (ctx: ?*anyopaque, fd: i32) WatchHandle,
+    removeFd: *const fn (ctx: ?*anyopaque, fd: i32, handle: WatchHandle) void,
+};
+
+/// Optional GPU texture upload/delete hooks (GLES2 in `gpu.zig`, null in headless/native core).
+pub const TexOps = struct {
+    uploadRgba: *const fn (width: u32, height: u32, pixels: [*]const u8) u32,
+    deleteTex: *const fn (tex: u32) void,
+};
+
+const env_c = if (builtin.link_libc) struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+} else struct {
+    fn setenv(_: [*:0]const u8, _: [*:0]const u8, _: c_int) c_int {
+        return 0;
+    }
+};
 
 pub const SurfaceEntry = struct {
     used: bool = false,
@@ -27,7 +53,7 @@ pub const SurfaceEntry = struct {
     input_fd: i32 = -1,
     slab: ?*const sgtg2.Sgtg2Slab = null,
     input_ring: ?*sgtg2.InputRing = null,
-    wake_source: ?*c.wl_event_source = null,
+    wake_watch: WatchHandle = null,
     last_gen: u64 = 0,
     needs_repaint: bool = false,
 };
@@ -43,14 +69,14 @@ pub const ImageTex = struct {
     kind: u8 = 0,
     bytes: usize = 0,
     pending_fd: i32 = -1,
-    gl_tex: c.GLuint = 0,
-    gl_target: c.GLenum = c.GL_TEXTURE_2D,
+    gl_tex: u32 = 0,
+    gl_target: u32 = GL_TEXTURE_2D,
 };
 
 pub const ClientConn = struct {
     used: bool = false,
     fd: i32 = -1,
-    source: ?*c.wl_event_source = null,
+    watch: WatchHandle = null,
 };
 
 pub const V2Snapshot = struct {
@@ -60,18 +86,14 @@ pub const V2Snapshot = struct {
     res: sgtg2.ReadResult,
 };
 
-fn onFdReadable(_: c_int, _: u32, _: ?*anyopaque) callconv(.c) c_int {
-    // Wakes wl_event_loop_dispatch; actual non-blocking drain happens in step().
-    return 0;
-}
-
 pub const Sgtg2Pool = struct {
     enabled: bool = true,
     listen_fd: i32 = -1,
-    listen_source: ?*c.wl_event_source = null,
+    listen_watch: WatchHandle = null,
     sock_path: [256]u8 = @splat(0),
     sock_path_len: usize = 0,
-    loop: ?*c.wl_event_loop = null,
+    watcher: ?FdWatcher = null,
+    tex_ops: ?TexOps = null,
 
     clients: [MAX_CLIENTS]ClientConn = @splat(.{}),
     surfaces: [limits.sgtg2_surfaces_max]SurfaceEntry = @splat(.{}),
@@ -81,9 +103,19 @@ pub const Sgtg2Pool = struct {
     any_wake: bool = false,
     topology_changed: bool = false,
 
-    pub fn init(self: *Sgtg2Pool, wayland_display: []const u8, loop: ?*c.wl_event_loop) void {
+    pub fn setTexOps(self: *Sgtg2Pool, ops: ?TexOps) void {
+        self.tex_ops = ops;
+    }
+
+    pub fn socketPath(self: *const Sgtg2Pool) []const u8 {
+        return self.sock_path[0..self.sock_path_len];
+    }
+
+    pub fn init(self: *Sgtg2Pool, wayland_display: []const u8, watcher: ?FdWatcher) void {
+        const saved_tex_ops = self.tex_ops;
         self.* = .{};
-        self.loop = loop;
+        self.tex_ops = saved_tex_ops;
+        self.watcher = watcher;
         if (sys.getenv("SEGEL_GRID")) |v| {
             if (std.mem.eql(u8, v, "0")) {
                 self.enabled = false;
@@ -91,8 +123,17 @@ pub const Sgtg2Pool = struct {
             }
         }
         const xdg = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
-        const path = std.fmt.bufPrint(&self.sock_path, "{s}/segel-sgtg2-{s}.sock", .{ xdg, wayland_display }) catch return;
-        if (path.len >= self.sock_path.len) return;
+        var path_buf: [256]u8 = @splat(0);
+        const path = std.fmt.bufPrint(&path_buf, "{s}/segel-sgtg2-{s}.sock", .{ xdg, wayland_display }) catch return;
+        self.initAtPath(path, watcher, saved_tex_ops);
+    }
+
+    pub fn initAtPath(self: *Sgtg2Pool, path: []const u8, watcher: ?FdWatcher, tex_ops: ?TexOps) void {
+        self.* = .{};
+        self.watcher = watcher;
+        self.tex_ops = tex_ops;
+        if (path.len == 0 or path.len >= self.sock_path.len) return;
+        @memcpy(self.sock_path[0..path.len], path);
         self.sock_path[path.len] = 0;
         self.sock_path_len = path.len;
 
@@ -120,21 +161,23 @@ pub const Sgtg2Pool = struct {
             return;
         }
         self.listen_fd = sfd;
-        if (loop) |lp| {
-            self.listen_source = c.wl_event_loop_add_fd(lp, sfd, c.WL_EVENT_READABLE, onFdReadable, null);
+        if (self.watcher) |w| {
+            self.listen_watch = w.addFd(w.ctx, sfd);
         }
         // Export SGTG2_SOCKET for child processes (tern, skal, kaj)
-        _ = c.setenv("SGTG2_SOCKET", @ptrCast(&self.sock_path), 1);
+        _ = env_c.setenv("SGTG2_SOCKET", @ptrCast(&self.sock_path), 1);
     }
 
     pub fn deinit(self: *Sgtg2Pool) void {
         for (&self.surfaces, 0..) |_, i| self.releaseSurface(i);
         for (&self.images, 0..) |_, i| self.destroyImageSlot(i);
         for (&self.clients, 0..) |_, i| self.closeClient(i);
-        if (self.listen_source) |src| _ = c.wl_event_source_remove(src);
-        self.listen_source = null;
-        if (self.listen_fd >= 0) _ = linux.close(self.listen_fd);
-        self.listen_fd = -1;
+        if (self.listen_fd >= 0) {
+            if (self.watcher) |w| w.removeFd(w.ctx, self.listen_fd, self.listen_watch);
+            self.listen_watch = null;
+            _ = linux.close(self.listen_fd);
+            self.listen_fd = -1;
+        }
         if (self.sock_path_len > 0) {
             _ = linux.unlink(@ptrCast(&self.sock_path));
             self.sock_path_len = 0;
@@ -143,8 +186,10 @@ pub const Sgtg2Pool = struct {
 
     fn closeClient(self: *Sgtg2Pool, idx: usize) void {
         if (!self.clients[idx].used) return;
-        if (self.clients[idx].source) |src| _ = c.wl_event_source_remove(src);
-        if (self.clients[idx].fd >= 0) _ = linux.close(self.clients[idx].fd);
+        if (self.clients[idx].fd >= 0) {
+            if (self.watcher) |w| w.removeFd(w.ctx, self.clients[idx].fd, self.clients[idx].watch);
+            _ = linux.close(self.clients[idx].fd);
+        }
         self.clients[idx] = .{};
         // Detach any surfaces owned by this disconnected client
         for (&self.surfaces, 0..) |*s, si| {
@@ -158,7 +203,9 @@ pub const Sgtg2Pool = struct {
         const s = &self.surfaces[idx];
         if (!s.used) return;
         const sid = s.surface_id;
-        if (s.wake_source) |src| _ = c.wl_event_source_remove(src);
+        if (s.wake_efd >= 0) {
+            if (self.watcher) |w| w.removeFd(w.ctx, s.wake_efd, s.wake_watch);
+        }
         if (s.slab) |sl| sgtg2.munmapSlab(sl);
         if (s.input_ring) |ir| sgtg2.munmapInputRing(ir);
         if (s.slab_fd >= 0) _ = linux.close(s.slab_fd);
@@ -179,8 +226,7 @@ pub const Sgtg2Pool = struct {
         if (!im.used) return;
         if (im.pending_fd >= 0) _ = linux.close(im.pending_fd);
         if (im.gl_tex != 0) {
-            var t = im.gl_tex;
-            c.glDeleteTextures(1, &t);
+            if (self.tex_ops) |ops| ops.deleteTex(im.gl_tex);
         }
         im.* = .{};
     }
@@ -205,8 +251,8 @@ pub const Sgtg2Pool = struct {
                 if (!cl.used) {
                     cl.used = true;
                     cl.fd = cfd;
-                    if (self.loop) |lp| {
-                        cl.source = c.wl_event_loop_add_fd(lp, cfd, c.WL_EVENT_READABLE, onFdReadable, null);
+                    if (self.watcher) |w| {
+                        cl.watch = w.addFd(w.ctx, cfd);
                     }
                     placed = true;
                     break;
@@ -318,8 +364,8 @@ pub const Sgtg2Pool = struct {
                     .input_ring = input_ring,
                     .needs_repaint = true,
                 };
-                if (self.loop) |lp| {
-                    s.wake_source = c.wl_event_loop_add_fd(lp, wake_efd, c.WL_EVENT_READABLE, onFdReadable, null);
+                if (self.watcher) |w| {
+                    s.wake_watch = w.addFd(w.ctx, wake_efd);
                 }
                 keep_fds = true;
                 return true;
@@ -363,7 +409,7 @@ pub const Sgtg2Pool = struct {
                     .bytes = bytes,
                     .pending_fd = fds[0],
                     .gl_tex = 0,
-                    .gl_target = c.GL_TEXTURE_2D,
+                    .gl_target = GL_TEXTURE_2D,
                 };
                 keep_fds = true;
                 return true;
@@ -383,9 +429,11 @@ pub const Sgtg2Pool = struct {
         }
     }
 
-    /// Upload any pending sealed-memfd images into GL_TEXTURE_2D inside the GLES context.
+    /// Upload any pending sealed-memfd images via `tex_ops` (GLES2 in `gpu.zig`,
+    /// no-op when `tex_ops` is null in headless/native core).
     pub fn uploadPendingImages(self: *Sgtg2Pool) void {
         self.frame_counter += 1;
+        const ops = self.tex_ops orelse return;
         for (&self.images) |*im| {
             if (!im.used or im.pending_fd < 0) continue;
             const fd = im.pending_fd;
@@ -398,28 +446,10 @@ pub const Sgtg2Pool = struct {
                 const ptr: [*]const u8 = @ptrFromInt(rc);
                 defer _ = linux.munmap(@ptrCast(@constCast(ptr)), im.bytes);
 
-                var tex: c.GLuint = 0;
-                c.glGenTextures(1, &tex);
+                const tex = ops.uploadRgba(im.width, im.height, ptr);
                 if (tex == 0) continue;
-                c.glBindTexture(c.GL_TEXTURE_2D, tex);
-                c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-                c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
-                c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
-                c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
-                c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
-                c.glTexImage2D(
-                    c.GL_TEXTURE_2D,
-                    0,
-                    c.GL_RGBA,
-                    @intCast(im.width),
-                    @intCast(im.height),
-                    0,
-                    c.GL_RGBA,
-                    c.GL_UNSIGNED_BYTE,
-                    ptr,
-                );
                 im.gl_tex = tex;
-                im.gl_target = c.GL_TEXTURE_2D;
+                im.gl_target = GL_TEXTURE_2D;
             }
         }
     }

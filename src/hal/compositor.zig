@@ -18,6 +18,7 @@ const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
 const gpu_mod = @import("../render/gpu.zig");
+const sgtg2_pool = @import("../render/sgtg2_pool.zig");
 const roder_mod = @import("roder.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
@@ -737,7 +738,11 @@ pub const Compositor = struct {
         self.socket_name_buf[sn] = 0;
         self.socket_name_len = sn;
         self.gpu.termgrid.init(self.socket_name_buf[0..sn]);
-        self.gpu.sgtg2.init(self.socket_name_buf[0..sn], c.wl_display_get_event_loop(display));
+        self.gpu.sgtg2.init(self.socket_name_buf[0..sn], .{
+            .ctx = @ptrCast(c.wl_display_get_event_loop(display)),
+            .addFd = wlSgtg2AddFd,
+            .removeFd = wlSgtg2RemoveFd,
+        });
 
         if (!c.wlr_backend_start(backend)) return error.BackendStartFailed;
 
@@ -987,6 +992,15 @@ pub const Compositor = struct {
     /// The control socket's readable fds wake the loop; step reads them.
     fn onIpcReadable(_: c_int, _: u32, _: ?*anyopaque) callconv(.c) c_int {
         return 0;
+    }
+
+    fn wlSgtg2AddFd(ctx: ?*anyopaque, fd: i32) sgtg2_pool.WatchHandle {
+        const lp: *c.wl_event_loop = @ptrCast(@alignCast(ctx orelse return null));
+        return @ptrCast(c.wl_event_loop_add_fd(lp, fd, c.WL_EVENT_READABLE, onIpcReadable, null));
+    }
+
+    fn wlSgtg2RemoveFd(_: ?*anyopaque, _: i32, handle: sgtg2_pool.WatchHandle) void {
+        if (handle) |h| _ = c.wl_event_source_remove(@ptrCast(@alignCast(h)));
     }
 
     /// Watch each client that step would read now: open, not at EOF or
