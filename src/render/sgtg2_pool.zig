@@ -429,8 +429,10 @@ pub const Sgtg2Pool = struct {
             const id_match = (wl_surface_id != 0 and s.wl_surface_id == wl_surface_id);
             const tag_match = (tag.len > 0 and s.tag_len > 0 and std.mem.eql(u8, s.tag[0..s.tag_len], tag));
             if (id_match or tag_match) {
-                s.win_id = win_id;
-                s.needs_repaint = true;
+                if (s.win_id != win_id) {
+                    s.win_id = win_id;
+                    s.needs_repaint = true;
+                }
             }
         }
     }

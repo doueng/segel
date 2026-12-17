@@ -926,7 +926,14 @@ pub const Compositor = struct {
         self.ipc.acceptPending(now);
         self.ipc.drainClients(self, onIpcLine, now);
         self.ipcWatch();
-        if (self.gpu.sgtg2.step()) self.scheduleAllOutputs();
+        if (self.gpu.sgtg2.step()) {
+            for (&self.windows) |*w| {
+                if (!w.used) continue;
+                if (w.tag_len > 0) self.gpu.sgtg2.bindWindow(w.id, 0, w.tagSlice());
+                if (w.title_len > 0) self.gpu.sgtg2.bindWindow(w.id, 0, w.titleSlice());
+            }
+            self.scheduleAllOutputs();
+        }
         self.drainGreetd();
 
         // D-Bus notifications: (re)connects while the bus is down, serves it while owned.
