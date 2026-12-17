@@ -55,6 +55,11 @@
 (defn win-id* [title]
   (some #(when (= title (:title %)) (:id %)) (vm/windows)))
 
+(defn close! [c]
+  (try ((:send! c) "quit") (catch Exception _ nil))
+  (p/destroy (:proc c))
+  (swap! clients (fn [cs] (vec (remove #(= (:title c) (:title %)) cs)))))
+
 (defn spawn! []
   (let [title (str "presence-" (swap! counter inc))
         proc (p/process [client-bin title] {:extra-env env :err :inherit})
@@ -66,12 +71,10 @@
     (let [d (+ (System/currentTimeMillis) 5000)]
       (loop [] (step!)
         (when (and (not (and (some #{"ready"} @(:lines c)) (win-id* title))) (< (System/currentTimeMillis) d)) (recur))))
+    (when-not (and (some #{"ready"} @(:lines c)) (win-id* title))
+      (close! c)
+      (throw (ex-info (str "presence client " title " timed out before ready") {:title title :lines @(:lines c)})))
     c))
-
-(defn close! [c]
-  ((:send! c) "quit")
-  (p/destroy (:proc c))
-  (swap! clients (fn [cs] (vec (remove #(= (:title c) (:title %)) cs)))))
 
 (defn win-id [c]
   (some #(when (= (:title c) (:title %)) (:id %)) (vm/windows)))
@@ -136,27 +139,41 @@
 
 ;; ------------------------------------------------------------------ steps
 
+(def reach (atom {:spawns 0 :closes 0 :ws 0 :moves 0 :adds 0
+                  :removes 0 :non-last-removes 0 :max-outputs-4 0 :lids 0}))
+
 (def gen-step
   (gen/frequency
    [[4 (gen/return [:spawn])]
     [2 (gen/fmap (fn [i] [:close i]) (gen/choose 0 2))]
     [3 (gen/fmap (fn [ws] [:ws ws]) (gen/choose 1 3))]
     [3 (gen/fmap (fn [[i ws]] [:move i ws]) (gen/tuple (gen/choose 0 2) (gen/choose 1 3)))]
-    [2 (gen/fmap (fn [[w h]] [:add w h]) (gen/tuple (gen/choose 640 3840) (gen/choose 480 2160)))]
-    [2 (gen/return [:remove])]
+    [5 (gen/fmap (fn [[w h]] [:add w h]) (gen/tuple (gen/choose 640 3840) (gen/choose 480 2160)))]
+    [3 (gen/fmap (fn [pick] [:remove pick]) (gen/choose 0 2))]
     [1 (gen/fmap (fn [b] [:lid b]) gen/boolean)]]))
 
-(def gen-case (gen/vector gen-step 1 12))
+(def gen-case (gen/vector gen-step 3 18))
 
 (defn run-step! [[k a b]]
   (case k
-    :spawn (when (< (count @clients) 3) (spawn!))
-    :close (when-let [c (get @clients a)] (close! c))
-    :ws (vm/switch-workspace! a)
-    :move (when-let [id (some-> (get @clients a) win-id)] (vm/move-window-to-workspace! id b))
-    :add (when (< (count (core/outputs)) 3) (core/add-headless-output! a b))
-    :remove (when (> (count (core/outputs)) 1) (core/remove-output! -1))
-    :lid (core/set-lid! a)))
+    :spawn (when (< (count @clients) 3) (swap! reach update :spawns inc) (spawn!))
+    :close (when-let [c (get @clients a)] (swap! reach update :closes inc) (close! c))
+    :ws (do (swap! reach update :ws inc) (vm/switch-workspace! a))
+    :move (when-let [id (some-> (get @clients a) win-id)] (swap! reach update :moves inc) (vm/move-window-to-workspace! id b))
+    :add (let [n (count (core/outputs))]
+           (when (< n 4)
+             (swap! reach update :adds inc)
+             (core/add-headless-output! a b)
+             (when (= (inc n) 4) (swap! reach update :max-outputs-4 inc))))
+    :remove (let [n (count (core/outputs))]
+              (when (> n 1)
+                ;; Keep slot 0 (internal panel) intact; pick any external output 1..(n-1),
+                ;; exercising non-last output removal whenever n >= 3!
+                (let [idx (+ 1 (mod a (dec n)))]
+                  (swap! reach update :removes inc)
+                  (when (< idx (dec n)) (swap! reach update :non-last-removes inc))
+                  (core/remove-output! idx))))
+    :lid (do (swap! reach update :lids inc) (core/set-lid! a))))
 
 (defn reset-world! []
   (doseq [c @clients] (close! c))
@@ -167,12 +184,15 @@
 
 (defn run-case [steps]
   (reset-world!)
-  (loop [[s & more] steps]
-    (if-not s
-      {:ok true}
-      (do (run-step! s)
-          (let [m (settle!)]
-            (if (seq m) {:ok false :step s :mismatches m} (recur more)))))))
+  (try
+    (loop [[s & more] steps]
+      (if-not s
+        {:ok true}
+        (do (run-step! s)
+            (let [m (settle!)]
+              (if (seq m) {:ok false :step s :mismatches m} (recur more))))))
+    (catch Exception e
+      {:ok false :error (ex-message e) :data (ex-data e)})))
 
 (pump! 200)
 (println "presence properties: seed" seed "cases" n-tests "outputs" (core/outputs))
@@ -185,9 +205,16 @@
                       (:ok r)))
                   :seed seed :max-size 20))
 (reset-world!)
-(if (:pass? result)
-  (println "  ok   enter and leave follow geometry and visibility" (str "(" (:num-tests result) " cases)"))
-  (do (println "  FAIL enter/leave, first failure:" (pr-str @first-failure))
-      (println "       smallest:" (pr-str (get-in result [:shrunk :smallest])))))
-(println (if (:pass? result) "presence properties: all pass" "presence properties: FAILED"))
-(when-not (:pass? result) (System/exit 1))
+(let [r @reach
+      reach-ok (and (pos? (:spawns r)) (pos? (:closes r)) (pos? (:ws r))
+                    (pos? (:moves r)) (pos? (:adds r)) (pos? (:removes r))
+                    (pos? (:non-last-removes r)) (pos? (:max-outputs-4 r)) (pos? (:lids r)))
+      ok (and (:pass? result) reach-ok)]
+  (if (:pass? result)
+    (println "  ok   enter and leave follow geometry and visibility" (str "(" (:num-tests result) " cases)"))
+    (do (println "  FAIL enter/leave, first failure:" (pr-str @first-failure))
+        (println "       smallest:" (pr-str (get-in result [:shrunk :smallest])))))
+  (println "  reach:" r)
+  (when-not reach-ok (println "  FAIL reach assertion:" r))
+  (println (if ok "presence properties: all pass" "presence properties: FAILED"))
+  (when-not ok (System/exit 1)))

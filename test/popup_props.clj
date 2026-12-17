@@ -112,6 +112,8 @@
   (some-> (ns-resolve 'segel.core 'popup-state) deref (apply [])))
 
 (def pixel-checks (atom 0))
+(def reach (atom {:grab 0 :no-grab 0 :relayout 0 :reposition 0
+                  :flip-x 0 :flip-y 0 :subs 0 :ends #{}}))
 
 ;; ------------------------------------------------------------------ positioner
 
@@ -135,6 +137,22 @@
 (def slide-x 1) (def slide-y 2) (def flip-x 4) (def flip-y 8) (def resize-x 16) (def resize-y 32)
 (defn bit? [adj b] (pos? (bit-and adj b)))
 
+(def flip-x-map {3 4 4 3 5 7 7 5 6 8 8 6})
+(def flip-y-map {1 2 2 1 5 6 6 5 7 8 8 7})
+
+(defn flipped-axis-start
+  "Where flipping AXIS (:x or :y) places POS relative to PARENT-ABS.
+   Per xdg-shell, flip inverts anchor and gravity along the axis; offset is unchanged."
+  [pos parent-abs axis]
+  (let [pos' (if (= axis :x)
+               (-> pos (update :anchor #(get flip-x-map % %))
+                   (update :gravity #(get flip-x-map % %)))
+               (-> pos (update :anchor #(get flip-y-map % %))
+                   (update :gravity #(get flip-y-map % %))))
+        [ux uy] (unconstrained pos')
+        [px py] parent-abs]
+    (if (= axis :x) (+ px ux) (+ py uy))))
+
 ;; ------------------------------------------------------------------ generators
 
 (def gen-popup
@@ -144,7 +162,10 @@
                 :w (gen/frequency [[3 (gen/choose 8 400)] [1 (gen/choose 400 1200)]])
                 :h (gen/frequency [[3 (gen/choose 8 300)] [1 (gen/choose 300 900)]])
                 :anchor (gen/choose 0 8) :gravity (gen/choose 0 8)
-                :adj (gen/frequency [[2 (gen/return 0)] [1 (gen/return 63)] [4 (gen/choose 0 63)]])
+                :adj (gen/frequency [[2 (gen/return 0)]
+                                     [2 (gen/elements [flip-x flip-y (+ flip-x flip-y)])]
+                                     [1 (gen/return 63)]
+                                     [4 (gen/choose 0 63)]])
                 :ox (gen/choose -40 40) :oy (gen/choose -40 40)
                 :reactive gen/boolean))
 
@@ -165,6 +186,9 @@
                 :subs (gen/vector gen-sub 0 3)
                 ;; Move and resize window A while the popups are up.
                 :relayout gen/boolean
+                ;; Reposition popup 1 via xdg_popup.reposition while open.
+                :reposition gen/boolean
+                :repos-spec gen-popup
                 :ratio (gen/choose 25 75)
                 :end (gen/elements [:close :focus-away :click-outside])))
 
@@ -205,17 +229,31 @@
         [px py] parent-abs
         want-abs [(+ px ux) (+ py uy) uw uh]
         adj (:adj pos)]
-    (for [[axis pos-i size-i sl fl rs out-len] [[:x 0 2 slide-x flip-x resize-x ow] [:y 1 3 slide-y flip-y resize-y oh]]
+    (for [[axis pos-i size-i sl fl rs out-len rk] [[:x 0 2 slide-x flip-x resize-x ow :flip-x]
+                                                   [:y 1 3 slide-y flip-y resize-y oh :flip-y]]
           :let [moves? (or (bit? adj sl) (bit? adj fl) (bit? adj rs))
                 start (want-abs pos-i) len (want-abs size-i)
                 fits-unconstrained? (and (>= start 0) (<= (+ start len) out-len))
-                info {:got abs :want want-abs :adj adj :output [ow oh]}]
+                flip-only? (and (bit? adj fl) (not (bit? adj sl)) (not (bit? adj rs)))
+                flipped (when (and (bit? adj fl) (not fits-unconstrained?))
+                          (flipped-axis-start pos parent-abs axis))
+                flipped-fits? (and flipped (>= flipped 0) (<= (+ flipped len) out-len))
+                _ (when flipped-fits? (swap! reach update rk inc))
+                info {:got abs :want want-abs :flipped flipped :adj adj :output [ow oh]}]
           p [(when (and (not moves?) (not (and (= (abs pos-i) start) (= (abs size-i) len))))
                [:moved-without-adjustment id axis info])
              (when (and moves? fits-unconstrained? (not (and (= (abs pos-i) start) (= (abs size-i) len))))
                [:moved-though-it-fit id axis info])
              (when (and (not (bit? adj rs)) (not= (abs size-i) len))
                [:resized-without-resize id axis info])
+             ;; Flip: when unconstrained overflows and flipped fits, positioner MUST flip.
+             (when (and (bit? adj fl) (not fits-unconstrained?) flipped-fits?
+                        (not= (abs pos-i) flipped))
+               [:did-not-flip id axis info])
+             ;; Flip-only: if neither unconstrained nor flipped fits, keep unconstrained position.
+             (when (and flip-only? (not fits-unconstrained?) (not flipped-fits?)
+                        (not= (abs pos-i) start))
+               [:moved-when-flip-did-not-fit id axis info])
              ;; A slide always brings it on; a resize only when part of it is
              ;; on already (wholly off, it would need a size below 1).
              (when (and (or (bit? adj sl) (and (bit? adj rs) (< start out-len) (> (+ start len) 0)))
@@ -248,8 +286,9 @@
 (defn run-case
   "Open CASE's popups and subsurfaces on A; return {:problems [...]} after
   closing them."
-  [{:keys [popups end grab subs relayout ratio] :or {subs [] ratio 50}}]
+  [{:keys [popups end grab subs relayout reposition repos-spec ratio] :or {subs [] ratio 50}}]
   (let [c @a
+        case-from (count @(:lines c))
         send! (:send! c)
         win (window-of c)
         out-size (core/output-size)
@@ -258,6 +297,8 @@
         bad! (fn [& xs] (swap! problems conj (vec xs)))
         placed (atom (sorted-map)) ; id -> {:rel [x y w h] :pos .. :parent ..}
         sub-specs (atom (sorted-map))] ; id -> {:parent :rel [x y w h] :below}
+    (swap! reach update (if grab :grab :no-grab) inc)
+    (when (seq subs) (swap! reach update :subs inc))
     (vm/focus! (:id win))
     (pump! 60)
     ;; A grab needs the serial of a button the client got.
@@ -301,8 +342,29 @@
       (when-not (= (boolean (and grab (pos? n))) (:grab st)) (bad! :grab-state {:grab grab :segel st}))
       ;; placed
       (doseq [[id p] @placed, pr (placement-problems id p out-size)] (apply bad! pr))
+      ;; reposition (xdg_popup.reposition via client `move` command)
+      (when (and reposition repos-spec (contains? @placed 1) (empty? @problems))
+        (let [from (count @(:lines c))
+              [pw ph] [(:w win) (:h win)]
+              ax (quot (* (:fx repos-spec) pw) 100)
+              ay (quot (* (:fy repos-spec) ph) 100)
+              aw (max 1 (quot (* (:fw repos-spec) (- pw ax)) 100))
+              ah (max 1 (quot (* (:fh repos-spec) (- ph ay)) 100))
+              rpos (merge repos-spec {:ax ax :ay ay :aw aw :ah ah :reactive (:reactive (:pos (@placed 1)))})]
+          (send! (str/join " " (concat ["move" 1 ax ay aw ah] (map rpos [:w :h :anchor :gravity :adj :ox :oy]))))
+          (if (wait-line c #"repositioned 1 \d+" from 2000)
+            (if-let [[_ x y w h] (wait-line c #"configure 1 (-?\d+) (-?\d+) (\d+) (\d+)" from 2000)]
+              (do (swap! reach update :reposition inc)
+                  (swap! placed assoc-in [1 :rel] (mapv parse-long [x y w h]))
+                  (swap! placed assoc-in [1 :pos] rpos)
+                  (swap! placed absolutes win)
+                  (pump! 100)
+                  (doseq [pr (placement-problems 1 (@placed 1) out-size)] (apply bad! :after-reposition pr)))
+              (bad! :reposition-no-configure 1))
+            (bad! :reposition-no-ack 1))))
       ;; reactive: moving and resizing A places its reactive popups again
       (when (and relayout (pos? n) (empty? @problems))
+        (swap! reach update :relayout inc)
         (let [from (count @(:lines c))
               ida (:id win) idb (:id (window-of @b))]
           (vm/set-layout! [:hsplit {:ratio (/ ratio 100.0)} [:win idb] [:win ida]])
@@ -388,6 +450,7 @@
                                     (for [fx [0.5 0.1 0.9 0.3 0.7] fy [0.5 0.1 0.9 0.3 0.7]]
                                       [(int (+ (:x wb) (* fx (:w wb)))) (int (+ (:y wb) (* fy (:h wb))))])))))
             end (if (and (= end :click-outside) (nil? spot)) :focus-away end)]
+        (swap! reach update :ends conj end)
         (case end
           :close (doseq [id (sort > ids)] (send! (str "close " id)))
           :focus-away (do (vm/focus! (:id (window-of @b))) (pump! 100))
@@ -411,8 +474,8 @@
             (vm/set-layout! [:hsplit {:ratio 0.5} [:win (:id win)] [:win (:id (window-of @b))]])
             (wait-line c #"toplevel \d+ \d+" from 2000)
             (pump! 300)))
-        ;; A client that hit a protocol error is gone; later cases would lie.
-        (when-let [e (some #(when (str/starts-with? % "error") %) @(:lines c))]
+        ;; Scan ONLY this case's log lines so an earlier case's error never poisons shrinking!
+        (when-let [e (some #(when (str/starts-with? % "error") %) (drop case-from @(:lines c)))]
           (bad! :client-error e))))
     {:problems @problems}))
 
@@ -445,7 +508,10 @@
 (def props
   (prop/for-all [cs gen-case]
     (let [{:keys [problems]} (run-case cs)]
-      (when (and (seq problems) (nil? @first-failure)) (reset! first-failure {:case cs :problems problems}))
+      (when (and (seq problems) (nil? @first-failure))
+        (reset! first-failure {:case cs :problems problems})
+        (println "  first failure:" (pr-str @first-failure))
+        (flush))
       (empty? problems))))
 
 (def result (tc/quick-check n-tests props :seed seed :max-size 30))
@@ -476,6 +542,14 @@
 (doseq [c [@a @b]] ((:send! c) "quit") (p/destroy (:proc c)))
 (pump! 100)
 (fs/delete-tree out-dir)
-(let [ok (and (:pass? result) unmap-ok)]
+(let [r @reach
+      reach-ok (and (pos? @pixel-checks) (pos? (:grab r)) (pos? (:no-grab r))
+                    (pos? (:relayout r)) (pos? (:reposition r))
+                    (pos? (:flip-x r)) (pos? (:flip-y r)) (pos? (:subs r))
+                    (= #{:close :focus-away :click-outside} (:ends r)))
+      ok (and (:pass? result) unmap-ok reach-ok)]
+  (println "  reach:" (assoc r :pixel-checks @pixel-checks))
+  (when-not reach-ok
+    (println "  FAIL reach assertion:" (assoc r :pixel-checks @pixel-checks)))
   (println (if ok "popup properties: all pass" "popup properties: FAILED") (str "(" @pixel-checks " popups checked on top in screenshots)"))
   (when-not ok (System/exit 1)))

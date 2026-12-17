@@ -16,15 +16,15 @@ def main():
     ap.add_argument('--keep', action='store_true')
     ap.add_argument('--backend', default='shaper')
     a = ap.parse_args()
-    profile, actions, err = load_case(a.case)
-    print(f'profile: {profile.short()}')
+    profile, actions, err, seed = load_case(a.case)
+    print(f'profile: {profile.short()} (seed {seed})')
     for x in actions:
         print(f'  {x!r}'[:300])
     print(f'recorded: {err}'[:600])
     fails = 0
     for i in range(a.times):
         t = time.monotonic()
-        w = World(backend=a.backend, keep=a.keep)
+        w = World(backend=a.backend, seed=seed, keep=a.keep)
         try:
             w.run(profile, actions)
             w.heal_and_check()

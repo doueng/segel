@@ -5,7 +5,11 @@
   declarative Rex tab groups, key chord parser, Dusk UI ranking, SQLite FTS5
   clipboard/keylog, and hyprctl JSON compatibility."
   (:require [cheshire.core :as json]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing run-tests]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
             [segel.clipboard :as clip]
             [segel.compat :as compat]
             [segel.keys :as keys]
@@ -647,6 +651,76 @@
       (let [st2 (state/reconcile-rex-tabs st {:workspace 1 :tabs [42] :active 42 :tiled [] :hidden [] :focus 42 :ours? true})]
         (is (not (contains? (:awaiting st2) 42)))
         (is (= [42] (mapv :id (:windows (state/solve-active st2)))))))))
+
+(deftest pure-sibling-pbts-test
+  (let [seed (parse-long (or (System/getenv "PROPS_SEED") "420"))]
+    (testing "keys/parse-chord accept and reject properties"
+      (let [mod-names (vec (clojure.core/keys keys/mod-bits))
+            key-names (vec (clojure.core/keys keys/keycodes))
+            p-accept (prop/for-all [ms (gen/vector (gen/elements mod-names) 0 4)
+                                    k (gen/elements key-names)
+                                    lower? gen/boolean]
+                       (let [s (str/join "+" (conj ms k))
+                             s (if lower? (str/lower-case s) s)
+                             want-mods (reduce bit-or 0 (map keys/mod-bits ms))
+                             want-code (keys/keycodes k)]
+                         (= {:mods want-mods :keycode want-code} (keys/parse-chord s))))
+            p-reject (prop/for-all [bad (gen/one-of
+                                         [(gen/fmap (fn [[a b]] (str a "+" b))
+                                                    (gen/tuple (gen/elements key-names) (gen/elements key-names)))
+                                          (gen/fmap (fn [k] (str "+" k "+")) (gen/elements key-names))
+                                          (gen/fmap (fn [k] (str "SUPER++" k)) (gen/elements key-names))
+                                          (gen/elements ["" " " "+" "SUPER" "CTRL+SHIFT" "SUPER+NO_SUCH_KEY" "A+" "+A"])])]
+                       (try
+                         (keys/parse-chord bad)
+                         false
+                         (catch Exception _ true)))]
+        (is (:pass? (tc/quick-check 200 p-accept :seed seed)))
+        (is (:pass? (tc/quick-check 200 p-reject :seed (+ seed 1))))))
+
+    (testing "ui/hex-alpha produces valid 9-char #RRGGBBAA on both #RRGGBB and #RRGGBBAA inputs"
+      (let [gen-hex-byte (gen/fmap #(format "%02x" %) (gen/choose 0 255))
+            gen-rgb (gen/fmap #(apply str %) (gen/vector gen-hex-byte 3))
+            p-hex (prop/for-all [rgb gen-rgb
+                                 existing-a (gen/one-of [(gen/return "") gen-hex-byte])
+                                 hash? gen/boolean
+                                 a (gen/elements [-0.5 0.0 0.25 0.5 0.85 1.0 1.5])]
+                    (let [in (str (when hash? "#") rgb existing-a)
+                          out (ui/hex-alpha in a)
+                          want-a (format "%02x" (max 0 (min 255 (long (Math/round (* 255.0 (double a)))))))]
+                      (and (= 9 (count out))
+                           (boolean (re-matches #"#[0-9a-fA-F]{8}" out))
+                           (= (str "#" rgb want-a) out))))]
+        (is (:pass? (tc/quick-check 200 p-hex :seed (+ seed 2))))))
+
+    (testing "levels/parse-wpctl-volume never throws on hostile strings and parses valid volumes"
+      (let [p-fuzz (prop/for-all [s (gen/one-of
+                                     [(gen/elements ["Volume: ..." "Volume: ." "Volume: 1.2.3"
+                                                     "Volume: .. [MUTED]" "Volume: 0.0.0" "" nil])
+                                      (gen/fmap #(str "Volume: " %) gen/string-ascii)
+                                      gen/string-ascii])]
+                     (let [r (levels/parse-wpctl-volume s)]
+                       (or (nil? r)
+                           (and (<= 0 (:percent r) 100) (boolean? (:muted? r))))))
+            p-valid (prop/for-all [v (gen/choose 0 200)
+                                   muted? gen/boolean]
+                      (let [s (format "Volume: %.2f%s\n" (/ (double v) 100.0) (if muted? " [MUTED]" ""))
+                            r (levels/parse-wpctl-volume s)]
+                        (= {:percent (min 100 v) :muted? muted?} r)))]
+        (is (:pass? (tc/quick-check 200 p-fuzz :seed (+ seed 3))))
+        (is (:pass? (tc/quick-check 200 p-valid :seed (+ seed 4))))))
+
+    (testing "segel.main/notify! auto-generated IDs stay within click-id band 20000..29999"
+      (require 'segel.main)
+      (let [notify-fn @(resolve 'segel.main/notify!)
+            sync-var (resolve 'segel.main/sync-scene!)
+            save-var (resolve 'segel.main/save-history!)]
+        (with-redefs-fn {sync-var (constantly nil)
+                         save-var identity}
+          (fn []
+            (let [ids (repeatedly 60 #(notify-fn "test" "body"))]
+              (is (every? #(and (integer? %) (<= 1 % 9999) (< (+ 20000 %) 30000)) ids)
+                  (str "click-id collision: " (take 5 ids))))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error))

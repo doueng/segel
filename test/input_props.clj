@@ -3,20 +3,17 @@
 ;; client (test/presence_client.c) that drives segel's own virtual-pointer
 ;; path (zwlr_virtual_pointer_v1, as a trackpad's motion takes).
 ;;
-;; Generative (test.check, random motion sequences and regions):
-;;   relative   every motion reaches the client as relative-pointer motion
-;;              with the same delta, locked or not
-;;   lock       while the pointer is locked the cursor does not move
-;;   confine    while confined, the pointer never leaves the region
+;; Generative (test.check, random motion sequences including 0, fractional,
+;; and ±1000 jumps, and random confinement regions):
+;;   lock       while the pointer is locked, relative motion arrives whole and
+;;              the cursor does not move
+;;   confine    while confined, relative motion arrives whole, the compositor
+;;              cursor stays inside the region (matching exact deltas when
+;;              interior), pmotion arrives whenever the cursor moves and stays
+;;              inside the region, and edge clamping is verified
 ;; Scenarios:
-;;   a lock is deactivated when the window is hidden and activated again
-;;   when it shows (a persistent lock); unconstrain frees the pointer
-;;   a shortcut inhibitor is active while its window has the keyboard, and
-;;   then Alt+2 reaches the client instead of switching workspace; without
-;;   it Alt+2 switches
-;;   xdg-system-bell from an unfocused window marks it urgent
-;;   wlr-output-power off disables an output and its surfaces leave it; on
-;;   enables it again
+;;   persistent lock, keyboard shortcuts inhibitor, xdg-system-bell, foreign
+;;   toplevels, xdg-activation, wlr-output-power
 ;;
 ;;   segel --headless-eval '(load-file "test/input_props.clj")'
 ;;
@@ -40,6 +37,7 @@
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 (def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path)})
 (def clients (atom []))
+(def sync-seq (atom 0))
 
 (defn drain! []
   (doseq [{:keys [rdr lines]} @clients]
@@ -60,15 +58,17 @@
         (when (and (not (and (some #{"ready"} @(:lines c)) (some #(= title (:title %)) (vm/windows))))
                    (< (now-ms) d))
           (recur))))
+    (when-not (and (some #{"ready"} @(:lines c)) (some #(= title (:title %)) (vm/windows)))
+      (throw (ex-info (str "client " title " failed to become ready") {:title title :lines @(:lines c)})))
     c))
 
 (defn win-id [c] (some #(when (= (:title c) (:title %)) (:id %)) (vm/windows)))
 (defn placed [c] (let [id (win-id c)] (some #(when (= id (:id %)) %) (core/scene-windows))))
 
 (defn sync!
-  "Round-trip client C so everything segel sent it before is logged."
+  "Round-trip client C using a deterministic monotonic sequence number."
   [c]
-  (let [n (str (rand-int 1000000))]
+  (let [n (str (swap! sync-seq inc))]
     ((:send! c) (str "sync " n))
     (let [d (+ (now-ms) 2000)]
       (loop [] (step!) (when (and (not (some #{(str "synced " n)} @(:lines c))) (< (now-ms) d)) (recur))))))
@@ -94,7 +94,7 @@
   (pump! 50)
   (sync! a))
 (centre!)
-(println "input properties: window" pa "cursor" (core/cursor-pos))
+(println "input properties: seed" seed "cases" n-tests "window" pa "cursor" (core/cursor-pos))
 
 (defn move! [dx dy] ((:send! a) (str "move " dx " " dy)) (sync! a))
 
@@ -106,7 +106,26 @@
 
 ;; ------------------------------------------------------------------ properties
 
-(def gen-moves (gen/vector (gen/tuple (gen/choose -60 60) (gen/choose -60 60)) 1 15))
+(def gen-delta
+  (gen/frequency
+   [[1 (gen/return 0)]
+    [2 (gen/elements [-2.5 -1.5 -0.5 0.5 1.5 2.5])]
+    [5 (gen/choose -60 60)]
+    [2 (gen/one-of [(gen/choose -1000 -200) (gen/choose 200 1000)])]]))
+
+(def gen-moves
+  (gen/vector (gen/frequency [[1 (gen/return [0 0])]
+                              [9 (gen/tuple gen-delta gen-delta)]])
+              1 15))
+
+(def confine-reach (atom {:pmotions 0 :clamped 0 :interior-exact 0 :zeros 0 :fracs 0 :big-jumps 0}))
+
+(defn approx= [a b eps] (<= (Math/abs (- (double a) (double b))) eps))
+(defn c-lround
+  "Matches C99 lround (round half away from zero) used by presence_client.c."
+  [x]
+  (let [d (double x)]
+    (if (neg? d) (- (Math/round (- d))) (Math/round d))))
 
 (defn run-lock [moves]
   (centre!)
@@ -118,8 +137,9 @@
             bad (some (fn [[dx dy]]
                         (let [f (count @(:lines a))]
                           (move! dx dy)
-                          (let [rels (filter #(str/starts-with? % "rel ") (since a f))]
-                            (cond (not= [[dx dy]] (map ints rels)) {:move [dx dy] :rel (vec rels)}
+                          (let [rels (filter #(str/starts-with? % "rel ") (since a f))
+                                want-rel [(c-lround dx) (c-lround dy)]]
+                            (cond (not= [want-rel] (map ints rels)) {:move [dx dy] :want want-rel :rel (vec rels)}
                                   (not= pos (core/cursor-pos)) {:move [dx dy] :cursor (core/cursor-pos) :was pos}))))
                       moves)]
         ((:send! a) "unconstrain")
@@ -135,35 +155,92 @@
     ((:send! a) (str "confine " x " " y " " w " " h))
     (if-not (wait-line! a #"confined" from 1000)
       (do ((:send! a) "unconstrain") (sync! a) {:ok false :why "never confined"})
-      (let [bad (some (fn [[dx dy]]
-                        (let [f (count @(:lines a))]
+      (let [ox (double (:x pa))
+            oy (double (:y pa))
+            bad (some (fn [[dx dy]]
+                        (let [[cx0 cy0] (core/cursor-pos)
+                              sx0 (- cx0 ox)
+                              sy0 (- cy0 oy)
+                              f (count @(:lines a))]
+                          (when (and (zero? dx) (zero? dy)) (swap! confine-reach update :zeros inc))
+                          (when (or (not= dx (Math/floor (double dx))) (not= dy (Math/floor (double dy))))
+                            (swap! confine-reach update :fracs inc))
+                          (when (or (>= (Math/abs (double dx)) 200) (>= (Math/abs (double dy)) 200))
+                            (swap! confine-reach update :big-jumps inc))
                           (move! dx dy)
-                          (some (fn [l] (when (str/starts-with? l "pmotion ")
-                                          (let [[sx sy] (ints l)]
-                                            (when-not (and (<= x sx (dec (+ x w))) (<= y sy (dec (+ y h))))
-                                              {:move [dx dy] :at [sx sy]}))))
-                                (since a f))))
+                          (let [lines (since a f)
+                                rels (filter #(str/starts-with? % "rel ") lines)
+                                pmots (filter #(str/starts-with? % "pmotion ") lines)
+                                want-rel [(c-lround dx) (c-lround dy)]
+                                [cx1 cy1] (core/cursor-pos)
+                                sx1 (- cx1 ox)
+                                sy1 (- cy1 oy)
+                                tx (+ sx0 (double dx))
+                                ty (+ sy0 (double dy))
+                                interior? (and (>= tx (+ x 1.0)) (<= tx (+ x w -2.0))
+                                               (>= ty (+ y 1.0)) (<= ty (+ y h -2.0)))
+                                would-escape? (or (< tx x) (>= tx (+ x w)) (< ty y) (>= ty (+ y h)))
+                                moved? (or (> (Math/abs (- cx1 cx0)) 0.01) (> (Math/abs (- cy1 cy0)) 0.01))]
+                            (when (seq pmots) (swap! confine-reach update :pmotions + (count pmots)))
+                            (when would-escape? (swap! confine-reach update :clamped inc))
+                            (when (and interior? moved?) (swap! confine-reach update :interior-exact inc))
+                            (cond
+                              ;; 1. Relative motion must ALWAYS arrive whole.
+                              (not= [want-rel] (map ints rels))
+                              {:why :missing-rel :move [dx dy] :want want-rel :rels (vec rels)}
+                              ;; 2. Compositor cursor must stay strictly inside [x, x+w] x [y, y+h].
+                              (not (and (>= sx1 (- x 0.01)) (<= sx1 (+ x w 0.01))
+                                        (>= sy1 (- y 0.01)) (<= sy1 (+ y h 0.01))))
+                              {:why :cursor-escaped :rect [x y w h] :move [dx dy] :at [sx1 sy1]}
+                              ;; 3. Interior move must land at exact target (no spurious clamping).
+                              (and interior? (not (and (approx= sx1 tx 0.05) (approx= sy1 ty 0.05))))
+                              {:why :interior-mismatch :rect [x y w h] :move [dx dy] :want [tx ty] :got [sx1 sy1]}
+                              ;; 4. When cursor actually moved, client MUST receive pmotion!
+                              (and moved? (empty? pmots))
+                              {:why :no-pmotion-on-move :rect [x y w h] :from [sx0 sy0] :to [sx1 sy1] :move [dx dy]}
+                              ;; 5. Every pmotion reported must stay inside [x, x+w-1] x [y, y+h-1].
+                              :else
+                              (some (fn [l]
+                                      (let [[psx psy] (ints l)]
+                                        (when-not (and (<= x psx (dec (+ x w))) (<= y psy (dec (+ y h))))
+                                          {:why :pmotion-escaped :rect [x y w h] :move [dx dy] :at [psx psy]})))
+                                    pmots)))))
                       moves)]
         ((:send! a) "unconstrain")
         (sync! a)
         (if bad {:ok false :bad bad} {:ok true})))))
 
-(defn quick [label n p]
-  (let [first-bad (atom nil)
+(defn quick [idx label n p]
+  (let [s (+ seed idx)
+        first-bad (atom nil)
         r (tc/quick-check n (prop/for-all [v (:gen p)]
                               (let [r ((:run p) v)]
                                 (when (and (not (:ok r)) (nil? @first-bad)) (reset! first-bad r))
                                 (:ok r)))
-                          :seed seed :max-size 20)]
-    (check! (:pass? r) (str label " (" (:num-tests r) " cases)")
+                          :seed s :max-size 20)]
+    (check! (:pass? r) (str label " (" (:num-tests r) " cases, seed " s ")")
             {:first @first-bad :smallest (get-in r [:shrunk :smallest])})))
 
-(quick "locked: relative motion arrives whole and the cursor stays" n-tests {:gen gen-moves :run run-lock})
-(quick "confined: the pointer never leaves the region" n-tests
-       {:gen (gen/tuple (gen/fmap (fn [[x y w h]] [x y w h])
-                                  (gen/tuple (gen/choose 0 200) (gen/choose 0 150) (gen/choose 20 200) (gen/choose 20 150)))
+(quick 0 "locked: relative motion arrives whole and the cursor stays" n-tests {:gen gen-moves :run run-lock})
+(quick 1 "confined: cursor and pmotion stay clamped, interior exact, rel whole" n-tests
+       {:gen (gen/tuple (gen/fmap (fn [[x y w h]]
+                                    (let [mw (max 20 (min w (- (:w pa) x)))
+                                          mh (max 20 (min h (- (:h pa) y)))]
+                                      [x y mw mh]))
+                                  (gen/tuple (gen/choose 0 (max 0 (- (:w pa) 40)))
+                                             (gen/choose 0 (max 0 (- (:h pa) 40)))
+                                             (gen/choose 10 400)
+                                             (gen/choose 10 300)))
                         gen-moves)
         :run run-confine})
+
+(let [r @confine-reach]
+  (check! (and (pos? (:pmotions r)) (pos? (:clamped r)) (pos? (:interior-exact r))
+               (pos? (:zeros r)) (pos? (:fracs r)) (pos? (:big-jumps r)))
+          (str "confined reach: pmotions=" (:pmotions r) " clamped=" (:clamped r)
+               " interior=" (:interior-exact r) " zeros=" (:zeros r)
+               " fracs=" (:fracs r) " jumps=" (:big-jumps r))
+          r))
 
 ;; Unconstrained relative motion: the same deltas, and the cursor moves.
 (centre!)
@@ -251,11 +328,7 @@
 (sync! b)
 (check! (and (= (win-id b) (:focused @vm/wm)) (:activated (ftl-state b "input-b")))
         "a taskbar's activate focuses the window" {:focused (:focused @vm/wm) :b (ftl-state b "input-b")})
-;; xdg-activation: wlroots only accepts a token whose window has the keyboard
-;; or the pointer. One from a window the pointer is merely over (b, its
-;; serial from the pointer's enter) only marks the target urgent, so moving
-;; the mouse across a background app can't let it take focus; a token from
-;; the focused window (a) passes focus on.
+;; xdg-activation
 (defn token-of [c]
   (let [from (count @(:lines c))]
     ((:send! c) "token")

@@ -49,13 +49,13 @@ class Profile:
             if self.jitter_ms:
                 a += [f'{self.jitter_ms}ms', 'distribution', 'normal']
         if self.loss_pct:
-            a += ['loss', f'{self.loss_pct}%']
+            a += ['loss', f'{self.loss_pct:.2f}%']
         if self.reorder_pct and (self.delay_ms or self.jitter_ms):
-            a += ['reorder', f'{self.reorder_pct}%']
+            a += ['reorder', f'{self.reorder_pct:.2f}%']
         if self.dup_pct:
-            a += ['duplicate', f'{self.dup_pct}%']
+            a += ['duplicate', f'{self.dup_pct:.2f}%']
         if self.corrupt_pct:
-            a += ['corrupt', f'{self.corrupt_pct}%']
+            a += ['corrupt', f'{self.corrupt_pct:.2f}%']
         if self.rate_kbit:
             a += ['rate', f'{self.rate_kbit}kbit']
         return a
@@ -111,7 +111,7 @@ class Shaper:
             pass
         self.lsock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.lsock.bind(listen_path)
-        self.lsock.listen(64)
+        self.lsock.listen(256)
         self.lsock.setblocking(False)
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -329,6 +329,9 @@ class KernelNetem:
             subprocess.run(pre + ['sh', '-c', 'echo 1000 > /proc/sys/net/ipv4/tcp_rto_max_ms'],
                            capture_output=True)
         self.profile = None
+        self._timer = None
+        self._closed = False
+        self._lock = threading.Lock()
         self.set_profile(profile)
         here = os.path.dirname(os.path.abspath(__file__))
         relay = [os.environ.get('PYTHON', 'python3'), '-I', os.path.join(here, 'relay.py')]
@@ -339,7 +342,19 @@ class KernelNetem:
                 break
             time.sleep(0.05)
 
+    def _cancel_timer(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
     def set_profile(self, p):
+        with self._lock:
+            self._cancel_timer()
+            if self._closed:
+                return
+            self._apply_profile(p)
+
+    def _apply_profile(self, p):
         verb = 'add' if self.profile is None else 'change'
         for pre, dev in (([], 'vn0'), (self.ns, 'vn1')):
             subprocess.run(pre + ['tc', 'qdisc', verb, 'dev', dev, 'root'] + p.tc_args(),
@@ -347,8 +362,21 @@ class KernelNetem:
         self.profile = p
 
     def partition(self, ms):
-        self.set_profile(Profile(loss_pct=100))
-        threading.Timer(ms / 1000.0, lambda: self.set_profile(CLEAN)).start()
+        with self._lock:
+            self._cancel_timer()
+            if self._closed:
+                return
+            self._apply_profile(Profile(loss_pct=100))
+
+            def _heal_after():
+                with self._lock:
+                    if not self._closed:
+                        self._timer = None
+                        self._apply_profile(CLEAN)
+
+            self._timer = threading.Timer(ms / 1000.0, _heal_after)
+            self._timer.daemon = True
+            self._timer.start()
 
     def heal(self):
         self.set_profile(CLEAN)
@@ -357,6 +385,9 @@ class KernelNetem:
         return True
 
     def close(self):
+        with self._lock:
+            self._closed = True
+            self._cancel_timer()
         for p in (self.client, self.server, self.holder):
             p.kill()
             p.wait()

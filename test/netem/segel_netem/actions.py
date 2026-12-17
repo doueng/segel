@@ -123,8 +123,8 @@ class World:
         try:
             p = self.segel.perf()
             return int(p.split(':dropped-events ')[1].split(',')[0].rstrip('}'))
-        except Exception:
-            return -1
+        except Exception as e:
+            raise InvariantBroken(f'failed to read :dropped-events from segel perf: {e}') from e
 
     # -- invariants checked after every action ------------------------------
     def probe(self, where):
@@ -279,6 +279,21 @@ class World:
             r = c.paste_data_control()
             if r is not None:
                 os.set_blocking(r, False)
+                self.pump(0.1)
+                got = b''
+                try:
+                    while True:
+                        chunk = os.read(r, 4096)
+                        if not chunk:
+                            break
+                        got += chunk
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    pass
+                expected = b'segel-netem clipboard payload'
+                if got and not expected.startswith(got):
+                    raise InvariantBroken(f'clipboard paste payload corrupted: got {got!r}')
                 self.raw.append(r)
 
     def do_drag(self, ci, serial):
@@ -346,7 +361,18 @@ class World:
                 s.sendall(b'(segel.main/windows')
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
             elif kind == 'long_line':
-                s.sendall(b'(str "' + b'x' * (70000 + n) + b'")\n')
+                # Probe exact 65536 (Client.buf.len) boundary (65534..65538) and >64KB rejection.
+                line_len = 65534 + (n % 5) if n < 20 else 70000 + n
+                inner_len = line_len - len('(count "")')
+                s.sendall(b'(count "' + b'x' * inner_len + b'")\n')
+                s.shutdown(socket.SHUT_WR)
+                out = self.read_reply(s, 5)
+                if line_len >= 65536:
+                    if b'longer than 64 KB' not in out:
+                        raise InvariantBroken(f'long IPC line ({line_len}B) was not rejected: {out[:200]!r}')
+                else:
+                    if out != f'{inner_len}\n'.encode():
+                        raise InvariantBroken(f'boundary IPC line ({line_len}B) replied {out[:200]!r}, expected {inner_len}')
             elif kind == 'idle_hold':
                 # n connections that never send: a stalled hub or remote pane
                 for _ in range(n):
@@ -365,6 +391,9 @@ class World:
             elif kind == 'unbalanced':
                 s.sendall(b'(((((((\n)]}\n"\n')
                 s.shutdown(socket.SHUT_WR)
+                out = self.read_reply(s, 5)
+                if b':error' not in out:
+                    raise InvariantBroken(f'malformed EDN was not rejected with :error: {out[:200]!r}')
             elif kind == 'deaf_subscriber':
                 s.sendall(b':subscribe\n')
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
@@ -645,7 +674,7 @@ class World:
         self.segel.stop()
 
 
-def dump_case(path, profile, actions, error):
+def dump_case(path, profile, actions, error, seed=0):
     """Write a test case as JSON so repro.py can replay it."""
     def enc(x):
         if isinstance(x, Profile):
@@ -654,7 +683,7 @@ def dump_case(path, profile, actions, error):
             return [enc(y) for y in x]
         return x
     with open(path, 'w') as f:
-        json.dump({'profile': profile.__dict__, 'actions': enc(actions), 'error': str(error)}, f, indent=1)
+        json.dump({'profile': profile.__dict__, 'actions': enc(actions), 'seed': seed, 'error': str(error)}, f, indent=1)
 
 
 def load_case(path):
@@ -666,4 +695,4 @@ def load_case(path):
         if isinstance(x, list):
             return tuple(dec(y) for y in x)
         return x
-    return Profile(**d['profile']), [dec(a) for a in d['actions']], d.get('error')
+    return Profile(**d['profile']), [dec(a) for a in d['actions']], d.get('error'), d.get('seed', 0)

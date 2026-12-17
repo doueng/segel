@@ -12,7 +12,7 @@ drawn list of actions, then heals the network and checks that segel
   * keeps its fd count and RSS near the baseline.
 
 A failing case is shrunk by Hegel and the shrunk one is written to
-$SEGEL_NETEM_OUT/<test>.json, which repro.py replays.
+$SEGEL_NETEM_OUT/<test>.json (including its seed), which repro.py replays.
 """
 import os
 import socket
@@ -34,15 +34,23 @@ os.makedirs(OUT, exist_ok=True)
 # Every case boots a segel, so generation is slow by Hegel's measure.
 SLOW = [hegel.HealthCheck.too_slow]
 
+_pct_loss = gs.one_of(gs.just(0.0), gs.floats(0.1, 30.0, allow_nan=False, allow_infinity=False))
+_pct_reorder = (gs.one_of(gs.just(0.0), gs.floats(1.0, 40.0, allow_nan=False, allow_infinity=False))
+                if BACKEND == 'kernel' else gs.just(0.0))
+_pct_dup = (gs.one_of(gs.just(0.0), gs.floats(0.5, 10.0, allow_nan=False, allow_infinity=False))
+            if BACKEND == 'kernel' else gs.just(0.0))
+_pct_corrupt = (gs.one_of(gs.just(0.0), gs.floats(0.1, 2.0, allow_nan=False, allow_infinity=False))
+                if BACKEND == 'kernel' else gs.just(0.0))
+
 profiles = gs.builds(
     Profile,
-    delay_ms=gs.sampled_from([0, 5, 40, 150, 400]),
-    jitter_ms=gs.sampled_from([0, 0, 10, 80]),
-    loss_pct=gs.sampled_from([0.0, 0.0, 1.0, 10.0, 30.0]),
-    reorder_pct=gs.sampled_from([0.0, 25.0]),
-    dup_pct=gs.sampled_from([0.0, 5.0]),
-    corrupt_pct=gs.sampled_from([0.0, 0.0, 1.0]),
-    rate_kbit=gs.sampled_from([0, 0, 64, 512, 4000]),
+    delay_ms=gs.one_of(gs.just(0), gs.integers(1, 400)),
+    jitter_ms=gs.one_of(gs.just(0), gs.integers(1, 80)),
+    loss_pct=_pct_loss,
+    reorder_pct=_pct_reorder,
+    dup_pct=_pct_dup,
+    corrupt_pct=_pct_corrupt,
+    rate_kbit=gs.one_of(gs.just(0), gs.integers(64, 4000)),
     fragment=gs.booleans(),
 )
 
@@ -72,32 +80,45 @@ wayland_actions = gs.one_of(
 
 network_actions = gs.one_of(
     gs.tuples(gs.just('profile'), profiles),
-    gs.tuples(gs.just('partition'), gs.sampled_from([100, 500, 1500])),
-    gs.tuples(gs.just('sleep'), gs.sampled_from([20, 200, 800])),
+    gs.tuples(gs.just('partition'), gs.integers(100, 1500)),
+    gs.tuples(gs.just('sleep'), gs.integers(20, 800)),
 )
 
 ipc_actions = gs.one_of(
     gs.tuples(gs.just('segel_storm'), gs.lists(gs.integers(0, len(SEGEL_OPS) - 1), min_size=1, max_size=20)),
     gs.tuples(gs.just('ipc_garbage'), gs.sampled_from(IPC_GARBAGE), gs.integers(0, 40)),
     gs.tuples(gs.just('ipc_burst'), gs.integers(1, 12), gs.integers(1, 64)),
-    gs.tuples(gs.just('ipc_reply'), gs.integers(1, 400000), gs.sampled_from([0, 300])),
-    gs.tuples(gs.just('subscriber_overflow'), gs.integers(1, 30000), gs.sampled_from([0, 500])),
+    gs.tuples(gs.just('ipc_reply'), gs.integers(1, 400000), gs.one_of(gs.just(0), gs.integers(50, 500))),
+    gs.tuples(gs.just('subscriber_overflow'), gs.integers(1, 30000), gs.one_of(gs.just(0), gs.integers(50, 500))),
 )
+
+
+def _record_profile_events(tc, profile):
+    tc.event('profile:impaired' if (profile.delay_ms or profile.loss_pct or profile.rate_kbit or profile.fragment) else 'profile:clean')
+    if profile.fragment:
+        tc.event('profile:fragment')
+    if profile.loss_pct > 0:
+        tc.event('profile:loss')
+    if profile.rate_kbit > 0:
+        tc.event('profile:rate_limited')
 
 
 def play(tc, name, actions_gen, max_actions):
     profile = tc.draw(profiles, name='profile')
-    actions = tc.draw(gs.lists(actions_gen, max_size=max_actions), name='actions')
+    actions = tc.draw(gs.lists(actions_gen, min_size=1, max_size=max_actions), name='actions')
     seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
+    _record_profile_events(tc, profile)
+    for a in actions:
+        tc.event(f'action:{a[0]}')
     w = World(backend=BACKEND, seed=seed)
     try:
         w.run(profile, actions)
         w.heal_and_check()
     except AssertionError as e:
-        dump_case(os.path.join(OUT, name + '.json'), profile, w.log, e)
+        dump_case(os.path.join(OUT, name + '.json'), profile, w.log, e, seed=seed)
         raise
     finally:
-        tc.note(f'worst clean ctl {w.worst_ctl * 1000:.0f} ms; segel log tail:\n{w.segel.tail(15)}')
+        tc.note(f'seed={seed} worst clean ctl {w.worst_ctl * 1000:.0f} ms; segel log tail:\n{w.segel.tail(15)}')
         w.close()
 
 
@@ -139,7 +160,10 @@ def test_ipc_replies_arrive_whole(tc):
     reader behind the drawn link."""
     profile = tc.draw(profiles, name='profile')
     n = tc.draw(gs.integers(1, 1 << 20), name='reply_chars')
-    w = World(backend=BACKEND)
+    seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
+    _record_profile_events(tc, profile)
+    tc.event('reply:large' if n > 65536 else 'reply:small')
+    w = World(backend=BACKEND, seed=seed)
     try:
         w.ipc_shaper.set_profile(profile)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -148,7 +172,7 @@ def test_ipc_replies_arrive_whole(tc):
         s.shutdown(socket.SHUT_WR)
         out = w.read_reply(s, 20)
         s.close()
-        tc.note(f'got {len(out)} of {n + 3} bytes')
+        tc.note(f'seed={seed} got {len(out)} of {n + 3} bytes')
         assert out == b'"' + b'y' * n + b'"\n', f'reply of {n} chars arrived as {len(out)} bytes'
         w.probe('reply')
     finally:
@@ -161,7 +185,10 @@ def test_ipc_serves_with_idle_peers(tc):
     dead link) must not lock other IPC clients out."""
     profile = tc.draw(profiles, name='profile')
     k = tc.draw(gs.integers(0, 64), name='idle_peers')
-    w = World(backend=BACKEND)
+    seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
+    _record_profile_events(tc, profile)
+    tc.event('idle:over_cap' if k >= 32 else 'idle:under_cap')
+    w = World(backend=BACKEND, seed=seed)
     try:
         w.ipc_shaper.set_profile(profile)
         w.do_ipc_garbage('idle_hold', k)
@@ -174,13 +201,16 @@ def test_ipc_serves_with_idle_peers(tc):
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)
 def test_ipc_burst_is_served(tc):
     """c clients each pipelining r requests, delivered together as after a
-    stall, all get r replies; afterwards segel holds no extra fds and still
-    takes long (>512 byte) requests."""
+    stall, all get r replies (with exact b'700' replies for long requests);
+    afterwards segel holds no extra fds and still takes long (>512 byte) requests."""
     profile = tc.draw(profiles, name='profile')
     c = tc.draw(gs.integers(1, 12), name='clients')
     r = tc.draw(gs.integers(1, 120), name='requests_each')
     long_frac = tc.draw(gs.sampled_from([0, 0, 8]), name='long_requests_each')
-    w = World(backend=BACKEND)
+    seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
+    _record_profile_events(tc, profile)
+    tc.event('burst:with_long' if long_frac > 0 else 'burst:short_only')
+    w = World(backend=BACKEND, seed=seed)
     try:
         w.ipc_shaper.set_profile(profile)
         w.ipc_shaper.partition(300)
@@ -191,13 +221,19 @@ def test_ipc_burst_is_served(tc):
             s.sendall(b'(segel.main/focused)\n' * r + (b'(count "' + b'z' * 700 + b'")\n') * long_frac)
             s.shutdown(socket.SHUT_WR)
             socks.append(s)
-        got = [w.read_reply(s, 4).count(b'\n') for s in socks]
+        replies = [w.read_reply(s, 4) for s in socks]
         for s in socks:
             s.close()
         w.ipc_shaper.heal()
         time.sleep(0.5)
-        tc.note(f'replies per client {got} of {r + long_frac}; segel fds {w.base_fds} -> {w.segel.fds()}')
+        lines_per_client = [rep.splitlines() for rep in replies]
+        got = [len(ls) for ls in lines_per_client]
+        tc.note(f'seed={seed} replies per client {got} of {r + long_frac}; segel fds {w.base_fds} -> {w.segel.fds()}')
         assert all(g == r + long_frac for g in got), f'replies lost: {got} of {r + long_frac} each'
+        if long_frac > 0:
+            for idx, ls in enumerate(lines_per_client):
+                tail = ls[-long_frac:]
+                assert tail == [b'700'] * long_frac, f'client {idx} long replies corrupted: {tail!r}'
         assert w.segel.fds() <= w.base_fds + 1, f'fds {w.base_fds} -> {w.segel.fds()} after clients left'
         big = ctl(w.ipc_shaped, '(count "' + 'q' * 700 + '")', 3)
         assert big == '700', f'a 700-byte request afterwards got {big!r}'
@@ -212,7 +248,9 @@ def test_mass_disconnect_converges(tc):
     as waypipe loses its link; segel's window list must drop all of them."""
     n = tc.draw(gs.integers(1, 24), name='clients')
     m = tc.draw(gs.integers(1, 12), name='windows_each')
-    w = World(backend=BACKEND)
+    seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
+    tc.event('mass:large' if n * m >= 50 else 'mass:small')
+    w = World(backend=BACKEND, seed=seed)
     try:
         cs = []
         for i in range(n):
@@ -226,7 +264,7 @@ def test_mass_disconnect_converges(tc):
             c.reset()
         time.sleep(1.0)
         left = w.segel.window_count() - 1
-        tc.note(f'{n * m} windows vanished; {left} ghosts; dropped {w._dropped() - w.dropped0} events')
+        tc.note(f'seed={seed} {n * m} windows vanished; {left} ghosts; dropped {w._dropped() - w.dropped0} events')
         assert left == 0, f'{left} ghost windows after {n} clients with {m} windows each vanished'
         w.probe('mass disconnect')
     finally:
@@ -238,14 +276,18 @@ def test_no_growth_over_laps(tc):
     """The same actions six times over: RSS and fds must level off."""
     profile = tc.draw(profiles, name='profile')
     actions = tc.draw(gs.lists(gs.one_of(wayland_actions, ipc_actions), min_size=1, max_size=6), name='actions')
-    w = World(backend=BACKEND)
+    seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
+    _record_profile_events(tc, profile)
+    for a in actions:
+        tc.event(f'lap_action:{a[0]}')
+    w = World(backend=BACKEND, seed=seed)
     try:
         w.laps(profile, actions)
     except AssertionError as e:
-        dump_case(os.path.join(OUT, 'laps.json'), profile, actions, e)
+        dump_case(os.path.join(OUT, 'laps.json'), profile, actions, e, seed=seed)
         raise
     finally:
-        tc.note(f'lap RSS {getattr(w, "lap_rss", None)} fds {getattr(w, "lap_fds", None)}')
+        tc.note(f'seed={seed} lap RSS {getattr(w, "lap_rss", None)} fds {getattr(w, "lap_fds", None)}')
         w.close()
 
 
@@ -257,8 +299,8 @@ REPROS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'repros')
 @pytest.mark.parametrize('case', sorted(os.listdir(REPROS)))
 def test_repro(case):
     """Each minimal case in repros/ once broke an invariant; it must pass now."""
-    profile, actions, _ = load_case(os.path.join(REPROS, case))
-    w = World(backend=BACKEND)
+    profile, actions, _, seed = load_case(os.path.join(REPROS, case))
+    w = World(backend=BACKEND, seed=seed)
     try:
         w.run(profile, actions)
         w.heal_and_check()

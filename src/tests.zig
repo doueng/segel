@@ -16,6 +16,35 @@ const Router = router_mod.Router;
 const Mod = router_mod.Mod;
 const Key = router_mod.Key;
 
+/// Shared seed and scale configuration for Zig PBTs.
+/// Seed: per-suite env var -> SEGEL_TEST_SEED -> default_seed (decimal or 0x hex).
+/// Cases: per-suite env var -> base_cases * SEGEL_TEST_SCALE -> base_cases.
+const TestCfg = struct {
+    seed: u64,
+    cases: usize,
+    suite: []const u8,
+
+    fn init(suite: []const u8, seed_env: ?[:0]const u8, default_seed: u64, cases_env: ?[:0]const u8, base_cases: usize) TestCfg {
+        const seed = blk: {
+            if (seed_env) |k| if (sys.getenv(k)) |v| if (std.fmt.parseInt(u64, v, 0) catch null) |n| break :blk n;
+            if (sys.getenv("SEGEL_TEST_SEED")) |v| if (std.fmt.parseInt(u64, v, 0) catch null) |n| break :blk n;
+            break :blk default_seed;
+        };
+        const cases = blk: {
+            if (cases_env) |k| if (sys.getenv(k)) |v| if (std.fmt.parseInt(usize, v, 10) catch null) |n| break :blk @max(1, n);
+            if (sys.getenv("SEGEL_TEST_SCALE")) |v| {
+                if (std.fmt.parseInt(usize, v, 10) catch null) |m| break :blk @max(1, base_cases * @max(1, m));
+            }
+            break :blk base_cases;
+        };
+        return .{ .seed = seed, .cases = cases, .suite = suite };
+    }
+
+    fn noteFail(self: TestCfg, case: usize) void {
+        std.debug.print("PBT FAIL [{s}]: SEGEL_TEST_SEED=0x{x} ({d}) case={d}\n", .{ self.suite, self.seed, self.seed, case });
+    }
+};
+
 test "hold-to-talk releases exactly once on key or modifier up" {
     var r = Router{};
     try r.addBinding(.{ .id = 1, .mods = Mod.super | Mod.shift, .keycode = 50, .kind = .hold });
@@ -609,10 +638,12 @@ test "Malm-generated Ring behaves as the hand-written Zig it replaced" {
     // the limits: one slot, initial = max, doubling that lands on max
     // exactly and one that is cut short of 2x by max, and segel's own.
     const ref = @import("ring_ref.zig");
-    var prng = std.Random.DefaultPrng.init(0x7511);
+    const cfg = TestCfg.init("ring-diff", "SEGEL_RING_SEED", 0x7511, "SEGEL_RING_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
     const rnd = prng.random();
     var reach = RingReach{};
-    for (0..300) |_| {
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
         try ringCase(ref.Ring(u32, 1, 1), ring_mod.Ring(u32, 1, 1), 1, rnd, &reach);
         try ringCase(ref.Ring(u32, 3, 3), ring_mod.Ring(u32, 3, 3), 3, rnd, &reach);
         try ringCase(ref.Ring(u32, 2, 16), ring_mod.Ring(u32, 2, 16), 16, rnd, &reach);
@@ -890,34 +921,70 @@ test "repaint clip boxes intersect and contain" {
 
 test "Boxes.subtract leaves exactly the pixels no cut covers, as disjoint boxes" {
     const clip = @import("render/clip.zig");
-    var prng = std.Random.DefaultPrng.init(403);
+    const cfg = TestCfg.init("boxes-subtract", "SEGEL_CLIP_SEED", 403, "SEGEL_CLIP_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
     const rnd = prng.random();
     const W = 64;
     const H = 40;
-    for (0..300) |_| {
-        const base = clip.Box{ .x = rnd.intRangeAtMost(i32, 0, 20), .y = rnd.intRangeAtMost(i32, 0, 10), .w = rnd.intRangeAtMost(i32, 0, 44), .h = rnd.intRangeAtMost(i32, 0, 30) };
+    var reach_exact: usize = 0;
+    var reach_empty: usize = 0;
+    var reach_cap: usize = 0;
+    var reach_overflow_superset: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const stress = (case % 4 == 0);
+        const base = if (stress)
+            clip.Box{ .x = 0, .y = 0, .w = W, .h = H }
+        else
+            clip.Box{ .x = rnd.intRangeAtMost(i32, 0, 20), .y = rnd.intRangeAtMost(i32, 0, 10), .w = rnd.intRangeAtMost(i32, 0, 44), .h = rnd.intRangeAtMost(i32, 0, 30) };
         var bs = clip.Boxes.of(base);
         var want: [H][W]bool = undefined;
         for (0..H) |y| for (0..W) |x| {
             want[y][x] = !(clip.Box{ .x = @intCast(x), .y = @intCast(y), .w = 1, .h = 1 }).intersect(base).empty();
         };
-        const n = rnd.intRangeAtMost(usize, 0, 5);
+        const n = if (stress) rnd.intRangeAtMost(usize, 15, 45) else rnd.intRangeAtMost(usize, 0, 10);
+        var gave_up = false;
         for (0..n) |_| {
-            const cut = clip.Box{ .x = rnd.intRangeAtMost(i32, -5, 60), .y = rnd.intRangeAtMost(i32, -5, 36), .w = rnd.intRangeAtMost(i32, 0, 30), .h = rnd.intRangeAtMost(i32, 0, 20) };
+            const cut = if (stress and rnd.boolean())
+                clip.Box{ .x = rnd.intRangeAtMost(i32, 0, W - 2), .y = rnd.intRangeAtMost(i32, 0, H - 2), .w = rnd.intRangeAtMost(i32, 1, 5), .h = rnd.intRangeAtMost(i32, 1, 5) }
+            else
+                clip.Box{ .x = rnd.intRangeAtMost(i32, -5, 60), .y = rnd.intRangeAtMost(i32, -5, 36), .w = rnd.intRangeAtMost(i32, 0, 30), .h = rnd.intRangeAtMost(i32, 0, 20) };
+            const before_area = bs.area();
+            var cut_hits_live = false;
+            for (clip.live(&bs)) |b| {
+                if (!b.intersect(cut).empty()) {
+                    cut_hits_live = true;
+                    break;
+                }
+            }
             bs.subtract(cut);
+            if (cut_hits_live and bs.area() == before_area) gave_up = true;
+            if (bs.len == 32) reach_cap += 1;
             for (0..H) |y| for (0..W) |x| {
                 if (!(clip.Box{ .x = @intCast(x), .y = @intCast(y), .w = 1, .h = 1 }).intersect(cut).empty()) want[y][x] = false;
             };
         }
-        // Every remaining pixel is in exactly one box, and no cut pixel is.
+        if (bs.len == 0) reach_empty += 1;
+        if (gave_up) reach_overflow_superset += 1 else reach_exact += 1;
+        // Every remaining pixel is in at most one box (disjoint), every uncut pixel is covered (superset),
+        // and when the 32-slot cap was not exceeded, the covered pixels are exact.
         for (0..H) |y| for (0..W) |x| {
             var hits: usize = 0;
             for (clip.live(&bs)) |b| {
                 if (!(clip.Box{ .x = @intCast(x), .y = @intCast(y), .w = 1, .h = 1 }).intersect(b).empty()) hits += 1;
             }
-            try std.testing.expectEqual(@as(usize, if (want[y][x]) 1 else 0), hits);
+            try std.testing.expect(hits <= 1);
+            if (want[y][x]) {
+                try std.testing.expectEqual(@as(usize, 1), hits);
+            } else if (!gave_up) {
+                try std.testing.expectEqual(@as(usize, 0), hits);
+            }
         };
     }
+    try std.testing.expect(reach_exact > 0);
+    try std.testing.expect(reach_empty > 0);
+    try std.testing.expect(reach_cap > 0);
+    try std.testing.expect(reach_overflow_superset > 0);
 }
 
 test "Malm-generated Box and Boxes behave as the hand-written Zig they replaced" {
@@ -941,10 +1008,12 @@ test "Malm-generated Box and Boxes behave as the hand-written Zig they replaced"
             try std.testing.expectEqual(toRef(b), r);
         }
     };
-    var prng = std.Random.DefaultPrng.init(503);
+    const cfg = TestCfg.init("clip-diff", "SEGEL_CLIP_DIFF_SEED", 503, "SEGEL_CLIP_DIFF_CASES", 2000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
     const rnd = prng.random();
     var full: usize = 0;
-    for (0..2000) |_| {
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
         const a = S.box(rnd);
         const b = S.box(rnd);
         try S.same(S.toRef(a).intersect(S.toRef(b)), a.intersect(b));
@@ -1083,9 +1152,16 @@ const SimWorld = struct {
 };
 
 test "enter and leave match geometry after random moves, resizes, scales and hotplug" {
-    var prng = std.Random.DefaultPrng.init(0x7399);
+    const cfg = TestCfg.init("presence-sim", "SEGEL_PRESENCE_SEED", 0x7399, "SEGEL_PRESENCE_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
     const r = prng.random();
-    for (0..300) |_| {
+    var reach_enter: usize = 0;
+    var reach_leave: usize = 0;
+    var reach_multi: usize = 0;
+    var reach_unplug: usize = 0;
+    var reach_scale: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
         var w = SimWorld{};
         w.outs[0] = .{ .x = 0, .y = 0, .w = 1600, .h = 1000 };
         for (0..80) |_| {
@@ -1107,12 +1183,14 @@ test "enter and leave match geometry after random moves, resizes, scales and hot
                         const scale = @as(f32, @floatFromInt(r.intRangeAtMost(i32, 60, 400))) / 120.0;
                         o.w = @intFromFloat(2560.0 / scale);
                         o.h = @intFromFloat(1600.0 / scale);
+                        reach_scale += 1;
                     }
                 },
                 4 => w.outs[r.uintLessThan(usize, limits.outputs_max)] = SimWorld.randBox(r), // hotplug
                 5 => {
                     // Unplug: wlroots forgets the output without a leave.
                     const i = r.uintLessThan(usize, limits.outputs_max);
+                    if (w.outs[i] != null) reach_unplug += 1;
                     w.outs[i] = null;
                     for (&w.surfs) |*s| {
                         s.entered &= ~presence.bit(i);
@@ -1121,32 +1199,71 @@ test "enter and leave match geometry after random moves, resizes, scales and hot
                 },
                 else => {},
             }
+            const ev_before = w.events;
+            var entered_before: [6]presence.Mask = undefined;
+            for (w.surfs, 0..) |s, si| entered_before[si] = s.entered;
             try w.sync();
             try w.check();
+            if (w.events > ev_before) {
+                for (w.surfs, 0..) |s, si| {
+                    if ((s.entered & ~entered_before[si]) != 0) reach_enter += 1;
+                    if ((entered_before[si] & ~s.entered) != 0) reach_leave += 1;
+                    if (@popCount(s.entered) >= 2) reach_multi += 1;
+                }
+            }
             // A second sync with nothing changed sends nothing.
             const before = w.events;
             try w.sync();
             try std.testing.expectEqual(before, w.events);
         }
     }
+    try std.testing.expect(reach_enter > 0);
+    try std.testing.expect(reach_leave > 0);
+    try std.testing.expect(reach_multi > 0);
+    try std.testing.expect(reach_unplug > 0);
+    try std.testing.expect(reach_scale > 0);
+}
+
+fn indepOverlaps(a: presence.Box, b: presence.Box) bool {
+    if (a.w <= 0 or a.h <= 0 or b.w <= 0 or b.h <= 0) return false;
+    const ax0: i64 = a.x;
+    const ay0: i64 = a.y;
+    const ax1: i64 = ax0 + @as(i64, a.w);
+    const ay1: i64 = ay0 + @as(i64, a.h);
+    const bx0: i64 = b.x;
+    const by0: i64 = b.y;
+    const bx1: i64 = bx0 + @as(i64, b.w);
+    const by1: i64 = by0 + @as(i64, b.h);
+    return @max(ax0, bx0) < @min(ax1, bx1) and @max(ay0, by0) < @min(ay1, by1);
 }
 
 test "outputsOf: only overlapping, present outputs; a hidden surface is on none" {
-    var prng = std.Random.DefaultPrng.init(0x7400);
+    const cfg = TestCfg.init("outputs-of", "SEGEL_PRESENCE_SEED", 0x7400, "SEGEL_PRESENCE_CASES", 5000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
     const r = prng.random();
-    for (0..5000) |_| {
+    var reach_on: usize = 0;
+    var reach_off: usize = 0;
+    var reach_multi: usize = 0;
+    var reach_empty: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
         var outs: [limits.outputs_max]?presence.Box = @splat(null);
         for (&outs) |*o| {
             if (r.boolean()) o.* = SimWorld.randBox(r);
         }
         const b = SimWorld.randBox(r);
+        if (b.w <= 0 or b.h <= 0) reach_empty += 1;
         const m = presence.outputsOf(b, &outs);
+        if (@popCount(m) >= 2) reach_multi += 1;
         try std.testing.expectEqual(@as(presence.Mask, 0), presence.outputsOf(null, &outs));
         for (outs, 0..) |o, i| {
             const on = m & presence.bit(i) != 0;
             if (o) |ob| {
-                try std.testing.expectEqual(b.overlaps(ob), on);
-                try std.testing.expectEqual(b.overlaps(ob), ob.overlaps(b));
+                const want = indepOverlaps(b, ob);
+                try std.testing.expectEqual(want, on);
+                try std.testing.expectEqual(want, b.overlaps(ob));
+                try std.testing.expectEqual(want, ob.overlaps(b));
+                if (on) reach_on += 1 else reach_off += 1;
                 // A surface inside an output (with area) is on it.
                 if (b.w > 0 and b.h > 0 and ob.x <= b.x and ob.y <= b.y and
                     @as(i64, b.x) + b.w <= @as(i64, ob.x) + ob.w and @as(i64, b.y) + b.h <= @as(i64, ob.y) + ob.h)
@@ -1154,6 +1271,10 @@ test "outputsOf: only overlapping, present outputs; a hidden surface is on none"
             } else try std.testing.expect(!on);
         }
     }
+    try std.testing.expect(reach_on > 0);
+    try std.testing.expect(reach_off > 0);
+    try std.testing.expect(reach_multi > 0);
+    try std.testing.expect(reach_empty > 0);
     // Touching edges is not overlap.
     const a = presence.Box{ .x = 0, .y = 0, .w = 10, .h = 10 };
     try std.testing.expect(!a.overlaps(.{ .x = 10, .y = 0, .w = 10, .h = 10 }));
@@ -1161,14 +1282,18 @@ test "outputsOf: only overlapping, present outputs; a hidden surface is on none"
 }
 
 test "idle inhibition: only mapped, shown inhibitors count, and only lock surfaces while locked" {
-    var prng = std.Random.DefaultPrng.init(0x7401);
+    const cfg = TestCfg.init("idle-inhibited", "SEGEL_IDLE_SEED", 0x7401, "SEGEL_IDLE_CASES", 5000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
     const r = prng.random();
-    for (0..5000) |_| {
+    var reach: [4]usize = @splat(0); // [unlocked_false, unlocked_true, locked_false, locked_true]
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
         var inh: [8]presence.Inhibitor = undefined;
         const n = r.uintAtMost(usize, inh.len);
         for (inh[0..n]) |*i| i.* = .{ .mapped = r.boolean(), .shown = r.boolean(), .lock_surface = r.boolean() };
         const locked = r.boolean();
         const got = presence.idleInhibited(inh[0..n], locked);
+        reach[@as(usize, @intFromBool(locked)) * 2 + @as(usize, @intFromBool(got))] += 1;
         var want = false;
         for (inh[0..n]) |i| {
             if (i.mapped and (if (locked) i.lock_surface else i.shown)) want = true;
@@ -1184,6 +1309,7 @@ test "idle inhibition: only mapped, shown inhibitors count, and only lock surfac
             if (got) try std.testing.expect(presence.idleInhibited(inh[0 .. n + 1], locked));
         }
     }
+    for (reach) |c| try std.testing.expect(c > 0);
 }
 
 
@@ -1264,10 +1390,12 @@ test "Malm-generated presence rules behave as the hand-written Zig they replaced
             return .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
         }
     };
-    var prng = std.Random.DefaultPrng.init(505);
+    const cfg = TestCfg.init("presence-diff", "SEGEL_PRESENCE_DIFF_SEED", 505, "SEGEL_PRESENCE_DIFF_CASES", 20000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
     const r = prng.random();
     var hits: usize = 0;
-    for (0..20000) |_| {
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
         const a = S.box(r);
         const b = S.box(r);
         const want = S.toRef(a).overlaps(S.toRef(b));
@@ -1355,14 +1483,16 @@ test "Malm-generated pill motion (Rect, spring, ease) is the hand-written Zig's,
     // bits; the reach counts show both sides of each branch were taken.
     const ref = @import("render/ui_motion_ref.zig");
     const got = @import("render/ui_motion_malm.zig");
-    const seed: u64 = 0x5e9e1503;
+    const cfg = TestCfg.init("ui-motion-diff", "SEGEL_MOTION_SEED", 0x5e9e1503, "SEGEL_MOTION_CASES", 4000);
+    const seed: u64 = cfg.seed;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     const menu = [_]f32{ 0, -0.0, 0.05, -0.05, 0.049999997, 0.050000004, 1, -1, 0.5, 2, 120.25, 1600, -37.5, 1e-7, 3.0e38, -3.0e38, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) };
     const t_menu = [_]f32{ 0, -0.0, 1, 0.99999994, 1.0000001, 1e-7, -1e-7, 0.42, 0.5, 0.25 };
     var reach: [8]u32 = @splat(0); // same t/f, join a-empty/b-empty/both, spring <=0/>=1/inside
-    var case: u32 = 0;
-    while (case < 4000) : (case += 1) {
+    var case: usize = 0;
+    while (case < cfg.cases) : (case += 1) {
+        errdefer cfg.noteFail(case);
         const menu_share = rnd.uintLessThan(u32, 4); // 0: wide only .. 3: mostly menu
         const near = rnd.boolean(); // b drawn close to a, so same() goes both ways
         const Draw = struct {
@@ -1424,7 +1554,8 @@ test "Malm-generated scene geometry is the hand-written Zig's, bit for bit" {
     // float result is compared by its bits.
     const ref = @import("render/scene_ref.zig");
     const got = @import("render/scene_malm.zig");
-    const seed: u64 = 0x5ce7e503;
+    const cfg = TestCfg.init("scene-diff", "SEGEL_SCENE_SEED", 0x5ce7e503, "SEGEL_SCENE_CASES", 20000);
+    const seed: u64 = cfg.seed;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     const imenu = [_]i32{ 0, 1, -1, 2, 1600, 1599, 1601, 2560, -40, 32767, std.math.maxInt(i32), std.math.minInt(i32), std.math.maxInt(i32) - 1 };
@@ -1453,8 +1584,9 @@ test "Malm-generated scene geometry is the hand-written Zig's, bit for bit" {
         }
     };
     var reach: [12]u32 = @splat(0); // intersects t/f, union a-empty/b-empty/both, place none/exact/placed, uv default/scaled, same t/f
-    var case: u32 = 0;
-    while (case < 20000) : (case += 1) {
+    var case: usize = 0;
+    while (case < cfg.cases) : (case += 1) {
+        errdefer cfg.noteFail(case);
         const s = S{ .share = rnd.uintLessThan(u32, 4), .r = rnd };
         // Rect: intersects, covers, unionWith, on rects whose sums fit i32.
         const a = ref.Rect{ .x = s.int(), .y = s.int(), .w = s.int(), .h = s.int() };
@@ -1665,8 +1797,9 @@ test "Malm-generated router routes as the hand-written Zig it replaced" {
             }
         }
     };
-    const env_seed = if (sys.getenv("SEGEL_ROUTER_SEED")) |s| std.fmt.parseInt(u64, s, 10) catch 513 else 513;
-    const cases = if (sys.getenv("SEGEL_ROUTER_CASES")) |s| std.fmt.parseInt(usize, s, 10) catch 300 else 300;
+    const cfg = TestCfg.init("router-diff", "SEGEL_ROUTER_SEED", 513, "SEGEL_ROUTER_CASES", 300);
+    const env_seed = cfg.seed;
+    const cases = cfg.cases;
     var master = std.Random.DefaultPrng.init(env_seed);
     // How often each Decision tag and each table error happened.
     var tags: [std.meta.fieldNames(ref.Decision).len]usize = @splat(0);
@@ -2057,4 +2190,1009 @@ test "stage2 unified shaders: CPU sd_round_box and typed GLSL output" {
     try std.testing.expect(std.mem.indexOf(u8, sh.window_ext_frag, "GL_OES_EGL_image_external") != null);
     try std.testing.expect(std.mem.indexOf(u8, sh.ui_sdf_frag, "gl_FragColor =") != null);
     try std.testing.expect(std.mem.indexOf(u8, sh.quad_vert, "gl_Position =") != null);
+}
+
+// ------------------------------------------------------------ New Zig PBTs
+
+test "PBT: SGTG2 ImageBudget stateful invariants and >16 simultaneous evictions" {
+    const core = @import("render/sgtg2_core.zig");
+    const cfg = TestCfg.init("sgtg2-budget", "SEGEL_SGTG2_SEED", 0x5672_0001, "SEGEL_SGTG2_CASES", 80);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    var reach_evict_gt_16: usize = 0;
+    var reach_replace: usize = 0;
+    var reach_oversized: usize = 0;
+    var reach_release: usize = 0;
+    var reach_touch: usize = 0;
+
+    // Deterministic >16 simultaneous eviction check: fill 32 x 8 MiB (256 MiB),
+    // then acquire 200 MiB -> must evict 17+ slots and report ALL of them in evicted_out.
+    {
+        var b: core.ImageBudget = .{};
+        var pool_used: [limits.sgtg2_images_max]bool = @splat(false);
+        var ev_full: [limits.sgtg2_images_max]usize = undefined;
+        for (0..32) |i| {
+            const acq = b.acquire(1, @intCast(i + 1), 8 * 1024 * 1024, @intCast(i + 1), &ev_full).?;
+            try std.testing.expectEqual(@as(usize, 0), acq.evicted_len);
+            pool_used[acq.idx] = true;
+        }
+        const ev_before = b.evictions;
+        const acq = b.acquire(2, 999, 200 * 1024 * 1024, 100, &ev_full).?;
+        const actual_evicted = b.evictions - ev_before;
+        try std.testing.expect(actual_evicted > 16);
+        try std.testing.expectEqual(@as(usize, @intCast(actual_evicted)), acq.evicted_len);
+        for (ev_full[0..acq.evicted_len]) |ei| {
+            try std.testing.expect(pool_used[ei]);
+            pool_used[ei] = false;
+        }
+        pool_used[acq.idx] = true;
+        for (b.slots, pool_used) |s, pu| try std.testing.expectEqual(s.used, pu);
+        // Oldest 17 (image_id 1..17) were evicted first by LRU; image_id 32 remains.
+        try std.testing.expect(b.find(1, 1) == null);
+        try std.testing.expect(b.find(1, 32) != null);
+        reach_evict_gt_16 += 1;
+    }
+
+    // Stateful random model checking
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var b: core.ImageBudget = .{};
+        var pool_used: [limits.sgtg2_images_max]bool = @splat(false);
+        var ev: [limits.sgtg2_images_max]usize = undefined;
+        var frame: u64 = 1;
+        const steps = rnd.intRangeAtMost(usize, 20, 120);
+        for (0..steps) |_| {
+            frame += 1;
+            const op = rnd.uintLessThan(u8, 10);
+            if (op < 6) {
+                const sid: u64 = rnd.intRangeAtMost(u64, 1, 4);
+                const iid: u32 = rnd.intRangeAtMost(u32, 1, 48);
+                const bytes: usize = switch (rnd.uintLessThan(u8, 10)) {
+                    0 => limits.sgtg2_image_bytes_max + 4096, // oversized
+                    1, 2 => rnd.intRangeAtMost(usize, 100, 260) * 1024 * 1024, // huge: triggers multi-evict
+                    else => rnd.intRangeAtMost(usize, 1, 16) * 1024 * 1024, // small
+                };
+                const existed = b.find(sid, iid) != null;
+                const ev_before = b.evictions;
+                if (b.acquire(sid, iid, bytes, frame, &ev)) |acq| {
+                    const expected_ev_len = @as(usize, @intCast(b.evictions - ev_before)) + @intFromBool(existed);
+                    try std.testing.expectEqual(expected_ev_len, acq.evicted_len);
+                    if (existed) reach_replace += 1;
+                    if (acq.evicted_len > 16) reach_evict_gt_16 += 1;
+                    for (ev[0..acq.evicted_len]) |ei| {
+                        try std.testing.expect(pool_used[ei]);
+                        pool_used[ei] = false;
+                    }
+                    try std.testing.expect(!pool_used[acq.idx]);
+                    pool_used[acq.idx] = true;
+                } else {
+                    try std.testing.expect(bytes > limits.sgtg2_image_bytes_max);
+                    reach_oversized += 1;
+                }
+            } else if (op < 8) {
+                const idx = rnd.uintLessThan(usize, limits.sgtg2_images_max);
+                if (b.slots[idx].used) reach_touch += 1;
+                b.touch(idx, frame);
+            } else {
+                const idx = rnd.uintLessThan(usize, limits.sgtg2_images_max);
+                if (b.slots[idx].used) {
+                    reach_release += 1;
+                    pool_used[idx] = false;
+                }
+                b.releaseSlot(idx);
+            }
+
+            // Invariants after every step
+            var count_used: usize = 0;
+            var sum_bytes: usize = 0;
+            for (b.slots, 0..) |s, i| {
+                try std.testing.expectEqual(s.used, pool_used[i]);
+                if (s.used) {
+                    count_used += 1;
+                    sum_bytes += s.bytes;
+                    // Uniqueness of (surface_id, image_id)
+                    try std.testing.expectEqual(@as(?usize, i), b.find(s.surface_id, s.image_id));
+                }
+            }
+            try std.testing.expectEqual(count_used, b.used_count);
+            try std.testing.expectEqual(sum_bytes, b.total_bytes);
+            try std.testing.expect(b.total_bytes <= limits.sgtg2_image_bytes_max);
+            try std.testing.expect(b.used_count <= limits.sgtg2_images_max);
+        }
+    }
+    try std.testing.expect(reach_evict_gt_16 > 0);
+    try std.testing.expect(reach_replace > 0);
+    try std.testing.expect(reach_oversized > 0);
+    try std.testing.expect(reach_release > 0);
+    try std.testing.expect(reach_touch > 0);
+}
+
+test "PBT: SGTG2 coalesceRowBg vs scalar reference and >65535 cell safety" {
+    const sgtg2 = @import("sgtg2");
+    const core = @import("render/sgtg2_core.zig");
+    const cfg = TestCfg.init("sgtg2-coalesce", "SEGEL_SGTG2_SEED", 0x5672_0002, "SEGEL_SGTG2_CASES", 400);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    const palette = [_]u32{ 0xFF112233, 0xFF445566, 0xFF778899, 0x00000000 };
+    var cells: [512]sgtg2.TermCell = undefined;
+    var out_buf: [512]core.BgRun = undefined;
+    var reach_truncated: usize = 0;
+    var reach_merged: usize = 0;
+    var reach_empty: usize = 0;
+
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const len = rnd.uintAtMost(usize, cells.len);
+        const density = rnd.intRangeAtMost(u8, 0, 100);
+        const pal_n = rnd.intRangeAtMost(usize, 1, palette.len);
+        for (0..len) |x| {
+            const custom = rnd.uintLessThan(u8, 100) < density;
+            cells[x] = .{
+                .cp = 'A',
+                .fg_rgba = 0xFFFFFFFF,
+                .bg_rgba = palette[rnd.uintLessThan(usize, pal_n)],
+                .attrs = if (custom) sgtg2.ATTR_BG_CUSTOM else 0,
+            };
+        }
+        const out_cap = switch (rnd.uintLessThan(u8, 4)) {
+            0 => 0,
+            1 => rnd.uintAtMost(usize, 8),
+            else => out_buf.len,
+        };
+        const nr = core.coalesceRowBg(cells[0..len], out_buf[0..out_cap]);
+        try std.testing.expect(nr <= out_cap);
+        if (nr == 0) reach_empty += 1;
+
+        // Independent scalar oracle
+        var ref_runs: [512]core.BgRun = undefined;
+        var ref_n: usize = 0;
+        for (0..len) |x| {
+            if ((cells[x].attrs & sgtg2.ATTR_BG_CUSTOM) == 0) continue;
+            if (ref_n > 0 and ref_runs[ref_n - 1].x1 == x and ref_runs[ref_n - 1].rgba == cells[x].bg_rgba) {
+                ref_runs[ref_n - 1].x1 += 1;
+                reach_merged += 1;
+            } else {
+                ref_runs[ref_n] = .{ .x0 = @intCast(x), .x1 = @intCast(x + 1), .rgba = cells[x].bg_rgba };
+                ref_n += 1;
+            }
+        }
+        const want_n = @min(ref_n, out_cap);
+        if (ref_n > out_cap) reach_truncated += 1;
+        try std.testing.expectEqual(want_n, nr);
+        for (0..nr) |i| {
+            try std.testing.expectEqual(ref_runs[i], out_buf[i]);
+        }
+    }
+    try std.testing.expect(reach_truncated > 0);
+    try std.testing.expect(reach_merged > 0);
+    try std.testing.expect(reach_empty > 0);
+
+    // >65535 cell safety: must not panic on @intCast(x)
+    const huge = try std.testing.allocator.alloc(sgtg2.TermCell, 70000);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, .{});
+    huge[0] = .{ .bg_rgba = 0xFF112233, .attrs = sgtg2.ATTR_BG_CUSTOM };
+    huge[65536] = .{ .bg_rgba = 0xFF445566, .attrs = sgtg2.ATTR_BG_CUSTOM };
+    var small_out: [4]core.BgRun = undefined;
+    const n_huge = core.coalesceRowBg(huge, &small_out);
+    try std.testing.expect(n_huge >= 1 and n_huge <= 4);
+}
+
+test "PBT: SGTG2 scanFrameZeroAlloc resists hostile SHM headers and seqlock races" {
+    const sgtg2 = @import("sgtg2");
+    const core = @import("render/sgtg2_core.zig");
+    const cfg = TestCfg.init("sgtg2-scan", "SEGEL_SGTG2_SEED", 0x5672_0003, "SEGEL_SGTG2_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    const slab = try std.heap.page_allocator.create(sgtg2.Sgtg2Slab);
+    defer std.heap.page_allocator.destroy(slab);
+
+    // 1. Direct regression probes: prev_gen == maxInt(u64) and cols == 0 with rows > 0
+    {
+        @memset(std.mem.asBytes(slab), 0);
+        var w = sgtg2.SlabWriter.init(slab, 1);
+        const slot = w.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY;
+        slot.meta.cols = 0;
+        slot.meta.rows = 512; // passes validateMeta (0 * 512 == 0 <= MAX_CELLS, rows <= MAX_ROWS)
+        slot.meta.cell_count = 0;
+        _ = w.commitFrame();
+        const s_max = core.scanFrameZeroAlloc(slab, std.math.maxInt(u64));
+        try std.testing.expect(s_max.valid);
+        try std.testing.expectEqual(@as(u32, 0), s_max.dirty_rows);
+        try std.testing.expectEqual(@as(u32, 0), s_max.bg_runs);
+
+        // cols = 0, rows = 65535 -> rejected by validateMeta
+        slab.slots[slab.hdr.published_slot].meta.rows = 65535;
+        try std.testing.expect(!core.scanFrameZeroAlloc(slab, 0).valid);
+    }
+
+    // 2. Odd seqlock on published slot falls back to previous valid slot
+    {
+        @memset(std.mem.asBytes(slab), 0);
+        var w = sgtg2.SlabWriter.init(slab, 2);
+        {
+            const sl = w.beginFrame();
+            sl.meta.flags = sgtg2.FLAG_READY | sgtg2.FLAG_FULL_DAMAGE;
+            sl.meta.cols = 2;
+            sl.meta.rows = 2;
+            sl.meta.cell_count = 4;
+            _ = w.commitFrame();
+        }
+        {
+            const sl = w.beginFrame();
+            sl.meta.flags = sgtg2.FLAG_READY | sgtg2.FLAG_FULL_DAMAGE;
+            sl.meta.cols = 3;
+            sl.meta.rows = 2;
+            sl.meta.cell_count = 6;
+            _ = w.commitFrame();
+        }
+        // Mark current published slot mid-write (odd seq): reader should fall back to previous slot
+        const pub_s = slab.hdr.published_slot;
+        slab.hdr.slot_seq[pub_s] |= 1;
+        const fb = core.scanFrameZeroAlloc(slab, 0);
+        try std.testing.expect(fb.valid);
+        try std.testing.expectEqual(@as(u64, 1), fb.frame_gen);
+    }
+
+    // 3. Randomized hostile header fuzz
+    var reach_valid: usize = 0;
+    var reach_invalid: usize = 0;
+    var reach_oob_span: usize = 0;
+    var reach_incremental: usize = 0;
+
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        @memset(std.mem.asBytes(slab), 0);
+        slab.hdr.magic = if (rnd.uintLessThan(u8, 10) == 0) rnd.int(u32) else sgtg2.MAGIC;
+        slab.hdr.version = if (rnd.uintLessThan(u8, 10) == 0) rnd.int(u32) else sgtg2.VERSION;
+        slab.hdr.slot_stride = if (rnd.uintLessThan(u8, 10) == 0) rnd.int(u32) else @sizeOf(sgtg2.FrameSlot);
+        slab.hdr.published_slot = rnd.uintLessThan(u32, 6); // includes >= SLOTS (mod SLOTS)
+        const si = slab.hdr.published_slot % sgtg2.SLOTS;
+        slab.hdr.slot_seq[si] = switch (rnd.uintLessThan(u8, 5)) {
+            0 => 0,
+            1 => 3, // odd
+            else => 2,
+        };
+        const slot = &slab.slots[si];
+        slot.meta.frame_gen = switch (rnd.uintLessThan(u8, 4)) {
+            0 => 0,
+            1 => 2,
+            2 => std.math.maxInt(u64),
+            else => rnd.intRangeAtMost(u64, 1, 100),
+        };
+        slot.meta.flags = if (rnd.uintLessThan(u8, 5) == 0) 0 else (sgtg2.FLAG_READY | (if (rnd.boolean()) sgtg2.FLAG_FULL_DAMAGE else 0));
+        slot.meta.cols = switch (rnd.uintLessThan(u8, 6)) {
+            0 => 0,
+            1 => 65535,
+            else => rnd.intRangeAtMost(u16, 1, 80),
+        };
+        slot.meta.rows = switch (rnd.uintLessThan(u8, 6)) {
+            0 => 0,
+            1 => 65535,
+            2 => sgtg2.MAX_ROWS,
+            else => rnd.intRangeAtMost(u16, 1, 40),
+        };
+        slot.meta.cell_count = switch (rnd.uintLessThan(u8, 5)) {
+            0 => 0,
+            1 => sgtg2.MAX_CELLS + 1,
+            else => @intCast(@min(@as(usize, slot.meta.cols) * @as(usize, slot.meta.rows), sgtg2.MAX_CELLS)),
+        };
+        slot.meta.utf8_len = switch (rnd.uintLessThan(u8, 5)) {
+            0 => 0,
+            1 => sgtg2.MAX_UTF8_BYTES + 1,
+            else => rnd.intRangeAtMost(u32, 1, 1024),
+        };
+        slot.meta.span_count = switch (rnd.uintLessThan(u8, 5)) {
+            0 => 0,
+            1 => sgtg2.MAX_SPANS + 1,
+            else => rnd.intRangeAtMost(u32, 1, 32),
+        };
+        for (0..@min(slot.meta.span_count, sgtg2.MAX_SPANS)) |k| {
+            slot.spans[k] = .{
+                .utf8_off = if (rnd.boolean()) std.math.maxInt(u32) else rnd.uintAtMost(u32, 2048),
+                .utf8_len = rnd.uintAtMost(u16, 256),
+            };
+        }
+        slot.meta.row_dirty = @splat(0);
+        if (slot.meta.rows > 0 and slot.meta.rows <= sgtg2.MAX_ROWS) {
+            slot.meta.markRowDirty(rnd.uintLessThan(usize, slot.meta.rows));
+        }
+
+        const prev_gen: u64 = switch (rnd.uintLessThan(u8, 4)) {
+            0 => 0,
+            1 => std.math.maxInt(u64),
+            2 => if (slot.meta.frame_gen > 0) slot.meta.frame_gen - 1 else 0,
+            else => rnd.int(u64),
+        };
+
+        const res = core.scanFrameZeroAlloc(slab, prev_gen);
+        if (res.valid) {
+            reach_valid += 1;
+            try std.testing.expectEqual(slot.meta.span_count, res.valid_spans + res.invalid_spans);
+            if (res.invalid_spans > 0) reach_oob_span += 1;
+            if (slot.meta.cols == 0) try std.testing.expectEqual(@as(u32, 0), res.dirty_rows);
+            try std.testing.expect(res.dirty_rows <= slot.meta.rows);
+            if (prev_gen > 0 and prev_gen < std.math.maxInt(u64) and slot.meta.frame_gen == prev_gen + 1 and (slot.meta.flags & sgtg2.FLAG_FULL_DAMAGE) == 0 and slot.meta.cols > 0 and slot.meta.rows > 1) {
+                reach_incremental += 1;
+                try std.testing.expect(res.dirty_rows <= 1);
+            }
+        } else {
+            reach_invalid += 1;
+        }
+    }
+    try std.testing.expect(reach_valid > 0);
+    try std.testing.expect(reach_invalid > 0);
+    try std.testing.expect(reach_oob_span > 0);
+    try std.testing.expect(reach_incremental > 0);
+}
+
+test "PBT: IPC OutBuf append/flush/compact/realloc and Full atomicity" {
+    const cfg = TestCfg.init("ipc-outbuf", "SEGEL_IPC_SEED", 0x1bc0_0001, "SEGEL_IPC_CASES", 100);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    var reach_full: usize = 0;
+    var reach_compact: usize = 0;
+    var reach_grow: usize = 0;
+    var reach_shrink: usize = 0;
+    var reach_partial: usize = 0;
+
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+        defer sys.close(fds[0]);
+        defer sys.close(fds[1]);
+
+        // Small socket buffers so partial flushes happen reliably.
+        const sz: c_int = 4096;
+        _ = std.os.linux.setsockopt(fds[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&sz), @sizeOf(c_int));
+        _ = std.os.linux.setsockopt(fds[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&sz), @sizeOf(c_int));
+
+        var o = ipc_mod.OutBuf{};
+        defer o.deinit();
+        var model = std.ArrayList(u8).empty;
+        defer model.deinit(std.testing.allocator);
+        var received = std.ArrayList(u8).empty;
+        defer received.deinit(std.testing.allocator);
+
+        const cap: usize = switch (rnd.uintLessThan(u8, 3)) {
+            0 => 2048,
+            1 => 20_000,
+            else => limits.ipc_out_keep_bytes * 2,
+        };
+        var seq: u8 = 1;
+        const tmp = try std.testing.allocator.alloc(u8, limits.ipc_out_keep_bytes + 4096);
+        defer std.testing.allocator.free(tmp);
+        var rbuf: [8192]u8 = undefined;
+
+        const steps = rnd.intRangeAtMost(usize, 20, 80);
+        for (0..steps) |_| {
+            switch (rnd.uintLessThan(u8, 4)) {
+                0, 1 => {
+                    const n1 = rnd.intRangeAtMost(usize, 1, @min(tmp.len - 16, cap));
+                    const n2 = if (rnd.boolean()) rnd.intRangeAtMost(usize, 0, 16) else 0;
+                    for (0..n1 + n2) |k| {
+                        tmp[k] = seq;
+                        seq +%= 1;
+                    }
+                    const before_pending = o.pending();
+                    const before_cap = o.data.len;
+                    const before_head = o.head;
+                    const res = if (n2 > 0) o.append2(tmp[0..n1], tmp[n1 .. n1 + n2], cap) else o.append(tmp[0..n1], cap);
+                    if (before_pending + n1 + n2 > cap) {
+                        try std.testing.expectError(error.Full, res);
+                        try std.testing.expectEqual(before_pending, o.pending());
+                        reach_full += 1;
+                    } else {
+                        try res;
+                        try model.appendSlice(std.testing.allocator, tmp[0 .. n1 + n2]);
+                        try std.testing.expectEqual(before_pending + n1 + n2, o.pending());
+                        if (o.data.len > before_cap and before_cap > 0) reach_grow += 1;
+                        if (before_head > 0 and o.head == 0) reach_compact += 1;
+                    }
+                },
+                2 => {
+                    const had_big = o.data.len > limits.ipc_out_keep_bytes;
+                    const before_p = o.pending();
+                    const wrote = try o.flush(fds[0]);
+                    if (wrote > 0 and o.pending() > 0) reach_partial += 1;
+                    try std.testing.expectEqual(before_p - wrote, o.pending());
+                    if (had_big and o.pending() == 0) {
+                        try std.testing.expectEqual(@as(usize, 0), o.data.len);
+                        reach_shrink += 1;
+                    }
+                },
+                else => {
+                    const want = rnd.intRangeAtMost(usize, 1, rbuf.len);
+                    if (std.posix.read(fds[1], rbuf[0..want])) |n| {
+                        try received.appendSlice(std.testing.allocator, rbuf[0..n]);
+                    } else |_| {}
+                },
+            }
+        }
+        // Drain everything and verify exact FIFO equality
+        var guard: usize = 0;
+        while ((o.pending() > 0 or received.items.len < model.items.len) and guard < 10000) : (guard += 1) {
+            const had_big = o.data.len > limits.ipc_out_keep_bytes;
+            _ = try o.flush(fds[0]);
+            if (had_big and o.pending() == 0) {
+                try std.testing.expectEqual(@as(usize, 0), o.data.len);
+                reach_shrink += 1;
+            }
+            if (std.posix.read(fds[1], &rbuf)) |n| {
+                if (n == 0) break;
+                try received.appendSlice(std.testing.allocator, rbuf[0..n]);
+            } else |_| {}
+        }
+        try std.testing.expectEqual(@as(usize, 0), o.pending());
+        try std.testing.expectEqualSlices(u8, model.items, received.items);
+    }
+    try std.testing.expect(reach_full > 0);
+    try std.testing.expect(reach_compact > 0);
+    try std.testing.expect(reach_grow > 0);
+    try std.testing.expect(reach_shrink > 0);
+    try std.testing.expect(reach_partial > 0);
+}
+
+test "PBT: IPC framing around 64KB boundary, EOF half-close, backpressure, subscriber overflow, ticket wrap" {
+    const cfg = TestCfg.init("ipc-framing", "SEGEL_IPC_SEED", 0x1bc0_0002, "SEGEL_IPC_CASES", 40);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    // 1. Exact 65536 (Client.buf.len) boundary probe
+    const boundary_lens = [_]usize{ 65533, 65534, 65535, 65536, 65537, 65538 };
+    const line_buf = try std.testing.allocator.alloc(u8, 65540);
+    defer std.testing.allocator.free(line_buf);
+    @memset(line_buf, 'a');
+
+    for (boundary_lens) |blen| {
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+        defer sys.close(fds[1]);
+        var srv = ipc_mod.IpcServer{};
+        defer srv.stop();
+        srv.clients[0] = .{ .fd = fds[0], .gen = 1 };
+
+        line_buf[blen] = '\n';
+        defer line_buf[blen] = 'a';
+        const wire_len = blen + 1;
+        const Cap = struct {
+            got_len: ?usize = null,
+            fn onLine(self: *@This(), _: u64, line: []const u8) bool {
+                self.got_len = line.len;
+                return true;
+            }
+        };
+        var cap = Cap{};
+        var sent: usize = 0;
+        var reply_buf: [256]u8 = undefined;
+        var reply_len: usize = 0;
+        var spins: usize = 0;
+        while (spins < 5000) : (spins += 1) {
+            if (sent < wire_len) {
+                const chunk = @min(wire_len - sent, rnd.intRangeAtMost(usize, 1, 4096));
+                if (sys.send(fds[1], line_buf[sent .. sent + chunk])) |w| {
+                    sent += w;
+                } else |_| {}
+            } else if (spins == 200) {
+                _ = sys.shutdown(fds[1], .send) catch {};
+            }
+            srv.drainClients(&cap, Cap.onLine, 0);
+            if (std.posix.read(fds[1], reply_buf[reply_len..])) |n| {
+                if (n > 0) reply_len += n else break;
+            } else |_| {}
+            if (cap.got_len != null or srv.clients[0].fd < 0) break;
+        }
+        // Client.buf is 65536 bytes: a line of <=65535 + '\n' fits in buf; >=65536 bytes before '\n' fills buf -> error!
+        if (blen <= 65535) {
+            try std.testing.expectEqual(@as(?usize, blen), cap.got_len);
+            try std.testing.expectEqual(@as(usize, 0), reply_len);
+        } else {
+            // Drain any remaining error reply
+            var g: usize = 0;
+            while (g < 200) : (g += 1) {
+                srv.drainClients(&cap, Cap.onLine, 0);
+                const r = std.posix.read(fds[1], reply_buf[reply_len..]) catch break;
+                if (r == 0) break;
+                reply_len += r;
+            }
+            try std.testing.expectEqual(@as(?usize, null), cap.got_len);
+            try std.testing.expect(std.mem.indexOf(u8, reply_buf[0..reply_len], "longer than 64 KB") != null);
+            try std.testing.expectEqual(@as(std.posix.fd_t, -1), srv.clients[0].fd);
+        }
+    }
+
+    // 2. Random chunked multi-line framing + EOF half-close + backpressure
+    var reach_backpressure: usize = 0;
+    var reach_eof_no_nl: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+        defer sys.close(fds[1]);
+        var srv = ipc_mod.IpcServer{};
+        defer srv.stop();
+        srv.clients[1] = .{ .fd = fds[0], .gen = 10 };
+
+        const n_lines = rnd.intRangeAtMost(usize, 1, 15);
+        const trailing_nl = rnd.boolean();
+        if (!trailing_nl) reach_eof_no_nl += 1;
+
+        var payload = std.ArrayList(u8).empty;
+        defer payload.deinit(std.testing.allocator);
+        var expected = std.ArrayList([]u8).empty;
+        defer {
+            for (expected.items) |s| std.testing.allocator.free(s);
+            expected.deinit(std.testing.allocator);
+        }
+        for (0..n_lines) |li| {
+            const s = try std.fmt.allocPrint(std.testing.allocator, "(line-{d}-{d})", .{ case, li });
+            try expected.append(std.testing.allocator, s);
+            try payload.appendSlice(std.testing.allocator, s);
+            if (li + 1 < n_lines or trailing_nl) try payload.append(std.testing.allocator, '\n');
+        }
+
+        const Recv = struct {
+            got: std.ArrayList([]u8) = .empty,
+            r: std.Random,
+            bp: *usize,
+            fn onLine(self: *@This(), _: u64, line: []const u8) bool {
+                if (self.r.uintLessThan(u8, 4) == 0) {
+                    self.bp.* += 1;
+                    return false;
+                }
+                const dup = std.testing.allocator.dupe(u8, line) catch unreachable;
+                self.got.append(std.testing.allocator, dup) catch unreachable;
+                return true;
+            }
+        };
+        var recv = Recv{ .r = rnd, .bp = &reach_backpressure };
+        defer {
+            for (recv.got.items) |s| std.testing.allocator.free(s);
+            recv.got.deinit(std.testing.allocator);
+        }
+
+        var off: usize = 0;
+        var shut = false;
+        var spins: usize = 0;
+        while (spins < 5000 and recv.got.items.len < expected.items.len) : (spins += 1) {
+            if (off < payload.items.len) {
+                const ch = @min(payload.items.len - off, rnd.intRangeAtMost(usize, 1, 17));
+                if (sys.send(fds[1], payload.items[off .. off + ch])) |w| off += w else |_| {}
+            } else if (!shut) {
+                try sys.shutdown(fds[1], .send);
+                shut = true;
+            }
+            srv.drainClients(&recv, Recv.onLine, 0);
+        }
+        try std.testing.expectEqual(expected.items.len, recv.got.items.len);
+        for (expected.items, recv.got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+    }
+    try std.testing.expect(reach_backpressure > 0);
+    try std.testing.expect(reach_eof_no_nl > 0);
+
+    // 3. Subscriber overflow accounting: seen + dropped == total_broadcast
+    {
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+        defer sys.close(fds[1]);
+        const sz: c_int = 1024;
+        _ = std.os.linux.setsockopt(fds[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&sz), @sizeOf(c_int));
+        _ = std.os.linux.setsockopt(fds[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&sz), @sizeOf(c_int));
+        var srv = ipc_mod.IpcServer{};
+        defer srv.stop();
+        srv.clients[2] = .{ .fd = fds[0], .gen = 1, .subscriber = true };
+
+        const total_events: usize = 25000;
+        var eb: [64]u8 = undefined;
+        for (0..total_events) |i| {
+            const line = std.fmt.bufPrint(&eb, "{{:event :t :i {d}}}\n", .{i}) catch unreachable;
+            srv.broadcastEvent(line);
+        }
+        // Now drain reader while pumping drainClients so overflow notice flushes
+        var acc = std.ArrayList(u8).empty;
+        defer acc.deinit(std.testing.allocator);
+        var rbuf: [8192]u8 = undefined;
+        const Dummy = struct {
+            fn h(_: u8, _: u64, _: []const u8) bool {
+                return true;
+            }
+        };
+        for (0..2000) |_| {
+            srv.drainClients(@as(u8, 0), Dummy.h, 0);
+            if (std.posix.read(fds[1], &rbuf)) |n| {
+                if (n == 0) break;
+                try acc.appendSlice(std.testing.allocator, rbuf[0..n]);
+            } else |_| {
+                if (srv.clients[2].out.pending() == 0 and srv.clients[2].dropped_events == 0) break;
+            }
+        }
+        var seen: usize = 0;
+        var dropped: usize = 0;
+        var last_i: i64 = -1;
+        var it = std.mem.splitScalar(u8, acc.items, '\n');
+        while (it.next()) |ln| {
+            if (ln.len == 0) continue;
+            if (std.mem.startsWith(u8, ln, "{:event :t :i ")) {
+                const end = std.mem.indexOfScalar(u8, ln, '}') orelse unreachable;
+                const val = try std.fmt.parseInt(i64, ln["{:event :t :i ".len..end], 10);
+                try std.testing.expect(val > last_i);
+                last_i = val;
+                seen += 1;
+            } else if (std.mem.startsWith(u8, ln, "{:event :overflow :dropped ")) {
+                const end = std.mem.indexOfScalar(u8, ln, '}') orelse unreachable;
+                dropped += try std.fmt.parseInt(usize, ln["{:event :overflow :dropped ".len..end], 10);
+            }
+        }
+        try std.testing.expect(dropped > 0);
+        try std.testing.expectEqual(total_events, seen + dropped);
+    }
+
+    // 4. ticket generation wrap around maxInt(u32) -> 0
+    {
+        const max_g: u32 = std.math.maxInt(u32);
+        const next_g: u32 = max_g +% 1;
+        try std.testing.expectEqual(@as(u32, 0), next_g);
+        const t1 = ipc_mod.ticket(5, max_g);
+        const t2 = ipc_mod.ticket(5, next_g);
+        try std.testing.expect(t1 != t2);
+        try std.testing.expectEqual(@as(u64, 5), t1 & 0xff);
+        try std.testing.expectEqual(@as(u32, max_g), @as(u32, @truncate(t1 >> 8)));
+        try std.testing.expectEqual(@as(u32, 0), @as(u32, @truncate(t2 >> 8)));
+    }
+}
+
+test "PBT: greetd.parse accept+reject and Client.next socketpair framing" {
+    const greetd = @import("bridge/greetd.zig");
+    const cfg = TestCfg.init("greetd", "SEGEL_GREETD_SEED", 0x67ee_0001, "SEGEL_GREETD_CASES", 200);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    // 1. greetd.parse accept + reject PBT
+    var scratch: [8192]u8 = undefined;
+    var json_buf: [2048]u8 = undefined;
+    var reach_ok: [4]usize = @splat(0); // success, auth_message, error, bad-json
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        switch (rnd.uintLessThan(u8, 4)) {
+            0 => {
+                const r = greetd.parse("{\"type\":\"success\",\"extra\":123}", &scratch);
+                try std.testing.expectEqual(greetd.Reply.Kind.success, r.kind);
+                reach_ok[0] += 1;
+            },
+            1 => {
+                const subs = [_][]const u8{ "secret", "visible", "info", "error" };
+                const st = subs[rnd.uintLessThan(usize, subs.len)];
+                const msg = try std.fmt.bufPrint(&json_buf, "{{\"type\":\"auth_message\",\"auth_message_type\":\"{s}\",\"auth_message\":\"Prompt {d}\"}}", .{ st, case });
+                const r = greetd.parse(msg, &scratch);
+                try std.testing.expectEqual(greetd.Reply.Kind.auth_message, r.kind);
+                try std.testing.expectEqualStrings(st, r.subtype);
+                reach_ok[1] += 1;
+            },
+            2 => {
+                const subs = [_][]const u8{ "auth_error", "error" };
+                const st = subs[rnd.uintLessThan(usize, subs.len)];
+                const msg = try std.fmt.bufPrint(&json_buf, "{{\"type\":\"error\",\"error_type\":\"{s}\",\"description\":\"err {d}\"}}", .{ st, case });
+                const r = greetd.parse(msg, &scratch);
+                try std.testing.expectEqual(greetd.Reply.Kind.@"error", r.kind);
+                try std.testing.expectEqualStrings(st, r.subtype);
+                reach_ok[2] += 1;
+            },
+            else => {
+                const n = rnd.uintAtMost(usize, 256);
+                for (0..n) |i| json_buf[i] = rnd.int(u8);
+                // Random garbage must never panic; if invalid JSON, returns .error
+                const r = greetd.parse(json_buf[0..n], &scratch);
+                try std.testing.expect(r.kind == .@"error" or r.kind == .success or r.kind == .auth_message);
+                reach_ok[3] += 1;
+            },
+        }
+    }
+    for (reach_ok) |c| try std.testing.expect(c > 0);
+
+    // 2. Client.next framing over Unix socketpair: fragmented & coalesced valid frames
+    for (0..@min(cfg.cases, 60)) |case| {
+        errdefer cfg.noteFail(case);
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+        defer sys.close(fds[1]);
+        var cl = greetd.Client{ .fd = fds[0] };
+        defer cl.close();
+
+        const n_frames = rnd.intRangeAtMost(usize, 1, 5);
+        var stream = std.ArrayList(u8).empty;
+        defer stream.deinit(std.testing.allocator);
+        var kinds: [5]greetd.Reply.Kind = undefined;
+        for (0..n_frames) |fi| {
+            const k = rnd.uintLessThan(u8, 3);
+            const body: []const u8 = switch (k) {
+                0 => blk: {
+                    kinds[fi] = .success;
+                    break :blk "{\"type\":\"success\"}";
+                },
+                1 => blk: {
+                    kinds[fi] = .auth_message;
+                    break :blk "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"pw\"}";
+                },
+                else => blk: {
+                    kinds[fi] = .@"error";
+                    break :blk "{\"type\":\"error\",\"error_type\":\"auth_error\",\"description\":\"no\"}";
+                },
+            };
+            var hdr: [4]u8 = undefined;
+            std.mem.writeInt(u32, &hdr, @intCast(body.len), .native);
+            try stream.appendSlice(std.testing.allocator, &hdr);
+            try stream.appendSlice(std.testing.allocator, body);
+        }
+        // Write either coalesced (all at once) or fragmented (1..7 byte chunks)
+        const coalesced = (case % 2 == 0);
+        var off: usize = 0;
+        var got_n: usize = 0;
+        var spins: usize = 0;
+        while (got_n < n_frames and spins < 5000) : (spins += 1) {
+            if (off < stream.items.len) {
+                const ch = if (coalesced) stream.items.len - off else @min(stream.items.len - off, rnd.intRangeAtMost(usize, 1, 7));
+                if (sys.send(fds[1], stream.items[off .. off + ch])) |w| off += w else |_| {}
+            }
+            while (cl.next(&scratch)) |rep| {
+                try std.testing.expectEqual(kinds[got_n], rep.kind);
+                got_n += 1;
+            }
+        }
+        try std.testing.expectEqual(n_frames, got_n);
+    }
+
+    // 3. Immediate flen > frame_max rejection (both standalone AND coalesced right after a valid frame!)
+    {
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+        defer sys.close(fds[1]);
+        var cl = greetd.Client{ .fd = fds[0] };
+        defer cl.close();
+
+        const ok_body = "{\"type\":\"success\"}";
+        var pkt: [4 + ok_body.len + 4]u8 = undefined;
+        std.mem.writeInt(u32, pkt[0..4], @intCast(ok_body.len), .native);
+        @memcpy(pkt[4 .. 4 + ok_body.len], ok_body);
+        // Second frame header declares flen > frame_max with NO body bytes following!
+        std.mem.writeInt(u32, pkt[4 + ok_body.len ..][0..4], greetd.frame_max + 1, .native);
+        _ = try sys.send(fds[1], &pkt);
+
+        const r1 = cl.next(&scratch).?;
+        try std.testing.expectEqual(greetd.Reply.Kind.success, r1.kind);
+        // Next call MUST reject immediately with .lost without waiting for more bytes!
+        const r2 = cl.next(&scratch);
+        try std.testing.expect(r2 != null);
+        try std.testing.expectEqual(greetd.Reply.Kind.lost, r2.?.kind);
+        try std.testing.expect(!cl.connected());
+    }
+
+    // 4. EOF mid-frame -> .lost
+    {
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &fds));
+        var cl = greetd.Client{ .fd = fds[0] };
+        defer cl.close();
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u32, &hdr, 20, .native);
+        _ = try sys.send(fds[1], &hdr);
+        _ = try sys.send(fds[1], "{\"type\":");
+        sys.close(fds[1]);
+        // First read gets partial bytes -> null; second read sees EOF -> .lost
+        var saw_lost = false;
+        for (0..4) |_| {
+            if (cl.next(&scratch)) |r| {
+                try std.testing.expectEqual(greetd.Reply.Kind.lost, r.kind);
+                saw_lost = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_lost);
+    }
+}
+
+test "PBT: Router behavioral invariants (multi-hold release, repeat app-routes, press/release conservation)" {
+    const cfg = TestCfg.init("router-behav", "SEGEL_ROUTER_SEED", 0x7007_0001, "SEGEL_ROUTER_CASES", 200);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    // 1. Multi-hold modifier release: SUPER+M and SUPER+D both held -> releasing SUPER ends BOTH!
+    {
+        var r = Router{};
+        try r.addBinding(.{ .id = 1, .mods = Mod.super, .keycode = 50, .kind = .hold }); // SUPER+M
+        try r.addBinding(.{ .id = 2, .mods = Mod.super, .keycode = 32, .kind = .hold }); // SUPER+D
+        try std.testing.expectEqual(router_mod.Decision.forward, r.process("app", Mod.super, Key.lmeta, true, false));
+        try std.testing.expectEqual(router_mod.Decision{ .hold_start = 1 }, r.process("app", Mod.super, 50, true, false));
+        try std.testing.expectEqual(router_mod.Decision{ .hold_start = 2 }, r.process("app", Mod.super, 32, true, false));
+        try std.testing.expectEqual(@as(usize, 2), r.activeHoldCount());
+
+        var ended: [8]u32 = undefined;
+        var n_ended: usize = 0;
+        const d = r.process("app", 0, Key.lmeta, false, false);
+        try std.testing.expect(d == .hold_end);
+        ended[n_ended] = d.hold_end;
+        n_ended += 1;
+        while (r.drainHoldRelease(Key.lmeta)) |hid| {
+            ended[n_ended] = hid;
+            n_ended += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), n_ended);
+        try std.testing.expectEqual(@as(usize, 0), r.activeHoldCount());
+    }
+
+    // 2. Key repeat respects app-routes
+    {
+        var r = Router{};
+        try r.addAppRoute("google-chrome", Mod.ctrl, 38, .remap, Mod.ctrl | Mod.shift, 35, 0, 0);
+        try r.addAppRoute("dev.engstrand.Rex", Mod.alt, 57, .pass, 0, 0, 0, 0);
+        try r.addAppRoute("", Mod.alt, 57, .action, 0, 0, 0, 77);
+        // Global repeating binding on Alt+Space (should NOT hijack :pass route on repeat!)
+        try r.addBinding(.{ .id = 88, .mods = Mod.alt, .keycode = 57, .repeating = true });
+
+        // Chrome remap press -> remap_send; repeat -> swallow (NOT raw forward!)
+        try std.testing.expectEqual(router_mod.Decision{ .remap_send = .{ .mods = Mod.ctrl | Mod.shift, .keycode = 35 } }, r.process("google-chrome", Mod.ctrl, 38, true, false));
+        try std.testing.expectEqual(router_mod.Decision.swallow, r.process("google-chrome", Mod.ctrl, 38, true, true));
+
+        // Rex :pass route press -> forward; repeat -> forward (NOT global bind 88!)
+        try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.Rex", Mod.alt, 57, true, false));
+        try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.Rex", Mod.alt, 57, true, true));
+
+        // Catch-all :action route press -> bind_fire 77; repeat -> swallow (NOT global bind 88!)
+        try std.testing.expectEqual(router_mod.Decision{ .bind_fire = 77 }, r.process("other", Mod.alt, 57, true, false));
+        try std.testing.expectEqual(router_mod.Decision.swallow, r.process("other", Mod.alt, 57, true, true));
+    }
+
+    // 3. Randomized press/release conservation & escape hatch immunity
+    var reach_fwd_rel: usize = 0;
+    var reach_con_rel: usize = 0;
+    var reach_escape: usize = 0;
+    const classes = [_][]const u8{ "google-chrome", "dev.engstrand.Rex", "foot" };
+    const r = try std.testing.allocator.create(Router);
+    defer std.testing.allocator.destroy(r);
+
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        r.* = .{};
+        try r.addBinding(.{ .id = 1, .mods = Mod.super, .keycode = 50, .kind = .hold });
+        try r.addBinding(.{ .id = 2, .mods = Mod.super, .keycode = 32, .kind = .hold });
+        try r.addBinding(.{ .id = 3, .mods = Mod.alt, .keycode = 3, .kind = .press });
+        try r.addAppRoute("google-chrome", Mod.ctrl, 38, .remap, Mod.ctrl | Mod.shift, 35, 0, 0);
+        try r.addAppRoute("dev.engstrand.Rex", Mod.alt, 57, .pass, 0, 0, 0, 0);
+
+        // Track what the client actually saw pressed for keycodes 0..127
+        var client_down: [128]bool = @splat(false);
+        var segel_down: [128]bool = @splat(false);
+
+        for (0..80) |_| {
+            switch (rnd.uintLessThan(u8, 6)) {
+                0 => r.overlay_grab = rnd.boolean(),
+                1 => r.session_locked = rnd.boolean(),
+                2 => {
+                    // Escape hatch must ALWAYS work regardless of overlay/lock
+                    const vt = rnd.intRangeAtMost(u32, 0, 5);
+                    const d = r.process("foot", Mod.ctrl | Mod.alt, Key.f1 + vt, true, false);
+                    try std.testing.expectEqual(router_mod.Decision{ .vt_switch = @intCast(vt + 1) }, d);
+                    segel_down[Key.f1 + vt] = true;
+                    client_down[Key.f1 + vt] = false;
+                    reach_escape += 1;
+                },
+                else => {
+                    const pool = [_]u32{ 3, 30, 31, 32, 38, 50, 57, Key.lmeta };
+                    const kc = pool[rnd.uintLessThan(usize, pool.len)];
+                    const cls = classes[rnd.uintLessThan(usize, classes.len)];
+                    const md_pool = [_]u8{ 0, Mod.alt, Mod.ctrl, Mod.super };
+                    const md = md_pool[rnd.uintLessThan(usize, md_pool.len)];
+                    const pressed = !(client_down[kc] or segel_down[kc]);
+                    const d = r.process(cls, md, kc, pressed, false);
+                    if (pressed) {
+                        if (d == .forward) {
+                            client_down[kc] = true;
+                            segel_down[kc] = false;
+                        } else {
+                            segel_down[kc] = true;
+                            client_down[kc] = false;
+                        }
+                    } else {
+                        if (client_down[kc]) {
+                            // Release of a forwarded press MUST be forward or hold_end (never silently swallowed!)
+                            try std.testing.expect(d == .forward or d == .hold_end);
+                            client_down[kc] = false;
+                            reach_fwd_rel += 1;
+                        } else if (segel_down[kc]) {
+                            // Release of a consumed press MUST NEVER leak as .forward to client!
+                            try std.testing.expect(d != .forward);
+                            segel_down[kc] = false;
+                            reach_con_rel += 1;
+                        }
+                        if (d == .hold_end) {
+                            while (r.drainHoldRelease(kc) != null) {}
+                        }
+                    }
+                },
+            }
+        }
+    }
+    try std.testing.expect(reach_fwd_rel > 0);
+    try std.testing.expect(reach_con_rel > 0);
+    try std.testing.expect(reach_escape > 0);
+}
+
+test "PBT: Presence (>8 outputs), Plane (insideRim negative scale, cropToOutput, configKey), extreme coords" {
+    const plane = @import("render/plane.zig");
+    const clip = @import("render/clip.zig");
+    const cfg = TestCfg.init("bounds", "SEGEL_BOUNDS_SEED", 0xB000_0001, "SEGEL_BOUNDS_CASES", 1000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    // 1. presence.outputsOf with >8 outputs must not panic (ignores slots >= 8)
+    {
+        var outs: [12]?presence.Box = @splat(.{ .x = 0, .y = 0, .w = 100, .h = 100 });
+        const b = presence.Box{ .x = 10, .y = 10, .w = 20, .h = 20 };
+        const m = presence.outputsOf(b, &outs);
+        try std.testing.expectEqual(@as(presence.Mask, 0xff), m);
+    }
+
+    // 2. plane.insideRim with negative, zero, NaN, inf, and huge scales must stay contained inside r
+    {
+        const r = clip.Box{ .x = 10, .y = 20, .w = 1000, .h = 800 };
+        const bad_scales = [_]f32{ -10.0, -1.0, -0.001, 0.0, -0.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1e12 };
+        for (bad_scales) |sc| {
+            const inner = plane.insideRim(r, sc);
+            try std.testing.expect(r.contains(inner));
+            try std.testing.expect(inner.w >= 0 and inner.h >= 0);
+        }
+    }
+
+    // 3. plane.cropToOutput and configKey PBTs
+    var reach_cropped: usize = 0;
+    var reach_culled: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const out = clip.Box{ .x = 0, .y = 0, .w = rnd.intRangeAtMost(i32, 100, 3840), .h = rnd.intRangeAtMost(i32, 100, 2160) };
+        const dst = clip.Box{
+            .x = rnd.intRangeAtMost(i32, -500, 4000),
+            .y = rnd.intRangeAtMost(i32, -500, 2500),
+            .w = rnd.intRangeAtMost(i32, -10, 2000),
+            .h = rnd.intRangeAtMost(i32, -10, 1500),
+        };
+        const src = plane.FBox{
+            .x = 0,
+            .y = 0,
+            .w = @floatFromInt(rnd.intRangeAtMost(i32, 1, 3840)),
+            .h = @floatFromInt(rnd.intRangeAtMost(i32, 1, 2160)),
+        };
+        if (plane.cropToOutput(dst, src, out)) |res| {
+            reach_cropped += 1;
+            try std.testing.expect(!res.dst.empty());
+            try std.testing.expect(out.contains(res.dst));
+            try std.testing.expect(dst.contains(res.dst));
+            try std.testing.expect(res.src.x >= -1e-6 and res.src.y >= -1e-6);
+            try std.testing.expect(res.src.w > 0 and res.src.h > 0);
+            try std.testing.expect(res.src.x + res.src.w <= src.w + 1e-4);
+            try std.testing.expect(res.src.y + res.src.h <= src.h + 1e-4);
+        } else {
+            reach_culled += 1;
+        }
+
+        // configKey differentiation: flipping each field produces a different key
+        const bw = rnd.intRangeAtMost(i32, 1, 4096);
+        const bh = rnd.intRangeAtMost(i32, 1, 4096);
+        const fourcc = if (rnd.boolean()) plane.fourcc_nv12 else plane.fourcc_p010;
+        const mod = rnd.int(u64);
+        const kbox = clip.Box{ .x = 0, .y = 0, .w = rnd.intRangeAtMost(i32, 1, 4096), .h = rnd.intRangeAtMost(i32, 1, 4096) };
+        const base_k = plane.configKey(bw, bh, fourcc, mod, kbox);
+        try std.testing.expect(base_k != plane.configKey(bw + 1, bh, fourcc, mod, kbox));
+        try std.testing.expect(base_k != plane.configKey(bw, bh + 1, fourcc, mod, kbox));
+        try std.testing.expect(base_k != plane.configKey(bw, bh, fourcc ^ 1, mod, kbox));
+        try std.testing.expect(base_k != plane.configKey(bw, bh, fourcc, mod ^ 1, kbox));
+        try std.testing.expect(base_k != plane.configKey(bw, bh, fourcc, mod, .{ .x = 0, .y = 0, .w = kbox.w + 1, .h = kbox.h }));
+        try std.testing.expect(base_k != plane.configKey(bw, bh, fourcc, mod, .{ .x = 0, .y = 0, .w = kbox.w, .h = kbox.h + 1 }));
+    }
+    try std.testing.expect(reach_cropped > 0);
+    try std.testing.expect(reach_culled > 0);
 }
