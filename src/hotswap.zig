@@ -2,10 +2,13 @@
 //!
 //! Static .bss `hot_slots` keeps fixed addresses inside non-PIE `segel` so
 //! `snabb`'s `--dump-image` heap never captures pointers into `dlopen`'d .so
-//! modules. Every swapped call executes inside `HotGuard` (`sigsetjmp` +
-//! `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGTRAP` + `malm_host_trap_unwind`), rolling
-//! back `active_vtable = prev_vtable` within a single frame on fault.
+//! modules. Every swapped call executes inside pure-Zig `HotGuard`
+//! (`saveCtx`/`restoreCtx` + `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGTRAP` +
+//! `malmHostTrapUnwind`), rolling back `active_vtable = prev_vtable` within a
+//! single frame on fault. Zero `.c` source files.
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
 const ui_motion_malm = @import("render/ui_motion_malm.zig");
 
 pub const MalmModuleHeader = ui_motion_malm.MalmModuleHeader;
@@ -31,18 +34,270 @@ pub const SwapError = error{
     NullVTable,
 };
 
-extern fn malm_hot_guard_call(
+// =========================================================================
+// Pure-Zig dlopen / dlsym / dlclose (libc when linked, stubs otherwise)
+// =========================================================================
+
+const RTLD_LOCAL: c_int = 0;
+const RTLD_NOW: c_int = 2;
+
+const dl_c = if (builtin.link_libc) struct {
+    extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
+    extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+    extern "c" fn dlclose(handle: *anyopaque) c_int;
+} else struct {
+    fn dlopen(_: ?[*:0]const u8, _: c_int) ?*anyopaque {
+        return null;
+    }
+    fn dlsym(_: ?*anyopaque, _: [*:0]const u8) ?*anyopaque {
+        return null;
+    }
+    fn dlclose(_: *anyopaque) c_int {
+        return 0;
+    }
+};
+
+fn dlOpen(path: [*:0]const u8) ?*anyopaque {
+    return dl_c.dlopen(path, RTLD_LOCAL | RTLD_NOW);
+}
+
+fn dlSym(handle: *anyopaque, sym: [*:0]const u8) ?*anyopaque {
+    return dl_c.dlsym(handle, sym);
+}
+
+fn dlClose(handle: *anyopaque) c_int {
+    return dl_c.dlclose(handle);
+}
+
+// =========================================================================
+// Pure-Zig `/proc/self/maps` scanner via Linux syscalls (zero libc FILE*)
+// =========================================================================
+
+pub fn soIsMapped(path: []const u8) i32 {
+    if (path.len == 0) return 0;
+    const fd_rc = linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (@as(isize, @bitCast(fd_rc)) < 0) return -1;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    const overlap: usize = @min(path.len, 512);
+    var buf: [4096]u8 = undefined;
+    var carry: usize = 0;
+
+    while (true) {
+        const rc = linux.read(fd, buf[carry..].ptr, buf.len - carry);
+        const s: isize = @bitCast(rc);
+        if (s < 0) {
+            if (linux.errno(rc) == .INTR) continue;
+            break;
+        }
+        if (rc == 0) break;
+        const total = carry + rc;
+        if (std.mem.indexOf(u8, buf[0..total], path) != null) return 1;
+        if (total > overlap and overlap > 1) {
+            const keep = overlap - 1;
+            std.mem.copyForwards(u8, buf[0..keep], buf[total - keep .. total]);
+            carry = keep;
+        } else {
+            carry = 0;
+        }
+    }
+    return 0;
+}
+
+// =========================================================================
+// Pure-Zig signal-safe saveCtx / restoreCtx (aarch64 + x86_64) & HotGuard
+// =========================================================================
+
+const JmpBuf = extern struct {
+    regs: [22]u64 = @splat(0),
+};
+
+threadlocal var tls_jmp: JmpBuf = .{};
+threadlocal var tls_active: bool = false;
+threadlocal var tls_err_buf: ?[*]u8 = null;
+threadlocal var tls_err_cap: usize = 0;
+
+const SaveCtxFn = *const fn (*JmpBuf) callconv(.c) i32;
+const RestoreCtxFn = *const fn (*const JmpBuf, i32) callconv(.c) noreturn;
+
+fn saveCtxNaked() callconv(.naked) void {
+    switch (builtin.cpu.arch) {
+        .aarch64 => asm volatile (
+            \\stp x19, x20, [x0, #0]
+            \\stp x21, x22, [x0, #16]
+            \\stp x23, x24, [x0, #32]
+            \\stp x25, x26, [x0, #48]
+            \\stp x27, x28, [x0, #64]
+            \\stp x29, x30, [x0, #80]
+            \\mov x1, sp
+            \\str x1, [x0, #96]
+            \\stp d8, d9, [x0, #104]
+            \\stp d10, d11, [x0, #120]
+            \\stp d12, d13, [x0, #136]
+            \\stp d14, d15, [x0, #152]
+            \\mov w0, #0
+            \\ret
+        ),
+        .x86_64 => asm volatile (
+            \\movq %rbx, 0(%rdi)
+            \\movq %rbp, 8(%rdi)
+            \\movq %r12, 16(%rdi)
+            \\movq %r13, 24(%rdi)
+            \\movq %r14, 32(%rdi)
+            \\movq %r15, 40(%rdi)
+            \\leaq 8(%rsp), %rax
+            \\movq %rax, 48(%rdi)
+            \\movq (%rsp), %rax
+            \\movq %rax, 56(%rdi)
+            \\xorl %eax, %eax
+            \\retq
+        ),
+        else => @compileError("hotswap saveCtx supports aarch64 and x86_64"),
+    }
+}
+
+fn restoreCtxNaked() callconv(.naked) void {
+    switch (builtin.cpu.arch) {
+        .aarch64 => asm volatile (
+            \\ldp x19, x20, [x0, #0]
+            \\ldp x21, x22, [x0, #16]
+            \\ldp x23, x24, [x0, #32]
+            \\ldp x25, x26, [x0, #48]
+            \\ldp x27, x28, [x0, #64]
+            \\ldp x29, x30, [x0, #80]
+            \\ldr x2, [x0, #96]
+            \\mov sp, x2
+            \\ldp d8, d9, [x0, #104]
+            \\ldp d10, d11, [x0, #120]
+            \\ldp d12, d13, [x0, #136]
+            \\ldp d14, d15, [x0, #152]
+            \\cmp w1, #0
+            \\csinc w0, w1, wzr, ne
+            \\ret
+        ),
+        .x86_64 => asm volatile (
+            \\movq 0(%rdi), %rbx
+            \\movq 8(%rdi), %rbp
+            \\movq 16(%rdi), %r12
+            \\movq 24(%rdi), %r13
+            \\movq 32(%rdi), %r14
+            \\movq 40(%rdi), %r15
+            \\movq 48(%rdi), %rsp
+            \\movl %esi, %eax
+            \\testl %eax, %eax
+            \\jnz 1f
+            \\movl $1, %eax
+            \\1:
+            \\jmpq *56(%rdi)
+        ),
+        else => @compileError("hotswap restoreCtx supports aarch64 and x86_64"),
+    }
+}
+
+fn writeErr(msg: []const u8) void {
+    const cap = @as(*volatile usize, &tls_err_cap).*;
+    const buf = @as(*volatile ?[*]u8, &tls_err_buf).* orelse return;
+    if (cap == 0) return;
+    const n = @min(msg.len, cap - 1);
+    for (0..n) |i| buf[i] = msg[i];
+    buf[n] = 0;
+}
+
+fn unblockFaultSignals() void {
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .SEGV);
+    linux.sigaddset(&mask, .BUS);
+    linux.sigaddset(&mask, .ILL);
+    linux.sigaddset(&mask, .TRAP);
+    _ = linux.sigprocmask(linux.SIG.UNBLOCK, &mask, null);
+}
+
+fn hotSignalHandler(sig: linux.SIG) callconv(.c) void {
+    if (!@as(*volatile bool, &tls_active).*) {
+        const dfl: linux.Sigaction = .{
+            .handler = .{ .handler = linux.SIG.DFL },
+            .mask = linux.sigemptyset(),
+            .flags = 0,
+        };
+        _ = linux.sigaction(sig, &dfl, null);
+        _ = linux.tkill(linux.gettid(), sig);
+        return;
+    }
+    const name: []const u8 = switch (sig) {
+        .SEGV => "SIGSEGV",
+        .BUS => "SIGBUS",
+        .ILL => "SIGILL",
+        .TRAP => "SIGTRAP",
+        else => "signal",
+    };
+    writeErr(name);
+    @as(*volatile bool, &tls_active).* = false;
+    unblockFaultSignals();
+    const restore_fn: RestoreCtxFn = @ptrCast(&restoreCtxNaked);
+    const sig_num: i32 = @intCast(@intFromEnum(sig));
+    restore_fn(&tls_jmp, if (sig_num != 0) sig_num else 1);
+}
+
+pub fn malmHostTrapUnwind(msg: [*]const u8, len: usize) callconv(.c) noreturn {
+    if (@as(*volatile bool, &tls_active).*) {
+        writeErr(msg[0..len]);
+        @as(*volatile bool, &tls_active).* = false;
+        const restore_fn: RestoreCtxFn = @ptrCast(&restoreCtxNaked);
+        restore_fn(&tls_jmp, 255);
+    }
+    @trap();
+}
+
+noinline fn runProtected(func: *const fn (*anyopaque) callconv(.c) void, ctx: *anyopaque) void {
+    @as(*volatile bool, &tls_active).* = true;
+    func(ctx);
+    @as(*volatile bool, &tls_active).* = false;
+}
+
+var save_ctx_ptr: SaveCtxFn = @ptrCast(&saveCtxNaked);
+
+noinline fn hotGuardCall(
     func: *const fn (*anyopaque) callconv(.c) void,
     ctx: *anyopaque,
     err_buf: [*]u8,
     err_cap: usize,
-) callconv(.c) c_int;
+) i32 {
+    const sa: linux.Sigaction = .{
+        .handler = .{ .handler = &hotSignalHandler },
+        .mask = linux.sigemptyset(),
+        .flags = linux.SA.NODEFER,
+    };
+    var old_segv: linux.Sigaction = undefined;
+    var old_bus: linux.Sigaction = undefined;
+    var old_ill: linux.Sigaction = undefined;
+    var old_trap: linux.Sigaction = undefined;
 
-extern fn malm_host_trap_unwind(msg: [*]const u8, len: usize) callconv(.c) noreturn;
-extern fn malm_dlopen(path: [*:0]const u8) callconv(.c) ?*anyopaque;
-extern fn malm_dlsym(handle: *anyopaque, sym: [*:0]const u8) callconv(.c) ?*anyopaque;
-extern fn malm_dlclose(handle: *anyopaque) callconv(.c) c_int;
-extern fn malm_so_is_mapped(path: [*:0]const u8) callconv(.c) c_int;
+    _ = linux.sigaction(.SEGV, &sa, &old_segv);
+    _ = linux.sigaction(.BUS, &sa, &old_bus);
+    _ = linux.sigaction(.ILL, &sa, &old_ill);
+    _ = linux.sigaction(.TRAP, &sa, &old_trap);
+
+    @as(*volatile ?[*]u8, &tls_err_buf).* = err_buf;
+    @as(*volatile usize, &tls_err_cap).* = err_cap;
+    if (err_cap > 0) err_buf[0] = 0;
+
+    // Volatile indirection prevents LLVM from assuming saveCtx returns once.
+    const save_fn = @as(*volatile SaveCtxFn, &save_ctx_ptr).*;
+    const code = save_fn(&tls_jmp);
+    if (code == 0) {
+        runProtected(func, ctx);
+    }
+
+    @as(*volatile bool, &tls_active).* = false;
+    @as(*volatile ?[*]u8, &tls_err_buf).* = null;
+    @as(*volatile usize, &tls_err_cap).* = 0;
+    _ = linux.sigaction(.SEGV, &old_segv, null);
+    _ = linux.sigaction(.BUS, &old_bus, null);
+    _ = linux.sigaction(.ILL, &old_ill, null);
+    _ = linux.sigaction(.TRAP, &old_trap, null);
+    return code;
+}
 
 const EntryFn = *const fn () callconv(.c) *const MalmModuleHeader;
 const TrapCb = *const fn ([*]const u8, usize) callconv(.c) noreturn;
@@ -137,10 +392,10 @@ fn copyPath(dst: *[256]u8, src: []const u8) void {
 pub fn frameFence() void {
     for (&hot_slots) |*slot| {
         if (slot.retiring_handle) |h| {
-            _ = malm_dlclose(h);
+            _ = dlClose(h);
             slot.retiring_handle = null;
             if (slot.retiring_path[0] != 0) {
-                const mapped = malm_so_is_mapped(@ptrCast(&slot.retiring_path));
+                const mapped = soIsMapped(std.mem.sliceTo(&slot.retiring_path, 0));
                 if (mapped > 0) slot.unmap_failures += 1;
                 @memset(&slot.retiring_path, 0);
             }
@@ -166,10 +421,10 @@ pub fn loadSlot(slot_id: usize, so_path: []const u8) SwapError!u64 {
     if (so_path.len >= path_z.len) return error.DlOpenFailed;
     @memcpy(path_z[0..so_path.len], so_path);
 
-    const handle = malm_dlopen(@ptrCast(&path_z)) orelse return error.DlOpenFailed;
-    errdefer _ = malm_dlclose(handle);
+    const handle = dlOpen(@ptrCast(&path_z)) orelse return error.DlOpenFailed;
+    errdefer _ = dlClose(handle);
 
-    const entry_raw = malm_dlsym(handle, "malm_hotswap_entry_v1") orelse return error.MissingEntrySymbol;
+    const entry_raw = dlSym(handle, "malm_hotswap_entry_v1") orelse return error.MissingEntrySymbol;
     const entry_fn: EntryFn = @ptrCast(@alignCast(entry_raw));
     const hdr = entry_fn();
 
@@ -179,9 +434,9 @@ pub fn loadSlot(slot_id: usize, so_path: []const u8) SwapError!u64 {
     if (hdr.vtable_size != slot.vtable_size) return error.VTableSizeMismatch;
 
     // Register host panic unwind hook so Malm safety panics roll back instead of abort().
-    if (malm_dlsym(handle, "malm_hotswap_set_trap_v1")) |set_raw| {
+    if (dlSym(handle, "malm_hotswap_set_trap_v1")) |set_raw| {
         const set_fn: SetTrapFn = @ptrCast(@alignCast(set_raw));
-        set_fn(&malm_host_trap_unwind);
+        set_fn(&malmHostTrapUnwind);
     }
 
     // Shift 2-slot epoch ring: prev -> retiring (closed on next frameFence).
@@ -231,7 +486,7 @@ pub fn callGuarded(
         }
     };
     var err_buf: [128]u8 = @splat(0);
-    const code = malm_hot_guard_call(&Trampoline.run, @ptrCast(ctx), &err_buf, err_buf.len);
+    const code = hotGuardCall(&Trampoline.run, @ptrCast(ctx), &err_buf, err_buf.len);
     if (code == 0) return true;
     const msg = std.mem.sliceTo(&err_buf, 0);
     rollbackSlot(slot_id, if (msg.len > 0) msg else "trap", mark_reapply_on_fault);
@@ -308,7 +563,7 @@ test "hotswap HotGuard catches panic unwind and SIGSEGV with same-frame POD roll
         fn f(s: *SmallPod) callconv(.c) void {
             s.val = 9999; // corrupt state before panicking
             const m = "planted malm trap";
-            malm_host_trap_unwind(m.ptr, m.len);
+            malmHostTrapUnwind(m.ptr, m.len);
         }
     }.f;
     const segv_step = struct {
@@ -365,4 +620,9 @@ test "hotswap uiMotionEase dispatches through static HotSlot cleanly" {
     initDefaults();
     const v = uiMotionEase(.move, 0.5);
     try std.testing.expect(v > 0.5 and v < 1.2);
+}
+
+test "hotswap pure-Zig /proc/self/maps scanner finds mapped regions and rejects absent paths" {
+    try std.testing.expectEqual(@as(i32, 0), soIsMapped("/nonexistent-segel-hotswap-test-module.so"));
+    try std.testing.expectEqual(@as(i32, 1), soIsMapped("[stack]"));
 }

@@ -23,8 +23,6 @@ pub fn build(b: *std.Build) void {
         b.pathJoin(&.{ home, ".cache/snabb/src/pcre2-10.47" });
     const sqlite_dir = b.option([]const u8, "sqlite", "unpacked sqlite-autoconf source directory") orelse
         b.pathJoin(&.{ home, ".cache/snabb/src/sqlite-autoconf-3530400" });
-    const zlib_dir = b.option([]const u8, "zlib", "unpacked zlib source directory") orelse
-        b.pathJoin(&.{ home, ".cache/snabb/src/zlib-1.3.1" });
     const strip = b.option(bool, "strip", "strip debug info before appending image (default false)");
     const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
     const cdeps = b.option([]const u8, "cdeps", "prebuilt libsnabbc.a (snabb's zig build cdeps)");
@@ -35,7 +33,6 @@ pub fn build(b: *std.Build) void {
         .release = optimize != .debug,
         .pcre2 = pcre2_dir,
         .sqlite = sqlite_dir,
-        .zlib = zlib_dir,
         // The same virke as segel's below, or sys exists twice.
         .tracy = tracy,
         .cdeps = cdeps,
@@ -84,7 +81,6 @@ pub fn build(b: *std.Build) void {
     mod.addImport("sgtg2", sgtg2);
     mod.addIncludePath(gen_headers.getDirectory());
     mod.addCMacro("WLR_USE_UNSTABLE", "1");
-    mod.addCSourceFile(.{ .file = b.path("src/hotswap_guard.c"), .flags = &.{"-std=c11"} });
 
     // Zig 0.17 has no @cImport: src/c.h is translated here, with the
     // libraries' pkg-config include paths, into the module src/c.zig re-exports.
@@ -161,7 +157,6 @@ pub fn build(b: *std.Build) void {
     tmod.addImport("sys", sys);
     tmod.addImport("trace", trace);
     tmod.addImport("sgtg2", sgtg2);
-    tmod.addCSourceFile(.{ .file = b.path("src/hotswap_guard.c"), .flags = &.{"-std=c11"} });
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Zig unit and invariant tests, and that segel reaches into no other project");
