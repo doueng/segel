@@ -2883,9 +2883,11 @@ pub const Compositor = struct {
         self.noteActivity();
         self.showCursor();
         if (self.seat) |seat| {
-            if (seat.pointer_state.focused_surface == null) {
-                self.updatePointerFocus(ev.time_msec);
-            }
+            // Always refresh pointer focus against the current scene before routing
+            // axis events so scrolling immediately targets the visible window after
+            // keyboard tab/workspace switches or Tern-pair splits without needing
+            // a prior pointer motion event.
+            self.updatePointerFocus(ev.time_msec);
             // Apply Hyprland's touchpad scroll_factor = 0.5
             c.wlr_seat_pointer_notify_axis(
                 seat,
