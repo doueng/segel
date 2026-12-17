@@ -116,6 +116,30 @@ inline fn maset(m__a: anytype, m__idx: anytype, m__v: @typeInfo(@TypeOf(m__a)).a
     m__out_a[@as(usize, @intCast(m__idx))] = m__v;
     return m__out_a;
 }
+inline fn mlength(m__v: anytype) @typeInfo(@TypeOf(m__v)).vector.child {
+    return @sqrt(@reduce(.Add, m__v * m__v));
+}
+inline fn mnormalize(m__v: anytype) @TypeOf(m__v) {
+    const m__l = mlength(m__v);
+    const m__T = @TypeOf(m__v);
+    return m__v / @as(m__T, @splat(if (m__l > 0.0) m__l else 1.0));
+}
+inline fn msign(m__x: anytype) @TypeOf(m__x) {
+    const m__T = @TypeOf(m__x);
+    if (comptime @typeInfo(m__T) == .vector) {
+        const m__info = @typeInfo(m__T).vector;
+        var m__out: m__T = @splat(0.0);
+        inline for (0..m__info.len) |m__i| {
+            m__out[m__i] = if (m__x[m__i] > 0.0) 1.0 else if (m__x[m__i] < 0.0) -1.0 else 0.0;
+        }
+        return m__out;
+    }
+    return if (m__x > 0.0) 1.0 else if (m__x < 0.0) -1.0 else 0.0;
+}
+inline fn msmoothstep(m__e0: f32, m__e1: f32, m__x: f32) f32 {
+    const m__t = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (m__x - m__e0) / (m__e1 - m__e0)));
+    return m__t * m__t * (3.0 - 2.0 * m__t);
+}
 pub const BindingKind = enum(u8) { press, hold };
 pub const LeaderNodeKind = enum(u8) { root, prefix, leaf };
 pub const AppRouteKind = enum(u8) { pass, remap, leader, action };

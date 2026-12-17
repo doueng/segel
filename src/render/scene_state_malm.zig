@@ -2,67 +2,143 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const safe_mode = builtin.mode == .debug or builtin.mode == .safe;
-fn rt(comptime T: type, v: T) T {
-    var x: T = v;
-    _ = &x;
-    return x;
+fn rt(comptime m__T: type, m__v: m__T) m__T {
+    var m__x: m__T = m__v;
+    _ = &m__x;
+    return m__x;
 }
-fn mneg(v: anytype) bool {
-    if (comptime @typeInfo(@TypeOf(v)).int.signedness == .signed) return v < 0;
+fn mneg(m__v: anytype) bool {
+    if (comptime @typeInfo(@TypeOf(m__v)).int.signedness == .signed) return m__v < 0;
     return false;
 }
 /// Malm's rem is total apart from a zero divisor: a signed divisor of -1
 /// gives 0. Zig's @rem(MIN, -1) is LLVM srem's undefined case, which
 /// ReleaseSafe does not check (T500: it printed garbage or hung).
-fn mrem(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    if (comptime @typeInfo(@TypeOf(a)).int.signedness == .signed) {
-        if (b == -1) return 0;
+fn mrem(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    if (comptime @typeInfo(@TypeOf(m__a)).int.signedness == .signed) {
+        if (m__b == -1) return 0;
     }
-    return @rem(a, b);
+    return @rem(m__a, m__b);
 }
-fn mshl(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshl(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a << @as(std.math.Log2Int(T), @intCast(b));
+    return m__a << @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-fn mshr(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshr(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a >> @as(std.math.Log2Int(T), @intCast(b));
+    return m__a >> @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-inline fn maget(a: anytype, idx: anytype) @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+inline fn maget(m__a: anytype, m__idx: anytype) @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    return a[@as(usize, @intCast(idx))];
+    return m__a[@as(usize, @intCast(m__idx))];
+}
+/// A pointer to an array's element at idx (aget-ref), index checked as maget.
+inline fn magetp(m__a: anytype, m__idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
+    if (comptime safe_mode) {
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
+    }
+    return &m__a[@as(usize, @intCast(m__idx))];
 }
 /// A slice's element at idx: Malm's index check, under safe_mode only.
-inline fn msget(s: anytype, idx: anytype) @typeInfo(@TypeOf(s)).pointer.child {
+inline fn msget(m__s: anytype, m__idx: anytype) @typeInfo(@TypeOf(m__s)).pointer.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= s.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(idx))];
+    return m__s[@as(usize, @intCast(m__idx))];
 }
 /// Elements lo up to hi of s: lo <= hi <= s.len, checked under safe_mode.
-inline fn msub(comptime T: type, s: []const T, lo: anytype, hi: anytype) []const T {
+inline fn msub(comptime m__T: type, m__s: []const m__T, m__lo: anytype, m__hi: anytype) []const m__T {
     if (comptime safe_mode) {
-        if (mneg(lo) or mneg(hi) or lo > hi or hi > s.len) @panic("index out of bounds");
+        if (mneg(m__lo) or mneg(m__hi) or m__lo > m__hi or m__hi > m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(lo))..@as(usize, @intCast(hi))];
+    return m__s[@as(usize, @intCast(m__lo))..@as(usize, @intCast(m__hi))];
 }
-inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) @TypeOf(a) {
-    if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+/// Struct invariants of everything *p holds, innermost first: what malm
+/// checks at calls and returns (malm.interp/check-deep-inv). A struct with
+/// an :invariant declares it as malm_inv.
+fn mcarries(comptime m__T: type) bool {
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            if (@hasDecl(m__T, "malm_inv")) return true;
+            inline for (m__s.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
+            return false;
+        },
+        .@"union" => |m__u| {
+            inline for (m__u.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
+            return false;
+        },
+        .array => |m__a| return mcarries(m__a.child),
+        .optional => |m__o| return mcarries(m__o.child),
+        .error_union => |m__e| return mcarries(m__e.payload),
+        else => return false,
     }
-    var out_a = a;
-    out_a[@as(usize, @intCast(idx))] = v;
-    return out_a;
+}
+fn mdeep(m__p: anytype) void {
+    const m__T = @TypeOf(m__p.*);
+    if (comptime !mcarries(m__T)) return;
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            inline for (m__s.field_names) |m__fname| mdeep(&@field(m__p.*, m__fname));
+            if (comptime @hasDecl(m__T, "malm_inv")) m__T.malm_inv(m__p);
+        },
+        .@"union" => switch (m__p.*) {
+            inline else => |*m__x| mdeep(m__x),
+        },
+        .array => for (m__p) |*m__x| mdeep(m__x),
+        .optional => if (m__p.*) |*m__x| mdeep(m__x),
+        .error_union => if (m__p.*) |*m__x| mdeep(m__x) else |_| {},
+        else => {},
+    }
+}
+fn mchk(m__v: anytype) @TypeOf(m__v) {
+    if (comptime safe_mode) mdeep(&m__v);
+    return m__v;
+}
+fn mchkp(m__p: anytype) @TypeOf(m__p) {
+    if (comptime safe_mode) mdeep(m__p);
+    return m__p;
+}
+inline fn maset(m__a: anytype, m__idx: anytype, m__v: @typeInfo(@TypeOf(m__a)).array.child) @TypeOf(m__a) {
+    if (comptime safe_mode) {
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
+    }
+    var m__out_a = m__a;
+    m__out_a[@as(usize, @intCast(m__idx))] = m__v;
+    return m__out_a;
+}
+inline fn mlength(m__v: anytype) @typeInfo(@TypeOf(m__v)).vector.child {
+    return @sqrt(@reduce(.Add, m__v * m__v));
+}
+inline fn mnormalize(m__v: anytype) @TypeOf(m__v) {
+    const m__l = mlength(m__v);
+    const m__T = @TypeOf(m__v);
+    return m__v / @as(m__T, @splat(if (m__l > 0.0) m__l else 1.0));
+}
+inline fn msign(m__x: anytype) @TypeOf(m__x) {
+    const m__T = @TypeOf(m__x);
+    if (comptime @typeInfo(m__T) == .vector) {
+        const m__info = @typeInfo(m__T).vector;
+        var m__out: m__T = @splat(0.0);
+        inline for (0..m__info.len) |m__i| {
+            m__out[m__i] = if (m__x[m__i] > 0.0) 1.0 else if (m__x[m__i] < 0.0) -1.0 else 0.0;
+        }
+        return m__out;
+    }
+    return if (m__x > 0.0) 1.0 else if (m__x < 0.0) -1.0 else 0.0;
+}
+inline fn msmoothstep(m__e0: f32, m__e1: f32, m__x: f32) f32 {
+    const m__t = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (m__x - m__e0) / (m__e1 - m__e0)));
+    return m__t * m__t * (3.0 - 2.0 * m__t);
 }
 const limits = @import("../limits.zig");
 const geo = @import("scene_malm.zig");
@@ -86,7 +162,7 @@ pub const PlacedWindow = struct {
     draw: geo.FRect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
     from: geo.FRect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
 
-    pub const slot = m_pw_slot_855;
+    pub const slot = m_pw_slot_862;
 };
 pub const Scene = struct {
     active_wins: PlacedWinArr = undefined,
@@ -119,146 +195,146 @@ pub const Scene = struct {
     motion_start_ms: i64 = 0,
     moving: bool = false,
 
-    pub const resetVisuals = m_scene_reset_visuals_858;
+    pub const resetVisuals = m_scene_reset_visuals_865;
 
-    pub const markFullDamage = m_scene_mark_full_damage_859;
+    pub const markFullDamage = m_scene_mark_full_damage_866;
 
-    pub const addDamage = m_scene_add_damage_860;
+    pub const addDamage = m_scene_add_damage_867;
 
-    pub const addOwnDamage = m_scene_add_own_damage_861;
+    pub const addOwnDamage = m_scene_add_own_damage_868;
 
-    pub const addTopDamage = m_scene_add_top_damage_862;
+    pub const addTopDamage = m_scene_add_top_damage_869;
 
-    pub const clearDamage = m_scene_clear_damage_863;
+    pub const clearDamage = m_scene_clear_damage_870;
 
-    pub const backdropChanged = m_scene_backdrop_changed_864;
+    pub const backdropChanged = m_scene_backdrop_changed_871;
 
-    pub const isPartialDamage = m_scene_is_partial_damage_865;
+    pub const isPartialDamage = m_scene_is_partial_damage_872;
 
-    pub const stageLayout = m_scene_stage_layout_871;
+    pub const stageLayout = m_scene_stage_layout_878;
 
-    pub const cancelPending = m_scene_cancel_pending_872;
+    pub const cancelPending = m_scene_cancel_pending_879;
 
-    pub const isPlaced = m_scene_is_placed_873;
+    pub const isPlaced = m_scene_is_placed_880;
 
-    pub const willBePlaced = m_scene_will_be_placed_874;
+    pub const willBePlaced = m_scene_will_be_placed_881;
 
-    pub const msUntilDeadline = m_scene_ms_until_deadline_875;
+    pub const msUntilDeadline = m_scene_ms_until_deadline_882;
 
-    pub const onClientCommit = m_scene_on_client_commit_876;
+    pub const onClientCommit = m_scene_on_client_commit_883;
 
-    pub const checkBarrierTimeout = m_scene_check_barrier_timeout_877;
+    pub const checkBarrierTimeout = m_scene_check_barrier_timeout_884;
 
-    pub const tickUi = m_scene_tick_ui_878;
+    pub const tickUi = m_scene_tick_ui_885;
 
-    pub const tickMotion = m_scene_tick_motion_879;
+    pub const tickMotion = m_scene_tick_motion_886;
 
-    pub const directScanoutCandidate = m_scene_direct_scanout_candidate_881;
+    pub const directScanoutCandidate = m_scene_direct_scanout_candidate_888;
 
-    pub const isBackgroundOccluded = m_scene_is_background_occluded_883;
+    pub const isBackgroundOccluded = m_scene_is_background_occluded_890;
 
-    pub const backgroundOccluder = m_scene_background_occluder_882;
+    pub const backgroundOccluder = m_scene_background_occluder_889;
 
-    pub const glassy = m_scene_glassy_880;
+    pub const glassy = m_scene_glassy_887;
 
-    pub const placed = m_scene_placed_884;
+    pub const placed = m_scene_placed_891;
 
-    pub const windowAt = m_scene_window_at_885;
+    pub const windowAt = m_scene_window_at_892;
 };
 pub const PlacedWinArr = [256]PlacedWindow;
 pub const BarrierArr = [32]geo.BarrierEntry;
 pub const OwnDamageArr = [8]geo.OwnDamage;
-fn m_pw_slot_855(self_886: PlacedWindow) geo.FRect {
-    return geo.FRect{ .x = @as(f32, @floatFromInt((self_886).x)), .y = @as(f32, @floatFromInt((self_886).y)), .w = @as(f32, @floatFromInt((self_886).w)), .h = @as(f32, @floatFromInt((self_886).h)) };
+fn m_pw_slot_862(self_893: PlacedWindow) geo.FRect {
+    return geo.FRect{ .x = @as(f32, @floatFromInt((self_893).x)), .y = @as(f32, @floatFromInt((self_893).y)), .w = @as(f32, @floatFromInt((self_893).w)), .h = @as(f32, @floatFromInt((self_893).h)) };
 }
-fn m_default_win_856() PlacedWindow {
+fn m_default_win_863() PlacedWindow {
     return PlacedWindow{ .win_id = rt(u64, 0), .x = rt(i32, 0), .y = rt(i32, 0), .w = rt(i32, 0), .h = rt(i32, 0), .radius = rt(f32, 11.0), .border_w = rt(f32, 0.0), .border_col = ui.Color{ .r = rt(f32, 0.0), .g = rt(f32, 0.0), .b = rt(f32, 0.0), .a = rt(f32, 0.0) }, .opacity = rt(f32, 1.0), .floating = rt(bool, false), .fullscreen = rt(bool, false), .opaque_surface = rt(bool, true), .glass = rt(bool, false), .glass_over = geo.GlassOverride{ .refraction = std.math.nan(f32), .bezel = std.math.nan(f32), .sharp = std.math.nan(f32), .highlight = std.math.nan(f32), .tint_r = std.math.nan(f32), .tint_g = std.math.nan(f32), .tint_b = std.math.nan(f32), .tint_a = std.math.nan(f32) }, .draw = geo.FRect{ .x = rt(f32, 0.0), .y = rt(f32, 0.0), .w = rt(f32, 0.0), .h = rt(f32, 0.0) }, .from = geo.FRect{ .x = rt(f32, 0.0), .y = rt(f32, 0.0), .w = rt(f32, 0.0), .h = rt(f32, 0.0) } };
 }
-fn m_default_glass_857() geo.GlassParams {
+fn m_default_glass_864() geo.GlassParams {
     return geo.GlassParams{ .refraction = rt(f32, 11.0), .bezel = rt(f32, 24.0), .sharp = rt(f32, 0.6000000238418579), .highlight = rt(f32, 1.0), .tint = geo.TintVec{ rt(f32, 0.10000000149011612), rt(f32, 0.10000000149011612), rt(f32, 0.1599999964237213), rt(f32, 0.11999999731779099) }, .light = geo.LightVec{ rt(f32, 0.6000000238418579), rt(f32, 0.800000011920929) }, .levels = rt(u8, 2) };
 }
-fn m_scene_reset_visuals_858(self_890: *Scene) void {
-    _ = blk1: { { const vblk2: bool = rt(bool, true); self_890.*.blur_enabled = vblk2; } { const vblk3: u8 = rt(u8, 2); self_890.*.blur_passes = vblk3; } { const vblk4: f32 = rt(f32, 2.0); self_890.*.blur_offset = vblk4; } { const vblk5: f32 = rt(f32, 11.0); self_890.*.corner_radius = vblk5; } { const vblk6: geo.GlassParams = m_default_glass_857(); self_890.*.glass = vblk6; } { const vblk7: bool = rt(bool, true); self_890.*.glass_enabled = vblk7; } { const vblk8: bool = rt(bool, false); self_890.*.glass_layers = vblk8; } { const vblk9: u32 = rt(u32, 0); self_890.*.motion_ms = vblk9; } { const vblk10: bool = rt(bool, true); self_890.*.full_damage = vblk10; } { const vblk11: bool = rt(bool, true); self_890.*.backdrop_full = vblk11; } break :blk1 rt(bool, false); };
+fn m_scene_reset_visuals_865(self_897: *Scene) void {
+    _ = blk1: { { const vblk2: bool = rt(bool, true); self_897.*.blur_enabled = vblk2; } { const vblk3: u8 = rt(u8, 2); self_897.*.blur_passes = vblk3; } { const vblk4: f32 = rt(f32, 2.0); self_897.*.blur_offset = vblk4; } { const vblk5: f32 = rt(f32, 11.0); self_897.*.corner_radius = vblk5; } { const vblk6: geo.GlassParams = m_default_glass_864(); self_897.*.glass = vblk6; } { const vblk7: bool = rt(bool, true); self_897.*.glass_enabled = vblk7; } { const vblk8: bool = rt(bool, false); self_897.*.glass_layers = vblk8; } { const vblk9: u32 = rt(u32, 0); self_897.*.motion_ms = vblk9; } { const vblk10: bool = rt(bool, true); self_897.*.full_damage = vblk10; } { const vblk11: bool = rt(bool, true); self_897.*.backdrop_full = vblk11; } break :blk1 rt(bool, false); };
 }
-fn m_scene_mark_full_damage_859(self_892: *Scene) void {
-    _ = blk12: { { const vblk13: bool = rt(bool, true); self_892.*.full_damage = vblk13; } { const vblk14: bool = rt(bool, true); self_892.*.backdrop_full = vblk14; } break :blk12 rt(bool, false); };
+fn m_scene_mark_full_damage_866(self_899: *Scene) void {
+    _ = blk12: { { const vblk13: bool = rt(bool, true); self_899.*.full_damage = vblk13; } { const vblk14: bool = rt(bool, true); self_899.*.backdrop_full = vblk14; } break :blk12 rt(bool, false); };
 }
-fn m_scene_add_damage_860(self_894: *Scene, phys_rect_895: geo.Rect) void {
-    _ = blk15: { { const vblk16: geo.Rect = geo.rect_union((self_894.*).damage, phys_rect_895); self_894.*.damage = vblk16; } { const vblk17: geo.Rect = geo.rect_union((self_894.*).backdrop_damage, phys_rect_895); self_894.*.backdrop_damage = vblk17; } break :blk15 rt(bool, false); };
+fn m_scene_add_damage_867(self_901: *Scene, phys_rect_902: geo.Rect) void {
+    _ = blk15: { { const vblk16: geo.Rect = geo.rect_union((self_901.*).damage, phys_rect_902); self_901.*.damage = vblk16; } { const vblk17: geo.Rect = geo.rect_union((self_901.*).backdrop_damage, phys_rect_902); self_901.*.backdrop_damage = vblk17; } break :blk15 rt(bool, false); };
 }
-fn m_scene_add_own_damage_861(self_897: *Scene, win_id_898: u64, phys_rect_899: geo.Rect) void {
-    _ = blk18: { { const vblk19: geo.Rect = geo.rect_union((self_897.*).damage, phys_rect_899); self_897.*.damage = vblk19; } { const found_904: bool = blk20: { { var i_901: usize = rt(usize, 0); _ = &i_901; lp902: while (true) { if ((i_901 < (self_897.*).own_len)) { { const o_903: geo.OwnDamage = maget(&((self_897.*).own_damage), i_901); if (((o_903).win_id == win_id_898)) { { const iblk21_1: usize = i_901; const vblk21: geo.Rect = geo.rect_union((o_903).rect, phys_rect_899); if (comptime safe_mode) { if (mneg(iblk21_1) or iblk21_1 >= 8) @panic("index out of bounds"); } self_897.*.own_damage[@as(usize, @intCast(iblk21_1))].rect = vblk21; } break :blk20 rt(bool, true); } else { { const t902_0 = (i_901 + rt(usize, 1)); i_901 = t902_0; continue :lp902; } } } } else { break :blk20 rt(bool, false); } } } }; if (found_904) { break :blk18 rt(bool, false); } else { if (((self_897.*).own_len < rt(usize, 8))) { { const iblk22_1: usize = (self_897.*).own_len; const vblk22: geo.OwnDamage = geo.OwnDamage{ .win_id = win_id_898, .rect = phys_rect_899 }; if (comptime safe_mode) { if (mneg(iblk22_1) or iblk22_1 >= 8) @panic("index out of bounds"); } self_897.*.own_damage[@as(usize, @intCast(iblk22_1))] = vblk22; } { const vblk23: usize = ((self_897.*).own_len + rt(usize, 1)); self_897.*.own_len = vblk23; } break :blk18 rt(bool, false); } else { { const vblk24: geo.Rect = geo.rect_union((self_897.*).backdrop_damage, phys_rect_899); self_897.*.backdrop_damage = vblk24; } break :blk18 rt(bool, false); } } } };
+fn m_scene_add_own_damage_868(self_904: *Scene, win_id_905: u64, phys_rect_906: geo.Rect) void {
+    _ = blk18: { { const vblk19: geo.Rect = geo.rect_union((self_904.*).damage, phys_rect_906); self_904.*.damage = vblk19; } { const found_908: bool = blk20: { { var i_909: usize = rt(usize, 0); _ = &i_909; lp910: while (true) { if ((i_909 < (self_904.*).own_len)) { { const o_911: geo.OwnDamage = maget(&((self_904.*).own_damage), i_909); if (((o_911).win_id == win_id_905)) { { const iblk21_1: usize = i_909; const vblk21: geo.Rect = geo.rect_union((o_911).rect, phys_rect_906); if (comptime safe_mode) { if (mneg(iblk21_1) or iblk21_1 >= 8) @panic("index out of bounds"); } self_904.*.own_damage[@as(usize, @intCast(iblk21_1))].rect = vblk21; } break :blk20 rt(bool, true); } else { { const t910_0 = (i_909 + rt(usize, 1)); i_909 = t910_0; continue :lp910; } } } } else { break :blk20 rt(bool, false); } } } }; if (found_908) { break :blk18 rt(bool, false); } else { if (((self_904.*).own_len < rt(usize, 8))) { { const iblk22_1: usize = (self_904.*).own_len; const vblk22: geo.OwnDamage = geo.OwnDamage{ .win_id = win_id_905, .rect = phys_rect_906 }; if (comptime safe_mode) { if (mneg(iblk22_1) or iblk22_1 >= 8) @panic("index out of bounds"); } self_904.*.own_damage[@as(usize, @intCast(iblk22_1))] = vblk22; } { const vblk23: usize = ((self_904.*).own_len + rt(usize, 1)); self_904.*.own_len = vblk23; } break :blk18 rt(bool, false); } else { { const vblk24: geo.Rect = geo.rect_union((self_904.*).backdrop_damage, phys_rect_906); self_904.*.backdrop_damage = vblk24; } break :blk18 rt(bool, false); } } } };
 }
-fn m_scene_add_top_damage_862(self_905: *Scene, phys_rect_906: geo.Rect) void {
-    _ = blk25: { { const vblk26: geo.Rect = geo.rect_union((self_905.*).damage, phys_rect_906); self_905.*.damage = vblk26; } break :blk25 rt(bool, false); };
+fn m_scene_add_top_damage_869(self_912: *Scene, phys_rect_913: geo.Rect) void {
+    _ = blk25: { { const vblk26: geo.Rect = geo.rect_union((self_912.*).damage, phys_rect_913); self_912.*.damage = vblk26; } break :blk25 rt(bool, false); };
 }
-fn m_scene_clear_damage_863(self_908: *Scene) void {
-    _ = blk27: { { const vblk28: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = rt(i32, 0), .h = rt(i32, 0) }; self_908.*.damage = vblk28; } { const vblk29: bool = rt(bool, false); self_908.*.full_damage = vblk29; } { const vblk30: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = rt(i32, 0), .h = rt(i32, 0) }; self_908.*.backdrop_damage = vblk30; } { const vblk31: bool = rt(bool, false); self_908.*.backdrop_full = vblk31; } { const vblk32: usize = rt(usize, 0); self_908.*.own_len = vblk32; } break :blk27 rt(bool, false); };
+fn m_scene_clear_damage_870(self_915: *Scene) void {
+    _ = blk27: { { const vblk28: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = rt(i32, 0), .h = rt(i32, 0) }; self_915.*.damage = vblk28; } { const vblk29: bool = rt(bool, false); self_915.*.full_damage = vblk29; } { const vblk30: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = rt(i32, 0), .h = rt(i32, 0) }; self_915.*.backdrop_damage = vblk30; } { const vblk31: bool = rt(bool, false); self_915.*.backdrop_full = vblk31; } { const vblk32: usize = rt(usize, 0); self_915.*.own_len = vblk32; } break :blk27 rt(bool, false); };
 }
-fn m_scene_backdrop_changed_864(self_910: *const Scene, box_911: geo.Rect, owner_912: u64) bool {
-    if ((self_910.*).backdrop_full) { return rt(bool, true); } else { if (geo.rect_intersects((self_910.*).backdrop_damage, box_911)) { return rt(bool, true); } else { { var i_914: usize = rt(usize, 0); _ = &i_914; lp915: while (true) { if ((i_914 < (self_910.*).own_len)) { { const o_916: geo.OwnDamage = maget(&((self_910.*).own_damage), i_914); if ((((o_916).win_id != owner_912) and geo.rect_intersects((o_916).rect, box_911))) { return rt(bool, true); } else { { const t915_0 = (i_914 + rt(usize, 1)); i_914 = t915_0; continue :lp915; } } } } else { return rt(bool, false); } } } } }
+fn m_scene_backdrop_changed_871(self_917: *const Scene, box_918: geo.Rect, owner_919: u64) bool {
+    if ((self_917.*).backdrop_full) { return rt(bool, true); } else { if (geo.rect_intersects((self_917.*).backdrop_damage, box_918)) { return rt(bool, true); } else { { var i_921: usize = rt(usize, 0); _ = &i_921; lp922: while (true) { if ((i_921 < (self_917.*).own_len)) { { const o_923: geo.OwnDamage = maget(&((self_917.*).own_damage), i_921); if ((((o_923).win_id != owner_919) and geo.rect_intersects((o_923).rect, box_918))) { return rt(bool, true); } else { { const t922_0 = (i_921 + rt(usize, 1)); i_921 = t922_0; continue :lp922; } } } } else { return rt(bool, false); } } } } }
 }
-fn m_scene_is_partial_damage_865(self_917: *const Scene) bool {
-    return (!(self_917.*).full_damage and ((((self_917.*).damage).w > rt(i32, 0)) and (((self_917.*).damage).h > rt(i32, 0))));
+fn m_scene_is_partial_damage_872(self_924: *const Scene) bool {
+    return (!(self_924.*).full_damage and ((((self_924.*).damage).w > rt(i32, 0)) and (((self_924.*).damage).h > rt(i32, 0))));
 }
-fn m_placed_in_slice_866(wins_919: []const PlacedWindow, n_920: usize, win_id_921: u64) bool {
-    { var i_923: usize = rt(usize, 0); _ = &i_923; lp924: while (true) { if ((i_923 < n_920)) { if (((msget(wins_919, i_923)).win_id == win_id_921)) { return rt(bool, true); } else { { const t924_0 = (i_923 + rt(usize, 1)); i_923 = t924_0; continue :lp924; } } } else { return rt(bool, false); } } }
+fn m_placed_in_slice_873(wins_926: []const PlacedWindow, n_927: usize, win_id_928: u64) bool {
+    { var i_930: usize = rt(usize, 0); _ = &i_930; lp931: while (true) { if ((i_930 < n_927)) { if (((msget(wins_926, i_930)).win_id == win_id_928)) { return rt(bool, true); } else { { const t931_0 = (i_930 + rt(usize, 1)); i_930 = t931_0; continue :lp931; } } } else { return rt(bool, false); } } }
 }
-fn m_placed_in_arr_867(arr_925: *const PlacedWinArr, n_926: usize, win_id_927: u64) bool {
-    { var i_929: usize = rt(usize, 0); _ = &i_929; lp930: while (true) { if ((i_929 < n_926)) { if (((maget(&(arr_925.*), i_929)).win_id == win_id_927)) { return rt(bool, true); } else { { const t930_0 = (i_929 + rt(usize, 1)); i_929 = t930_0; continue :lp930; } } } else { return rt(bool, false); } } }
+fn m_placed_in_arr_874(arr_932: *const PlacedWinArr, n_933: usize, win_id_934: u64) bool {
+    { var i_936: usize = rt(usize, 0); _ = &i_936; lp937: while (true) { if ((i_936 < n_933)) { if (((maget(&(arr_932.*), i_936)).win_id == win_id_934)) { return rt(bool, true); } else { { const t937_0 = (i_936 + rt(usize, 1)); i_936 = t937_0; continue :lp937; } } } else { return rt(bool, false); } } }
 }
-fn m_scene_activate_slice_868(self_931: *Scene, wins_932: []const PlacedWindow, n_933: usize) void {
-    _ = blk33: { { var next_935: PlacedWinArr = @as(PlacedWinArr, undefined); _ = &next_935; var any_936: bool = rt(bool, false); _ = &any_936; _ = blk34: { { var i_937: usize = rt(usize, 0); _ = &i_937; lp938: while (true) { if ((i_937 < n_933)) { { const w_939: PlacedWindow = msget(wins_932, i_937); const to_940: geo.FRect = m_pw_slot_855(w_939); _ = blk35: { { var nw_941: PlacedWindow = w_939; _ = &nw_941; { const vblk36: geo.FRect = to_940; nw_941.draw = vblk36; } { const vblk37: geo.FRect = to_940; nw_941.from = vblk37; } _ = (if ((((self_931.*).motion_ms > rt(u32, 0)) and !(w_939).fullscreen)) blk38: { { var j_942: usize = rt(usize, 0); _ = &j_942; lp943: while (true) { if ((j_942 < (self_931.*).active_len)) { { const old_944: PlacedWindow = maget(&((self_931.*).active_wins), j_942); if ((((old_944).win_id == (w_939).win_id) and !(old_944).fullscreen)) { if (((!geo.same_rect((old_944).draw, to_940) and (((old_944).draw).w > rt(f32, 0.0))) and (((old_944).draw).h > rt(f32, 0.0)))) { { const vblk39: geo.FRect = (old_944).draw; nw_941.from = vblk39; } { const vblk40: geo.FRect = (old_944).draw; nw_941.draw = vblk40; } { const vblk41: bool = rt(bool, true); any_936 = vblk41; } break :blk38 rt(bool, false); } else { break :blk38 rt(bool, false); } } else { { const t943_0 = (j_942 + rt(usize, 1)); j_942 = t943_0; continue :lp943; } } } } else { break :blk38 rt(bool, false); } } } } else rt(bool, false)); break :blk35 blk42: { const iblk42_0: usize = i_937; const vblk42: PlacedWindow = nw_941; if (comptime safe_mode) { if (mneg(iblk42_0) or iblk42_0 >= 256) @panic("index out of bounds"); } next_935[@as(usize, @intCast(iblk42_0))] = vblk42; break :blk42 vblk42; }; } }; { const t938_0 = (i_937 + rt(usize, 1)); i_937 = t938_0; continue :lp938; } } } else { break :blk34 rt(bool, false); } } } }; _ = @memcpy((&self_931.*).active_wins[0..n_933], (&next_935)[0..n_933]); { const vblk44: usize = n_933; self_931.*.active_len = vblk44; } { const vblk45: bool = any_936; self_931.*.moving = vblk45; } { const vblk46: i64 = rt(i64, 0); self_931.*.motion_start_ms = vblk46; } _ = m_scene_mark_full_damage_859(self_931); break :blk33 rt(bool, false); } };
+fn m_scene_activate_slice_875(self_938: *Scene, wins_939: []const PlacedWindow, n_940: usize) void {
+    _ = blk33: { { var next_942: PlacedWinArr = @as(PlacedWinArr, undefined); _ = &next_942; var any_943: bool = rt(bool, false); _ = &any_943; _ = blk34: { { var i_944: usize = rt(usize, 0); _ = &i_944; lp945: while (true) { if ((i_944 < n_940)) { { const w_946: PlacedWindow = msget(wins_939, i_944); const to_947: geo.FRect = m_pw_slot_862(w_946); _ = blk35: { { var nw_948: PlacedWindow = w_946; _ = &nw_948; { const vblk36: geo.FRect = to_947; nw_948.draw = vblk36; } { const vblk37: geo.FRect = to_947; nw_948.from = vblk37; } _ = (if ((((self_938.*).motion_ms > rt(u32, 0)) and !(w_946).fullscreen)) blk38: { { var j_949: usize = rt(usize, 0); _ = &j_949; lp950: while (true) { if ((j_949 < (self_938.*).active_len)) { { const old_951: PlacedWindow = maget(&((self_938.*).active_wins), j_949); if ((((old_951).win_id == (w_946).win_id) and !(old_951).fullscreen)) { if (((!geo.same_rect((old_951).draw, to_947) and (((old_951).draw).w > rt(f32, 0.0))) and (((old_951).draw).h > rt(f32, 0.0)))) { { const vblk39: geo.FRect = (old_951).draw; nw_948.from = vblk39; } { const vblk40: geo.FRect = (old_951).draw; nw_948.draw = vblk40; } { const vblk41: bool = rt(bool, true); any_943 = vblk41; } break :blk38 rt(bool, false); } else { break :blk38 rt(bool, false); } } else { { const t950_0 = (j_949 + rt(usize, 1)); j_949 = t950_0; continue :lp950; } } } } else { break :blk38 rt(bool, false); } } } } else rt(bool, false)); break :blk35 blk42: { const iblk42_0: usize = i_944; const vblk42: PlacedWindow = nw_948; if (comptime safe_mode) { if (mneg(iblk42_0) or iblk42_0 >= 256) @panic("index out of bounds"); } next_942[@as(usize, @intCast(iblk42_0))] = vblk42; break :blk42 vblk42; }; } }; { const t945_0 = (i_944 + rt(usize, 1)); i_944 = t945_0; continue :lp945; } } } else { break :blk34 rt(bool, false); } } } }; _ = @memcpy((&self_938.*).active_wins[0..n_940], (&next_942)[0..n_940]); { const vblk44: usize = n_940; self_938.*.active_len = vblk44; } { const vblk45: bool = any_943; self_938.*.moving = vblk45; } { const vblk46: i64 = rt(i64, 0); self_938.*.motion_start_ms = vblk46; } _ = m_scene_mark_full_damage_866(self_938); break :blk33 rt(bool, false); } };
 }
-fn m_scene_activate_pending_869(self_945: *Scene) void {
-    _ = blk47: { { const n_947: usize = (self_945.*).pending_len; { var next_948: PlacedWinArr = @as(PlacedWinArr, undefined); _ = &next_948; var any_949: bool = rt(bool, false); _ = &any_949; _ = blk48: { { var i_950: usize = rt(usize, 0); _ = &i_950; lp951: while (true) { if ((i_950 < n_947)) { { const w_952: PlacedWindow = maget(&((self_945.*).pending_wins), i_950); const to_953: geo.FRect = m_pw_slot_855(w_952); _ = blk49: { { var nw_954: PlacedWindow = w_952; _ = &nw_954; { const vblk50: geo.FRect = to_953; nw_954.draw = vblk50; } { const vblk51: geo.FRect = to_953; nw_954.from = vblk51; } _ = (if ((((self_945.*).motion_ms > rt(u32, 0)) and !(w_952).fullscreen)) blk52: { { var j_955: usize = rt(usize, 0); _ = &j_955; lp956: while (true) { if ((j_955 < (self_945.*).active_len)) { { const old_957: PlacedWindow = maget(&((self_945.*).active_wins), j_955); if ((((old_957).win_id == (w_952).win_id) and !(old_957).fullscreen)) { if (((!geo.same_rect((old_957).draw, to_953) and (((old_957).draw).w > rt(f32, 0.0))) and (((old_957).draw).h > rt(f32, 0.0)))) { { const vblk53: geo.FRect = (old_957).draw; nw_954.from = vblk53; } { const vblk54: geo.FRect = (old_957).draw; nw_954.draw = vblk54; } { const vblk55: bool = rt(bool, true); any_949 = vblk55; } break :blk52 rt(bool, false); } else { break :blk52 rt(bool, false); } } else { { const t956_0 = (j_955 + rt(usize, 1)); j_955 = t956_0; continue :lp956; } } } } else { break :blk52 rt(bool, false); } } } } else rt(bool, false)); break :blk49 blk56: { const iblk56_0: usize = i_950; const vblk56: PlacedWindow = nw_954; if (comptime safe_mode) { if (mneg(iblk56_0) or iblk56_0 >= 256) @panic("index out of bounds"); } next_948[@as(usize, @intCast(iblk56_0))] = vblk56; break :blk56 vblk56; }; } }; { const t951_0 = (i_950 + rt(usize, 1)); i_950 = t951_0; continue :lp951; } } } else { break :blk48 rt(bool, false); } } } }; _ = @memcpy((&self_945.*).active_wins[0..n_947], (&next_948)[0..n_947]); { const vblk58: usize = n_947; self_945.*.active_len = vblk58; } { const vblk59: bool = any_949; self_945.*.moving = vblk59; } { const vblk60: i64 = rt(i64, 0); self_945.*.motion_start_ms = vblk60; } _ = m_scene_mark_full_damage_859(self_945); break :blk47 rt(bool, false); } } };
+fn m_scene_activate_pending_876(self_952: *Scene) void {
+    _ = blk47: { { const n_954: usize = (self_952.*).pending_len; { var next_955: PlacedWinArr = @as(PlacedWinArr, undefined); _ = &next_955; var any_956: bool = rt(bool, false); _ = &any_956; _ = blk48: { { var i_957: usize = rt(usize, 0); _ = &i_957; lp958: while (true) { if ((i_957 < n_954)) { { const w_959: PlacedWindow = maget(&((self_952.*).pending_wins), i_957); const to_960: geo.FRect = m_pw_slot_862(w_959); _ = blk49: { { var nw_961: PlacedWindow = w_959; _ = &nw_961; { const vblk50: geo.FRect = to_960; nw_961.draw = vblk50; } { const vblk51: geo.FRect = to_960; nw_961.from = vblk51; } _ = (if ((((self_952.*).motion_ms > rt(u32, 0)) and !(w_959).fullscreen)) blk52: { { var j_962: usize = rt(usize, 0); _ = &j_962; lp963: while (true) { if ((j_962 < (self_952.*).active_len)) { { const old_964: PlacedWindow = maget(&((self_952.*).active_wins), j_962); if ((((old_964).win_id == (w_959).win_id) and !(old_964).fullscreen)) { if (((!geo.same_rect((old_964).draw, to_960) and (((old_964).draw).w > rt(f32, 0.0))) and (((old_964).draw).h > rt(f32, 0.0)))) { { const vblk53: geo.FRect = (old_964).draw; nw_961.from = vblk53; } { const vblk54: geo.FRect = (old_964).draw; nw_961.draw = vblk54; } { const vblk55: bool = rt(bool, true); any_956 = vblk55; } break :blk52 rt(bool, false); } else { break :blk52 rt(bool, false); } } else { { const t963_0 = (j_962 + rt(usize, 1)); j_962 = t963_0; continue :lp963; } } } } else { break :blk52 rt(bool, false); } } } } else rt(bool, false)); break :blk49 blk56: { const iblk56_0: usize = i_957; const vblk56: PlacedWindow = nw_961; if (comptime safe_mode) { if (mneg(iblk56_0) or iblk56_0 >= 256) @panic("index out of bounds"); } next_955[@as(usize, @intCast(iblk56_0))] = vblk56; break :blk56 vblk56; }; } }; { const t958_0 = (i_957 + rt(usize, 1)); i_957 = t958_0; continue :lp958; } } } else { break :blk48 rt(bool, false); } } } }; _ = @memcpy((&self_952.*).active_wins[0..n_954], (&next_955)[0..n_954]); { const vblk58: usize = n_954; self_952.*.active_len = vblk58; } { const vblk59: bool = any_956; self_952.*.moving = vblk59; } { const vblk60: i64 = rt(i64, 0); self_952.*.motion_start_ms = vblk60; } _ = m_scene_mark_full_damage_866(self_952); break :blk47 rt(bool, false); } } };
 }
-fn m_scene_commit_pending_870(self_958: *Scene, timed_out_959: bool) void {
-    _ = blk61: { _ = m_scene_activate_pending_869(self_958); { const vblk62: bool = rt(bool, false); self_958.*.has_pending = vblk62; } { const vblk63: usize = rt(usize, 0); self_958.*.barrier_len = vblk63; } { const vblk64: u64 = (((self_958.*).perf).barriers_committed + rt(u64, 1)); self_958.*.perf.barriers_committed = vblk64; } _ = (if (timed_out_959) blk65: { const vblk65: u64 = (((self_958.*).perf).barriers_timed_out + rt(u64, 1)); self_958.*.perf.barriers_timed_out = vblk65; break :blk65 vblk65; } else rt(u64, 0)); break :blk61 rt(bool, false); };
+fn m_scene_commit_pending_877(self_965: *Scene, timed_out_966: bool) void {
+    _ = blk61: { _ = m_scene_activate_pending_876(self_965); { const vblk62: bool = rt(bool, false); self_965.*.has_pending = vblk62; } { const vblk63: usize = rt(usize, 0); self_965.*.barrier_len = vblk63; } { const vblk64: u64 = (((self_965.*).perf).barriers_committed + rt(u64, 1)); self_965.*.perf.barriers_committed = vblk64; } _ = (if (timed_out_966) blk65: { const vblk65: u64 = (((self_965.*).perf).barriers_timed_out + rt(u64, 1)); self_965.*.perf.barriers_timed_out = vblk65; break :blk65 vblk65; } else rt(u64, 0)); break :blk61 rt(bool, false); };
 }
-fn m_scene_stage_layout_871(self_961: *Scene, wins_962: []const PlacedWindow, barriers_963: []const geo.BarrierEntry, now_ms_964: i64) void {
-    _ = blk66: { { const n_966: usize = @min(@as(usize, (wins_962).len), rt(usize, 256)); { var merged_967: BarrierArr = @as(BarrierArr, undefined); _ = &merged_967; var m_968: usize = rt(usize, 0); _ = &m_968; _ = (if ((self_961.*).has_pending) blk67: { { var i_969: usize = rt(usize, 0); _ = &i_969; lp970: while (true) { if ((i_969 < (self_961.*).barrier_len)) { { const e_971: geo.BarrierEntry = maget(&((self_961.*).barrier), i_969); _ = (if ((!(e_971).acked and m_placed_in_slice_866(wins_962, n_966, (e_971).win_id))) blk68: { { const iblk69_0: usize = m_968; const vblk69: geo.BarrierEntry = e_971; if (comptime safe_mode) { if (mneg(iblk69_0) or iblk69_0 >= 32) @panic("index out of bounds"); } merged_967[@as(usize, @intCast(iblk69_0))] = vblk69; } { const vblk70: usize = (m_968 + rt(usize, 1)); m_968 = vblk70; } break :blk68 rt(bool, false); } else rt(bool, false)); { const t970_0 = (i_969 + rt(usize, 1)); i_969 = t970_0; continue :lp970; } } } else { break :blk67 rt(bool, false); } } } } else rt(bool, false)); { const carried_972: usize = m_968; _ = blk71: { { var bi_973: usize = rt(usize, 0); _ = &bi_973; lp974: while (true) { if ((bi_973 < @as(usize, (barriers_963).len))) { { const e_975: geo.BarrierEntry = msget(barriers_963, bi_973); _ = blk72: { { var replaced_976: bool = rt(bool, false); _ = &replaced_976; _ = blk73: { { var j_977: usize = rt(usize, 0); _ = &j_977; lp978: while (true) { if ((j_977 < m_968)) { _ = (if (((maget(&(merged_967), j_977)).win_id == (e_975).win_id)) blk74: { { const iblk75_0: usize = j_977; const vblk75: geo.BarrierEntry = e_975; if (comptime safe_mode) { if (mneg(iblk75_0) or iblk75_0 >= 32) @panic("index out of bounds"); } merged_967[@as(usize, @intCast(iblk75_0))] = vblk75; } { const vblk76: bool = rt(bool, true); replaced_976 = vblk76; } break :blk74 rt(bool, false); } else rt(bool, false)); { const t978_0 = (j_977 + rt(usize, 1)); j_977 = t978_0; continue :lp978; } } else { break :blk73 rt(bool, false); } } } }; if ((!replaced_976 and (m_968 < rt(usize, 32)))) { { const iblk77_0: usize = m_968; const vblk77: geo.BarrierEntry = e_975; if (comptime safe_mode) { if (mneg(iblk77_0) or iblk77_0 >= 32) @panic("index out of bounds"); } merged_967[@as(usize, @intCast(iblk77_0))] = vblk77; } { const vblk78: usize = (m_968 + rt(usize, 1)); m_968 = vblk78; } break :blk72 rt(bool, false); } else { break :blk72 rt(bool, false); } } }; { const t974_0 = (bi_973 + rt(usize, 1)); bi_973 = t974_0; continue :lp974; } } } else { break :blk71 rt(bool, false); } } } }; if ((m_968 == rt(usize, 0))) { _ = m_scene_activate_slice_868(self_961, wins_962, n_966); { const vblk79: bool = rt(bool, false); self_961.*.has_pending = vblk79; } { const vblk80: usize = rt(usize, 0); self_961.*.barrier_len = vblk80; } break :blk66 rt(bool, false); } else { _ = @memcpy((&self_961.*).pending_wins[0..n_966], (wins_962)[0..n_966]); { const vblk82: usize = n_966; self_961.*.pending_len = vblk82; } _ = @memcpy((&self_961.*).barrier[0..m_968], (&merged_967)[0..m_968]); { const vblk84: usize = m_968; self_961.*.barrier_len = vblk84; } _ = (if ((!(self_961.*).has_pending or (m_968 > carried_972))) blk85: { const vblk85: i64 = (now_ms_964 + (self_961.*).barrier_timeout_ms); self_961.*.barrier_deadline_ms = vblk85; break :blk85 vblk85; } else rt(i64, 0)); { const vblk86: bool = rt(bool, true); self_961.*.has_pending = vblk86; } break :blk66 rt(bool, false); } } } } };
+fn m_scene_stage_layout_878(self_968: *Scene, wins_969: []const PlacedWindow, barriers_970: []const geo.BarrierEntry, now_ms_971: i64) void {
+    _ = blk66: { { const n_973: usize = @min(@as(usize, (wins_969).len), rt(usize, 256)); { var merged_974: BarrierArr = @as(BarrierArr, undefined); _ = &merged_974; var m_975: usize = rt(usize, 0); _ = &m_975; _ = (if ((self_968.*).has_pending) blk67: { { var i_976: usize = rt(usize, 0); _ = &i_976; lp977: while (true) { if ((i_976 < (self_968.*).barrier_len)) { { const e_978: geo.BarrierEntry = maget(&((self_968.*).barrier), i_976); _ = (if ((!(e_978).acked and m_placed_in_slice_873(wins_969, n_973, (e_978).win_id))) blk68: { { const iblk69_0: usize = m_975; const vblk69: geo.BarrierEntry = e_978; if (comptime safe_mode) { if (mneg(iblk69_0) or iblk69_0 >= 32) @panic("index out of bounds"); } merged_974[@as(usize, @intCast(iblk69_0))] = vblk69; } { const vblk70: usize = (m_975 + rt(usize, 1)); m_975 = vblk70; } break :blk68 rt(bool, false); } else rt(bool, false)); { const t977_0 = (i_976 + rt(usize, 1)); i_976 = t977_0; continue :lp977; } } } else { break :blk67 rt(bool, false); } } } } else rt(bool, false)); { const carried_979: usize = m_975; _ = blk71: { { var bi_980: usize = rt(usize, 0); _ = &bi_980; lp981: while (true) { if ((bi_980 < @as(usize, (barriers_970).len))) { { const e_982: geo.BarrierEntry = msget(barriers_970, bi_980); _ = blk72: { { var replaced_983: bool = rt(bool, false); _ = &replaced_983; _ = blk73: { { var j_984: usize = rt(usize, 0); _ = &j_984; lp985: while (true) { if ((j_984 < m_975)) { _ = (if (((maget(&(merged_974), j_984)).win_id == (e_982).win_id)) blk74: { { const iblk75_0: usize = j_984; const vblk75: geo.BarrierEntry = e_982; if (comptime safe_mode) { if (mneg(iblk75_0) or iblk75_0 >= 32) @panic("index out of bounds"); } merged_974[@as(usize, @intCast(iblk75_0))] = vblk75; } { const vblk76: bool = rt(bool, true); replaced_983 = vblk76; } break :blk74 rt(bool, false); } else rt(bool, false)); { const t985_0 = (j_984 + rt(usize, 1)); j_984 = t985_0; continue :lp985; } } else { break :blk73 rt(bool, false); } } } }; if ((!replaced_983 and (m_975 < rt(usize, 32)))) { { const iblk77_0: usize = m_975; const vblk77: geo.BarrierEntry = e_982; if (comptime safe_mode) { if (mneg(iblk77_0) or iblk77_0 >= 32) @panic("index out of bounds"); } merged_974[@as(usize, @intCast(iblk77_0))] = vblk77; } { const vblk78: usize = (m_975 + rt(usize, 1)); m_975 = vblk78; } break :blk72 rt(bool, false); } else { break :blk72 rt(bool, false); } } }; { const t981_0 = (bi_980 + rt(usize, 1)); bi_980 = t981_0; continue :lp981; } } } else { break :blk71 rt(bool, false); } } } }; if ((m_975 == rt(usize, 0))) { _ = m_scene_activate_slice_875(self_968, wins_969, n_973); { const vblk79: bool = rt(bool, false); self_968.*.has_pending = vblk79; } { const vblk80: usize = rt(usize, 0); self_968.*.barrier_len = vblk80; } break :blk66 rt(bool, false); } else { _ = @memcpy((&self_968.*).pending_wins[0..n_973], (wins_969)[0..n_973]); { const vblk82: usize = n_973; self_968.*.pending_len = vblk82; } _ = @memcpy((&self_968.*).barrier[0..m_975], (&merged_974)[0..m_975]); { const vblk84: usize = m_975; self_968.*.barrier_len = vblk84; } _ = (if ((!(self_968.*).has_pending or (m_975 > carried_979))) blk85: { const vblk85: i64 = (now_ms_971 + (self_968.*).barrier_timeout_ms); self_968.*.barrier_deadline_ms = vblk85; break :blk85 vblk85; } else rt(i64, 0)); { const vblk86: bool = rt(bool, true); self_968.*.has_pending = vblk86; } break :blk66 rt(bool, false); } } } } };
 }
-fn m_scene_cancel_pending_872(self_979: *Scene) void {
-    _ = blk87: { if ((self_979.*).has_pending) { { const vblk88: bool = rt(bool, false); self_979.*.has_pending = vblk88; } { const vblk89: usize = rt(usize, 0); self_979.*.barrier_len = vblk89; } break :blk87 rt(bool, false); } else { break :blk87 rt(bool, false); } };
+fn m_scene_cancel_pending_879(self_986: *Scene) void {
+    _ = blk87: { if ((self_986.*).has_pending) { { const vblk88: bool = rt(bool, false); self_986.*.has_pending = vblk88; } { const vblk89: usize = rt(usize, 0); self_986.*.barrier_len = vblk89; } break :blk87 rt(bool, false); } else { break :blk87 rt(bool, false); } };
 }
-fn m_scene_is_placed_873(self_981: *const Scene, win_id_982: u64) bool {
-    if (m_placed_in_arr_867(&((self_981.*).active_wins), (self_981.*).active_len, win_id_982)) { return rt(bool, true); } else { return ((self_981.*).has_pending and m_placed_in_arr_867(&((self_981.*).pending_wins), (self_981.*).pending_len, win_id_982)); }
+fn m_scene_is_placed_880(self_988: *const Scene, win_id_989: u64) bool {
+    if (m_placed_in_arr_874(&((self_988.*).active_wins), (self_988.*).active_len, win_id_989)) { return rt(bool, true); } else { return ((self_988.*).has_pending and m_placed_in_arr_874(&((self_988.*).pending_wins), (self_988.*).pending_len, win_id_989)); }
 }
-fn m_scene_will_be_placed_874(self_984: *const Scene, win_id_985: u64) bool {
-    if ((self_984.*).has_pending) { return m_placed_in_arr_867(&((self_984.*).pending_wins), (self_984.*).pending_len, win_id_985); } else { return m_placed_in_arr_867(&((self_984.*).active_wins), (self_984.*).active_len, win_id_985); }
+fn m_scene_will_be_placed_881(self_991: *const Scene, win_id_992: u64) bool {
+    if ((self_991.*).has_pending) { return m_placed_in_arr_874(&((self_991.*).pending_wins), (self_991.*).pending_len, win_id_992); } else { return m_placed_in_arr_874(&((self_991.*).active_wins), (self_991.*).active_len, win_id_992); }
 }
-fn m_scene_ms_until_deadline_875(self_987: *const Scene, now_ms_988: i64) ?i64 {
-    if (!(self_987.*).has_pending) { return @as(?i64, null); } else { return @as(?i64, @max(rt(i64, 0), ((self_987.*).barrier_deadline_ms - now_ms_988))); }
+fn m_scene_ms_until_deadline_882(self_994: *const Scene, now_ms_995: i64) ?i64 {
+    if (!(self_994.*).has_pending) { return @as(?i64, null); } else { return @as(?i64, @max(rt(i64, 0), ((self_994.*).barrier_deadline_ms - now_ms_995))); }
 }
-fn m_scene_on_client_commit_876(self_990: *Scene, win_id_991: u64, acked_serial_992: u32) bool {
-    if (!(self_990.*).has_pending) { return rt(bool, false); } else { { var all_done_994: bool = rt(bool, true); _ = &all_done_994; _ = blk90: { { var i_995: usize = rt(usize, 0); _ = &i_995; lp996: while (true) { if ((i_995 < (self_990.*).barrier_len)) { { const e_997: geo.BarrierEntry = maget(&((self_990.*).barrier), i_995); _ = (if ((((e_997).win_id == win_id_991) and (acked_serial_992 >= (e_997).serial))) blk91: { { const iblk92_1: usize = i_995; const vblk92: bool = rt(bool, true); if (comptime safe_mode) { if (mneg(iblk92_1) or iblk92_1 >= 32) @panic("index out of bounds"); } self_990.*.barrier[@as(usize, @intCast(iblk92_1))].acked = vblk92; } break :blk91 rt(bool, false); } else rt(bool, false)); _ = (if (!(maget(&((self_990.*).barrier), i_995)).acked) blk93: { { const vblk94: bool = rt(bool, false); all_done_994 = vblk94; } break :blk93 rt(bool, false); } else rt(bool, false)); { const t996_0 = (i_995 + rt(usize, 1)); i_995 = t996_0; continue :lp996; } } } else { break :blk90 rt(bool, false); } } } }; if (all_done_994) { _ = m_scene_commit_pending_870(self_990, rt(bool, false)); return rt(bool, true); } else { return rt(bool, false); } } }
+fn m_scene_on_client_commit_883(self_997: *Scene, win_id_998: u64, acked_serial_999: u32) bool {
+    if (!(self_997.*).has_pending) { return rt(bool, false); } else { { var all_done_1001: bool = rt(bool, true); _ = &all_done_1001; _ = blk90: { { var i_1002: usize = rt(usize, 0); _ = &i_1002; lp1003: while (true) { if ((i_1002 < (self_997.*).barrier_len)) { { const e_1004: geo.BarrierEntry = maget(&((self_997.*).barrier), i_1002); _ = (if ((((e_1004).win_id == win_id_998) and (acked_serial_999 >= (e_1004).serial))) blk91: { { const iblk92_1: usize = i_1002; const vblk92: bool = rt(bool, true); if (comptime safe_mode) { if (mneg(iblk92_1) or iblk92_1 >= 32) @panic("index out of bounds"); } self_997.*.barrier[@as(usize, @intCast(iblk92_1))].acked = vblk92; } break :blk91 rt(bool, false); } else rt(bool, false)); _ = (if (!(maget(&((self_997.*).barrier), i_1002)).acked) blk93: { { const vblk94: bool = rt(bool, false); all_done_1001 = vblk94; } break :blk93 rt(bool, false); } else rt(bool, false)); { const t1003_0 = (i_1002 + rt(usize, 1)); i_1002 = t1003_0; continue :lp1003; } } } else { break :blk90 rt(bool, false); } } } }; if (all_done_1001) { _ = m_scene_commit_pending_877(self_997, rt(bool, false)); return rt(bool, true); } else { return rt(bool, false); } } }
 }
-fn m_scene_check_barrier_timeout_877(self_998: *Scene, now_ms_999: i64) bool {
-    if (!(self_998.*).has_pending) { return rt(bool, false); } else { if ((now_ms_999 >= (self_998.*).barrier_deadline_ms)) { _ = m_scene_commit_pending_870(self_998, rt(bool, true)); return rt(bool, true); } else { return rt(bool, false); } }
+fn m_scene_check_barrier_timeout_884(self_1005: *Scene, now_ms_1006: i64) bool {
+    if (!(self_1005.*).has_pending) { return rt(bool, false); } else { if ((now_ms_1006 >= (self_1005.*).barrier_deadline_ms)) { _ = m_scene_commit_pending_877(self_1005, rt(bool, true)); return rt(bool, true); } else { return rt(bool, false); } }
 }
-fn m_scene_tick_ui_878(self_1001: *Scene, now_ms_1002: i64, scale_1003: f32) bool {
-    if ((((self_1001.*).ui_motion).len == rt(usize, 0))) { return rt(bool, false); } else { { const mb_1005: ?uim.Rect = (&self_1001.*).ui_motion.apply(&(&self_1001.*).ui_tree, @max(now_ms_1002, 1)); _ = (if (mb_1005) |b_1006| blk96: { { const x0_1007: i32 = @as(i32, @intFromFloat((@floor(((b_1006).x * scale_1003)) - rt(f32, 2.0)))); const y0_1008: i32 = @as(i32, @intFromFloat((@floor(((b_1006).y * scale_1003)) - rt(f32, 2.0)))); const x1_1009: i32 = @as(i32, @intFromFloat((@ceil((((b_1006).x + (b_1006).w) * scale_1003)) + rt(f32, 2.0)))); const y1_1010: i32 = @as(i32, @intFromFloat((@ceil((((b_1006).y + (b_1006).h) * scale_1003)) + rt(f32, 2.0)))); _ = m_scene_add_damage_860(self_1001, geo.Rect{ .x = x0_1007, .y = y0_1008, .w = (x1_1009 - x0_1007), .h = (y1_1010 - y0_1008) }); break :blk96 rt(bool, false); } } else rt(bool, false)); return (((self_1001.*).ui_motion).len > rt(usize, 0)); } }
+fn m_scene_tick_ui_885(self_1008: *Scene, now_ms_1009: i64, scale_1010: f32) bool {
+    if ((((self_1008.*).ui_motion).len == rt(usize, 0))) { return rt(bool, false); } else { { const mb_1012: ?uim.Rect = (&self_1008.*).ui_motion.apply(&(&self_1008.*).ui_tree, @max(now_ms_1009, 1)); _ = (if (mb_1012) |b_1013| blk96: { { const x0_1014: i32 = @as(i32, @intFromFloat((@floor(((b_1013).x * scale_1010)) - rt(f32, 2.0)))); const y0_1015: i32 = @as(i32, @intFromFloat((@floor(((b_1013).y * scale_1010)) - rt(f32, 2.0)))); const x1_1016: i32 = @as(i32, @intFromFloat((@ceil((((b_1013).x + (b_1013).w) * scale_1010)) + rt(f32, 2.0)))); const y1_1017: i32 = @as(i32, @intFromFloat((@ceil((((b_1013).y + (b_1013).h) * scale_1010)) + rt(f32, 2.0)))); _ = m_scene_add_damage_867(self_1008, geo.Rect{ .x = x0_1014, .y = y0_1015, .w = (x1_1016 - x0_1014), .h = (y1_1017 - y0_1015) }); break :blk96 rt(bool, false); } } else rt(bool, false)); return (((self_1008.*).ui_motion).len > rt(usize, 0)); } }
 }
-fn m_scene_tick_motion_879(self_1011: *Scene, now_ms_1012: i64) bool {
-    if (!(self_1011.*).moving) { return rt(bool, false); } else { _ = (if (((self_1011.*).motion_start_ms == rt(i64, 0))) blk97: { const vblk97: i64 = @max(now_ms_1012, rt(i64, 1)); self_1011.*.motion_start_ms = vblk97; break :blk97 vblk97; } else rt(i64, 0)); { const dur_1014: f32 = @as(f32, @floatFromInt(@max((self_1011.*).motion_ms, rt(u32, 1)))); const raw_1015: f32 = (@as(f32, @floatCast(@as(f64, @floatFromInt((now_ms_1012 - (self_1011.*).motion_start_ms))))) / dur_1014); const t_1016: f32 = @max(rt(f32, 0.0), @min(raw_1015, rt(f32, 1.0))); const k_1017: f32 = geo.ease_out(t_1016); _ = blk98: { { var i_1018: usize = rt(usize, 0); _ = &i_1018; var _bd1019: usize = if (comptime safe_mode) ((self_1011.*).active_len - i_1018) else 0; _ = &_bd1019; if (comptime safe_mode) { if (mneg(_bd1019)) @panic("loop bound exceeded"); } lp1019: while (true) { if ((i_1018 < (self_1011.*).active_len)) { { const w_1020: PlacedWindow = maget(&((self_1011.*).active_wins), i_1018); { const iblk99_1: usize = i_1018; const vblk99: geo.FRect = geo.lerp_rect((w_1020).from, m_pw_slot_855(w_1020), k_1017); if (comptime safe_mode) { if (mneg(iblk99_1) or iblk99_1 >= 256) @panic("index out of bounds"); } self_1011.*.active_wins[@as(usize, @intCast(iblk99_1))].draw = vblk99; } { const t1019_0 = (i_1018 + rt(usize, 1)); i_1018 = t1019_0; if (comptime safe_mode) { const _nb1019 = ((self_1011.*).active_len - i_1018); if (mneg(_nb1019) or _nb1019 >= _bd1019) @panic("loop bound exceeded"); _bd1019 = _nb1019; } continue :lp1019; } } } else { break :blk98 rt(bool, false); } } } }; _ = (if ((t_1016 >= rt(f32, 1.0))) blk100: { const vblk100: bool = rt(bool, false); self_1011.*.moving = vblk100; break :blk100 vblk100; } else rt(bool, false)); _ = m_scene_mark_full_damage_859(self_1011); return (self_1011.*).moving; } }
+fn m_scene_tick_motion_886(self_1018: *Scene, now_ms_1019: i64) bool {
+    if (!(self_1018.*).moving) { return rt(bool, false); } else { _ = (if (((self_1018.*).motion_start_ms == rt(i64, 0))) blk97: { const vblk97: i64 = @max(now_ms_1019, rt(i64, 1)); self_1018.*.motion_start_ms = vblk97; break :blk97 vblk97; } else rt(i64, 0)); { const dur_1021: f32 = @as(f32, @floatFromInt(@max((self_1018.*).motion_ms, rt(u32, 1)))); const raw_1022: f32 = (@as(f32, @floatCast(@as(f64, @floatFromInt((now_ms_1019 - (self_1018.*).motion_start_ms))))) / dur_1021); const t_1023: f32 = @max(rt(f32, 0.0), @min(raw_1022, rt(f32, 1.0))); const k_1024: f32 = geo.ease_out(t_1023); _ = blk98: { { var i_1025: usize = rt(usize, 0); _ = &i_1025; var _bd1026: usize = if (comptime safe_mode) ((self_1018.*).active_len - i_1025) else 0; _ = &_bd1026; if (comptime safe_mode) { if (mneg(_bd1026)) @panic("loop bound exceeded"); } lp1026: while (true) { if ((i_1025 < (self_1018.*).active_len)) { { const w_1027: PlacedWindow = maget(&((self_1018.*).active_wins), i_1025); { const iblk99_1: usize = i_1025; const vblk99: geo.FRect = geo.lerp_rect((w_1027).from, m_pw_slot_862(w_1027), k_1024); if (comptime safe_mode) { if (mneg(iblk99_1) or iblk99_1 >= 256) @panic("index out of bounds"); } self_1018.*.active_wins[@as(usize, @intCast(iblk99_1))].draw = vblk99; } { const t1026_0 = (i_1025 + rt(usize, 1)); i_1025 = t1026_0; if (comptime safe_mode) { const _nb1026 = ((self_1018.*).active_len - i_1025); if (mneg(_nb1026) or _nb1026 >= _bd1026) @panic("loop bound exceeded"); _bd1026 = _nb1026; } continue :lp1026; } } } else { break :blk98 rt(bool, false); } } } }; _ = (if ((t_1023 >= rt(f32, 1.0))) blk100: { const vblk100: bool = rt(bool, false); self_1018.*.moving = vblk100; break :blk100 vblk100; } else rt(bool, false)); _ = m_scene_mark_full_damage_866(self_1018); return (self_1018.*).moving; } }
 }
-fn m_scene_glassy_880(self_1021: *const Scene, w_1022: PlacedWindow) bool {
-    return (((w_1022).glass and (self_1021.*).glass_enabled) and !(w_1022).fullscreen);
+fn m_scene_glassy_887(self_1028: *const Scene, w_1029: PlacedWindow) bool {
+    return (((w_1029).glass and (self_1028.*).glass_enabled) and !(w_1029).fullscreen);
 }
-fn m_scene_direct_scanout_candidate_881(self_1024: *const Scene, logical_w_1025: i32, logical_h_1026: i32) ?u64 {
-    if (((((self_1024.*).ui_tree).quads_len > rt(usize, 0)) or (((self_1024.*).ui_tree).runs_len > rt(usize, 0)))) { return @as(?u64, null); } else { if ((((self_1024.*).active_len == rt(usize, 0)) or (self_1024.*).moving)) { return @as(?u64, null); } else { { const top_1028: PlacedWindow = maget(&((self_1024.*).active_wins), ((self_1024.*).active_len - rt(usize, 1))); if (((m_scene_glassy_880(self_1024, top_1028) or (!(top_1028).opaque_surface or ((top_1028).opacity < rt(f32, 0.9990000128746033)))) or (!(top_1028).fullscreen and ((top_1028).radius > rt(f32, 0.5))))) { return @as(?u64, null); } else { { const screen_1029: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = logical_w_1025, .h = logical_h_1026 }; const win_rect_1030: geo.Rect = geo.Rect{ .x = (top_1028).x, .y = (top_1028).y, .w = (top_1028).w, .h = (top_1028).h }; if (geo.rect_covers(win_rect_1030, screen_1029)) { return @as(?u64, (top_1028).win_id); } else { return @as(?u64, null); } } } } } }
+fn m_scene_direct_scanout_candidate_888(self_1031: *const Scene, logical_w_1032: i32, logical_h_1033: i32) ?u64 {
+    if (((((self_1031.*).ui_tree).quads_len > rt(usize, 0)) or (((self_1031.*).ui_tree).runs_len > rt(usize, 0)))) { return @as(?u64, null); } else { if ((((self_1031.*).active_len == rt(usize, 0)) or (self_1031.*).moving)) { return @as(?u64, null); } else { { const top_1035: PlacedWindow = maget(&((self_1031.*).active_wins), ((self_1031.*).active_len - rt(usize, 1))); if (((m_scene_glassy_887(self_1031, top_1035) or (!(top_1035).opaque_surface or ((top_1035).opacity < rt(f32, 0.9990000128746033)))) or (!(top_1035).fullscreen and ((top_1035).radius > rt(f32, 0.5))))) { return @as(?u64, null); } else { { const screen_1036: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = logical_w_1032, .h = logical_h_1033 }; const win_rect_1037: geo.Rect = geo.Rect{ .x = (top_1035).x, .y = (top_1035).y, .w = (top_1035).w, .h = (top_1035).h }; if (geo.rect_covers(win_rect_1037, screen_1036)) { return @as(?u64, (top_1035).win_id); } else { return @as(?u64, null); } } } } } }
 }
-fn m_scene_background_occluder_882(self_1031: *const Scene, logical_w_1032: i32, logical_h_1033: i32) ?u64 {
-    { const screen_1035: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = logical_w_1032, .h = logical_h_1033 }; { var i_1036: usize = rt(usize, 0); _ = &i_1036; var _bd1037: usize = if (comptime safe_mode) ((self_1031.*).active_len - i_1036) else 0; _ = &_bd1037; if (comptime safe_mode) { if (mneg(_bd1037)) @panic("loop bound exceeded"); } lp1037: while (true) { if ((i_1036 < (self_1031.*).active_len)) { { const w_1038: PlacedWindow = maget(&((self_1031.*).active_wins), i_1036); if (((((w_1038).opaque_surface and !m_scene_glassy_880(self_1031, w_1038)) and ((w_1038).opacity >= rt(f32, 0.9990000128746033))) and (((w_1038).radius <= rt(f32, 0.5)) and geo.rect_covers(geo.Rect{ .x = (w_1038).x, .y = (w_1038).y, .w = (w_1038).w, .h = (w_1038).h }, screen_1035)))) { return @as(?u64, (w_1038).win_id); } else { { const t1037_0 = (i_1036 + rt(usize, 1)); i_1036 = t1037_0; if (comptime safe_mode) { const _nb1037 = ((self_1031.*).active_len - i_1036); if (mneg(_nb1037) or _nb1037 >= _bd1037) @panic("loop bound exceeded"); _bd1037 = _nb1037; } continue :lp1037; } } } } else { return @as(?u64, null); } } } }
+fn m_scene_background_occluder_889(self_1038: *const Scene, logical_w_1039: i32, logical_h_1040: i32) ?u64 {
+    { const screen_1042: geo.Rect = geo.Rect{ .x = rt(i32, 0), .y = rt(i32, 0), .w = logical_w_1039, .h = logical_h_1040 }; { var i_1043: usize = rt(usize, 0); _ = &i_1043; var _bd1044: usize = if (comptime safe_mode) ((self_1038.*).active_len - i_1043) else 0; _ = &_bd1044; if (comptime safe_mode) { if (mneg(_bd1044)) @panic("loop bound exceeded"); } lp1044: while (true) { if ((i_1043 < (self_1038.*).active_len)) { { const w_1045: PlacedWindow = maget(&((self_1038.*).active_wins), i_1043); if (((((w_1045).opaque_surface and !m_scene_glassy_887(self_1038, w_1045)) and ((w_1045).opacity >= rt(f32, 0.9990000128746033))) and (((w_1045).radius <= rt(f32, 0.5)) and geo.rect_covers(geo.Rect{ .x = (w_1045).x, .y = (w_1045).y, .w = (w_1045).w, .h = (w_1045).h }, screen_1042)))) { return @as(?u64, (w_1045).win_id); } else { { const t1044_0 = (i_1043 + rt(usize, 1)); i_1043 = t1044_0; if (comptime safe_mode) { const _nb1044 = ((self_1038.*).active_len - i_1043); if (mneg(_nb1044) or _nb1044 >= _bd1044) @panic("loop bound exceeded"); _bd1044 = _nb1044; } continue :lp1044; } } } } else { return @as(?u64, null); } } } }
 }
-fn m_scene_is_background_occluded_883(self_1039: *const Scene, logical_w_1040: i32, logical_h_1041: i32) bool {
-    if (m_scene_background_occluder_882(self_1039, logical_w_1040, logical_h_1041)) |_| { return rt(bool, true); } else { return rt(bool, false); }
+fn m_scene_is_background_occluded_890(self_1046: *const Scene, logical_w_1047: i32, logical_h_1048: i32) bool {
+    if (m_scene_background_occluder_889(self_1046, logical_w_1047, logical_h_1048)) |_| { return rt(bool, true); } else { return rt(bool, false); }
 }
-fn m_scene_placed_884(self_1044: *const Scene, win_id_1045: u64) ?PlacedWindow {
-    { var i_1047: usize = rt(usize, 0); _ = &i_1047; var _bd1048: usize = if (comptime safe_mode) ((self_1044.*).active_len - i_1047) else 0; _ = &_bd1048; if (comptime safe_mode) { if (mneg(_bd1048)) @panic("loop bound exceeded"); } lp1048: while (true) { if ((i_1047 < (self_1044.*).active_len)) { { const w_1049: PlacedWindow = maget(&((self_1044.*).active_wins), i_1047); if (((w_1049).win_id == win_id_1045)) { return @as(?PlacedWindow, w_1049); } else { { const t1048_0 = (i_1047 + rt(usize, 1)); i_1047 = t1048_0; if (comptime safe_mode) { const _nb1048 = ((self_1044.*).active_len - i_1047); if (mneg(_nb1048) or _nb1048 >= _bd1048) @panic("loop bound exceeded"); _bd1048 = _nb1048; } continue :lp1048; } } } } else { return @as(?PlacedWindow, null); } } }
+fn m_scene_placed_891(self_1051: *const Scene, win_id_1052: u64) ?PlacedWindow {
+    { var i_1054: usize = rt(usize, 0); _ = &i_1054; var _bd1055: usize = if (comptime safe_mode) ((self_1051.*).active_len - i_1054) else 0; _ = &_bd1055; if (comptime safe_mode) { if (mneg(_bd1055)) @panic("loop bound exceeded"); } lp1055: while (true) { if ((i_1054 < (self_1051.*).active_len)) { { const w_1056: PlacedWindow = maget(&((self_1051.*).active_wins), i_1054); if (((w_1056).win_id == win_id_1052)) { return @as(?PlacedWindow, w_1056); } else { { const t1055_0 = (i_1054 + rt(usize, 1)); i_1054 = t1055_0; if (comptime safe_mode) { const _nb1055 = ((self_1051.*).active_len - i_1054); if (mneg(_nb1055) or _nb1055 >= _bd1055) @panic("loop bound exceeded"); _bd1055 = _nb1055; } continue :lp1055; } } } } else { return @as(?PlacedWindow, null); } } }
 }
-fn m_scene_window_at_885(self_1050: *const Scene, lx_1051: f32, ly_1052: f32) ?PlacedWindow {
-    { var i_1054: usize = (self_1050.*).active_len; _ = &i_1054; var _bd1055: usize = if (comptime safe_mode) i_1054 else 0; _ = &_bd1055; if (comptime safe_mode) { if (mneg(_bd1055)) @panic("loop bound exceeded"); } lp1055: while (true) { if ((i_1054 > rt(usize, 0))) { { const j_1056: usize = (i_1054 - rt(usize, 1)); const w_1057: PlacedWindow = maget(&((self_1050.*).active_wins), j_1056); const fx_1058: f32 = @as(f32, @floatFromInt((w_1057).x)); const fy_1059: f32 = @as(f32, @floatFromInt((w_1057).y)); const fw_1060: f32 = @as(f32, @floatFromInt((w_1057).w)); const fh_1061: f32 = @as(f32, @floatFromInt((w_1057).h)); if ((((lx_1051 >= fx_1058) and (lx_1051 < (fx_1058 + fw_1060))) and ((ly_1052 >= fy_1059) and (ly_1052 < (fy_1059 + fh_1061))))) { return @as(?PlacedWindow, w_1057); } else { { const t1055_0 = j_1056; i_1054 = t1055_0; if (comptime safe_mode) { const _nb1055 = i_1054; if (mneg(_nb1055) or _nb1055 >= _bd1055) @panic("loop bound exceeded"); _bd1055 = _nb1055; } continue :lp1055; } } } } else { return @as(?PlacedWindow, null); } } }
+fn m_scene_window_at_892(self_1057: *const Scene, lx_1058: f32, ly_1059: f32) ?PlacedWindow {
+    { var i_1061: usize = (self_1057.*).active_len; _ = &i_1061; var _bd1062: usize = if (comptime safe_mode) i_1061 else 0; _ = &_bd1062; if (comptime safe_mode) { if (mneg(_bd1062)) @panic("loop bound exceeded"); } lp1062: while (true) { if ((i_1061 > rt(usize, 0))) { { const j_1063: usize = (i_1061 - rt(usize, 1)); const w_1064: PlacedWindow = maget(&((self_1057.*).active_wins), j_1063); const fx_1065: f32 = @as(f32, @floatFromInt((w_1064).x)); const fy_1066: f32 = @as(f32, @floatFromInt((w_1064).y)); const fw_1067: f32 = @as(f32, @floatFromInt((w_1064).w)); const fh_1068: f32 = @as(f32, @floatFromInt((w_1064).h)); if ((((lx_1058 >= fx_1065) and (lx_1058 < (fx_1065 + fw_1067))) and ((ly_1059 >= fy_1066) and (ly_1059 < (fy_1066 + fh_1068))))) { return @as(?PlacedWindow, w_1064); } else { { const t1062_0 = j_1063; i_1061 = t1062_0; if (comptime safe_mode) { const _nb1062 = i_1061; if (mneg(_nb1062) or _nb1062 >= _bd1062) @panic("loop bound exceeded"); _bd1062 = _nb1062; } continue :lp1062; } } } } else { return @as(?PlacedWindow, null); } } }
 }
-pub const pw_slot = m_pw_slot_855;
+pub const pw_slot = m_pw_slot_862;

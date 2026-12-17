@@ -2,67 +2,143 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const safe_mode = builtin.mode == .debug or builtin.mode == .safe;
-fn rt(comptime T: type, v: T) T {
-    var x: T = v;
-    _ = &x;
-    return x;
+fn rt(comptime m__T: type, m__v: m__T) m__T {
+    var m__x: m__T = m__v;
+    _ = &m__x;
+    return m__x;
 }
-fn mneg(v: anytype) bool {
-    if (comptime @typeInfo(@TypeOf(v)).int.signedness == .signed) return v < 0;
+fn mneg(m__v: anytype) bool {
+    if (comptime @typeInfo(@TypeOf(m__v)).int.signedness == .signed) return m__v < 0;
     return false;
 }
 /// Malm's rem is total apart from a zero divisor: a signed divisor of -1
 /// gives 0. Zig's @rem(MIN, -1) is LLVM srem's undefined case, which
 /// ReleaseSafe does not check (T500: it printed garbage or hung).
-fn mrem(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    if (comptime @typeInfo(@TypeOf(a)).int.signedness == .signed) {
-        if (b == -1) return 0;
+fn mrem(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    if (comptime @typeInfo(@TypeOf(m__a)).int.signedness == .signed) {
+        if (m__b == -1) return 0;
     }
-    return @rem(a, b);
+    return @rem(m__a, m__b);
 }
-fn mshl(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshl(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a << @as(std.math.Log2Int(T), @intCast(b));
+    return m__a << @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-fn mshr(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
-    const T = @TypeOf(a);
-    const bits = @bitSizeOf(T);
+fn mshr(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
+    const m__T = @TypeOf(m__a);
+    const m__bits = @bitSizeOf(m__T);
     if (comptime safe_mode) {
-        if (mneg(b) or b >= bits) @panic("integer overflow");
+        if (mneg(m__b) or m__b >= m__bits) @panic("integer overflow");
     }
-    return a >> @as(std.math.Log2Int(T), @intCast(b));
+    return m__a >> @as(std.math.Log2Int(m__T), @intCast(m__b));
 }
-inline fn maget(a: anytype, idx: anytype) @typeInfo(@typeInfo(@TypeOf(a)).pointer.child).array.child {
+inline fn maget(m__a: anytype, m__idx: anytype) @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
     }
-    return a[@as(usize, @intCast(idx))];
+    return m__a[@as(usize, @intCast(m__idx))];
+}
+/// A pointer to an array's element at idx (aget-ref), index checked as maget.
+inline fn magetp(m__a: anytype, m__idx: anytype) *const @typeInfo(@typeInfo(@TypeOf(m__a)).pointer.child).array.child {
+    if (comptime safe_mode) {
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
+    }
+    return &m__a[@as(usize, @intCast(m__idx))];
 }
 /// A slice's element at idx: Malm's index check, under safe_mode only.
-inline fn msget(s: anytype, idx: anytype) @typeInfo(@TypeOf(s)).pointer.child {
+inline fn msget(m__s: anytype, m__idx: anytype) @typeInfo(@TypeOf(m__s)).pointer.child {
     if (comptime safe_mode) {
-        if (mneg(idx) or idx >= s.len) @panic("index out of bounds");
+        if (mneg(m__idx) or m__idx >= m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(idx))];
+    return m__s[@as(usize, @intCast(m__idx))];
 }
 /// Elements lo up to hi of s: lo <= hi <= s.len, checked under safe_mode.
-inline fn msub(comptime T: type, s: []const T, lo: anytype, hi: anytype) []const T {
+inline fn msub(comptime m__T: type, m__s: []const m__T, m__lo: anytype, m__hi: anytype) []const m__T {
     if (comptime safe_mode) {
-        if (mneg(lo) or mneg(hi) or lo > hi or hi > s.len) @panic("index out of bounds");
+        if (mneg(m__lo) or mneg(m__hi) or m__lo > m__hi or m__hi > m__s.len) @panic("index out of bounds");
     }
-    return s[@as(usize, @intCast(lo))..@as(usize, @intCast(hi))];
+    return m__s[@as(usize, @intCast(m__lo))..@as(usize, @intCast(m__hi))];
 }
-inline fn maset(a: anytype, idx: anytype, v: @typeInfo(@TypeOf(a)).array.child) @TypeOf(a) {
-    if (comptime safe_mode) {
-        if (mneg(idx) or idx >= a.len) @panic("index out of bounds");
+/// Struct invariants of everything *p holds, innermost first: what malm
+/// checks at calls and returns (malm.interp/check-deep-inv). A struct with
+/// an :invariant declares it as malm_inv.
+fn mcarries(comptime m__T: type) bool {
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            if (@hasDecl(m__T, "malm_inv")) return true;
+            inline for (m__s.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
+            return false;
+        },
+        .@"union" => |m__u| {
+            inline for (m__u.field_types) |m__ft| if (comptime mcarries(m__ft)) return true;
+            return false;
+        },
+        .array => |m__a| return mcarries(m__a.child),
+        .optional => |m__o| return mcarries(m__o.child),
+        .error_union => |m__e| return mcarries(m__e.payload),
+        else => return false,
     }
-    var out_a = a;
-    out_a[@as(usize, @intCast(idx))] = v;
-    return out_a;
+}
+fn mdeep(m__p: anytype) void {
+    const m__T = @TypeOf(m__p.*);
+    if (comptime !mcarries(m__T)) return;
+    switch (@typeInfo(m__T)) {
+        .@"struct" => |m__s| {
+            inline for (m__s.field_names) |m__fname| mdeep(&@field(m__p.*, m__fname));
+            if (comptime @hasDecl(m__T, "malm_inv")) m__T.malm_inv(m__p);
+        },
+        .@"union" => switch (m__p.*) {
+            inline else => |*m__x| mdeep(m__x),
+        },
+        .array => for (m__p) |*m__x| mdeep(m__x),
+        .optional => if (m__p.*) |*m__x| mdeep(m__x),
+        .error_union => if (m__p.*) |*m__x| mdeep(m__x) else |_| {},
+        else => {},
+    }
+}
+fn mchk(m__v: anytype) @TypeOf(m__v) {
+    if (comptime safe_mode) mdeep(&m__v);
+    return m__v;
+}
+fn mchkp(m__p: anytype) @TypeOf(m__p) {
+    if (comptime safe_mode) mdeep(m__p);
+    return m__p;
+}
+inline fn maset(m__a: anytype, m__idx: anytype, m__v: @typeInfo(@TypeOf(m__a)).array.child) @TypeOf(m__a) {
+    if (comptime safe_mode) {
+        if (mneg(m__idx) or m__idx >= m__a.len) @panic("index out of bounds");
+    }
+    var m__out_a = m__a;
+    m__out_a[@as(usize, @intCast(m__idx))] = m__v;
+    return m__out_a;
+}
+inline fn mlength(m__v: anytype) @typeInfo(@TypeOf(m__v)).vector.child {
+    return @sqrt(@reduce(.Add, m__v * m__v));
+}
+inline fn mnormalize(m__v: anytype) @TypeOf(m__v) {
+    const m__l = mlength(m__v);
+    const m__T = @TypeOf(m__v);
+    return m__v / @as(m__T, @splat(if (m__l > 0.0) m__l else 1.0));
+}
+inline fn msign(m__x: anytype) @TypeOf(m__x) {
+    const m__T = @TypeOf(m__x);
+    if (comptime @typeInfo(m__T) == .vector) {
+        const m__info = @typeInfo(m__T).vector;
+        var m__out: m__T = @splat(0.0);
+        inline for (0..m__info.len) |m__i| {
+            m__out[m__i] = if (m__x[m__i] > 0.0) 1.0 else if (m__x[m__i] < 0.0) -1.0 else 0.0;
+        }
+        return m__out;
+    }
+    return if (m__x > 0.0) 1.0 else if (m__x < 0.0) -1.0 else 0.0;
+}
+inline fn msmoothstep(m__e0: f32, m__e1: f32, m__x: f32) f32 {
+    const m__t = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (m__x - m__e0) / (m__e1 - m__e0)));
+    return m__t * m__t * (3.0 - 2.0 * m__t);
 }
 pub fn Ring(comptime m_T_Ring: type, comptime m_initial_Ring: usize, comptime m_max_Ring: usize) type {
     comptime {
@@ -92,13 +168,13 @@ inline fn inv_self(inv_s: *const @This()) void {
     }
 }
 fn m_grow_1(self_5: *@This(), __alloc: std.mem.Allocator) bool {
-    { const old_7: usize = @as(usize, ((self_5.*).items).len); if ((old_7 >= m_max_Ring)) { return rt(bool, false); } else { if ((__alloc.alloc(m_T_Ring, (if ((old_7 == rt(usize, 0))) m_initial_Ring else @min((old_7 * rt(usize, 2)), m_max_Ring))) catch null)) |fresh_8| { { var items_9: []m_T_Ring = fresh_8; _ = &items_9; _ = blk1: { { var i_10: usize = rt(usize, 0); _ = &i_10; var _bd11: usize = if (comptime safe_mode) ((self_5.*).count - i_10) else 0; _ = &_bd11; if (comptime safe_mode) { if (mneg(_bd11)) @panic("loop bound exceeded"); } lp11: while (true) { if ((i_10 < (self_5.*).count)) { { const iblk2_0: usize = i_10; const vblk2: m_T_Ring = msget((self_5.*).items, mrem(((self_5.*).head + i_10), old_7)); if (comptime safe_mode) { if (mneg(iblk2_0) or iblk2_0 >= (items_9).len) @panic("index out of bounds"); } items_9[@as(usize, @intCast(iblk2_0))] = vblk2; } { const t11_0 = (i_10 + rt(usize, 1)); i_10 = t11_0; if (comptime safe_mode) { const _nb11 = ((self_5.*).count - i_10); if (mneg(_nb11) or _nb11 >= _bd11) @panic("loop bound exceeded"); _bd11 = _nb11; } continue :lp11; } } else { break :blk1 rt(bool, true); } } } }; _ = __alloc.free((self_5.*).items); { const vblk3: []m_T_Ring = items_9; self_5.*.items = vblk3; @This().inv_self(&self_5.*); } { const vblk4: usize = rt(usize, 0); self_5.*.head = vblk4; @This().inv_self(&self_5.*); } return rt(bool, true); } } else { return rt(bool, false); } } }
+    { const old_7: usize = @as(usize, ((self_5.*).items).len); if ((old_7 >= m_max_Ring)) { return rt(bool, false); } else { if ((__alloc.alloc(m_T_Ring, (if ((old_7 == rt(usize, 0))) m_initial_Ring else @min((old_7 * rt(usize, 2)), m_max_Ring))) catch null)) |fresh_8| { { var items_9: []m_T_Ring = fresh_8; _ = &items_9; _ = blk1: { { var i_10: usize = rt(usize, 0); _ = &i_10; var _bd11: usize = if (comptime safe_mode) ((self_5.*).count - i_10) else 0; _ = &_bd11; if (comptime safe_mode) { if (mneg(_bd11)) @panic("loop bound exceeded"); } lp11: while (true) { if ((i_10 < (self_5.*).count)) { { const iblk2_0: usize = i_10; const vblk2: m_T_Ring = msget((self_5.*).items, mrem(((self_5.*).head + i_10), old_7)); if (comptime safe_mode) { if (mneg(iblk2_0) or iblk2_0 >= (items_9).len) @panic("index out of bounds"); } items_9[@as(usize, @intCast(iblk2_0))] = vblk2; } { const t11_0 = (i_10 + rt(usize, 1)); i_10 = t11_0; if (comptime safe_mode) { const _nb11 = ((self_5.*).count - i_10); if (mneg(_nb11) or _nb11 >= _bd11) @panic("loop bound exceeded"); _bd11 = _nb11; } continue :lp11; } } else { break :blk1 rt(bool, true); } } } }; _ = __alloc.free((self_5.*).items); { const vblk3: []m_T_Ring = items_9; self_5.*.items = vblk3; } { const vblk4: usize = rt(usize, 0); self_5.*.head = vblk4; } return rt(bool, true); } } else { return rt(bool, false); } } }
 }
 fn m_push_2(self_12: *@This(), item_13: m_T_Ring, __alloc: std.mem.Allocator) bool {
-    if ((((self_12.*).count == @as(usize, ((self_12.*).items).len)) and !@This().m_grow_1(self_12, __alloc))) { { const vblk5: u64 = ((self_12.*).dropped + rt(u64, 1)); self_12.*.dropped = vblk5; @This().inv_self(&self_12.*); } return rt(bool, false); } else { { const iblk6_1: usize = mrem(((self_12.*).head + (self_12.*).count), @as(usize, ((self_12.*).items).len)); const vblk6: m_T_Ring = item_13; if (comptime safe_mode) { if (mneg(iblk6_1) or iblk6_1 >= (self_12.*.items).len) @panic("index out of bounds"); } self_12.*.items[@as(usize, @intCast(iblk6_1))] = vblk6; @This().inv_self(&self_12.*); } { const vblk7: usize = ((self_12.*).count + rt(usize, 1)); self_12.*.count = vblk7; @This().inv_self(&self_12.*); } return rt(bool, true); }
+    if ((((self_12.*).count == @as(usize, ((self_12.*).items).len)) and !@This().m_grow_1(self_12, __alloc))) { { const vblk5: u64 = ((self_12.*).dropped + rt(u64, 1)); self_12.*.dropped = vblk5; } return rt(bool, false); } else { { const iblk6_1: usize = mrem(((self_12.*).head + (self_12.*).count), @as(usize, ((self_12.*).items).len)); const vblk6: m_T_Ring = item_13; if (comptime safe_mode) { if (mneg(iblk6_1) or iblk6_1 >= (self_12.*.items).len) @panic("index out of bounds"); } self_12.*.items[@as(usize, @intCast(iblk6_1))] = vblk6; } { const vblk7: usize = ((self_12.*).count + rt(usize, 1)); self_12.*.count = vblk7; } return rt(bool, true); }
 }
 fn m_pop_3(self_15: *@This()) ?m_T_Ring {
-    if (((self_15.*).count == rt(usize, 0))) { return @as(?m_T_Ring, null); } else { { const item_17: m_T_Ring = msget((self_15.*).items, (self_15.*).head); { const vblk8: usize = mrem(((self_15.*).head + rt(usize, 1)), @as(usize, ((self_15.*).items).len)); self_15.*.head = vblk8; @This().inv_self(&self_15.*); } { const vblk9: usize = ((self_15.*).count - rt(usize, 1)); self_15.*.count = vblk9; @This().inv_self(&self_15.*); } return @as(?m_T_Ring, item_17); } }
+    if (((self_15.*).count == rt(usize, 0))) { return @as(?m_T_Ring, null); } else { { const item_17: m_T_Ring = msget((self_15.*).items, (self_15.*).head); { const vblk8: usize = mrem(((self_15.*).head + rt(usize, 1)), @as(usize, ((self_15.*).items).len)); self_15.*.head = vblk8; } { const vblk9: usize = ((self_15.*).count - rt(usize, 1)); self_15.*.count = vblk9; } return @as(?m_T_Ring, item_17); } }
 }
 fn m_deinit_4(self_18: *@This(), __alloc: std.mem.Allocator) void {
     _ = blk10: { _ = __alloc.free((self_18.*).items); break :blk10 blk11: { const vblk11: @This() = @This().check_self(@This(){ .items = @as([]m_T_Ring, &.{}), .head = rt(usize, 0), .count = rt(usize, 0), .dropped = rt(u64, 0) }); self_18.* = vblk11; break :blk11 vblk11; }; };
