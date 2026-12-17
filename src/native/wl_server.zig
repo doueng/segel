@@ -84,6 +84,25 @@ pub const ShmPool = struct {
     size: usize = 0,
     mapped: ?[]align(std.heap.page_size_min) u8 = null,
 
+    /// The pool's bytes, mapped read-only on first use and again after a
+    /// resize. Null when the fd is shorter than the size the client claimed
+    /// (reading past its end would SIGBUS).
+    pub fn view(self: *ShmPool) ?[]const u8 {
+        if (self.fd < 0 or self.size == 0) return null;
+        if (self.mapped) |m| {
+            if (m.len == self.size) return m;
+            _ = linux.munmap(m.ptr, m.len);
+            self.mapped = null;
+        }
+        const end = linux.lseek(self.fd, 0, linux.SEEK.END);
+        if (linux.errno(end) != .SUCCESS or end < self.size) return null;
+        const rc = linux.mmap(null, self.size, .{ .READ = true }, .{ .TYPE = .SHARED }, self.fd, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        const p: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(rc);
+        self.mapped = p[0..self.size];
+        return self.mapped.?;
+    }
+
     pub fn deinit(self: *ShmPool) void {
         if (self.mapped) |m| _ = linux.munmap(m.ptr, m.len);
         if (self.fd >= 0) _ = linux.close(self.fd);
@@ -138,6 +157,27 @@ pub const Buffer = struct {
             }
         }
         self.* = .{};
+    }
+};
+
+/// What a committed surface shows, for the renderer's texture cache.
+pub const CommittedBuffer = union(enum) {
+    /// The surface has no buffer now (attach(null) or destroyed): drop its texture.
+    none,
+    /// wl_shm pixels, valid only during the hook (the buffer is released right after).
+    shm: struct { pixels: []const u8, format: u32, width: i32, height: i32, stride: i32 },
+    /// A zwp_linux_dmabuf_v1 buffer; the fds stay owned by the server.
+    dmabuf: *const Buffer,
+};
+
+/// Called on every wl_surface.commit that changes what the surface shows
+/// (and with `.none` when it is destroyed), before the buffer is released.
+pub const CommitHook = struct {
+    ctx: ?*anyopaque = null,
+    func: ?*const fn (ctx: ?*anyopaque, surface_idx: u16, buf: CommittedBuffer) void = null,
+
+    fn call(self: CommitHook, surface_idx: u16, buf: CommittedBuffer) void {
+        if (self.func) |f| f(self.ctx, surface_idx, buf);
     }
 };
 
@@ -586,6 +626,7 @@ pub const NativeWaylandServer = struct {
     repeat_rate: i32 = 40,
     repeat_delay: i32 = 250,
     layout: keymap.Layout = .us,
+    commit_hook: CommitHook = .{},
 
     clients: [MAX_CLIENTS]Client = @splat(.{}),
     pools: [MAX_POOLS]ShmPool = @splat(.{}),
@@ -752,6 +793,32 @@ pub const NativeWaylandServer = struct {
         var d: WlWriter = .{};
         d.putU32(id);
         cl.queueTx(d.finish(1, 1)); // wl_display.delete_id = opcode 1
+    }
+
+    /// Hand the commit hook what `buffer_obj_id` shows on surface `surface_idx`.
+    fn reportCommit(self: *NativeWaylandServer, cl: *Client, surface_idx: u16, buffer_obj_id: u32) void {
+        if (self.commit_hook.func == null) return;
+        if (buffer_obj_id == 0) return self.commit_hook.call(surface_idx, .none);
+        const ent = cl.findObj(buffer_obj_id) orelse return;
+        if (ent.kind != .buffer or ent.slot_idx >= self.buffers.len) return;
+        const b = &self.buffers[ent.slot_idx];
+        if (!b.used) return;
+        switch (b.kind) {
+            .dmabuf => self.commit_hook.call(surface_idx, .{ .dmabuf = b }),
+            .shm => {
+                if (b.pool_idx >= self.pools.len or b.width <= 0 or b.height <= 0 or b.stride <= 0) return;
+                const bytes = self.pools[b.pool_idx].view() orelse return;
+                const need = @as(usize, b.offset) + @as(usize, @intCast(b.stride)) * @as(usize, @intCast(b.height));
+                if (need > bytes.len) return;
+                self.commit_hook.call(surface_idx, .{ .shm = .{
+                    .pixels = bytes[b.offset..need],
+                    .format = b.format,
+                    .width = b.width,
+                    .height = b.height,
+                    .stride = b.stride,
+                } });
+            },
+        }
     }
 
     pub fn sendBufferRelease(self: *NativeWaylandServer, ci: usize, buffer_obj_id: u32) void {
@@ -1363,6 +1430,7 @@ pub const NativeWaylandServer = struct {
                 switch (opcode) {
                     0 => { // destroy
                         surf.* = .{};
+                        self.commit_hook.call(slot_idx, .none);
                         destroyObj(cl, obj_id);
                     },
                     1 => { // attach(buffer, x, y)
@@ -1394,6 +1462,9 @@ pub const NativeWaylandServer = struct {
                         surf.pending.frame_cb_id = 0;
                         surf.pending.has_damage = false;
                         surf.commit_count += 1;
+                        if (surf.current.buffer_obj_id != prev_buf or surf.current.has_damage) {
+                            self.reportCommit(cl, slot_idx, surf.current.buffer_obj_id);
+                        }
 
                         // Release replaced previous buffer (or immediate release for SHM copy-on-commit)
                         if (prev_buf != 0 and prev_buf != surf.current.buffer_obj_id) {

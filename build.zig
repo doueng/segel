@@ -31,6 +31,16 @@ pub fn build(b: *std.Build) void {
     const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
     const cdeps = b.option([]const u8, "cdeps", "prebuilt libsnabbc.a (snabb's zig build cdeps)");
     const tracy = b.option(bool, "tracy", "Tracy zones (virke's trace module)") orelse false;
+    // -Dnative_gpu links segel-native against exactly libEGL, libGLESv2 and
+    // libgbm (Mesa) for src/native/egl_gles.zig; without it the native binary
+    // and both test suites stay libc-free and GPU calls fail with
+    // error.NativeGpuDisabled.
+    const native_gpu = b.option(bool, "native_gpu", "segel-native: link EGL + GLESv2 + GBM for GPU composition (default false)") orelse false;
+    const native_opts = b.addOptions();
+    native_opts.addOption(bool, "native_gpu", native_gpu);
+    // The test suites never link a GPU library.
+    const test_native_opts = b.addOptions();
+    test_native_opts.addOption(bool, "native_gpu", false);
 
     // sys, the posix wrappers, is virke's (github.com/doueng/virke), shared
     // with snabb, Tern and skal; build.zig.zon pins it.
@@ -52,17 +62,21 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/native_main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = false,
+        .link_libc = native_gpu,
         .strip = if (prof) |p| p.strip else strip,
         .omit_frame_pointer = if (prof) |p| p.omit_frame_pointer else null,
     });
     native_mod.addImport("sys", native_sys);
     native_mod.addImport("trace", trace);
     native_mod.addImport("sgtg2", sgtg2);
+    native_mod.addOptions("native_options", native_opts);
+    if (native_gpu) {
+        for ([_][]const u8{ "EGL", "GLESv2", "gbm" }) |lib| native_mod.linkSystemLibrary(lib, .{});
+    }
     const native_exe = b.addExecutable(.{
         .name = "segel-native",
         .root_module = native_mod,
-        .linkage = .static,
+        .linkage = if (native_gpu) .dynamic else .static,
     });
     const build_native_step = b.step("build-native", "Build standalone segel-native (pure Zig+Malm, zero C libraries)");
     const install_native = b.addInstallArtifact(native_exe, .{ .dest_dir = .{ .override = .prefix } });
@@ -189,6 +203,7 @@ pub fn build(b: *std.Build) void {
     tmod.addImport("sys", if (backend == .native) native_sys else sys);
     tmod.addImport("trace", trace);
     tmod.addImport("sgtg2", sgtg2);
+    tmod.addOptions("native_options", test_native_opts);
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Zig unit and invariant tests, and that segel reaches into no other project");
@@ -206,6 +221,7 @@ pub fn build(b: *std.Build) void {
     native_tmod.addImport("sys", native_sys);
     native_tmod.addImport("trace", trace);
     native_tmod.addImport("sgtg2", sgtg2);
+    native_tmod.addOptions("native_options", test_native_opts);
     const native_tests = b.addTest(.{ .root_module = native_tmod });
     const run_native_tests = b.addRunArtifact(native_tests);
     const native_test_step = b.step("native-test", "Pure Zig+Malm unit and E2E tests with link_libc = false (zero C libraries)");

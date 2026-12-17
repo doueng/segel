@@ -11,6 +11,8 @@ test {
     _ = @import("hotswap.zig");
     _ = @import("native/session.zig");
     _ = @import("native/drm_dcp.zig");
+    _ = @import("native/draw_list.zig");
+    _ = @import("native/egl_gles.zig");
 }
 const touchpad = @import("input/touchpad.zig");
 
@@ -4278,4 +4280,291 @@ test "E2E NativeCompositor: Wayland SHM/xdg/popup/layer/clipboard/dmabuf/screenc
         saw_cb99 = true;
     };
     try std.testing.expect(saw_cb99);
+}
+
+
+// ===========================================================================
+// Native GPU path: EGL/dma-buf metadata, DRM atomic state machine, and the
+// SGTG v2 + SHM render pipeline (SoftRaster; the GLES2 executor runs the same
+// DrawList in `segel-native --headless-egl` with -Dnative_gpu=true).
+// ===========================================================================
+
+test "egl_gles: dma-buf EGLImage attributes for NV12 with a modifier, and refusals" {
+    const egl = @import("native/egl_gles.zig");
+    const modifier: u64 = 0x0100_0000_0000_0002; // vendor + layout bits in both halves
+    var desc: egl.DmabufDesc = .{ .width = 1920, .height = 1080, .format = egl.DRM_FORMAT_NV12, .plane_count = 2 };
+    desc.planes[0] = .{ .fd = 7, .offset = 0, .pitch = 2048, .modifier = modifier };
+    desc.planes[1] = .{ .fd = 7, .offset = 2048 * 1088, .pitch = 2048, .modifier = modifier };
+    var buf: [egl.DMABUF_ATTRIBS_MAX]i32 = undefined;
+    const a = try egl.buildDmabufAttribs(&desc, &buf);
+    // width, height, fourcc, 2 planes x (fd, offset, pitch, mod lo, mod hi), preserved, EGL_NONE
+    try std.testing.expectEqual(@as(usize, 2 * 3 + 2 * 10 + 2 + 1), a.len);
+    try std.testing.expectEqualSlices(i32, &.{ egl.EGL_WIDTH, 1920, egl.EGL_HEIGHT, 1080, egl.EGL_LINUX_DRM_FOURCC_EXT, @bitCast(egl.DRM_FORMAT_NV12) }, a[0..6]);
+    try std.testing.expectEqualSlices(i32, &.{ 0x3275, 7, 0x3276, 2048 * 1088, 0x3277, 2048, 0x3445, 2, 0x3446, 0x0100_0000 }, a[16..26]);
+    try std.testing.expectEqual(egl.EGL_NONE, a[a.len - 1]);
+
+    // The implicit modifier writes no modifier attributes.
+    desc.planes[0].modifier = egl.DRM_FORMAT_MOD_INVALID;
+    desc.planes[1].modifier = egl.DRM_FORMAT_MOD_INVALID;
+    try std.testing.expectEqual(@as(usize, 2 * 3 + 2 * 6 + 2 + 1), (try egl.buildDmabufAttribs(&desc, &buf)).len);
+
+    desc.planes[1].modifier = modifier;
+    try std.testing.expectError(error.MixedModifiers, egl.buildDmabufAttribs(&desc, &buf));
+    desc.plane_count = 1;
+    try std.testing.expectError(error.PlaneCountMismatch, egl.buildDmabufAttribs(&desc, &buf));
+    desc.format = egl.fourcc("Y210");
+    try std.testing.expectError(error.UnsupportedFormat, egl.buildDmabufAttribs(&desc, &buf));
+    desc = .{ .width = 0, .height = 4, .format = egl.DRM_FORMAT_XRGB8888, .plane_count = 1 };
+    try std.testing.expectError(error.EmptySize, egl.buildDmabufAttribs(&desc, &buf));
+    desc = .{ .width = 4, .height = 4, .format = egl.DRM_FORMAT_XRGB8888, .plane_count = 1 };
+    try std.testing.expectError(error.BadPlane, egl.buildDmabufAttribs(&desc, &buf)); // fd -1
+}
+
+test "egl_gles: SHM upload plans, format conversion and extension matching" {
+    const egl = @import("native/egl_gles.zig");
+    // Packed ARGB8888 with BGRA support: one upload, no swizzle.
+    const p = egl.planShmUpload(0, 64, 32, 256, 8192, 0, true, false).?;
+    try std.testing.expectEqual(egl.GL_BGRA_EXT, p.gl_format);
+    try std.testing.expect(!p.swizzle and !p.per_row and p.has_alpha);
+    try std.testing.expectEqual(@as(usize, 8192), p.bytes);
+    // Padded XRGB rows: ROW_LENGTH when available, else row by row; no BGRA: swizzle.
+    const q = egl.planShmUpload(1, 60, 32, 256, 8192, 0, false, true).?;
+    try std.testing.expect(q.swizzle and !q.has_alpha and q.row_length_px == 64 and !q.per_row);
+    try std.testing.expect(egl.planShmUpload(1, 60, 32, 256, 8192, 0, true, false).?.per_row);
+    // The last row need not be padded; one byte past the pool is refused.
+    try std.testing.expect(egl.planShmUpload(1, 60, 32, 256, 256 * 31 + 240, 0, true, true) != null);
+    try std.testing.expect(egl.planShmUpload(1, 60, 32, 256, 256 * 31 + 239, 0, true, true) == null);
+    try std.testing.expect(egl.planShmUpload(1, 65, 32, 256, 1 << 20, 0, true, true) == null); // stride < width
+    try std.testing.expect(egl.planShmUpload(egl.DRM_FORMAT_NV12, 64, 32, 256, 1 << 20, 0, true, true) == null);
+
+    // ABGR -> ARGB swaps R and B; XRGB forces opaque.
+    var out: [2]u32 = undefined;
+    const src = [_]u8{ 0x11, 0x22, 0x33, 0x80, 0x11, 0x22, 0x33, 0x00 };
+    try std.testing.expect(egl.copyShmToArgb(&src, egl.DRM_FORMAT_ABGR8888, 2, 1, 8, &out));
+    try std.testing.expectEqual(@as(u32, 0x80112233), out[0]);
+    try std.testing.expect(egl.copyShmToArgb(&src, 1, 2, 1, 8, &out));
+    try std.testing.expectEqual(@as(u32, 0xFF332211), out[1]);
+
+    try std.testing.expect(egl.hasExtension("EGL_KHR_image_base EGL_EXT_image_dma_buf_import", "EGL_EXT_image_dma_buf_import"));
+    try std.testing.expect(!egl.hasExtension("EGL_EXT_image_dma_buf_import_modifiers", "EGL_EXT_image_dma_buf_import"));
+    // Without -Dnative_gpu the GPU refuses to start instead of linking EGL.
+    if (!egl.enabled) {
+        var g: egl.Gpu = .{};
+        try std.testing.expectError(error.NativeGpuDisabled, g.init(.{}));
+    }
+}
+
+fn testTopology() @import("native/drm_dcp.zig").DrmTopology {
+    const drm = @import("native/drm_dcp.zig");
+    var t: drm.DrmTopology = .{};
+    t.connectors[0] = .{ .connector_id = 50, .connected = false, .prop_crtc_id = 51 };
+    t.connectors[1] = .{ .connector_id = 60, .connected = true, .prop_crtc_id = 61, .pref_mode = .{ .hdisplay = 2560, .vdisplay = 1600, .vrefresh = 60 } };
+    t.connector_count = 2;
+    t.crtcs[0] = .{ .crtc_id = 30, .prop_active = 31, .prop_mode_id = 32, .prop_out_fence_ptr = 33 };
+    t.crtc_count = 1;
+    const plane_props = struct {
+        fn f(id: u32, kind: u64, base: u32) drm.DrmPlaneInfo {
+            return .{ .plane_id = id, .possible_crtcs = 1, .plane_type = kind, .prop_fb_id = base, .prop_crtc_id = base + 1, .prop_src_x = base + 2, .prop_src_y = base + 3, .prop_src_w = base + 4, .prop_src_h = base + 5, .prop_crtc_x = base + 6, .prop_crtc_y = base + 7, .prop_crtc_w = base + 8, .prop_crtc_h = base + 9, .prop_in_fence_fd = base + 10 };
+        }
+    }.f;
+    t.planes[0] = plane_props(40, drm.DRM_PLANE_TYPE_CURSOR, 300);
+    t.planes[1] = plane_props(41, drm.DRM_PLANE_TYPE_PRIMARY, 100);
+    t.planes[2] = plane_props(42, drm.DRM_PLANE_TYPE_OVERLAY, 200);
+    t.plane_count = 3;
+    return t;
+}
+
+/// The value `batch` sets for `prop` on object `obj`, or null.
+fn batchValue(batch: *const @import("native/drm_dcp.zig").AtomicBatch, obj: u32, prop: u32) ?u64 {
+    var p: usize = 0;
+    for (batch.objs[0..batch.obj_len], batch.prop_counts[0..batch.obj_len]) |o, n| {
+        for (p..p + n) |i| if (o == obj and batch.props[i] == prop) return batch.values[i];
+        p += n;
+    }
+    return null;
+}
+
+test "drm_dcp: output pipe selection, atomic modeset and 2-plane page flip with fences" {
+    const drm = @import("native/drm_dcp.zig");
+    var topo = testTopology();
+    const pipe = drm.selectOutputPipe(&topo).?;
+    try std.testing.expectEqual(@as(u32, 60), pipe.connector_id); // the connected one
+    try std.testing.expectEqual(@as(u32, 41), pipe.primary.plane_id); // not the cursor plane
+    try std.testing.expectEqual(@as(u32, 42), pipe.overlay.?.plane_id);
+    try std.testing.expectEqual(@as(u32, 2560), pipe.width());
+
+    var out_fence: i32 = 99;
+    var batch: drm.AtomicBatch = .{};
+    try std.testing.expect(drm.buildModeset(&batch, &pipe, 77, .{ .primary_fb_id = 500, .in_fence_fd = 9, .out_fence = &out_fence }));
+    try std.testing.expectEqual(@as(?u64, 30), batchValue(&batch, 60, 61)); // connector -> CRTC
+    try std.testing.expectEqual(@as(?u64, 77), batchValue(&batch, 30, 32)); // MODE_ID blob
+    try std.testing.expectEqual(@as(?u64, 1), batchValue(&batch, 30, 31)); // ACTIVE
+    try std.testing.expectEqual(@as(?u64, @intFromPtr(&out_fence)), batchValue(&batch, 30, 33)); // OUT_FENCE_PTR
+    try std.testing.expectEqual(@as(i32, -1), out_fence); // reset for the kernel to fill
+    try std.testing.expectEqual(@as(?u64, 500), batchValue(&batch, 41, 100)); // primary FB_ID
+    try std.testing.expectEqual(@as(?u64, 2560 << 16), batchValue(&batch, 41, 104)); // SRC_W 16.16
+    try std.testing.expectEqual(@as(?u64, 1600), batchValue(&batch, 41, 109)); // CRTC_H
+    try std.testing.expectEqual(@as(?u64, 9), batchValue(&batch, 41, 110)); // IN_FENCE_FD
+    try std.testing.expectEqual(@as(?u64, 0), batchValue(&batch, 42, 200)); // overlay off
+    // Each object appears once (the CRTC carries MODE_ID, ACTIVE and OUT_FENCE_PTR together).
+    try std.testing.expectEqual(@as(usize, 4), batch.obj_len);
+    try std.testing.expect(!drm.buildModeset(&batch, &pipe, 0, .{ .primary_fb_id = 500 })); // no mode blob
+
+    // A flip with a video buffer on the overlay plane (planAppleDcpPlanes's plan).
+    const plan: drm.DcpPlanePlan = .{ .primary_fb_id = 501, .overlay_active = true, .overlay_fb_id = 600, .overlay_dst = .{ .x = 100, .y = 50, .w = 1280, .h = 720 }, .overlay_src = .{ .x = 0, .y = 0, .w = 1920, .h = 1080 } };
+    try std.testing.expect(drm.buildPageFlip(&batch, &pipe, .{ .primary_fb_id = 501, .plan = plan }));
+    try std.testing.expectEqual(@as(?u64, null), batchValue(&batch, 60, 61)); // no connector routing
+    try std.testing.expectEqual(@as(?u64, null), batchValue(&batch, 30, 32)); // no modeset
+    try std.testing.expectEqual(@as(?u64, null), batchValue(&batch, 41, 110)); // no in-fence given
+    try std.testing.expectEqual(@as(?u64, 501), batchValue(&batch, 41, 100));
+    try std.testing.expectEqual(@as(?u64, 600), batchValue(&batch, 42, 200));
+    try std.testing.expectEqual(@as(?u64, 30), batchValue(&batch, 42, 201));
+    try std.testing.expectEqual(@as(?u64, 1920 << 16), batchValue(&batch, 42, 204));
+    try std.testing.expectEqual(@as(?u64, 100), batchValue(&batch, 42, 206));
+    try std.testing.expectEqual(@as(?u64, 720), batchValue(&batch, 42, 209));
+
+    // Without an overlay plane, an overlay plan cannot be honoured.
+    topo.planes[2].plane_type = drm.DRM_PLANE_TYPE_CURSOR;
+    const solo = drm.selectOutputPipe(&topo).?;
+    try std.testing.expect(solo.overlay == null);
+    try std.testing.expect(!drm.buildPageFlip(&batch, &solo, .{ .primary_fb_id = 501, .plan = plan }));
+    // No connected connector: no pipe.
+    topo.connectors[1].connected = false;
+    try std.testing.expect(drm.selectOutputPipe(&topo) == null);
+
+    // fenceSignaled: -1 is signalled; a pipe with data is readable, an empty one is not.
+    try std.testing.expect(drm.fenceSignaled(-1));
+    const linux = std.os.linux;
+    var pfd: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&pfd, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(pfd[0]);
+    defer _ = linux.close(pfd[1]);
+    try std.testing.expect(!drm.fenceSignaled(pfd[0]));
+    _ = linux.write(pfd[1], "x", 1);
+    try std.testing.expect(drm.fenceSignaled(pfd[0]));
+    // Syncobj import/export fail cleanly on a non-DRM fd.
+    const dev: drm.DrmDevice = .{ .fd = pfd[0] };
+    try std.testing.expect(!dev.syncobjImportSyncFile(1, pfd[1]));
+    try std.testing.expectEqual(@as(?i32, null), dev.syncobjExportSyncFile(1));
+    try std.testing.expectEqual(@as(?u32, null), dev.createModeBlob(&pipe.mode));
+}
+
+test "drm_dcp: ScanoutState page-flip state machine (modeset, one flip in flight, VT switch)" {
+    const drm = @import("native/drm_dcp.zig");
+    var s: drm.ScanoutState = .{ .slot_count = 2 };
+    try std.testing.expect(s.needs_modeset);
+    try std.testing.expect((s.commitFlags() & drm.DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
+    try std.testing.expectEqual(@as(?u8, 0), s.acquire());
+
+    s.committed(0); // the modeset
+    try std.testing.expect(!s.needs_modeset);
+    try std.testing.expectEqual(@as(?u8, null), s.acquire()); // one flip in flight
+    try std.testing.expectEqual(@as(u32, drm.DRM_MODE_ATOMIC_NONBLOCK | drm.DRM_MODE_PAGE_FLIP_EVENT), s.commitFlags());
+    try std.testing.expectEqual(@as(?u8, null), s.flipComplete(1)); // nothing left the screen yet
+    try std.testing.expectEqual(@as(?u8, 0), s.front);
+
+    // Double buffering alternates and never hands out the front buffer.
+    var expect_slot: u8 = 1;
+    for (2..10) |seq| {
+        const slot = s.acquire().?;
+        try std.testing.expectEqual(expect_slot, slot);
+        try std.testing.expect(slot != s.front.?);
+        s.committed(slot);
+        const freed = s.flipComplete(@intCast(seq)).?;
+        try std.testing.expectEqual(1 - slot, freed);
+        try std.testing.expectEqual(@as(u32, @intCast(seq)), s.last_sequence);
+        expect_slot = 1 - slot;
+    }
+    try std.testing.expectEqual(@as(u64, 9), s.submitted);
+    try std.testing.expectEqual(@as(u64, 9), s.completed);
+
+    // A refused commit changes nothing on screen.
+    const before = s;
+    s.commitFailed();
+    try std.testing.expectEqual(before.front, s.front);
+    try std.testing.expectEqual(before.acquire(), s.acquire());
+    try std.testing.expectEqual(@as(u64, 1), s.failed);
+
+    // VT switch away with a flip queued: no buffers until resume, then a modeset.
+    s.committed(s.acquire().?);
+    s.pause();
+    try std.testing.expectEqual(@as(?u8, null), s.acquire());
+    s.resumeSeat();
+    try std.testing.expect(s.needs_modeset and s.pending == null);
+    try std.testing.expect(s.acquire() != null);
+    try std.testing.expectEqual(@as(?u8, null), s.flipComplete(99)); // a stale event is ignored
+
+    // Triple buffering offers a slot that is neither front nor pending.
+    var t: drm.ScanoutState = .{ .slot_count = 3, .front = 0 };
+    try std.testing.expectEqual(@as(?u8, 1), t.acquire());
+    t.front = 1;
+    try std.testing.expectEqual(@as(?u8, 0), t.acquire());
+}
+
+test "native render: DrawList clipping, capacity and SoftRaster coverage" {
+    const dl = @import("native/draw_list.zig");
+    var buf: [2]dl.Cmd = undefined;
+    var list = dl.DrawList.init(&buf, 8, 8, .{ .a = 1 });
+    const red: dl.Color = .{ .r = 1, .a = 1 };
+    list.addRect(.{ .rect = .{ .x = 20, .y = 0, .w = 4, .h = 4 }, .fill = red, .clip = list.output() }); // off screen
+    list.addRect(.{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .fill = .{}, .clip = list.output() }); // invisible
+    try std.testing.expectEqual(@as(usize, 0), list.len);
+    list.addRect(.{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .fill = red, .clip = .{ .x = 0, .y = 0, .w = 4, .h = 8 } });
+    list.addRect(.{ .rect = .{ .x = 4, .y = 4, .w = 4, .h = 4 }, .radius = 2, .fill = .{ .g = 1, .a = 1 }, .clip = list.output() });
+    list.addRect(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .fill = red, .clip = list.output() });
+    try std.testing.expectEqual(@as(usize, 2), list.len);
+    try std.testing.expectEqual(@as(usize, 1), list.dropped);
+
+    var px: [64]u32 = undefined;
+    const t: dl.SoftTarget = .{ .pixels = &px, .width = 8, .height = 8, .stride_px = 8 };
+    const st = dl.rasterize(&list, &t, .{}, null);
+    try std.testing.expectEqual(@as(usize, 2), st.cmds);
+    try std.testing.expectEqual(@as(u32, 0xFFFF0000), t.at(3, 0)); // inside the clip
+    try std.testing.expectEqual(@as(u32, 0xFF000000), t.at(4, 0)); // clipped away: clear colour
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), t.at(6, 6)); // rounded rect centre
+    try std.testing.expectEqual(@as(u32, 0xFF000000), t.at(7, 7) & 0xFFFF00FF); // its rounded-off corner keeps no red
+    try std.testing.expect((t.at(7, 7) >> 8 & 0xFF) < 0x80);
+
+    // A texture command whose texture is missing is skipped, not drawn.
+    list.reset(8, 8, .{ .a = 1 });
+    list.addSurface(3, .{ .w = 8, .h = 8 }, false, 0);
+    try std.testing.expectEqual(@as(usize, 1), dl.rasterize(&list, &t, .{}, null).skipped);
+}
+
+test "native render: SHM client + SGTG v2 frame composed by NativeCompositor (SoftRaster)" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const smoke = @import("native/smoke.zig");
+    const gpa = std.heap.page_allocator;
+    const comp = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp);
+    try comp.initHeadless(.{ .output_w = 256, .output_h = 160, .output_scale = 1, .render = .soft, .text = false });
+    defer comp.deinit();
+    const pixels = try gpa.alloc(u32, 256 * 160);
+    defer gpa.free(pixels);
+    const r = try smoke.run(comp, pixels);
+    try std.testing.expect(r.ok());
+    try std.testing.expectEqual(@as(u32, smoke.shm_argb), r.shm_px); // the client's bytes, exactly
+    try std.testing.expectEqual(@as(usize, 1), r.buffer_releases);
+    try std.testing.expectEqual(@as(usize, 0), r.frame.skipped);
+    try std.testing.expectEqual(@as(usize, 0), r.frame.dropped);
+    // SHM window + SGTG bg + one coalesced cell-bg run + the LayerRect (no fonts: no glyphs).
+    try std.testing.expectEqual(@as(usize, 4), r.frame.cmds);
+    // Opaque output everywhere: every pixel was composed.
+    try std.testing.expectEqual(@as(usize, 256 * 160), r.nonblack);
+
+    // The compositor's own loop composes on commit: a destroyed surface drops its texture.
+    try std.testing.expect(comp.out.soft_surfaces[comp.wl.toplevels[0].surface_idx].pixels.len > 0);
+    comp.out.dirty = false;
+    _ = comp.stepOnce(0);
+    try std.testing.expect(!comp.out.dirty); // nothing changed: no re-render
+}
+
+test "native render: GPU mode without -Dnative_gpu fails cleanly and leaves nothing open" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const egl = @import("native/egl_gles.zig");
+    if (egl.enabled) return error.SkipZigTest;
+    const gpa = std.heap.page_allocator;
+    const comp = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp);
+    try std.testing.expectError(error.NativeGpuDisabled, comp.initHeadless(.{ .output_w = 64, .output_h = 64, .render = .gpu, .text = false }));
 }

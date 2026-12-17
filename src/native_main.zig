@@ -9,6 +9,8 @@ const sys = @import("sys");
 const native_comp = @import("hal/native_compositor.zig");
 const wl_server = @import("native/wl_server.zig");
 const keymap = @import("input/keymap_malm.zig");
+const egl = @import("native/egl_gles.zig");
+const smoke = @import("native/smoke.zig");
 
 var stop_requested: bool = false;
 
@@ -66,6 +68,66 @@ fn runSelfTest() !void {
     writeStdout("segel-native self-test: OK (zero C libraries, pure Zig + Malm)\n");
 }
 
+/// Render the smoke scene (native/smoke.zig) offscreen with `mode`, print
+/// what came out, optionally write it as a binary PPM, and fail unless the
+/// pixels show both the SHM window and the SGTG v2 frame.
+fn runRenderSmoke(mode: native_comp.RenderMode, width: u32, height: u32, dump_path: ?[]const u8) !void {
+    if (width < smoke.MIN_W or height < smoke.MIN_H or width > 8192 or height > 8192) {
+        writeStdout("segel-native render smoke: --size must be between 200x100 and 8192x8192\n");
+        return error.InvalidSize;
+    }
+    const gpa = std.heap.page_allocator;
+    const comp = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp);
+    comp.initHeadless(.{ .output_w = @intCast(width), .output_h = @intCast(height), .output_scale = 1, .render = mode }) catch |e| {
+        var b: [256]u8 = undefined;
+        writeStdout(std.fmt.bufPrint(&b, "segel-native render smoke: renderer init failed: {s}{s}\n", .{ @errorName(e), if (e == error.NativeGpuDisabled) " (build with -Dnative_gpu=true)" else "" }) catch "init failed\n");
+        return e;
+    };
+    defer comp.deinit();
+
+    const pixels = try gpa.alloc(u32, @as(usize, width) * height);
+    defer gpa.free(pixels);
+    const r = try smoke.run(comp, pixels);
+
+    var b: [768]u8 = undefined;
+    const renderer = if (mode == .gpu) comp.out.gpu.rendererName() else "SoftRaster (pure Zig)";
+    const platform = if (mode == .gpu) @tagName(comp.out.gpu.platform) else "cpu";
+    writeStdout(std.fmt.bufPrint(&b, "segel-native render smoke: renderer={s} platform={s} output={d}x{d} cmds={d} skipped={d} nonblack={d} shm=0x{X:0>8} sgtg_bg=0x{X:0>8} cell=0x{X:0>8} rect=0x{X:0>8} releases={d}\n", .{
+        renderer, platform, r.width, r.height, r.frame.cmds, r.frame.skipped, r.nonblack, r.shm_px, r.sgtg_bg_px, r.cell_px, r.rect_px, r.buffer_releases,
+    }) catch "\n");
+    if (dump_path) |path| try writePpm(path, pixels, width, height);
+    if (!r.ok()) {
+        writeStdout("segel-native render smoke: FAIL (pixels do not match the scene)\n");
+        return error.SmokeFailed;
+    }
+    writeStdout("segel-native render smoke: OK\n");
+}
+
+fn writePpm(path: []const u8, pixels: []const u32, width: u32, height: u32) !void {
+    var z: [256]u8 = @splat(0);
+    if (path.len >= z.len) return error.NameTooLong;
+    @memcpy(z[0..path.len], path);
+    const rc = linux.open(@ptrCast(&z), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var hdr: [64]u8 = undefined;
+    const h = try std.fmt.bufPrint(&hdr, "P6\n{d} {d}\n255\n", .{ width, height });
+    _ = linux.write(fd, h.ptr, h.len);
+    var row: [3 * 4096]u8 = undefined;
+    if (width > 4096) return error.TooWide;
+    for (0..height) |y| {
+        for (0..width) |x| {
+            const p = pixels[y * width + x];
+            row[x * 3 + 0] = @truncate(p >> 16);
+            row[x * 3 + 1] = @truncate(p >> 8);
+            row[x * 3 + 2] = @truncate(p);
+        }
+        _ = linux.write(fd, &row, width * 3);
+    }
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     sys.setEnviron(init.environ);
     installSignalHandlers();
@@ -80,6 +142,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var sgtg2_path: ?[]const u8 = null;
     var drm_card: []const u8 = "/dev/dri/card0";
     var layout: keymap.Layout = .us;
+    var render_smoke: ?native_comp.RenderMode = null;
+    var dump_path: ?[]const u8 = null;
+    var smoke_w: u32 = 640;
+    var smoke_h: u32 = 400;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -93,11 +159,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     "  --sgtg2-socket PATH    SGTG v2 socket path\n" ++
                     "  --layout us|se         keyboard layout\n" ++
                     "  --frames N             exit after N loop ticks (0 = run until SIGINT/SIGTERM)\n" ++
-                    "  --self-test            verify Wayland wire + epoll stack and exit\n",
+                    "  --self-test            verify Wayland wire + epoll stack and exit\n" ++
+                    "  --headless-egl         render an SHM + SGTG v2 frame with EGL/GLES2 offscreen, check pixels, exit\n" ++
+                    "  --headless-soft        the same scene with the pure-Zig SoftRaster\n" ++
+                    "  --size WxH             smoke output size (default 640x400)\n" ++
+                    "  --dump PATH            write the smoke frame as a binary PPM\n",
             );
             return;
         } else if (std.mem.eql(u8, a, "--self-test")) {
             self_test = true;
+        } else if (std.mem.eql(u8, a, "--headless-egl")) {
+            render_smoke = .gpu;
+        } else if (std.mem.eql(u8, a, "--headless-soft")) {
+            render_smoke = .soft;
+        } else if (std.mem.eql(u8, a, "--dump") and i + 1 < args.len) {
+            i += 1;
+            dump_path = args[i];
+        } else if (std.mem.eql(u8, a, "--size") and i + 1 < args.len) {
+            i += 1;
+            var it = std.mem.splitScalar(u8, args[i], 'x');
+            smoke_w = std.fmt.parseInt(u32, it.next() orelse "", 10) catch smoke_w;
+            smoke_h = std.fmt.parseInt(u32, it.next() orelse "", 10) catch smoke_h;
         } else if (std.mem.eql(u8, a, "--headless")) {
             headless = true;
         } else if (std.mem.eql(u8, a, "--drm")) {
@@ -122,6 +204,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (self_test) return runSelfTest();
+    if (render_smoke) |m| return runRenderSmoke(m, smoke_w, smoke_h, dump_path);
 
     var default_wl_buf: [108]u8 = undefined;
     var default_sgtg2_buf: [256]u8 = undefined;

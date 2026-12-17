@@ -24,6 +24,9 @@ const sgtg2_pool = @import("../render/sgtg2_pool.zig");
 const scene_mod = @import("../render/scene.zig");
 const clip = @import("../render/clip.zig");
 const hotswap = @import("../hotswap.zig");
+const egl = @import("../native/egl_gles.zig");
+const dl = @import("../native/draw_list.zig");
+const font = @import("../render/font.zig");
 
 pub const Config = struct {
     output_w: i32 = 2560,
@@ -37,6 +40,10 @@ pub const Config = struct {
     layout: keymap.Layout = .us,
     natural_scroll: bool = true,
     pointer_speed: f32 = 0.0,
+    /// How frames are composed (none: protocol only, as before).
+    render: RenderMode = .none,
+    /// Load system fonts for SGTG v2 text (render != .none).
+    text: bool = true,
 };
 
 pub const StepStats = struct {
@@ -47,6 +54,7 @@ pub const StepStats = struct {
     session_changed: bool = false,
     active_toplevels: usize = 0,
     frame_number: u64 = 0,
+    frame: FrameReport = .{},
 };
 
 pub const EpollFdWatcher = struct {
@@ -82,6 +90,317 @@ pub const EpollFdWatcher = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Output rendering: DrawList -> SoftRaster, GLES offscreen, or DRM scanout
+// ---------------------------------------------------------------------------
+
+pub const RenderMode = enum {
+    /// No composition (the default; tests that only exercise protocol).
+    none,
+    /// Pure-Zig SoftRaster into a CPU framebuffer (no GPU, no libc).
+    soft,
+    /// GLES2 through egl_gles.Gpu (-Dnative_gpu): offscreen when headless,
+    /// GBM scanout buffers + atomic page flips on DRM.
+    gpu,
+};
+
+/// The draw list's capacity: commands past it are dropped and counted.
+pub const MAX_DRAW_CMDS = 16384;
+
+const SoftSurface = struct {
+    pixels: []u32 = &.{},
+    width: u32 = 0,
+    height: u32 = 0,
+    has_alpha: bool = false,
+};
+
+pub const FrameReport = struct {
+    rendered: bool = false,
+    cmds: usize = 0,
+    dropped: usize = 0,
+    skipped: usize = 0,
+    committed: bool = false,
+};
+
+/// Composes one output: builds a DrawList from mapped surfaces and SGTG v2
+/// slabs, executes it on the CPU or the GPU, and on DRM queues the result
+/// with an atomic commit (modeset first, then page flips with fences).
+pub const OutputRenderer = struct {
+    mode: RenderMode = .none,
+    width: u32 = 0,
+    height: u32 = 0,
+    clear: dl.Color = .{ .r = 0.05, .g = 0.06, .b = 0.08, .a = 1 },
+    atlas: ?*font.FontAtlas = null,
+    cmds: []dl.Cmd = &.{},
+    list: dl.DrawList = .{ .width = 0, .height = 0, .clear = .{}, .cmds = &.{} },
+    dirty: bool = true,
+    frames: u64 = 0,
+
+    // soft
+    soft_fb: []u32 = &.{},
+    soft_surfaces: [wl_server.MAX_SURFACES]SoftSurface = @splat(.{}),
+
+    // gpu
+    gpu: egl.Gpu = .{},
+    gpu_ready: bool = false,
+    offscreen: egl.Target = .{},
+
+    // drm scanout
+    pipe: ?drm_dcp.OutputPipe = null,
+    mode_blob: u32 = 0,
+    scanout: [drm_dcp.ScanoutState.SLOTS]egl.ScanoutBuffer = @splat(.{}),
+    fb_ids: [drm_dcp.ScanoutState.SLOTS]u32 = @splat(0),
+    out_fences: [drm_dcp.ScanoutState.SLOTS]i32 = @splat(-1),
+    out_fence_slot: i32 = -1,
+    state: drm_dcp.ScanoutState = .{},
+
+    const gpa = std.heap.page_allocator;
+
+    /// Allocate the draw list (and the soft framebuffer, or the GPU) for a
+    /// `width` x `height` output. `drm_fd` >= 0 creates GBM on that device.
+    pub fn init(self: *OutputRenderer, mode: RenderMode, width: u32, height: u32, drm_fd: i32) !void {
+        self.mode = mode;
+        self.width = width;
+        self.height = height;
+        if (mode == .none) return;
+        self.cmds = try gpa.alloc(dl.Cmd, MAX_DRAW_CMDS);
+        self.list = dl.DrawList.init(self.cmds, width, height, self.clear);
+        switch (mode) {
+            .none => {},
+            .soft => self.soft_fb = try gpa.alloc(u32, @as(usize, width) * height),
+            .gpu => {
+                try self.gpu.init(.{ .drm_fd = drm_fd });
+                self.gpu_ready = true;
+                if (drm_fd < 0) self.offscreen = try self.gpu.createOffscreenTarget(width, height);
+            },
+        }
+    }
+
+    pub fn deinit(self: *OutputRenderer, drm: ?*const drm_dcp.DrmDevice) void {
+        for (&self.soft_surfaces) |*s| self.dropSoft(s);
+        if (self.soft_fb.len > 0) gpa.free(self.soft_fb);
+        self.soft_fb = &.{};
+        for (&self.out_fences) |*f| closeFd(f);
+        if (self.gpu_ready) {
+            for (&self.scanout, &self.fb_ids) |*sb, *fb| {
+                if (fb.* != 0) if (drm) |d| {
+                    _ = d.rmFb(fb.*);
+                };
+                fb.* = 0;
+                if (sb.bo != null) self.gpu.freeScanout(sb);
+            }
+            if (self.offscreen.fbo != 0) self.gpu.destroyTarget(&self.offscreen);
+            self.gpu.deinit();
+            self.gpu_ready = false;
+        }
+        if (self.mode_blob != 0) if (drm) |d| {
+            _ = d.destroyPropBlob(self.mode_blob);
+        };
+        self.mode_blob = 0;
+        if (self.cmds.len > 0) gpa.free(self.cmds);
+        self.cmds = &.{};
+        self.mode = .none;
+    }
+
+    fn closeFd(fd: *i32) void {
+        if (fd.* >= 0) _ = linux.close(fd.*);
+        fd.* = -1;
+    }
+
+    fn dropSoft(_: *OutputRenderer, s: *SoftSurface) void {
+        if (s.pixels.len > 0) gpa.free(s.pixels);
+        s.* = .{};
+    }
+
+    /// wl_server.CommitHook: copy or import what a surface committed.
+    pub fn commitHook(self: *OutputRenderer) wl_server.CommitHook {
+        return .{ .ctx = @ptrCast(self), .func = onCommit };
+    }
+
+    fn onCommit(ctx: ?*anyopaque, idx: u16, buf: wl_server.CommittedBuffer) void {
+        const self: *OutputRenderer = @ptrCast(@alignCast(ctx orelse return));
+        if (idx >= wl_server.MAX_SURFACES) return;
+        self.dirty = true;
+        switch (buf) {
+            .none => {
+                self.dropSoft(&self.soft_surfaces[idx]);
+                if (self.gpu_ready) self.gpu.dropSurface(idx);
+            },
+            .shm => |s| switch (self.mode) {
+                .none => {},
+                .soft => {
+                    const w: u32 = @intCast(s.width);
+                    const h: u32 = @intCast(s.height);
+                    const ss = &self.soft_surfaces[idx];
+                    if (ss.width != w or ss.height != h) {
+                        self.dropSoft(ss);
+                        ss.pixels = gpa.alloc(u32, @as(usize, w) * h) catch return;
+                        ss.width = w;
+                        ss.height = h;
+                    }
+                    ss.has_alpha = egl.formatHasAlpha(egl.shmFormatToFourcc(s.format));
+                    if (!egl.copyShmToArgb(s.pixels, s.format, w, h, @intCast(s.stride), ss.pixels)) self.dropSoft(ss);
+                },
+                .gpu => _ = self.gpu.uploadShm(idx, s.pixels, s.format, s.width, s.height, s.stride),
+            },
+            .dmabuf => |b| if (self.gpu_ready) {
+                const desc = dmabufDesc(b);
+                _ = self.gpu.importDmabuf(idx, &desc);
+            },
+        }
+    }
+
+    /// sgtg2_pool.TexOps for SGTG v2 images when the GPU is up.
+    pub fn texOps(self: *const OutputRenderer) ?sgtg2_pool.TexOps {
+        if (!self.gpu_ready or !egl.enabled) return null;
+        return .{ .uploadRgba = egl.Gpu.uploadRgbaTex, .deleteTex = egl.Gpu.deleteTex };
+    }
+
+    fn imageLookup(ctx: ?*anyopaque, surface_id: u64, image_id: u32) ?dl.TexSource {
+        const pool: *sgtg2_pool.Sgtg2Pool = @ptrCast(@alignCast(ctx orelse return null));
+        const im = pool.findImageTex(surface_id, image_id) orelse return null;
+        return .{ .gl = .{ .name = im.gl_tex, .external = im.gl_target != egl.GL_TEXTURE_2D } };
+    }
+
+    fn softLookup(ctx: ?*anyopaque, src: dl.TexSource) ?dl.SoftImage {
+        const self: *OutputRenderer = @ptrCast(@alignCast(ctx orelse return null));
+        return switch (src) {
+            .surface => |idx| blk: {
+                if (idx >= wl_server.MAX_SURFACES) break :blk null;
+                const s = &self.soft_surfaces[idx];
+                if (s.pixels.len == 0) break :blk null;
+                break :blk .{ .pixels = s.pixels, .width = s.width, .height = s.height, .stride_px = s.width, .has_alpha = s.has_alpha };
+            },
+            .gl => null,
+        };
+    }
+
+    /// Build this frame's draw list: each placed window (physical px) shows
+    /// its SGTG v2 slab when one is bound, else its surface's last buffer.
+    pub fn compose(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: i32) void {
+        self.list.reset(self.width, self.height, self.clear);
+        const s: f32 = @floatFromInt(@max(scale, 1));
+        const images: dl.ImageLookup = if (self.gpu_ready) .{ .ctx = @ptrCast(pool), .find = imageLookup } else .{};
+        for (wins) |w| {
+            const rect: dl.Rect = .{
+                .x = @as(f32, @floatFromInt(w.x)) * s,
+                .y = @as(f32, @floatFromInt(w.y)) * s,
+                .w = @as(f32, @floatFromInt(w.w)) * s,
+                .h = @as(f32, @floatFromInt(w.h)) * s,
+            };
+            if (pool.snapshotFor(w.win_id)) |snap| {
+                self.list.addSgtg2(.{ .surface_id = snap.surface_id, .hdr = &snap.slab.hdr, .meta = snap.res.meta, .slot = snap.res.slot }, rect, 1.0, self.atlas, images);
+                continue;
+            }
+            const ti = w.win_id -% 1;
+            if (ti >= wl.toplevels.len) continue;
+            const sidx = wl.toplevels[ti].surface_idx;
+            if (sidx >= wl.surfaces.len or !wl.surfaces[sidx].used) continue;
+            self.list.addSurface(sidx, rect, true, 0);
+        }
+    }
+
+    /// Execute the draw list. On DRM (`drm` with a selected pipe) draw into a
+    /// free scanout buffer and queue it with an atomic commit.
+    pub fn render(self: *OutputRenderer, drm: ?*const drm_dcp.DrmDevice) FrameReport {
+        var rep: FrameReport = .{ .cmds = self.list.len, .dropped = self.list.dropped };
+        switch (self.mode) {
+            .none => return rep,
+            .soft => {
+                const t: dl.SoftTarget = .{ .pixels = self.soft_fb, .width = self.width, .height = self.height, .stride_px = self.width };
+                const st = dl.rasterize(&self.list, &t, .{ .ctx = @ptrCast(self), .lookup = softLookup }, self.atlas);
+                rep.skipped = st.skipped;
+                rep.rendered = true;
+            },
+            .gpu => {
+                if (!self.gpu_ready) return rep;
+                if (drm != null and self.pipe != null) return self.renderScanout(drm.?, rep);
+                const st = self.gpu.draw(&self.list, &self.offscreen, self.atlas);
+                self.gpu.finish();
+                rep.skipped = st.skipped;
+                rep.rendered = true;
+            },
+        }
+        self.frames += 1;
+        self.dirty = false;
+        return rep;
+    }
+
+    /// Allocate GBM scanout buffers as DRM framebuffers for `pipe`'s mode.
+    pub fn setupScanout(self: *OutputRenderer, drm: *const drm_dcp.DrmDevice, pipe: drm_dcp.OutputPipe) !void {
+        if (!self.gpu_ready) return error.NoGpu;
+        self.pipe = pipe;
+        self.mode_blob = drm.createModeBlob(&pipe.mode) orelse return error.ModeBlobFailed;
+        self.state = .{ .slot_count = 2 };
+        for (0..self.state.slot_count) |i| {
+            self.scanout[i] = try self.gpu.allocScanout(pipe.width(), pipe.height(), egl.DRM_FORMAT_XRGB8888);
+            const d = &self.scanout[i].desc;
+            const mods: [4]u64 = @splat(d.planes[0].modifier);
+            self.fb_ids[i] = drm.addFb2(d.width, d.height, d.format, .{ self.scanout[i].handle, 0, 0, 0 }, .{ d.planes[0].pitch, 0, 0, 0 }, .{ d.planes[0].offset, 0, 0, 0 }, mods, if (d.planes[0].modifier != egl.DRM_FORMAT_MOD_INVALID) drm_dcp.DRM_MODE_FB_MODIFIERS else 0) orelse return error.AddFbFailed;
+        }
+    }
+
+    fn renderScanout(self: *OutputRenderer, drm: *const drm_dcp.DrmDevice, rep_in: FrameReport) FrameReport {
+        var rep = rep_in;
+        const pipe = &self.pipe.?;
+        const slot = self.state.acquire() orelse return rep;
+        // The buffer may still be on screen until its out-fence signals.
+        if (!drm_dcp.fenceSignaled(self.out_fences[slot])) return rep;
+        closeFd(&self.out_fences[slot]);
+        const st = self.gpu.draw(&self.list, &self.scanout[slot].target, self.atlas);
+        rep.skipped = st.skipped;
+        rep.rendered = true;
+        var in_fence = self.gpu.createFenceFd();
+        defer closeFd(&in_fence);
+        if (in_fence < 0) self.gpu.finish();
+        var out_fence: i32 = -1;
+        const frame: drm_dcp.FrameCommit = .{ .primary_fb_id = self.fb_ids[slot], .in_fence_fd = in_fence, .out_fence = &out_fence };
+        var batch: drm_dcp.AtomicBatch = .{};
+        const built = if (self.state.needs_modeset)
+            drm_dcp.buildModeset(&batch, pipe, self.mode_blob, frame)
+        else
+            drm_dcp.buildPageFlip(&batch, pipe, frame);
+        if (built and drm.commitBatchUser(&batch, self.state.commitFlags(), slot)) {
+            self.state.committed(slot);
+            // The previous front leaves the screen when this frame's out-fence signals.
+            if (self.state.front) |f| {
+                closeFd(&self.out_fences[f]);
+                self.out_fences[f] = out_fence;
+            } else closeFd(&out_fence);
+            rep.committed = true;
+        } else {
+            closeFd(&out_fence);
+            self.state.commitFailed();
+        }
+        self.frames += 1;
+        self.dirty = false;
+        return rep;
+    }
+
+    /// The composed pixels as 0xAARRGGBB (soft framebuffer, or read back from the GPU).
+    pub fn readback(self: *OutputRenderer, out: []u32) bool {
+        if (out.len < @as(usize, self.width) * self.height) return false;
+        return switch (self.mode) {
+            .none => false,
+            .soft => blk: {
+                @memcpy(out[0..self.soft_fb.len], self.soft_fb);
+                break :blk true;
+            },
+            .gpu => self.gpu_ready and self.gpu.readPixels(if (self.pipe != null) &self.scanout[self.state.front orelse 0].target else &self.offscreen, out),
+        };
+    }
+};
+
+fn dmabufDesc(b: *const wl_server.Buffer) egl.DmabufDesc {
+    var d: egl.DmabufDesc = .{ .width = @intCast(@max(b.width, 0)), .height = @intCast(@max(b.height, 0)), .format = b.format };
+    d.plane_count = b.dmabuf_plane_count;
+    for (0..@min(b.dmabuf_plane_count, 4)) |i| {
+        const p = b.dmabuf_planes[i];
+        d.planes[i] = .{ .fd = p.fd, .offset = p.offset, .pitch = p.stride, .modifier = p.modifier };
+    }
+    return d;
+}
+
 pub const NativeCompositor = struct {
     epoll_fd: i32 = -1,
     sgtg2_watcher: EpollFdWatcher = .{},
@@ -106,6 +425,9 @@ pub const NativeCompositor = struct {
     last_page_flip_seq: u32 = 0,
     watched_client_fds: [wl_server.MAX_CLIENTS]i32 = @splat(-1),
     last_layout_hash: u64 = 0,
+    placed: [wl_server.MAX_TOPLEVELS]scene_mod.PlacedWindow = undefined,
+    placed_count: usize = 0,
+    out: OutputRenderer = .{},
 
     fn epollAdd(self: *const NativeCompositor, fd: i32) void {
         if (self.epoll_fd < 0 or fd < 0) return;
@@ -123,6 +445,28 @@ pub const NativeCompositor = struct {
 
     /// Initialize headless native compositor (zero DRM/seatd required; full Wayland + SGTG v2 + epoll + evdev).
     pub fn initHeadless(self: *NativeCompositor, cfg: Config) !void {
+        try self.initCore(cfg);
+        errdefer self.deinit();
+        try self.initRenderer(cfg, -1);
+    }
+
+    /// Compose frames with `cfg.render` into `fd`'s GBM device (or offscreen with -1).
+    fn initRenderer(self: *NativeCompositor, cfg: Config, drm_fd: i32) !void {
+        if (cfg.render == .none) return;
+        try self.out.init(cfg.render, @intCast(self.wl.output_w), @intCast(self.wl.output_h), drm_fd);
+        if (cfg.text) {
+            const a = try std.heap.page_allocator.create(font.FontAtlas);
+            a.init();
+            if (a.isReady()) self.out.atlas = a else {
+                a.deinit();
+                std.heap.page_allocator.destroy(a);
+            }
+        }
+        self.wl.commit_hook = self.out.commitHook();
+        self.sgtg2.setTexOps(self.out.texOps());
+    }
+
+    fn initCore(self: *NativeCompositor, cfg: Config) !void {
         self.* = .{};
         hotswap.initDefaults();
         const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
@@ -153,7 +497,7 @@ pub const NativeCompositor = struct {
 
     /// Initialize DRM/KMS + seatd + uevent hotplug native compositor (bare-metal Apple M1 DCP).
     pub fn initDrm(self: *NativeCompositor, cfg: Config) !void {
-        try self.initHeadless(cfg);
+        try self.initCore(cfg);
         errdefer self.deinit();
 
         self.seat = try session.SeatdClient.connect(cfg.seatd_sock_path);
@@ -172,6 +516,11 @@ pub const NativeCompositor = struct {
             }
         }
         self.epollAdd(self.drm.fd);
+        try self.initRenderer(cfg, if (cfg.render == .gpu) self.drm.fd else -1);
+        if (cfg.render == .gpu) {
+            const pipe = drm_dcp.selectOutputPipe(&topo) orelse return error.NoOutputPipe;
+            try self.out.setupScanout(&self.drm, pipe);
+        }
 
         if (session.HotplugMonitor.open()) |hp| {
             self.hotplug = hp;
@@ -181,6 +530,13 @@ pub const NativeCompositor = struct {
 
     pub fn deinit(self: *NativeCompositor) void {
         self.sgtg2.deinit();
+        self.out.deinit(&self.drm);
+        if (self.out.atlas) |a| {
+            a.deinit();
+            std.heap.page_allocator.destroy(a);
+            self.out.atlas = null;
+        }
+        self.wl.commit_hook = .{};
         self.evdev_mgr.deinit();
         self.hotplug.close();
         if (self.drm_dev_id >= 0 and self.seat.fd >= 0) {
@@ -349,7 +705,10 @@ pub const NativeCompositor = struct {
         for (wins[0..count]) |w| {
             h = h *% 1315423911 ^ w.win_id ^ (@as(u64, @intCast(@max(w.w, 0))) << 16) ^ (@as(u64, @intCast(@max(w.x, 0))) << 32);
         }
+        @memcpy(self.placed[0..count], wins[0..count]);
+        self.placed_count = count;
         if (h != self.last_layout_hash) {
+            self.out.dirty = true;
             self.scene.stageLayout(wins[0..count], &.{}, @intCast(self.frame_count * 16));
             self.last_layout_hash = h;
         }
@@ -375,11 +734,14 @@ pub const NativeCompositor = struct {
                 .disable_seat => {
                     self.session_active = false;
                     _ = self.seat.disableSeatAck();
+                    self.out.state.pause();
                     stats.session_changed = true;
                 },
                 .enable_seat => {
                     self.session_active = true;
                     self.scene.full_damage = true;
+                    self.out.state.resumeSeat();
+                    self.out.dirty = true;
                     stats.session_changed = true;
                 },
                 else => {},
@@ -421,10 +783,23 @@ pub const NativeCompositor = struct {
             const n_drm = self.drm.readEvents(&drm_evs);
             stats.drm_events = n_drm;
             for (drm_evs[0..n_drm]) |de| switch (de) {
-                .flip_complete => |fc| self.last_page_flip_seq = fc.sequence,
+                .flip_complete => |fc| {
+                    self.last_page_flip_seq = fc.sequence;
+                    _ = self.out.state.flipComplete(fc.sequence);
+                },
                 .vblank => |vb| self.last_page_flip_seq = vb.sequence,
                 else => {},
             };
+        }
+
+        // 7. Compose and present when anything changed.
+        if (self.out.mode != .none and self.session_active) {
+            if (stats.sgtg2_woke) self.out.dirty = true;
+            if (self.out.dirty) {
+                self.sgtg2.uploadPendingImages();
+                self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
+                stats.frame = self.out.render(if (self.drm.fd >= 0) &self.drm else null);
+            }
         }
 
         self.frame_count += 1;

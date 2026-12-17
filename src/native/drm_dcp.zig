@@ -308,6 +308,7 @@ pub const DrmPlaneInfo = struct {
     prop_crtc_y: u32 = 0,
     prop_crtc_w: u32 = 0,
     prop_crtc_h: u32 = 0,
+    prop_in_fence_fd: u32 = 0,
 };
 
 pub const DrmCrtcInfo = struct {
@@ -320,6 +321,7 @@ pub const DrmCrtcInfo = struct {
     prop_active: u32 = 0,
     prop_mode_id: u32 = 0,
     prop_gamma_lut: u32 = 0,
+    prop_out_fence_ptr: u32 = 0,
 };
 
 pub const DrmConnectorInfo = struct {
@@ -331,6 +333,8 @@ pub const DrmConnectorInfo = struct {
     pref_w: u32 = 0,
     pref_h: u32 = 0,
     pref_vrefresh: u32 = 60,
+    /// The connector's first (preferred) mode, for the MODE_ID blob.
+    pref_mode: DrmModeModeInfo = .{},
     prop_crtc_id: u32 = 0,
 };
 
@@ -493,6 +497,226 @@ pub fn planAppleDcpPlanes(
     return plan;
 }
 
+// ---------------------------------------------------------------------------
+// One output's atomic pipeline: modeset, 2-plane page flip, fences
+// ---------------------------------------------------------------------------
+
+/// The connector, CRTC and planes one output's commits address, with the
+/// property ids each commit sets. Chosen from a DrmTopology by selectOutputPipe.
+pub const OutputPipe = struct {
+    connector_id: u32 = 0,
+    conn_prop_crtc_id: u32 = 0,
+    crtc: DrmCrtcInfo = .{},
+    primary: DrmPlaneInfo = .{},
+    overlay: ?DrmPlaneInfo = null,
+    mode: DrmModeModeInfo = .{},
+
+    pub fn width(self: *const OutputPipe) u32 {
+        return self.mode.hdisplay;
+    }
+    pub fn height(self: *const OutputPipe) u32 {
+        return self.mode.vdisplay;
+    }
+};
+
+/// The first connected connector with a mode, the first CRTC its primary
+/// plane can drive, and an overlay plane on that CRTC when there is one
+/// (the M1 DCP has exactly one). Null when a required property id is missing.
+pub fn selectOutputPipe(topo: *const DrmTopology) ?OutputPipe {
+    const conn = for (topo.connectors[0..topo.connector_count]) |c| {
+        if (c.connected and c.pref_mode.hdisplay > 0 and c.pref_mode.vdisplay > 0 and c.prop_crtc_id != 0) break c;
+    } else return null;
+    for (topo.crtcs[0..topo.crtc_count], 0..) |crtc, ci| {
+        if (crtc.prop_active == 0 or crtc.prop_mode_id == 0) continue;
+        const bit = @as(u32, 1) << @intCast(ci);
+        const primary = for (topo.planes[0..topo.plane_count]) |p| {
+            if (p.plane_type == DRM_PLANE_TYPE_PRIMARY and (p.possible_crtcs & bit) != 0) break p;
+        } else continue;
+        if (primary.prop_fb_id == 0 or primary.prop_crtc_id == 0) continue;
+        const overlay: ?DrmPlaneInfo = for (topo.planes[0..topo.plane_count]) |p| {
+            if (p.plane_type == DRM_PLANE_TYPE_OVERLAY and (p.possible_crtcs & bit) != 0 and p.prop_fb_id != 0) break p;
+        } else null;
+        return .{
+            .connector_id = conn.connector_id,
+            .conn_prop_crtc_id = conn.prop_crtc_id,
+            .crtc = crtc,
+            .primary = primary,
+            .overlay = overlay,
+            .mode = conn.pref_mode,
+        };
+    }
+    return null;
+}
+
+/// What one frame puts on screen: the composed primary buffer, optionally a
+/// video buffer on the overlay plane (planAppleDcpPlanes), and its fences.
+pub const FrameCommit = struct {
+    primary_fb_id: u32,
+    plan: DcpPlanePlan = .{},
+    /// A sync_file that signals when the GPU finished drawing the primary
+    /// buffer (egl_gles.Gpu.createFenceFd), or -1 to scan out without waiting.
+    in_fence_fd: i32 = -1,
+    /// Where the kernel writes a sync_file that signals when this frame
+    /// leaves the screen (the previous buffer may be reused), or null.
+    out_fence: ?*i32 = null,
+};
+
+fn fixed16(v: anytype) u64 {
+    return switch (@typeInfo(@TypeOf(v))) {
+        .float => @intFromFloat(@max(v, 0) * 65536.0),
+        else => @as(u64, @intCast(v)) << 16,
+    };
+}
+
+/// Put `fb_id` on plane `pl` at CRTC rect (x, y, w, h) from source rect `src` (pixels).
+fn addPlaneState(batch: *AtomicBatch, pl: DrmPlaneInfo, crtc_id: u32, fb_id: u32, src: plane.FBox, dst: clip.Box, in_fence_fd: i32) bool {
+    if (!batch.beginObj(pl.plane_id)) return false;
+    var ok = batch.addProp(pl.prop_fb_id, fb_id) and batch.addProp(pl.prop_crtc_id, crtc_id);
+    ok = ok and batch.addProp(pl.prop_src_x, fixed16(src.x)) and batch.addProp(pl.prop_src_y, fixed16(src.y));
+    ok = ok and batch.addProp(pl.prop_src_w, fixed16(src.w)) and batch.addProp(pl.prop_src_h, fixed16(src.h));
+    ok = ok and batch.addProp(pl.prop_crtc_x, @as(u64, @bitCast(@as(i64, dst.x)))) and batch.addProp(pl.prop_crtc_y, @as(u64, @bitCast(@as(i64, dst.y))));
+    ok = ok and batch.addProp(pl.prop_crtc_w, @intCast(@max(dst.w, 0))) and batch.addProp(pl.prop_crtc_h, @intCast(@max(dst.h, 0)));
+    if (ok and in_fence_fd >= 0 and pl.prop_in_fence_fd != 0) ok = batch.addProp(pl.prop_in_fence_fd, @as(u64, @bitCast(@as(i64, in_fence_fd))));
+    return ok;
+}
+
+/// True when sync_file `fd` has signalled (or is -1): a non-blocking poll.
+pub fn fenceSignaled(fd: i32) bool {
+    if (fd < 0) return true;
+    var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&pfd, 1, 0);
+    return linux.errno(rc) == .SUCCESS and rc > 0 and (pfd[0].revents & linux.POLL.IN) != 0;
+}
+
+fn addPlaneOff(batch: *AtomicBatch, pl: DrmPlaneInfo) bool {
+    return batch.beginObj(pl.plane_id) and batch.addProp(pl.prop_fb_id, 0) and batch.addProp(pl.prop_crtc_id, 0);
+}
+
+fn addFramePlanes(batch: *AtomicBatch, pipe: *const OutputPipe, frame: FrameCommit) bool {
+    const w = pipe.width();
+    const h = pipe.height();
+    if (pipe.crtc.prop_out_fence_ptr != 0) {
+        if (frame.out_fence) |p| {
+            p.* = -1;
+            if (!(batch.beginObj(pipe.crtc.crtc_id) and batch.addProp(pipe.crtc.prop_out_fence_ptr, @intFromPtr(p)))) return false;
+        }
+    }
+    const full_src: plane.FBox = .{ .x = 0, .y = 0, .w = @floatFromInt(w), .h = @floatFromInt(h) };
+    const full_dst: clip.Box = .{ .w = @intCast(w), .h = @intCast(h) };
+    if (!addPlaneState(batch, pipe.primary, pipe.crtc.crtc_id, frame.primary_fb_id, full_src, full_dst, frame.in_fence_fd)) return false;
+    if (pipe.overlay) |ov| {
+        if (frame.plan.overlay_active) {
+            return addPlaneState(batch, ov, pipe.crtc.crtc_id, frame.plan.overlay_fb_id, frame.plan.overlay_src, frame.plan.overlay_dst, -1);
+        }
+        return addPlaneOff(batch, ov);
+    }
+    return !frame.plan.overlay_active;
+}
+
+/// The first commit on an output: route the connector to the CRTC, set its
+/// mode (`mode_blob_id` from DrmDevice.createModeBlob) and activate it, with
+/// the frame's planes. Commit with DRM_MODE_ATOMIC_ALLOW_MODESET.
+pub fn buildModeset(batch: *AtomicBatch, pipe: *const OutputPipe, mode_blob_id: u32, frame: FrameCommit) bool {
+    batch.* = .{};
+    if (mode_blob_id == 0) return false;
+    if (!(batch.beginObj(pipe.connector_id) and batch.addProp(pipe.conn_prop_crtc_id, pipe.crtc.crtc_id))) return false;
+    if (!(batch.beginObj(pipe.crtc.crtc_id) and batch.addProp(pipe.crtc.prop_mode_id, mode_blob_id) and batch.addProp(pipe.crtc.prop_active, 1))) return false;
+    // OUT_FENCE_PTR goes on the CRTC object begun above, not a second one.
+    var f = frame;
+    if (pipe.crtc.prop_out_fence_ptr != 0) if (f.out_fence) |p| {
+        p.* = -1;
+        if (!batch.addProp(pipe.crtc.prop_out_fence_ptr, @intFromPtr(p))) return false;
+        f.out_fence = null;
+    };
+    return addFramePlanes(batch, pipe, f);
+}
+
+/// Every later frame: swap the planes' buffers. Commit with
+/// DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK.
+pub fn buildPageFlip(batch: *AtomicBatch, pipe: *const OutputPipe, frame: FrameCommit) bool {
+    batch.* = .{};
+    return addFramePlanes(batch, pipe, frame);
+}
+
+/// The page-flip state of one output's swapchain: which buffer the display
+/// shows (front), which a commit has queued (pending, at most one), and
+/// whether the next commit must be a modeset. Pure, so its transitions are
+/// unit-tested without a display; NativeCompositor drives it from commits,
+/// DRM flip events and seatd enable/disable.
+pub const ScanoutState = struct {
+    pub const SLOTS = 3;
+
+    slot_count: u8 = 2,
+    front: ?u8 = null,
+    pending: ?u8 = null,
+    needs_modeset: bool = true,
+    /// The seat is disabled (VT switched away): no commits until resume.
+    paused: bool = false,
+    submitted: u64 = 0,
+    completed: u64 = 0,
+    failed: u64 = 0,
+    last_sequence: u32 = 0,
+
+    /// A buffer to draw the next frame into: not on screen, not queued.
+    /// Null while a flip is pending (one in flight) or the seat is paused.
+    pub fn acquire(self: *const ScanoutState) ?u8 {
+        if (self.paused or self.pending != null) return null;
+        var i: u8 = 0;
+        while (i < self.slot_count) : (i += 1) {
+            if (self.front == null or self.front.? != i) return i;
+        }
+        return null;
+    }
+
+    /// The atomic flags for the next commit. Both ask for a flip event, so
+    /// a modeset completes through flipComplete like any flip.
+    pub fn commitFlags(self: *const ScanoutState) u32 {
+        return if (self.needs_modeset)
+            DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT
+        else
+            DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
+    }
+
+    /// The commit carrying `slot` was accepted: it shows at the next vblank.
+    pub fn committed(self: *ScanoutState, slot: u8) void {
+        std.debug.assert(self.pending == null and slot < self.slot_count);
+        self.pending = slot;
+        self.needs_modeset = false;
+        self.submitted += 1;
+    }
+
+    /// The kernel refused the commit; nothing changed on screen.
+    pub fn commitFailed(self: *ScanoutState) void {
+        self.failed += 1;
+    }
+
+    /// A DRM_EVENT_FLIP_COMPLETE arrived: the pending buffer is on screen.
+    /// Returns the buffer that left the screen (free to draw into again).
+    pub fn flipComplete(self: *ScanoutState, sequence: u32) ?u8 {
+        const p = self.pending orelse return null;
+        const old = self.front;
+        self.front = p;
+        self.pending = null;
+        self.completed += 1;
+        self.last_sequence = sequence;
+        return old;
+    }
+
+    /// seatd disabled the seat: DRM master is gone until resume.
+    pub fn pause(self: *ScanoutState) void {
+        self.paused = true;
+    }
+
+    /// seatd enabled the seat again: another client may have changed the
+    /// mode, so the next commit is a full modeset, and a flip queued before
+    /// the switch will not complete.
+    pub fn resumeSeat(self: *ScanoutState) void {
+        self.paused = false;
+        self.needs_modeset = true;
+        self.pending = null;
+    }
+};
+
 pub const DrmDevice = struct {
     fd: i32 = -1,
     atomic_enabled: bool = false,
@@ -570,6 +794,7 @@ pub const DrmDevice = struct {
                 if (self.findObjProp(crtc.crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE")) |p| ci.prop_active = p.prop_id;
                 if (self.findObjProp(crtc.crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID")) |p| ci.prop_mode_id = p.prop_id;
                 if (self.findObjProp(crtc.crtc_id, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT")) |p| ci.prop_gamma_lut = p.prop_id;
+                if (self.findObjProp(crtc.crtc_id, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR")) |p| ci.prop_out_fence_ptr = p.prop_id;
                 topo.crtcs[topo.crtc_count] = ci;
                 topo.crtc_count += 1;
             }
@@ -594,6 +819,7 @@ pub const DrmDevice = struct {
                     info.pref_w = modes[0].hdisplay;
                     info.pref_h = modes[0].vdisplay;
                     info.pref_vrefresh = if (modes[0].vrefresh > 0) modes[0].vrefresh else 60;
+                    info.pref_mode = modes[0];
                 }
                 if (self.findObjProp(conn.connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID")) |p| info.prop_crtc_id = p.prop_id;
                 topo.connectors[topo.connector_count] = info;
@@ -628,6 +854,7 @@ pub const DrmDevice = struct {
                 if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y")) |p| pi.prop_crtc_y = p.prop_id;
                 if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W")) |p| pi.prop_crtc_w = p.prop_id;
                 if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H")) |p| pi.prop_crtc_h = p.prop_id;
+                if (self.findObjProp(pl.plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD")) |p| pi.prop_in_fence_fd = p.prop_id;
 
                 const idx = topo.plane_count;
                 topo.planes[idx] = pi;
@@ -750,6 +977,43 @@ pub const DrmDevice = struct {
         };
         const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_ATOMIC, @intFromPtr(&req));
         return @as(isize, @bitCast(rc)) >= 0;
+    }
+
+    /// commitBatch with `user_data` echoed back in the commit's flip event.
+    pub fn commitBatchUser(self: *const DrmDevice, batch: *const AtomicBatch, flags: u32, user_data: u64) bool {
+        if (self.fd < 0 or !self.atomic_enabled) return false;
+        var req: DrmModeAtomic = .{
+            .flags = flags,
+            .count_objs = @intCast(batch.obj_len),
+            .objs_ptr = @intFromPtr(&batch.objs),
+            .count_props_ptr = @intFromPtr(&batch.prop_counts),
+            .props_ptr = @intFromPtr(&batch.props),
+            .prop_values_ptr = @intFromPtr(&batch.values),
+            .user_data = user_data,
+        };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_ATOMIC, @intFromPtr(&req));
+        return @as(isize, @bitCast(rc)) >= 0;
+    }
+
+    /// A property blob holding `mode`, for a CRTC's MODE_ID.
+    pub fn createModeBlob(self: *const DrmDevice, mode: *const DrmModeModeInfo) ?u32 {
+        if (self.fd < 0) return null;
+        var req: DrmCreateBlob = .{ .data = @intFromPtr(mode), .length = @sizeOf(DrmModeModeInfo) };
+        const rc = linux.ioctl(self.fd, DRM_IOCTL_MODE_CREATEPROPBLOB, @intFromPtr(&req));
+        if (@as(isize, @bitCast(rc)) < 0) return null;
+        return req.blob_id;
+    }
+
+    /// Replace the fence in syncobj `handle` with sync_file `sync_fd` (explicit sync import).
+    pub fn syncobjImportSyncFile(self: *const DrmDevice, handle: u32, sync_fd: i32) bool {
+        if (self.fd < 0 or handle == 0 or sync_fd < 0) return false;
+        var req: DrmSyncobjHandle = .{ .handle = handle, .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, .fd = sync_fd };
+        return @as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, @intFromPtr(&req)))) >= 0;
+    }
+
+    /// A sync_file for the fence syncobj `handle` holds now (explicit sync export).
+    pub fn syncobjExportSyncFile(self: *const DrmDevice, handle: u32) ?i32 {
+        return self.syncobjHandleToFd(handle, DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE);
     }
 
     pub fn commitBatch(self: *const DrmDevice, batch: *const AtomicBatch, flags: u32) bool {

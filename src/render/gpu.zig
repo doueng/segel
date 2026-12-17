@@ -2591,7 +2591,7 @@ pub const GpuRenderer = struct {
                     if (g.color) has_color = true;
                 }
             }
-            self.atlas.syncGpu();
+            self.atlas.syncGpu(c);
 
             const GL_BATCH_QUADS = 256;
             var gverts: [GL_BATCH_QUADS * 6 * 8]f32 = undefined;
@@ -2956,7 +2956,7 @@ pub const GpuRenderer = struct {
                     if (pl.g.color) has_color = true;
                 }
             }
-            self.atlas.syncGpu();
+            self.atlas.syncGpu(c);
 
             const GL_BATCH_QUADS = 256;
             var gverts: [GL_BATCH_QUADS * 6 * 8]f32 = undefined;
@@ -3250,7 +3250,7 @@ pub const GpuRenderer = struct {
                 }
             }
             if (n == 0) continue;
-            self.atlas.syncGpu();
+            self.atlas.syncGpu(c);
             // Uploading binds the atlas textures, so bind again below.
             bound = .none;
 

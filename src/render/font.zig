@@ -13,7 +13,6 @@
 //!   - Deterministic font directory fallback scanner (no fontconfig / libexpat)
 const std = @import("std");
 const sys = @import("sys");
-const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
 const emoji = @import("emoji.zig");
 const ttf = @import("ttf.zig");
@@ -146,7 +145,7 @@ const Shelf = struct {
     dirty: bool = false,
     dirty_y0: u32 = std.math.maxInt(u32),
     dirty_y1: u32 = 0,
-    gl_tex: c.GLuint = 0,
+    gl_tex: u32 = 0,
 
     fn alloc(self: *Shelf) bool {
         if (self.pixels != null) return true;
@@ -201,27 +200,32 @@ const Shelf = struct {
         info.h = @intCast(h);
     }
 
-    fn sync(self: *Shelf, format: c.GLenum) void {
+    /// Upload the dirty rows through `gl`, a namespace with the GLES2 entry
+    /// points and enums by their C names: wlroots' translated c.zig, or the
+    /// native backend's native/egl_gles.zig `gl`.
+    fn sync(self: *Shelf, comptime gl: type, format: u32) void {
         const pixels = self.pixels orelse return;
-        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
         if (self.gl_tex == 0) {
-            c.glGenTextures(1, &self.gl_tex);
-            c.glBindTexture(c.GL_TEXTURE_2D, self.gl_tex);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
-            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
-            c.glTexImage2D(c.GL_TEXTURE_2D, 0, @intCast(format), @intCast(self.width), @intCast(self.height), 0, format, c.GL_UNSIGNED_BYTE, pixels.ptr);
+            var tex: gl.GLuint = 0;
+            gl.glGenTextures(1, &tex);
+            self.gl_tex = tex;
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.gl_tex);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, @intCast(format), @intCast(self.width), @intCast(self.height), 0, format, gl.GL_UNSIGNED_BYTE, pixels.ptr);
             self.dirty = false;
             self.dirty_y0 = std.math.maxInt(u32);
             self.dirty_y1 = 0;
             return;
         }
         if (!self.dirty or self.dirty_y1 <= self.dirty_y0) return;
-        c.glBindTexture(c.GL_TEXTURE_2D, self.gl_tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.gl_tex);
         const h = self.dirty_y1 - self.dirty_y0;
         const off = @as(usize, self.dirty_y0) * self.width * self.bpp;
-        c.glTexSubImage2D(c.GL_TEXTURE_2D, 0, 0, @intCast(self.dirty_y0), @intCast(self.width), @intCast(h), format, c.GL_UNSIGNED_BYTE, pixels[off..].ptr);
+        gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, @intCast(self.dirty_y0), @intCast(self.width), @intCast(h), format, gl.GL_UNSIGNED_BYTE, pixels[off..].ptr);
         self.dirty = false;
         self.dirty_y0 = std.math.maxInt(u32);
         self.dirty_y1 = 0;
@@ -238,8 +242,8 @@ pub const FontAtlas = struct {
 
     alpha: Shelf = .{ .width = limits.atlas_width, .height = limits.atlas_height, .bpp = 1 },
     rgba: Shelf = .{ .width = color_atlas_w, .height = color_atlas_h, .bpp = 4 },
-    gl_tex: c.GLuint = 0,
-    gl_tex_color: c.GLuint = 0,
+    gl_tex: u32 = 0,
+    gl_tex_color: u32 = 0,
 
     // Open-addressed fixed glyph cache
     cache: [limits.glyph_cache_max]GlyphInfo = @splat(.{}),
@@ -595,9 +599,10 @@ pub const FontAtlas = struct {
         }
     };
 
-    pub fn syncGpu(self: *FontAtlas) void {
-        self.alpha.sync(c.GL_ALPHA);
-        self.rgba.sync(c.GL_RGBA);
+    /// Upload dirty atlas rows through `gl` (see Shelf.sync).
+    pub fn syncGpu(self: *FontAtlas, comptime gl: type) void {
+        self.alpha.sync(gl, gl.GL_ALPHA);
+        self.rgba.sync(gl, gl.GL_RGBA);
         self.gl_tex = self.alpha.gl_tex;
         self.gl_tex_color = self.rgba.gl_tex;
     }
