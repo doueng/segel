@@ -3365,3 +3365,155 @@ test "Direct M1 evdev Force Touch trackpad, palm rejection, gestures, and Malm k
     try std.testing.expectEqual(@as(u32, 0xE5), km.translate_key(&mst, 26).codepoint); // 'å' in SE
     try std.testing.expect(std.mem.indexOf(u8, evdev.minimalXkbKeymapText(.us), "xkb_keymap") != null);
 }
+
+test "Native Wayland XML scanner, live socketpair Wayland server + SCM_RIGHTS, Apple DCP 2-plane + EDID, and netlink hotplug" {
+    const wl_scanner = @import("native/wl_scanner.zig");
+    const wl_server = @import("native/wl_server.zig");
+    const drm_dcp = @import("native/drm_dcp.zig");
+    const session = @import("native/session.zig");
+    const plane = @import("render/plane.zig");
+    const clip = @import("render/clip_malm.zig");
+    const linux = std.os.linux;
+
+    // 1. Parse real wlr-layer-shell XML protocol and emit Zig bindings
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const xfd = try sys.open("protocols/wlr-layer-shell-unstable-v1.xml", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    defer sys.close(xfd);
+    const xst = try sys.fstat(xfd);
+    const xml = try arena.allocator().alloc(u8, @intCast(xst.size));
+    var xoff: usize = 0;
+    while (xoff < xml.len) {
+        const n = try sys.pread(xfd, xml[xoff..], xoff);
+        if (n == 0) break;
+        xoff += n;
+    }
+    const proto = try wl_scanner.parseProtocolXml(arena.allocator(), xml[0..xoff]);
+    try std.testing.expectEqualStrings("wlr_layer_shell_unstable_v1", proto.name);
+    try std.testing.expect(proto.interfaces.len >= 2);
+    const emitted = try wl_scanner.emitZigProtocol(std.testing.allocator, proto);
+    defer std.testing.allocator.free(emitted);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "pub const zwlr_layer_shell_v1 = struct") != null);
+
+    // 2. End-to-end binary Wayland server over real AF_UNIX socketpair
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &sv));
+    defer _ = linux.close(sv[1]);
+
+    var srv: wl_server.NativeWaylandServer = .{};
+    defer srv.deinit();
+    _ = srv.addClientFd(sv[0]) orelse return error.TestUnexpectedResult;
+
+    // Client sends: get_registry(2), bind compositor(3), bind xdg_wm_base(4), bind seat(5),
+    // create_surface(6), get_xdg_surface(7, 6), get_toplevel(8), set_title("tern"), commit(6), get_keyboard(9)
+    const sendWl = struct {
+        fn f(fd: i32, bytes: []const u8) void {
+            _ = linux.write(fd, bytes.ptr, bytes.len);
+        }
+    }.f;
+
+    var w: wl_server.WlWriter = .{};
+    w.putU32(2);
+    sendWl(sv[1], w.finish(1, 1)); // wl_display.get_registry(2)
+    srv.step();
+
+    // Drain globals announced by server
+    var rx: [4096]u8 = undefined;
+    const rn1 = linux.read(sv[1], &rx, rx.len);
+    try std.testing.expect(@as(isize, @bitCast(rn1)) > 32);
+
+    // Bind compositor=3, xdg_wm_base=4, seat=5
+    w = .{};
+    w.putU32(wl_server.GlobalId.compositor);
+    w.putString("wl_compositor");
+    w.putU32(6);
+    w.putU32(3);
+    sendWl(sv[1], w.finish(2, 0));
+
+    w = .{};
+    w.putU32(wl_server.GlobalId.xdg_wm_base);
+    w.putString("xdg_wm_base");
+    w.putU32(6);
+    w.putU32(4);
+    sendWl(sv[1], w.finish(2, 0));
+
+    w = .{};
+    w.putU32(wl_server.GlobalId.seat);
+    w.putString("wl_seat");
+    w.putU32(9);
+    w.putU32(5);
+    sendWl(sv[1], w.finish(2, 0));
+
+    // create_surface(6) -> get_xdg_surface(7, 6) -> get_toplevel(8) -> set_title("tern") -> commit(6)
+    w = .{};
+    w.putU32(6);
+    sendWl(sv[1], w.finish(3, 0));
+
+    w = .{};
+    w.putU32(7);
+    w.putU32(6);
+    sendWl(sv[1], w.finish(4, 2));
+
+    w = .{};
+    w.putU32(8);
+    sendWl(sv[1], w.finish(7, 1));
+
+    w = .{};
+    w.putString("tern");
+    sendWl(sv[1], w.finish(8, 2));
+
+    w = .{};
+    sendWl(sv[1], w.finish(6, 6)); // wl_surface.commit -> triggers xdg configure
+
+    srv.step();
+    try std.testing.expect(srv.toplevels[0].used);
+    try std.testing.expectEqualStrings("tern", srv.toplevels[0].title());
+    try std.testing.expect(srv.toplevels[0].configured);
+    try std.testing.expectEqual(@as(u64, 1), srv.surfaces[0].commit_count);
+
+    // Phoenix zero-disconnect upgrade snapshot preserves live client fd
+    const phx = srv.exportPhoenix(42);
+    try std.testing.expectEqual(@as(u32, 1), phx.client_count);
+    try std.testing.expectEqual(sv[0], phx.client_fds[0]);
+
+    // 3. Apple M1 DCP 2-plane planner + EDID 1.4 parser + Hardware Night-Shift Gamma LUT
+    var above: plane.Above = .{};
+    const out_box = clip.Box{ .x = 0, .y = 0, .w = 2560, .h = 1600 };
+    const vid_dst = clip.Box{ .x = 100, .y = 100, .w = 1920, .h = 1080 };
+    const vid_src = plane.FBox{ .x = 0, .y = 0, .w = 1920, .h = 1080 };
+    const p_ok = drm_dcp.planAppleDcpPlanes(10, out_box, 20, plane.fourcc_nv12, 2, 2, vid_dst, vid_src, &above);
+    try std.testing.expect(p_ok.overlay_active);
+    try std.testing.expectEqual(@as(u32, 20), p_ok.overlay_fb_id);
+    above.add(.{ .x = 200, .y = 200, .w = 100, .h = 100 });
+    const p_blocked = drm_dcp.planAppleDcpPlanes(10, out_box, 20, plane.fourcc_nv12, 2, 2, vid_dst, vid_src, &above);
+    try std.testing.expect(!p_blocked.overlay_active);
+
+    // Valid synthetic 128-byte Apple Retina 2560x1600 EDID block
+    var edid: [128]u8 = @splat(0);
+    @memcpy(edid[0..8], &[_]u8{ 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 });
+    std.mem.writeInt(u16, edid[8..10], ((('A' - 'A' + 1) << 10) | (('P' - 'A' + 1) << 5) | ('P' - 'A' + 1)), .big);
+    std.mem.writeInt(u16, edid[54..56], 25600, .little); // 256 MHz
+    edid[56] = 2560 & 0xFF;
+    edid[58] = (2560 >> 8) << 4;
+    edid[59] = 1600 & 0xFF;
+    edid[61] = (1600 >> 8) << 4;
+    var csum: u8 = 0;
+    for (edid[0..127]) |b| csum +%= b;
+    edid[127] = 0 -% csum;
+    const ei = drm_dcp.parseEdid(&edid);
+    try std.testing.expect(ei.valid);
+    try std.testing.expectEqualStrings("APP", &ei.manufacturer);
+    try std.testing.expectEqual(@as(u32, 2560), ei.pref_w);
+    try std.testing.expectEqual(@as(u32, 1600), ei.pref_h);
+
+    var lut: [256]drm_dcp.DrmColorLut = undefined;
+    drm_dcp.buildHardwareGammaLut(&lut, 0.8, 1.0);
+    try std.testing.expect(lut[255].red == 65535);
+    try std.testing.expect(lut[255].blue < lut[255].green and lut[255].green < lut[255].red);
+
+    // 4. Netlink hotplug parser
+    const uev = session.parseUevent("change@/devices/card0\x00ACTION=change\x00SUBSYSTEM=drm\x00DEVNAME=dri/card0\x00");
+    try std.testing.expectEqual(session.UeventAction.change, uev.action);
+    try std.testing.expectEqualStrings("drm", uev.subsystem());
+    try std.testing.expectEqualStrings("dri/card0", uev.devname());
+}

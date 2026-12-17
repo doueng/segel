@@ -225,6 +225,7 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/bridge/dbus_wire.malm", "src/bridge/dbus_wire_malm.zig" },
     .{ "src/hal/roder.malm", "src/hal/roder_malm.zig" },
     .{ "src/hal/wl_hooks.malm", "src/hal/wl_hooks_malm.zig" },
+    .{ "src/native/wl_wire.malm", "src/native/wl_wire_malm.zig" },
 };
 
 const system_libs = [_][]const u8{
