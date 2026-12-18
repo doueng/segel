@@ -201,6 +201,83 @@
   "The OSD pill's logical width and height."
   [270 46])
 
+(def osd-icon-size
+  "The OSD icon's logical width and height: every icon draws in this box."
+  [23 20])
+
+(defn- mix
+  "Opaque #RRGGBB T of the way from hex A to hex B (overlapping dots of a
+  translucent colour would show their seams)."
+  [a b t]
+  (let [ch (fn [h i] (Integer/parseInt (subs (str/replace h "#" "") i (+ i 2)) 16))]
+    (apply str "#" (for [i [0 2 4]]
+                      (format "%02x" (Math/round (+ (* (- 1.0 t) (ch a i)) (* t (ch b i)))))))))
+
+(defn- dot
+  "An absolutely placed rounded rect at X Y, W by H, filled with FILL: the
+  OSD icons' only primitive. Radius R defaults to fully round."
+  ([x y w h fill] (dot x y w h fill (/ (min w h) 2.0)))
+  ([x y w h fill r]
+   {:kind :box :position :absolute :left x :top y :width w :height h :radius r :bg fill}))
+
+(defn- stroke
+  "A round-capped line W wide from [X0 Y0] to [X1 Y1]: dots close enough to
+  read as one stroke."
+  [[x0 y0] [x1 y1] w fill]
+  (let [n (max 1 (long (Math/ceil (/ (Math/sqrt (+ (Math/pow (- x1 x0) 2) (Math/pow (- y1 y0) 2))) (/ w 6.0)))))]
+    (for [i (range (inc n)) :let [t (/ i (double n))]]
+      (dot (- (+ x0 (* t (- x1 x0))) (/ w 2.0)) (- (+ y0 (* t (- y1 y0))) (/ w 2.0)) w w fill))))
+
+(defn- arc
+  "A round-capped arc W wide about [CX CY] at radius R from angle A0 to A1
+  (radians, 0 pointing right)."
+  [[cx cy] r a0 a1 w fill]
+  (let [n (max 1 (long (Math/ceil (/ (* r (- a1 a0)) (/ w 6.0)))))]
+    (for [i (range (inc n)) :let [a (+ a0 (* (- a1 a0) (/ i (double n))))]]
+      (dot (- (+ cx (* r (Math/cos a))) (/ w 2.0)) (- (+ cy (* r (Math/sin a))) (/ w 2.0)) w w fill))))
+
+(defn osd-icon
+  "Nodes for the OSD icon ICON (segel.levels/volume-icon or brightness-icon),
+  drawn in the accent from rounded rects so every level has one stroke
+  weight and box at any font: a speaker whose three waves light with the
+  level (a dimmed speaker and a cross when muted), or a sun whose rays
+  grow from dots to strokes. Any other label (a string from an older config)
+  is text."
+  [icon]
+  (let [[w h] osd-icon-size
+        on (color :accent)
+        off (mix (color :accent) (color :bg) 0.6)
+        sw 2.2
+        cy (/ h 2.0)
+        box (fn [children] {:kind :box :width w :height h :children (vec children)})]
+    (case icon
+      (:volume-muted :volume-low :volume-medium :volume-high)
+      (let [lit ({:volume-muted 0 :volume-low 1 :volume-medium 2 :volume-high 3} icon)
+            body (if (zero? lit) (color :text-dim) on)
+            cone (for [x (range 4 9.01 0.5)
+                       :let [half (+ 3 (* 5 (/ (- x 4) 5.0)))]]
+                   (dot x (- cy half) 1 (* 2 half) body 0.5))]
+        (box (concat [(dot 0.5 (- cy 3) 5 6 body 1.5)]
+                     cone
+                     (if (zero? lit)
+                       (concat (stroke [14 (- cy 3.5)] [20.5 (+ cy 3.5)] sw body)
+                               (stroke [14 (+ cy 3.5)] [20.5 (- cy 3.5)] sw body))
+                       (mapcat (fn [i r] (arc [8 cy] r (- (/ Math/PI 4)) (/ Math/PI 4) sw (if (< i lit) on off)))
+                               (range 3) [6 9.5 13])))))
+      (:brightness-low :brightness-high)
+      (let [high? (= icon :brightness-high)
+            c [(/ w 2.0) cy]
+            core 7]
+        (box (concat [(dot (- (first c) (/ core 2.0)) (- cy (/ core 2.0)) core core on)]
+                     (mapcat (fn [k]
+                               (let [a (* k (/ Math/PI 4))
+                                     at (fn [r] [(+ (first c) (* r (Math/cos a))) (+ cy (* r (Math/sin a)))])]
+                                 (if high?
+                                   (stroke (at 6.5) (at 9) sw on)
+                                   (stroke (at 7.5) (at 7.5) sw on))))
+                             (range 8)))))
+      {:kind :text :text (str icon) :width 42 :font-size (size :sm) :bold true :color on})))
+
 (defn- osd-node
   "The volume or brightness pill, at the bottom centre: clear of the
   notifications in the top-right corner and of the tab bars along the top.
@@ -224,7 +301,7 @@
              :position :absolute
              :left left :top top
              :children
-             [{:kind :text :text (or label "🔊") :width 18 :font-size (size :md) :color (color :accent)}
+             [(osd-icon (or label :volume-high))
               {:kind :progress :grow true :height 6
                :value (if muted? 0.0 (/ (double pct) 100.0))
                :fill (color :accent) :track (color :raised)}

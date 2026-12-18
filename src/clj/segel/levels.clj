@@ -51,19 +51,21 @@
          (try (sort (map str (fs/list-dir dir))) (catch Exception _ nil)))))
 
 (defn volume-icon
-  "The OSD's volume icon for PERCENT: muted (or at 0) 🔇, then 🔈 up to a
-  third, 🔉 up to two thirds and 🔊 above."
+  "The OSD's volume icon for PERCENT, which segel.ui draws: :volume-muted when
+  muted or at 0, then :volume-low up to a third, :volume-medium up to two
+  thirds and :volume-high above."
   [percent muted?]
   (let [pct (or (clamp-percent percent) 0)]
-    (cond (or muted? (zero? pct)) "🔇"
-          (<= pct 33) "🔈"
-          (<= pct 66) "🔉"
-          :else "🔊")))
+    (cond (or muted? (zero? pct)) :volume-muted
+          (<= pct 33) :volume-low
+          (<= pct 66) :volume-medium
+          :else :volume-high)))
 
 (defn brightness-icon
-  "The OSD's brightness icon for PERCENT: 🔅 up to half, 🔆 above."
+  "The OSD's brightness icon for PERCENT, which segel.ui draws:
+  :brightness-low up to half, :brightness-high above."
   [percent]
-  (if (<= (or (clamp-percent percent) 0) 50) "🔅" "🔆"))
+  (if (<= (or (clamp-percent percent) 0) 50) :brightness-low :brightness-high))
 
 (defn sink-volume []
   (parse-wpctl-volume (run "wpctl" "get-volume" "@DEFAULT_AUDIO_SINK@")))

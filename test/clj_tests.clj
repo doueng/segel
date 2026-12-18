@@ -568,17 +568,29 @@
       (is (nil? (levels/backlight-percent (str d "/missing"))))
       (babashka.fs/delete-tree d)))
   (testing "the label is an icon for the level: muted or 0, up to a third, two thirds, above"
-    (is (= ["🔇" "🔇" "🔈" "🔈" "🔉" "🔉" "🔊" "🔊" "🔊"]
+    (is (= [:volume-muted :volume-muted :volume-low :volume-low :volume-medium :volume-medium :volume-high :volume-high :volume-high]
            (map (fn [[p m]] (levels/volume-icon p m))
                 [[55 true] [0 false] [1 false] [33 false] [34 false] [66 false] [67 false] [100 false] [150 false]])))
-    (is (= ["🔅" "🔅" "🔆" "🔆"] (map levels/brightness-icon [0 50 51 100]))))
+    (is (= [:brightness-low :brightness-low :brightness-high :brightness-high] (map levels/brightness-icon [0 50 51 100]))))
+  (testing "each icon is drawn, not text, its own picture, and the louder the more bars light"
+    (let [icons [:volume-muted :volume-low :volume-medium :volume-high :brightness-low :brightness-high]
+          drawn (map ui/osd-icon icons)
+          lit (fn [icon] (count (filter #(= (get-in (ui/tokens) [:color :accent]) (:bg %))
+                                        (:children (ui/osd-icon icon)))))]
+      (is (every? #(and (= :box (:kind %)) (seq (:children %))) drawn))
+      (is (= (count icons) (count (set drawn))))
+      (is (zero? (lit :volume-muted)))
+      (is (apply < (map lit [:volume-muted :volume-low :volume-medium :volume-high])))
+      (is (< (lit :brightness-low) (lit :brightness-high)))
+      (is (= {:kind :text :text "Vol"} (select-keys (ui/osd-icon "Vol") [:kind :text])))))
   (testing "the OSD pill shows the level, Off when muted, bar clamped"
     (let [texts #(vec (keep (fn [n] (when (= :text (:kind n)) (:text n)))
                             (tree-seq map? :children (ui/build-ui-tree {:osd %} [1600 1000]))))
           bar #(some (fn [n] (when (= :progress (:kind n)) (:value n)))
                      (tree-seq map? :children (ui/build-ui-tree {:osd %} [1600 1000])))]
-      (is (= ["🔉" "55%"] (texts {:label "🔉" :percent 55 :muted? false})))
-      (is (= ["🔇" "Off"] (texts {:label "🔇" :percent 55 :muted? true})))
+      (is (= ["55%"] (texts {:label :volume-medium :percent 55 :muted? false})))
+      (is (= ["Off"] (texts {:label :volume-muted :percent 55 :muted? true})))
+      (is (= ["Vol" "55%"] (texts {:label "Vol" :percent 55 :muted? false})))
       (is (= 0.0 (bar {:label "Vol" :percent 55 :muted? true})))
       (is (= 1.0 (bar {:label "Vol" :percent 150 :muted? false}))))))
 
