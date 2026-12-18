@@ -9,6 +9,7 @@ const emoji_mod = @import("render/emoji.zig");
 test {
     _ = @import("render/plane.zig");
     _ = @import("hotswap.zig");
+    _ = @import("hal/sched_focus.zig");
     _ = @import("native/session.zig");
     _ = @import("native/drm_dcp.zig");
     _ = @import("native/draw_list.zig");

@@ -20,6 +20,7 @@ const ui_mod = @import("../render/ui.zig");
 const gpu_mod = @import("../render/gpu.zig");
 const sgtg2_pool = @import("../render/sgtg2_pool.zig");
 const roder_mod = @import("roder.zig");
+const sched_focus_mod = @import("sched_focus.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
 const greetd_mod = @import("../bridge/greetd.zig");
@@ -430,6 +431,7 @@ pub const Compositor = struct {
     client_scale: f32 = 0,
     gpu: gpu_mod.GpuRenderer = .{},
     roder: roder_mod.RoderClient = .{},
+    sched_focus: sched_focus_mod.SchedFocus = .{},
     ipc: ipc_mod.IpcServer = .{},
     ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = @splat(.{}),
     dbus: dbus_mod.DbusNotifications = .{},
@@ -738,6 +740,7 @@ pub const Compositor = struct {
 
     pub fn deinit(self: *Compositor) void {
         self.running = false;
+        self.sched_focus.deinit();
         self.dbus.close();
         self.ipcUnwatchAll();
         self.ipc.stop();
@@ -1139,6 +1142,15 @@ pub const Compositor = struct {
         }
     }
 
+    fn surfacePid(surf: ?*c.wlr_surface) u32 {
+        const s = surf orelse return 0;
+        const res = s.resource orelse return 0;
+        const client = c.wl_resource_get_client(res) orelse return 0;
+        var pid: c.pid_t = 0;
+        c.wl_client_get_credentials(client, &pid, null, null);
+        return if (pid > 0) @intCast(pid) else 0;
+    }
+
     /// Focus a window by integer ID: updates seat keyboard focus immediately for
     /// zero-latency typing, pushes `focus <class>\n` to /run/roder.sock, and
     /// synchronizes xdg_toplevel.activated atomically with any pending layout barrier.
@@ -1170,11 +1182,13 @@ pub const Compositor = struct {
                 else
                     c.wlr_seat_keyboard_notify_enter(seat, ls_surf, null, 0, null);
             }
+            self.sched_focus.setFocus(surfacePid(ls_surf), 0);
             return;
         }
         if (win_id == 0) {
             c.wlr_seat_keyboard_notify_clear_focus(seat);
             self.roder.pushFocus("");
+            self.sched_focus.setFocus(0, 0);
             return;
         }
         const win = self.getWindowById(win_id) orelse return;
@@ -1196,6 +1210,7 @@ pub const Compositor = struct {
             c.wlr_seat_keyboard_notify_enter(seat, tl.*.base.*.surface, null, 0, null);
         }
         self.roder.pushFocus(win.appIdSlice());
+        self.sched_focus.setFocus(surfacePid(tl.*.base.*.surface), 0);
     }
 
     pub fn closeWindow(self: *Compositor, win_id: u64) void {
@@ -2270,6 +2285,8 @@ pub const Compositor = struct {
         if (snapping) self.scene.markFullDamage();
         // Tab pills springing to their places (T440) draw every frame too.
         const springing = self.scene.tickUi(nowMs(), slot.scale);
+        const refresh_mhz: u32 = if (out.refresh > 0) @intCast(out.refresh) else 60000;
+        self.sched_focus.publishFrame(refresh_mhz, gliding or springing or snapping);
         self.auditFrame();
         self.fullDamageIfShared();
         self.gpu.force_frame = slot.copy_wanted;
