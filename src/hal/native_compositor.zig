@@ -987,6 +987,68 @@ pub const NativeCompositor = struct {
             self.hotplug = hp;
             self.epollAdd(self.hotplug.fd);
         } else |_| {}
+
+        _ = self.scanInputDevices("/dev/input");
+    }
+
+    /// Open a single `/dev/input/eventN` node through the active session (seatd/elogind)
+    /// and attach it to `evdev_mgr`. Deduplicates by path and skips real evdev devices
+    /// with no key/pointer/touchpad/switch capability.
+    pub fn openInputDevice(self: *NativeCompositor, path: []const u8) bool {
+        if (self.seat.fd() < 0) return false;
+        if (self.evdev_mgr.findByPath(path) != null) return false;
+        const opened = self.seat.openDevice(path) catch return false;
+        var dev = evdev.EvdevDevice.initFromFd(opened.fd);
+        if (dev.is_evdev and dev.kind == .unknown) {
+            dev.close();
+            _ = self.seat.closeDevice(opened.device_id);
+            return false;
+        }
+        dev.km.layout = self.wl.layout;
+        const slot = self.evdev_mgr.addDevice(dev, opened.device_id, path) orelse {
+            dev.close();
+            _ = self.seat.closeDevice(opened.device_id);
+            return false;
+        };
+        self.evdev_mgr.slots[slot].session_owned = true;
+        const attached = &self.evdev_mgr.slots[slot].dev;
+        if (attached.name_len > 0) {
+            var lbuf: [256]u8 = undefined;
+            if (std.fmt.bufPrint(&lbuf, "segel: input: {s} \"{s}\" ({s})\n", .{ @tagName(attached.kind), attached.name(), path })) |line| {
+                _ = linux.write(2, line.ptr, line.len);
+            } else |_| {}
+        }
+        return true;
+    }
+
+    /// Enumerate all `eventN` nodes in `dir_path` (sorted ascending) and open each via the session.
+    pub fn scanInputDevices(self: *NativeCompositor, dir_path: [*:0]const u8) usize {
+        var nums: [evdev.EvdevManager.MAX_DEVICES * 2]u32 = undefined;
+        const count = session.listInputEventNodes(dir_path, &nums);
+        const dir_slice = std.mem.span(dir_path);
+        var opened: usize = 0;
+        for (nums[0..count]) |num| {
+            var pbuf: [160]u8 = undefined;
+            const full = std.fmt.bufPrint(&pbuf, "{s}/event{d}", .{ dir_slice, num }) catch continue;
+            if (self.openInputDevice(full)) opened += 1;
+        }
+        return opened;
+    }
+
+    fn reopenPausedInputDevices(self: *NativeCompositor) void {
+        if (self.seat.fd() < 0) return;
+        for (&self.evdev_mgr.slots) |*s| {
+            if (!s.used or !s.paused or s.path_len == 0) continue;
+            var pbuf: [128]u8 = s.path_buf;
+            const p = pbuf[0..s.path_len];
+            const old_id = s.dev_id;
+            const opened = self.seat.openDevice(p) catch continue;
+            if (old_id >= 0) _ = self.seat.closeDevice(old_id);
+            s.dev_id = opened.device_id;
+            if (!self.evdev_mgr.resumeDeviceByDevId(opened.device_id, opened.fd)) {
+                _ = linux.close(opened.fd);
+            }
+        }
     }
 
     pub fn deinit(self: *NativeCompositor) void {
@@ -1004,6 +1066,11 @@ pub const NativeCompositor = struct {
             self.out.atlas = null;
         }
         self.wl.commit_hook = .{};
+        if (self.seat.fd() >= 0) {
+            for (self.evdev_mgr.slots) |s| {
+                if (s.used and s.session_owned and s.dev_id >= 0) _ = self.seat.closeDevice(s.dev_id);
+            }
+        }
         self.evdev_mgr.deinit();
         self.hotplug.close();
         if (self.drm_dev_id >= 0 and self.seat.fd() >= 0) {
@@ -1024,6 +1091,19 @@ pub const NativeCompositor = struct {
         self.seat = .{ .seatd = session.SeatdClient.initFromFd(fd) };
         self.session_active = self.seat.isActive();
         self.epollAdd(self.seat.fd());
+    }
+
+    /// Attach an external elogind D-Bus client fd (for deterministic VT-switch testing).
+    pub fn attachElogindFd(self: *NativeCompositor, fd: i32) void {
+        self.seat = .{ .elogind = session.ElogindClient.initFromFd(fd) };
+        self.session_active = self.seat.isActive();
+        self.epollAdd(self.seat.fd());
+    }
+
+    /// Attach an external uevent datagram fd (for deterministic hotplug testing).
+    pub fn attachHotplugFd(self: *NativeCompositor, fd: i32) void {
+        self.hotplug = .{ .fd = fd };
+        self.epollAdd(self.hotplug.fd);
     }
 
     /// Attach an external DRM fd (or mock pipe fd in tests).
@@ -1328,7 +1408,7 @@ pub const NativeCompositor = struct {
         // 0. Secure Attention Overlay (biogate /run/biogate/sao.sock) before input/compose
         self.tickSao(monoMs());
 
-        // 1. Session VT switch events (suspend/resume)
+        // 1. Session VT switch events (suspend/resume) and elogind device fd swaps
         while (self.seat.pollEvent()) |sev| {
             switch (sev) {
                 .disable_seat => {
@@ -1339,10 +1419,26 @@ pub const NativeCompositor = struct {
                 },
                 .enable_seat => {
                     self.session_active = true;
+                    if (self.seat == .seatd) self.reopenPausedInputDevices();
                     self.scene.full_damage = true;
                     self.out.state.resumeSeat();
                     self.out.dirty = true;
                     stats.session_changed = true;
+                },
+                .device_paused => |p| {
+                    if (p.gone) {
+                        _ = self.evdev_mgr.removeDeviceByDevId(p.device_id);
+                    } else {
+                        _ = self.evdev_mgr.suspendDeviceByDevId(p.device_id);
+                    }
+                },
+                .device_resumed => |r| {
+                    if (!self.evdev_mgr.resumeDeviceByDevId(r.device_id, r.fd)) {
+                        _ = linux.close(r.fd);
+                    }
+                },
+                .device_opened => |d| if (d.fd >= 0) {
+                    _ = linux.close(d.fd);
                 },
                 else => {},
             }
@@ -1350,11 +1446,28 @@ pub const NativeCompositor = struct {
 
         // 2. Netlink hotplug events
         while (self.hotplug.pollEvent()) |uev| {
-            if (std.mem.eql(u8, uev.subsystem(), "input") and uev.action == .remove) {
-                var pbuf: [160]u8 = undefined;
-                if (std.fmt.bufPrint(&pbuf, "/dev/{s}", .{uev.devname()})) |full| {
-                    _ = self.evdev_mgr.removeDeviceByPath(full);
-                } else |_| {}
+            if (std.mem.eql(u8, uev.subsystem(), "input")) {
+                const dn = uev.devname();
+                const base = if (std.mem.lastIndexOfScalar(u8, dn, '/')) |slash| dn[slash + 1 ..] else dn;
+                if (session.isEventNodeName(base)) {
+                    var pbuf: [160]u8 = undefined;
+                    if (std.fmt.bufPrint(&pbuf, "/dev/{s}", .{dn})) |full| {
+                        switch (uev.action) {
+                            .add => _ = self.openInputDevice(full),
+                            .remove => {
+                                var dev_id: i32 = -1;
+                                if (self.evdev_mgr.findByPath(full)) |idx| {
+                                    if (self.evdev_mgr.slots[idx].session_owned) {
+                                        dev_id = self.evdev_mgr.slots[idx].dev_id;
+                                    }
+                                }
+                                _ = self.evdev_mgr.removeDeviceByPath(full);
+                                if (dev_id >= 0) _ = self.seat.closeDevice(dev_id);
+                            },
+                            else => {},
+                        }
+                    } else |_| {}
+                }
             }
         }
 

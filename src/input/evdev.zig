@@ -114,11 +114,23 @@ fn isMultiFinger(g: gesture.GestureKind) bool {
     };
 }
 
+/// Ensure `fd` has `O_NONBLOCK` set so non-blocking evdev drains never stall.
+pub fn setNonBlock(fd: i32) void {
+    if (fd < 0) return;
+    const fl = linux.fcntl(fd, linux.F.GETFL, 0);
+    if (@as(isize, @bitCast(fl)) < 0) return;
+    const nb: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+    if ((fl & nb) == 0) {
+        _ = linux.fcntl(fd, linux.F.SETFL, fl | nb);
+    }
+}
+
 pub const EvdevDevice = struct {
     fd: i32 = -1,
     kind: DeviceKind = .unknown,
     bus_type: u16 = 0,
     is_virtual: bool = false,
+    is_evdev: bool = false,
     name_buf: [128]u8 = @splat(0),
     name_len: usize = 0,
 
@@ -132,6 +144,10 @@ pub const EvdevDevice = struct {
     // Keyboard state
     km: keymap.ModState = .{},
 
+    pub fn name(self: *const EvdevDevice) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
     pub fn close(self: *EvdevDevice) void {
         if (self.fd >= 0) {
             _ = linux.close(self.fd);
@@ -141,6 +157,7 @@ pub const EvdevDevice = struct {
 
     /// Classify a newly opened `/dev/input/eventN` fd via EVIOCGBIT/EVIOCGABS ioctls.
     pub fn initFromFd(fd: i32) EvdevDevice {
+        setNonBlock(fd);
         var dev: EvdevDevice = .{ .fd = fd };
         var id: InputId = .{};
         if (@as(isize, @bitCast(linux.ioctl(fd, EVIOCGID, @intFromPtr(&id)))) >= 0) {
@@ -156,7 +173,9 @@ pub const EvdevDevice = struct {
 
         // EVIOCGBIT(0, 8) = _IOC(_IOC_READ, 'E', 0x20, 8) = 0x80084520
         var ev_bits: [8]u8 = @splat(0);
-        _ = linux.ioctl(fd, 0x8008_4520, @intFromPtr(&ev_bits));
+        const bit_rc = linux.ioctl(fd, 0x8008_4520, @intFromPtr(&ev_bits));
+        if (@as(isize, @bitCast(bit_rc)) < 0) return dev;
+        dev.is_evdev = true;
         const has_key = (ev_bits[0] & (1 << EV_KEY)) != 0;
         const has_rel = (ev_bits[0] & (1 << EV_REL)) != 0;
         const has_abs = (ev_bits[0] & (1 << EV_ABS)) != 0;
@@ -166,8 +185,8 @@ pub const EvdevDevice = struct {
             // Query ABS_MT_POSITION_X (0x35) & Y (0x36): EVIOCGABS(n) = 0x80184540 + n
             var ax: InputAbsInfo = .{};
             var ay: InputAbsInfo = .{};
-            const rx = linux.ioctl(fd, 0x8018_4540 + ABS_MT_POSITION_X, @intFromPtr(&ax));
-            const ry = linux.ioctl(fd, 0x8018_4540 + ABS_MT_POSITION_Y, @intFromPtr(&ay));
+            const rx = linux.ioctl(fd, @as(u32, 0x8018_4540) + ABS_MT_POSITION_X, @intFromPtr(&ax));
+            const ry = linux.ioctl(fd, @as(u32, 0x8018_4540) + ABS_MT_POSITION_Y, @intFromPtr(&ay));
             if (@as(isize, @bitCast(rx)) >= 0 and @as(isize, @bitCast(ry)) >= 0 and ax.maximum > ax.minimum and ay.maximum > ay.minimum) {
                 dev.kind = .touchpad;
                 dev.cal_x = .{
@@ -372,10 +391,12 @@ pub const EvdevDevice = struct {
 /// Multi-device Linux `evdev` manager backed by a single `epoll` fd with
 /// hotplug add/remove hooks (zero libinput / libudev).
 pub const EvdevManager = struct {
-    pub const MAX_DEVICES: usize = 16;
+    pub const MAX_DEVICES: usize = 32;
 
     pub const Slot = struct {
         used: bool = false,
+        paused: bool = false,
+        session_owned: bool = false,
         dev_id: i32 = -1,
         path_buf: [128]u8 = @splat(0),
         path_len: usize = 0,
@@ -441,15 +462,24 @@ pub const EvdevManager = struct {
         return null;
     }
 
+    pub fn findByDevId(self: *const EvdevManager, dev_id: i32) ?usize {
+        if (dev_id < 0) return null;
+        for (&self.slots, 0..) |*s, i| {
+            if (s.used and s.dev_id == dev_id) return i;
+        }
+        return null;
+    }
+
     /// Add an already-configured `EvdevDevice` (supports both live evdev fds and test pipes/socketpairs).
     pub fn addDevice(self: *EvdevManager, dev: EvdevDevice, dev_id: i32, path: []const u8) ?usize {
         if (dev.fd < 0) return null;
+        setNonBlock(dev.fd);
         if (path.len > 0) {
             if (self.findByPath(path)) |existing| return existing;
         }
         for (&self.slots, 0..) |*s, i| {
             if (!s.used) {
-                s.* = .{ .used = true, .dev_id = dev_id, .dev = dev };
+                s.* = .{ .used = true, .paused = false, .dev_id = dev_id, .dev = dev };
                 const n = @min(path.len, s.path_buf.len);
                 @memcpy(s.path_buf[0..n], path[0..n]);
                 s.path_len = n;
@@ -473,6 +503,49 @@ pub const EvdevManager = struct {
         return self.addDevice(dev, dev_id, path);
     }
 
+    /// Detach and close a slot's revoked fd while keeping its `dev_id`, path, and layout
+    /// so elogind's `ResumeDevice` (or seatd reopen) can swap in a fresh fd after VT switch.
+    pub fn suspendDevice(self: *EvdevManager, slot_idx: usize) void {
+        if (slot_idx >= MAX_DEVICES or !self.slots[slot_idx].used) return;
+        const s = &self.slots[slot_idx];
+        if (self.epoll_fd >= 0 and s.dev.fd >= 0) {
+            _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, s.dev.fd, null);
+        }
+        s.dev.close();
+        s.dev.km = .{ .layout = s.dev.km.layout };
+        s.paused = true;
+    }
+
+    pub fn suspendDeviceByDevId(self: *EvdevManager, dev_id: i32) bool {
+        const idx = self.findByDevId(dev_id) orelse return false;
+        self.suspendDevice(idx);
+        return true;
+    }
+
+    /// Swap a freshly granted fd into a tracked slot (after elogind `ResumeDevice` or reopen).
+    /// Returns false if `dev_id` is unknown (caller keeps ownership and must close `new_fd`).
+    pub fn resumeDeviceByDevId(self: *EvdevManager, dev_id: i32, new_fd: i32) bool {
+        if (new_fd < 0) return false;
+        const idx = self.findByDevId(dev_id) orelse return false;
+        const s = &self.slots[idx];
+        if (self.epoll_fd >= 0 and s.dev.fd >= 0) {
+            _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, s.dev.fd, null);
+        }
+        s.dev.close();
+        setNonBlock(new_fd);
+        s.dev.fd = new_fd;
+        s.dev.km = .{ .layout = s.dev.km.layout };
+        s.paused = false;
+        if (self.epoll_fd >= 0) {
+            var ev: linux.epoll_event = .{
+                .events = linux.EPOLL.IN | linux.EPOLL.ERR | linux.EPOLL.HUP,
+                .data = .{ .u64 = idx },
+            };
+            _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, new_fd, &ev);
+        }
+        return true;
+    }
+
     pub fn removeDevice(self: *EvdevManager, slot_idx: usize) void {
         if (slot_idx >= MAX_DEVICES or !self.slots[slot_idx].used) return;
         const s = &self.slots[slot_idx];
@@ -489,6 +562,12 @@ pub const EvdevManager = struct {
 
     pub fn removeDeviceByPath(self: *EvdevManager, path: []const u8) bool {
         const idx = self.findByPath(path) orelse return false;
+        self.removeDevice(idx);
+        return true;
+    }
+
+    pub fn removeDeviceByDevId(self: *EvdevManager, dev_id: i32) bool {
+        const idx = self.findByDevId(dev_id) orelse return false;
         self.removeDevice(idx);
         return true;
     }
@@ -523,7 +602,15 @@ pub const EvdevManager = struct {
                 }
             }
             if ((ev.events & (linux.EPOLL.HUP | linux.EPOLL.ERR)) != 0) {
-                self.removeDevice(idx);
+                // Session-managed devices hit EPOLLERR|EPOLLHUP on EVIOCREVOKE during
+                // VT switch: detach/close the dead fd to avoid busy-spinning, but keep
+                // the slot so elogind's ResumeDevice (or seatd reopen) can swap in the
+                // new fd; uevent remove / PauseDevice("gone") frees unplugged slots.
+                if (self.slots[idx].dev_id >= 0) {
+                    self.suspendDevice(idx);
+                } else {
+                    self.removeDevice(idx);
+                }
             }
         }
         return total;

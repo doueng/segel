@@ -6372,3 +6372,288 @@ test "wl_server: a hidden window's frame callbacks wait until it shows, unless i
     n = t.drain(a, &msgs);
     try std.testing.expect(WlT.find(msgs[0..n], 52, 0) != null);
 }
+
+test "NativeCompositor: evdev O_NONBLOCK, startup scan, netlink add/remove hotplug, and elogind ResumeDevice fd swap" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const evdev = @import("input/evdev.zig");
+    const session = @import("native/session.zig");
+    const dbus_wire = @import("bridge/dbus_wire_malm.zig");
+    const linux = std.os.linux;
+    const gpa = std.testing.allocator;
+
+    const nb_flag: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+
+    // 1. O_NONBLOCK forced on blocking pipe passed into EvdevManager.addDeviceFd
+    {
+        var mgr = try evdev.EvdevManager.init();
+        defer mgr.deinit();
+        var bp: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&bp, .{ .CLOEXEC = true })); // deliberately blocking
+        defer _ = linux.close(bp[1]);
+        const idx = mgr.addDeviceFd(bp[0], 1, "/dev/input/event0") orelse return error.AddFailed;
+        const fl = linux.fcntl(mgr.slots[idx].dev.fd, linux.F.GETFL, 0);
+        try std.testing.expect((fl & nb_flag) != 0);
+        var buf: [4]evdev.InputEvent = undefined;
+        try std.testing.expectEqual(@as(usize, 0), mgr.slots[idx].dev.readEvents(&buf));
+    }
+
+    // 2. Startup scanInputDevices + netlink .add / .remove hotplug through mock seatd
+    {
+        const comp = try gpa.create(native_comp.NativeCompositor);
+        defer gpa.destroy(comp);
+        try comp.initHeadless(.{ .output_w = 1280, .output_h = 800, .output_scale = 1, .layout = .us });
+        defer comp.deinit();
+
+        var seat_sv: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &seat_sv));
+        defer _ = linux.close(seat_sv[1]);
+        comp.attachSeatFd(seat_sv[0]);
+
+        var hp_sv: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &hp_sv));
+        defer _ = linux.close(hp_sv[1]);
+        comp.attachHotplugFd(hp_sv[0]);
+
+        // Create a temporary input dir with event0, event2, and non-event files.
+        var dir_buf: [128]u8 = @splat(0);
+        const dir_slice = try std.fmt.bufPrint(dir_buf[0 .. dir_buf.len - 1], "/tmp/segel-scan-nc-{d}", .{linux.getpid()});
+        const dir_s: [*:0]const u8 = @ptrCast(dir_buf[0..dir_slice.len :0].ptr);
+        _ = linux.mkdir(dir_s, 0o700);
+        defer {
+            for ([_][]const u8{ "event0", "event2", "mice" }) |name| {
+                var pb: [160]u8 = @splat(0);
+                if (std.fmt.bufPrint(pb[0 .. pb.len - 1], "{s}/{s}", .{ dir_slice, name })) |p| {
+                    _ = linux.unlink(@ptrCast(pb[0..p.len :0].ptr));
+                } else |_| {}
+            }
+            _ = linux.rmdir(dir_s);
+        }
+        for ([_][]const u8{ "event0", "event2", "mice" }) |name| {
+            var pb: [160]u8 = @splat(0);
+            const p = try std.fmt.bufPrint(pb[0 .. pb.len - 1], "{s}/{s}", .{ dir_slice, name });
+            const fd = linux.open(@ptrCast(pb[0..p.len :0].ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+            if (@as(isize, @bitCast(fd)) >= 0) _ = linux.close(@intCast(fd));
+        }
+
+        const OpenedReply = extern struct { hdr: session.SeatMsgHdr, device_id: i32 };
+        var p0: [2]i32 = undefined;
+        var p2: [2]i32 = undefined;
+        var p7: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&p0, .{ .CLOEXEC = true }));
+        defer _ = linux.close(p0[1]);
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&p2, .{ .CLOEXEC = true }));
+        defer _ = linux.close(p2[1]);
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&p7, .{ .CLOEXEC = true }));
+        defer _ = linux.close(p7[1]);
+
+        // Run a minimal mock seatd responder thread on seat_sv[1] so synchronous
+        // openDevice/closeDevice calls from scanInputDevices, hotplug, and deinit
+        // follow the real request-response ordering.
+        const MockSeatd = struct {
+            srv_fd: i32,
+            open_fds: [3]i32,
+            open_ids: [3]i32,
+            opened: usize = 0,
+            closed: usize = 0,
+
+            fn run(self: *@This()) void {
+                while (true) {
+                    var rh: session.SeatMsgHdr = undefined;
+                    var got: usize = 0;
+                    const hb = std.mem.asBytes(&rh);
+                    while (got < hb.len) {
+                        const rc = linux.read(self.srv_fd, hb[got..].ptr, hb.len - got);
+                        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+                        got += rc;
+                    }
+                    var body: [256]u8 = undefined;
+                    var bgot: usize = 0;
+                    while (bgot < rh.size and bgot < body.len) {
+                        const rc = linux.read(self.srv_fd, body[bgot..].ptr, rh.size - bgot);
+                        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+                        bgot += rc;
+                    }
+                    const op = std.enums.fromInt(session.SeatOpcode, rh.opcode) orelse return;
+                    switch (op) {
+                        .client_open_device => {
+                            if (self.opened < self.open_fds.len) {
+                                const idx = self.opened;
+                                self.opened += 1;
+                                const rep: OpenedReply = .{
+                                    .hdr = .{ .opcode = @intFromEnum(session.SeatOpcode.server_device_opened), .size = 4 },
+                                    .device_id = self.open_ids[idx],
+                                };
+                                _ = session.sendWithOptionalFd(self.srv_fd, std.mem.asBytes(&rep), self.open_fds[idx]);
+                            }
+                        },
+                        .client_close_device => {
+                            self.closed += 1;
+                            const rep: session.SeatMsgHdr = .{
+                                .opcode = @intFromEnum(session.SeatOpcode.server_device_closed),
+                                .size = 0,
+                            };
+                            _ = session.sendWithOptionalFd(self.srv_fd, std.mem.asBytes(&rep), null);
+                        },
+                        else => {},
+                    }
+                }
+            }
+        };
+
+        var mock: MockSeatd = .{
+            .srv_fd = seat_sv[1],
+            .open_fds = .{ p0[0], p2[0], p7[0] },
+            .open_ids = .{ 100, 102, 107 },
+        };
+        const th = try std.Thread.spawn(.{}, MockSeatd.run, .{&mock});
+        defer {
+            _ = linux.close(p0[0]);
+            _ = linux.close(p2[0]);
+            _ = linux.close(p7[0]);
+        }
+
+        try std.testing.expectEqual(@as(usize, 2), comp.scanInputDevices(dir_s));
+        try std.testing.expectEqual(@as(usize, 2), comp.evdev_mgr.activeCount());
+
+        // Netlink .add hotplug for /dev/input/event7
+        const add_pkt = "add@/devices/virtual/input/input7/event7\x00ACTION=add\x00SUBSYSTEM=input\x00DEVNAME=input/event7\x00";
+        _ = linux.write(hp_sv[1], add_pkt.ptr, add_pkt.len);
+        _ = comp.stepOnce(0);
+        try std.testing.expectEqual(@as(usize, 3), comp.evdev_mgr.activeCount());
+        const idx7 = comp.evdev_mgr.findByPath("/dev/input/event7") orelse return error.MissingHotpluggedDevice;
+        try std.testing.expect((linux.fcntl(comp.evdev_mgr.slots[idx7].dev.fd, linux.F.GETFL, 0) & nb_flag) != 0);
+
+        // Key written to hotplugged event7 flows through stepOnce
+        const kev: evdev.InputEvent = .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_KEY, .code = 30, .value = 1 };
+        _ = linux.write(p7[1], std.mem.asBytes(&kev).ptr, @sizeOf(evdev.InputEvent));
+        const st_k = comp.stepOnce(0);
+        try std.testing.expectEqual(@as(usize, 1), st_k.input_events);
+
+        // Netlink .remove hotplug removes event7 and calls seat.closeDevice(107)
+        const rem_pkt = "remove@/devices/virtual/input/input7/event7\x00ACTION=remove\x00SUBSYSTEM=input\x00DEVNAME=input/event7\x00";
+        _ = linux.write(hp_sv[1], rem_pkt.ptr, rem_pkt.len);
+        _ = comp.stepOnce(0);
+        try std.testing.expect(comp.evdev_mgr.findByPath("/dev/input/event7") == null);
+        try std.testing.expectEqual(@as(usize, 2), comp.evdev_mgr.activeCount());
+
+        // Tear down compositor cleanly while mock seatd answers remaining closeDevice calls, then join thread.
+        comp.deinit();
+        th.join();
+        try std.testing.expectEqual(@as(usize, 3), mock.opened);
+        try std.testing.expectEqual(@as(usize, 3), mock.closed);
+    }
+
+    // 3. elogind VT switch: EVIOCREVOKE (EPOLLHUP) + PauseDevice + ResumeDevice fd swap
+    {
+        const comp = try gpa.create(native_comp.NativeCompositor);
+        defer gpa.destroy(comp);
+        try comp.initHeadless(.{ .output_w = 1280, .output_h = 800, .output_scale = 1, .layout = .us });
+        defer comp.deinit();
+
+        var bus_sv: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &bus_sv));
+        defer _ = linux.close(bus_sv[1]);
+        comp.attachElogindFd(bus_sv[0]);
+        const session_path = "/org/freedesktop/login1/session/c2";
+        const sp_len = session_path.len;
+        @memcpy(comp.seat.elogind.session_path_buf[0..sp_len], session_path);
+        comp.seat.elogind.session_path_len = sp_len;
+
+        const dev_id = session.encodeLogindDevId(session.INPUT_MAJOR, 65);
+        var old_p: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&old_p, .{ .CLOEXEC = true }));
+        const slot = comp.evdev_mgr.addDeviceFd(old_p[0], dev_id, "/dev/input/event1") orelse return error.AddFailed;
+        comp.evdev_mgr.slots[slot].session_owned = true;
+
+        // Key works on original fd
+        const k1: evdev.InputEvent = .{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_KEY, .code = 30, .value = 1 };
+        _ = linux.write(old_p[1], std.mem.asBytes(&k1).ptr, @sizeOf(evdev.InputEvent));
+        try std.testing.expectEqual(@as(usize, 1), comp.stepOnce(0).input_events);
+
+        // Simulate EVIOCREVOKE (EPOLLHUP on old pipe) BEFORE PauseDevice arrives
+        _ = linux.close(old_p[1]);
+        _ = comp.stepOnce(0);
+        // Slot must be suspended (fd closed, slot kept for ResumeDevice)
+        try std.testing.expect(comp.evdev_mgr.slots[slot].used);
+        try std.testing.expect(comp.evdev_mgr.slots[slot].paused);
+        try std.testing.expectEqual(@as(i32, -1), comp.evdev_mgr.slots[slot].dev.fd);
+
+        // Send elogind PauseDevice(13, 65, "pause") + PauseDevice(226, 2, "pause")
+        const sendSig = struct {
+            fn send(fd: i32, serial: u32, member: []const u8, sig: []const u8, body: []const u8, pass_fd: ?i32) !void {
+                var buf: [512]u8 = undefined;
+                const bytes = session.encodeDbusMessage(&buf, dbus_wire.dbus_msg_signal, 0, serial, .{
+                    .path = "/org/freedesktop/login1/session/c2",
+                    .iface = "org.freedesktop.login1.Session",
+                    .member = member,
+                    .sender = "org.freedesktop.login1",
+                    .sig = sig,
+                    .unix_fds = if (pass_fd != null) 1 else 0,
+                }, body) orelse return error.EncodeFailed;
+                try std.testing.expect(session.sendWithOptionalFd(fd, bytes, pass_fd));
+            }
+        }.send;
+
+        var pb: [32]u8 = undefined;
+        var pw: session.DbusWriter = .{ .buf = &pb };
+        pw.putU32(session.INPUT_MAJOR);
+        pw.putU32(65);
+        pw.putString("pause");
+        try sendSig(bus_sv[1], 101, "PauseDevice", "uus", pw.written(), null);
+        pw = .{ .buf = &pb };
+        pw.putU32(session.DRM_MAJOR);
+        pw.putU32(2);
+        pw.putString("pause");
+        try sendSig(bus_sv[1], 102, "PauseDevice", "uus", pw.written(), null);
+
+        const st_pause = comp.stepOnce(0);
+        try std.testing.expect(st_pause.session_changed and !comp.session_active);
+        try std.testing.expect(comp.evdev_mgr.slots[slot].paused);
+
+        // VT switch back: ResumeDevice(13, 65, new_p[0]) + ResumeDevice(226, 2, drm_dup)
+        var new_p: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&new_p, .{ .CLOEXEC = true })); // deliberately blocking
+        defer _ = linux.close(new_p[1]);
+        var drm_p: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&drm_p, .{ .CLOEXEC = true }));
+        defer _ = linux.close(drm_p[0]);
+
+        var rb: [16]u8 = undefined;
+        var rw: session.DbusWriter = .{ .buf = &rb };
+        rw.putU32(session.INPUT_MAJOR);
+        rw.putU32(65);
+        rw.putU32(0);
+        try sendSig(bus_sv[1], 103, "ResumeDevice", "uuh", rw.written(), new_p[0]);
+        _ = linux.close(new_p[0]);
+
+        rw = .{ .buf = &rb };
+        rw.putU32(session.DRM_MAJOR);
+        rw.putU32(2);
+        rw.putU32(0);
+        try sendSig(bus_sv[1], 104, "ResumeDevice", "uuh", rw.written(), drm_p[1]);
+        _ = linux.close(drm_p[1]);
+
+        const st_res = comp.stepOnce(0);
+        try std.testing.expect(st_res.session_changed and comp.session_active);
+        try std.testing.expect(!comp.evdev_mgr.slots[slot].paused);
+        try std.testing.expect(comp.evdev_mgr.slots[slot].dev.fd >= 0);
+        try std.testing.expect((linux.fcntl(comp.evdev_mgr.slots[slot].dev.fd, linux.F.GETFL, 0) & nb_flag) != 0);
+        // DRM dup fd was closed by Session.pollEvent -> EOF on drm_p[0]
+        var eof: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.read(drm_p[0], &eof, 1));
+
+        // Keys flow again on the swapped-in fd!
+        const k2: evdev.InputEvent = .{ .tv_sec = 2, .tv_usec = 0, .type = evdev.EV_KEY, .code = 31, .value = 1 };
+        _ = linux.write(new_p[1], std.mem.asBytes(&k2).ptr, @sizeOf(evdev.InputEvent));
+        try std.testing.expectEqual(@as(usize, 1), comp.stepOnce(0).input_events);
+
+        // PauseDevice("gone") removes the slot completely
+        pw = .{ .buf = &pb };
+        pw.putU32(session.INPUT_MAJOR);
+        pw.putU32(65);
+        pw.putString("gone");
+        try sendSig(bus_sv[1], 105, "PauseDevice", "uus", pw.written(), null);
+        _ = comp.stepOnce(0);
+        try std.testing.expect(!comp.evdev_mgr.slots[slot].used);
+    }
+}

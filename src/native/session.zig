@@ -37,12 +37,24 @@ pub const OpenedDevice = struct {
     fd: i32,
 };
 
+pub const PausedDevice = struct {
+    device_id: i32,
+    gone: bool,
+};
+
+pub const ResumedDevice = struct {
+    device_id: i32,
+    fd: i32,
+};
+
 pub const SeatEvent = union(enum) {
     enable_seat,
     disable_seat,
     pong,
     device_opened: OpenedDevice,
     device_closed,
+    device_paused: PausedDevice,
+    device_resumed: ResumedDevice,
     err: i32,
 };
 
@@ -355,6 +367,7 @@ pub const SeatdClient = struct {
 /// The DRM character device major: PauseDevice/ResumeDevice on it is the
 /// session going away and coming back (VT switch).
 pub const DRM_MAJOR: u32 = 226;
+pub const INPUT_MAJOR: u32 = 13;
 
 const login1_dest = "org.freedesktop.login1";
 const login1_manager_path = "/org/freedesktop/login1";
@@ -616,9 +629,9 @@ pub const ElogindClient = struct {
     session_path_len: usize = 0,
     rx: [8192]u8 = undefined,
     rx_len: usize = 0,
-    rx_fds: [16]i32 = @splat(-1),
+    rx_fds: [32]i32 = @splat(-1),
     rx_fd_count: usize = 0,
-    signals: [16]LogindSignal = undefined,
+    signals: [32]LogindSignal = undefined,
     sig_head: usize = 0,
     sig_count: usize = 0,
     /// A DRM PauseDevice("pause") waits for `ackPause` (PauseDeviceComplete)
@@ -1085,7 +1098,7 @@ pub const SessionOptions = struct {
     dbus_sock_path: ?[]const u8 = null,
 };
 
-fn encodeLogindDevId(major: u32, minor: u32) i32 {
+pub fn encodeLogindDevId(major: u32, minor: u32) i32 {
     return @intCast(((major & 0x7ff) << 20) | (minor & 0xfffff));
 }
 
@@ -1151,18 +1164,33 @@ pub const Session = union(SessionKind) {
     }
 
     /// seatd's events as they are; logind's DRM PauseDevice/ResumeDevice as
-    /// disable_seat/enable_seat (other devices' are acknowledged and dropped).
+    /// disable_seat/enable_seat, and non-DRM (evdev) PauseDevice/ResumeDevice
+    /// as device_paused/device_resumed (passing ownership of the new fd on resume).
     pub fn pollEvent(self: *Session) ?SeatEvent {
         switch (self.*) {
             .none => return null,
             .seatd => |*s| return s.pollEvent(),
             .elogind => |*e| {
                 while (e.pollSignal()) |sig| switch (sig) {
-                    .pause_device => |p| if (p.major == DRM_MAJOR) return .disable_seat,
+                    .pause_device => |p| {
+                        if (p.major == DRM_MAJOR) return .disable_seat;
+                        return .{ .device_paused = .{
+                            .device_id = encodeLogindDevId(p.major, p.minor),
+                            .gone = p.kind == .gone,
+                        } };
+                    },
                     .resume_device => |r| {
-                        // logind gave master back on the fd we hold; the new one is a dup.
-                        _ = linux.close(r.fd);
-                        if (r.major == DRM_MAJOR) return .enable_seat;
+                        if (r.major == DRM_MAJOR) {
+                            // logind gave master back on the fd we hold; the new one is a dup.
+                            _ = linux.close(r.fd);
+                            return .enable_seat;
+                        }
+                        // Non-DRM devices (evdev): logind revoked the old fd on pause and
+                        // sends a brand-new live fd here; caller takes ownership.
+                        return .{ .device_resumed = .{
+                            .device_id = encodeLogindDevId(r.major, r.minor),
+                            .fd = r.fd,
+                        } };
                     },
                 };
                 return null;
@@ -1246,6 +1274,46 @@ pub fn detectKmsCard(out: *[32]u8) []const u8 {
     }
     const num = pickKmsCard(names[0..count]) orelse return fallback;
     return std.fmt.bufPrint(out, "/dev/dri/card{d}", .{num}) catch fallback;
+}
+
+/// True iff `name` is an evdev event node basename (`event0`, `event12`, ...).
+pub fn isEventNodeName(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, "event") or name.len <= "event".len) return false;
+    for (name["event".len..]) |ch| {
+        if (ch < '0' or ch > '9') return false;
+    }
+    return true;
+}
+
+/// Scan `dir_path` (e.g., `/dev/input`) for `eventN` device nodes and write
+/// their numbers sorted ascending into `out_nums`.
+pub fn listInputEventNodes(dir_path: [*:0]const u8, out_nums: []u32) usize {
+    if (out_nums.len == 0) return 0;
+    const rc = linux.open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    const dfd: i32 = @intCast(rc);
+    defer _ = linux.close(dfd);
+
+    var count: usize = 0;
+    var buf: [4096]u8 align(8) = undefined;
+    while (count < out_nums.len) {
+        const n = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n and count < out_nums.len) {
+            const d: *const linux.dirent64 = @ptrCast(@alignCast(&buf[off]));
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")])), 0);
+            if (isEventNodeName(name)) {
+                if (std.fmt.parseInt(u32, name["event".len..], 10)) |num| {
+                    out_nums[count] = num;
+                    count += 1;
+                } else |_| {}
+            }
+            off += d.reclen;
+        }
+    }
+    std.mem.sort(u32, out_nums[0..count], {}, std.sort.asc(u32));
+    return count;
 }
 
 // =========================================================================
@@ -1612,7 +1680,11 @@ test "elogind client: EXTERNAL auth, session lookup, TakeControl, TakeDevice SCM
         try std.testing.expectEqual(@as(u32, 13), ar.u32_().?);
         try std.testing.expectEqual(@as(u32, 64), ar.u32_().?);
     }
-    // The input pause was queued but is not a seat event.
+    // The input pause was queued and surfaces as a device_paused event (not a seat disable).
+    try std.testing.expectEqual(
+        SeatEvent{ .device_paused = .{ .device_id = encodeLogindDevId(INPUT_MAJOR, 64), .gone = false } },
+        sess.pollEvent().?,
+    );
     try std.testing.expectEqual(@as(?SeatEvent, null), sess.pollEvent());
     try std.testing.expect(sess.isActive());
 
@@ -1756,4 +1828,75 @@ test "KMS card pick: the lowest card with a connector, never a render-only GPU" 
 test "Session.open falls back to elogind when no seatd socket answers, and fails cleanly with no bus" {
     const r = Session.open(.{ .seatd_sock_path = "/nonexistent/seatd.sock", .dbus_sock_path = "/nonexistent/bus" });
     try std.testing.expectError(error.ConnectFailed, r);
+}
+
+test "elogind ResumeDevice for input hands live fd to caller without closing it" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv));
+    defer _ = linux.close(sv[1]);
+    var bus: MockBus = .{ .fd = sv[1] };
+    const session_path = "/org/freedesktop/login1/session/c2";
+
+    var sess: Session = .{ .elogind = ElogindClient.initFromFd(sv[0]) };
+    defer sess.close();
+    try sess.elogind.setSessionPath(session_path);
+
+    var pfd: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&pfd, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pfd[1]);
+    var resb: [16]u8 = undefined;
+    var resw: DbusWriter = .{ .buf = &resb };
+    resw.putU32(INPUT_MAJOR);
+    resw.putU32(65);
+    resw.putU32(0);
+    try bus.signal(session_path, "ResumeDevice", "uuh", resw.written(), pfd[0]);
+    _ = linux.close(pfd[0]);
+
+    const ev = sess.pollEvent() orelse return error.MissingResumeEvent;
+    switch (ev) {
+        .device_resumed => |r| {
+            defer _ = linux.close(r.fd);
+            try std.testing.expectEqual(encodeLogindDevId(INPUT_MAJOR, 65), r.device_id);
+            try std.testing.expect(r.fd >= 0);
+            const msg = "kbd-ok";
+            _ = linux.write(pfd[1], msg.ptr, msg.len);
+            var out: [16]u8 = undefined;
+            const n = linux.read(r.fd, &out, out.len);
+            try std.testing.expectEqualStrings(msg, out[0..n]);
+        },
+        else => return error.UnexpectedSeatEvent,
+    }
+}
+
+test "listInputEventNodes filters eventN names and sorts ascending" {
+    try std.testing.expect(isEventNodeName("event0"));
+    try std.testing.expect(isEventNodeName("event12"));
+    try std.testing.expect(!isEventNodeName("event"));
+    try std.testing.expect(!isEventNodeName("event-a"));
+    try std.testing.expect(!isEventNodeName("mice"));
+    try std.testing.expect(!isEventNodeName("mouse0"));
+
+    var dir_buf: [128]u8 = @splat(0);
+    const dir_slice = try std.fmt.bufPrint(dir_buf[0 .. dir_buf.len - 1], "/tmp/segel-evdev-scan-{d}", .{linux.getpid()});
+    const dir_s: [*:0]const u8 = @ptrCast(dir_buf[0..dir_slice.len :0].ptr);
+    _ = linux.mkdir(dir_s, 0o700);
+    defer {
+        for ([_][]const u8{ "event10", "event2", "event0", "mice", "mouse0", "event-bad" }) |name| {
+            var pb: [160]u8 = @splat(0);
+            if (std.fmt.bufPrint(pb[0 .. pb.len - 1], "{s}/{s}", .{ dir_slice, name })) |p| {
+                _ = linux.unlink(@ptrCast(pb[0..p.len :0].ptr));
+            } else |_| {}
+        }
+        _ = linux.rmdir(dir_s);
+    }
+    for ([_][]const u8{ "event10", "event2", "event0", "mice", "mouse0", "event-bad" }) |name| {
+        var pb: [160]u8 = @splat(0);
+        const p = try std.fmt.bufPrint(pb[0 .. pb.len - 1], "{s}/{s}", .{ dir_slice, name });
+        const fd = linux.open(@ptrCast(pb[0..p.len :0].ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+        if (@as(isize, @bitCast(fd)) >= 0) _ = linux.close(@intCast(fd));
+    }
+    var nums: [16]u32 = undefined;
+    const n = listInputEventNodes(dir_s, &nums);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 10 }, nums[0..n]);
 }
