@@ -1,10 +1,13 @@
-//! Direct `seatd` Unix Socket Client + Linux `NETLINK_KOBJECT_UEVENT` Hotplug.
+//! Session management (direct `seatd` Unix socket client, or elogind /
+//! systemd-logind over a pure-Zig D-Bus client with `SCM_RIGHTS`), KMS card
+//! auto-detection, and Linux `NETLINK_KOBJECT_UEVENT` hotplug.
 //!
-//! Replaces `libseat` (+ `libelogind`) and `libudev` with ~180 lines of pure
-//! Linux syscalls (zero C session or udev libraries).
+//! Replaces `libseat` (+ `libelogind`) and `libudev` with pure Linux syscalls
+//! (zero C session or udev libraries).
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys");
+const dbus_wire = @import("../bridge/dbus_wire_malm.zig");
 
 // =========================================================================
 // Direct seatd binary protocol client (replaces libseat + libelogind)
@@ -344,6 +347,908 @@ pub const SeatdClient = struct {
 };
 
 // =========================================================================
+// elogind / systemd-logind D-Bus session client (replaces libseat's logind
+// backend + libelogind): SASL EXTERNAL, NEGOTIATE_UNIX_FD and the
+// org.freedesktop.login1 Session calls over the system bus socket.
+// =========================================================================
+
+/// The DRM character device major: PauseDevice/ResumeDevice on it is the
+/// session going away and coming back (VT switch).
+pub const DRM_MAJOR: u32 = 226;
+
+const login1_dest = "org.freedesktop.login1";
+const login1_manager_path = "/org/freedesktop/login1";
+const login1_manager_iface = "org.freedesktop.login1.Manager";
+const login1_session_iface = "org.freedesktop.login1.Session";
+const login1_seat_iface = "org.freedesktop.login1.Seat";
+const dbus_flag_no_reply_expected: u8 = 0x1;
+const dbus_hdr_unix_fds: u8 = 9;
+
+/// Little-endian D-Bus marshaller: alignment is relative to `buf[0]`, which
+/// is the message start (header) or the 8-aligned body start (body).
+pub const DbusWriter = struct {
+    buf: []u8,
+    pos: usize = 0,
+    overflow: bool = false,
+
+    pub fn pad(self: *DbusWriter, a: usize) void {
+        while (self.pos % a != 0) self.putByte(0);
+    }
+    pub fn putByte(self: *DbusWriter, v: u8) void {
+        if (self.pos >= self.buf.len) {
+            self.overflow = true;
+            return;
+        }
+        self.buf[self.pos] = v;
+        self.pos += 1;
+    }
+    pub fn putBytes(self: *DbusWriter, s: []const u8) void {
+        for (s) |ch| self.putByte(ch);
+    }
+    pub fn putU32(self: *DbusWriter, v: u32) void {
+        self.pad(4);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        self.putBytes(&b);
+    }
+    pub fn putBool(self: *DbusWriter, v: bool) void {
+        self.putU32(@intFromBool(v));
+    }
+    /// `s` or `o`.
+    pub fn putString(self: *DbusWriter, s: []const u8) void {
+        self.putU32(@intCast(s.len));
+        self.putBytes(s);
+        self.putByte(0);
+    }
+    /// `g`.
+    pub fn putSig(self: *DbusWriter, s: []const u8) void {
+        self.putByte(@intCast(s.len));
+        self.putBytes(s);
+        self.putByte(0);
+    }
+    pub fn written(self: *const DbusWriter) []const u8 {
+        return self.buf[0..self.pos];
+    }
+};
+
+/// Little-endian D-Bus unmarshaller over one message body (or header).
+pub const DbusReader = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn alignTo(self: *DbusReader, a: usize) bool {
+        const p = (self.pos + a - 1) / a * a;
+        if (p > self.buf.len) return false;
+        self.pos = p;
+        return true;
+    }
+    pub fn byte(self: *DbusReader) ?u8 {
+        if (self.pos >= self.buf.len) return null;
+        self.pos += 1;
+        return self.buf[self.pos - 1];
+    }
+    pub fn u32_(self: *DbusReader) ?u32 {
+        if (!self.alignTo(4) or self.pos + 4 > self.buf.len) return null;
+        const v = std.mem.readInt(u32, self.buf[self.pos..][0..4], .little);
+        self.pos += 4;
+        return v;
+    }
+    pub fn boolean(self: *DbusReader) ?bool {
+        return (self.u32_() orelse return null) != 0;
+    }
+    /// `s` or `o`.
+    pub fn string(self: *DbusReader) ?[]const u8 {
+        const n = self.u32_() orelse return null;
+        const next = dbus_wire.next_after_string(self.pos, self.buf.len, n);
+        if (next == 0) return null;
+        const s = self.buf[self.pos .. self.pos + n];
+        self.pos = next;
+        return s;
+    }
+    /// `g`.
+    pub fn signature(self: *DbusReader) ?[]const u8 {
+        const n = self.byte() orelse return null;
+        if (self.pos + n + 1 > self.buf.len) return null;
+        const s = self.buf[self.pos .. self.pos + n];
+        self.pos += n + 1;
+        return s;
+    }
+};
+
+pub const DbusFields = struct {
+    path: ?[]const u8 = null,
+    iface: ?[]const u8 = null,
+    member: ?[]const u8 = null,
+    error_name: ?[]const u8 = null,
+    reply_serial: ?u32 = null,
+    dest: ?[]const u8 = null,
+    sender: ?[]const u8 = null,
+    sig: []const u8 = "",
+    unix_fds: u32 = 0,
+};
+
+fn putHdrStr(w: *DbusWriter, code: u8, ty: u8, v: []const u8) void {
+    w.pad(8);
+    w.putByte(code);
+    w.putSig(&.{ty});
+    if (ty == 'g') w.putSig(v) else w.putString(v);
+}
+
+fn putHdrU32(w: *DbusWriter, code: u8, v: u32) void {
+    w.pad(8);
+    w.putByte(code);
+    w.putSig("u");
+    w.putU32(v);
+}
+
+/// Encode one complete D-Bus message into `out` (null when it does not fit).
+pub fn encodeDbusMessage(out: []u8, msg_type: u8, flags: u8, serial: u32, f: DbusFields, body: []const u8) ?[]const u8 {
+    var w: DbusWriter = .{ .buf = out };
+    w.putByte(dbus_wire.dbus_endian_le);
+    w.putByte(msg_type);
+    w.putByte(flags);
+    w.putByte(dbus_wire.dbus_proto_ver);
+    w.putU32(@intCast(body.len));
+    w.putU32(serial);
+    w.putU32(0); // header fields array length, patched below
+    const fields_start = w.pos;
+    if (f.path) |v| putHdrStr(&w, dbus_wire.dbus_hdr_path, 'o', v);
+    if (f.iface) |v| putHdrStr(&w, dbus_wire.dbus_hdr_interface, 's', v);
+    if (f.member) |v| putHdrStr(&w, dbus_wire.dbus_hdr_member, 's', v);
+    if (f.error_name) |v| putHdrStr(&w, dbus_wire.dbus_hdr_error_name, 's', v);
+    if (f.reply_serial) |v| putHdrU32(&w, dbus_wire.dbus_hdr_reply_serial, v);
+    if (f.dest) |v| putHdrStr(&w, dbus_wire.dbus_hdr_destination, 's', v);
+    if (f.sender) |v| putHdrStr(&w, dbus_wire.dbus_hdr_sender, 's', v);
+    if (f.sig.len > 0) putHdrStr(&w, dbus_wire.dbus_hdr_signature, 'g', f.sig);
+    if (f.unix_fds > 0) putHdrU32(&w, dbus_hdr_unix_fds, f.unix_fds);
+    if (w.overflow) return null;
+    std.mem.writeInt(u32, out[12..16], @intCast(w.pos - fields_start), .little);
+    w.pad(8);
+    w.putBytes(body);
+    if (w.overflow) return null;
+    return out[0..w.pos];
+}
+
+pub const DbusMessage = struct {
+    msg_type: u8 = 0,
+    flags: u8 = 0,
+    serial: u32 = 0,
+    fields: DbusFields = .{},
+    body: []const u8 = &.{},
+};
+
+pub const FrameStatus = union(enum) { need_more, invalid, len: usize };
+
+/// How long the message at the start of `buf` is, using Malm's verified bounds.
+pub fn dbusFrameStatus(buf: []const u8) FrameStatus {
+    if (buf.len < 16) return .need_more;
+    const body_len = std.mem.readInt(u32, buf[4..8], .little);
+    const fields_len = std.mem.readInt(u32, buf[12..16], .little);
+    const fb = dbus_wire.frame_bounds(buf[0], buf[3], fields_len, body_len, buf.len);
+    if (!fb.valid) return .invalid;
+    if (!fb.complete) return .need_more;
+    return .{ .len = fb.total_len };
+}
+
+/// Parse one complete frame (see `dbusFrameStatus`); slices point into `frame`.
+pub fn parseDbusMessage(frame: []const u8) ?DbusMessage {
+    if (frame.len < 16 or frame[0] != dbus_wire.dbus_endian_le) return null;
+    const body_len = std.mem.readInt(u32, frame[4..8], .little);
+    const fields_len = std.mem.readInt(u32, frame[12..16], .little);
+    const fb = dbus_wire.frame_bounds(frame[0], frame[3], fields_len, body_len, frame.len);
+    if (!fb.valid or !fb.complete) return null;
+    var m: DbusMessage = .{
+        .msg_type = frame[1],
+        .flags = frame[2],
+        .serial = std.mem.readInt(u32, frame[8..12], .little),
+        .body = frame[fb.body_start..fb.total_len],
+    };
+    var r: DbusReader = .{ .buf = frame[0..fb.fields_end], .pos = 16 };
+    while (r.pos < fb.fields_end) {
+        if (!r.alignTo(8) or r.pos >= fb.fields_end) break;
+        const code = r.byte() orelse return null;
+        const sig = r.signature() orelse return null;
+        if (sig.len != 1) return null;
+        switch (sig[0]) {
+            's', 'o' => {
+                const v = r.string() orelse return null;
+                switch (code) {
+                    dbus_wire.dbus_hdr_path => m.fields.path = v,
+                    dbus_wire.dbus_hdr_interface => m.fields.iface = v,
+                    dbus_wire.dbus_hdr_member => m.fields.member = v,
+                    dbus_wire.dbus_hdr_error_name => m.fields.error_name = v,
+                    dbus_wire.dbus_hdr_destination => m.fields.dest = v,
+                    dbus_wire.dbus_hdr_sender => m.fields.sender = v,
+                    else => {},
+                }
+            },
+            'g' => {
+                const v = r.signature() orelse return null;
+                if (code == dbus_wire.dbus_hdr_signature) m.fields.sig = v;
+            },
+            'u' => {
+                const v = r.u32_() orelse return null;
+                if (code == dbus_wire.dbus_hdr_reply_serial) m.fields.reply_serial = v;
+                if (code == dbus_hdr_unix_fds) m.fields.unix_fds = v;
+            },
+            else => return null,
+        }
+    }
+    return m;
+}
+
+fn optEql(a: ?[]const u8, b: []const u8) bool {
+    return if (a) |v| std.mem.eql(u8, v, b) else false;
+}
+
+pub const PauseKind = enum { pause, force, gone, unknown };
+
+pub const LogindSignal = union(enum) {
+    pause_device: struct { major: u32, minor: u32, kind: PauseKind },
+    /// `fd` is the device's new fd, owned by whoever pops the signal.
+    resume_device: struct { major: u32, minor: u32, fd: i32 },
+};
+
+pub const TakenDevice = struct {
+    major: u32,
+    minor: u32,
+    fd: i32,
+    inactive: bool,
+};
+
+/// Major and minor of a character device node (statx, no libc).
+pub fn deviceNumber(path: []const u8) !struct { major: u32, minor: u32 } {
+    var z: [256]u8 = @splat(0);
+    if (path.len == 0 or path.len >= z.len) return error.InvalidPath;
+    @memcpy(z[0..path.len], path);
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, @ptrCast(&z), 0, .{ .TYPE = true }, &st);
+    if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
+    if (st.mode & linux.S.IFMT != linux.S.IFCHR) return error.NotCharDevice;
+    return .{ .major = st.rdev_major, .minor = st.rdev_minor };
+}
+
+pub const ElogindClient = struct {
+    fd: i32 = -1,
+    serial: u32 = 0,
+    active: bool = true,
+    session_path_buf: [128]u8 = @splat(0),
+    session_path_len: usize = 0,
+    rx: [8192]u8 = undefined,
+    rx_len: usize = 0,
+    rx_fds: [16]i32 = @splat(-1),
+    rx_fd_count: usize = 0,
+    signals: [16]LogindSignal = undefined,
+    sig_head: usize = 0,
+    sig_count: usize = 0,
+    /// A DRM PauseDevice("pause") waits for `ackPause` (PauseDeviceComplete)
+    /// until the compositor has stopped touching the card.
+    drm_pause_pending: ?[2]u32 = null,
+
+    pub const Reply = struct {
+        is_error: bool = false,
+        body_buf: [512]u8 = undefined,
+        body_len: usize = 0,
+        sig_buf: [16]u8 = undefined,
+        sig_len: usize = 0,
+        fds: [4]i32 = @splat(-1),
+        fd_count: usize = 0,
+
+        pub fn body(self: *const Reply) []const u8 {
+            return self.body_buf[0..self.body_len];
+        }
+        pub fn sig(self: *const Reply) []const u8 {
+            return self.sig_buf[0..self.sig_len];
+        }
+        /// Take ownership of fd `idx` (an `h` value); the rest are closed by `deinit`.
+        pub fn takeFd(self: *Reply, idx: u32) ?i32 {
+            if (idx >= self.fd_count) return null;
+            const fd = self.fds[idx];
+            self.fds[idx] = -1;
+            return if (fd >= 0) fd else null;
+        }
+        pub fn deinit(self: *Reply) void {
+            for (self.fds[0..self.fd_count]) |fd| if (fd >= 0) {
+                _ = linux.close(fd);
+            };
+            self.fd_count = 0;
+        }
+    };
+
+    /// Calls block at most `call_timeout_s` waiting for the bus (SO_RCVTIMEO).
+    pub const call_timeout_s = 5;
+
+    pub fn initFromFd(fd: i32) ElogindClient {
+        const tv: linux.timeval = .{ .sec = call_timeout_s, .usec = 0 };
+        _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
+        return .{ .fd = fd };
+    }
+
+    /// Connect to the system bus (`/run/dbus/system_bus_socket` unless
+    /// `DBUS_SYSTEM_BUS_ADDRESS`-style override `sock_path_opt`), authenticate
+    /// and say Hello.
+    pub fn connect(sock_path_opt: ?[]const u8) !ElogindClient {
+        const path = sock_path_opt orelse "/run/dbus/system_bus_socket";
+        var z: [108]u8 = @splat(0);
+        if (path.len >= z.len) return error.NameTooLong;
+        @memcpy(z[0..path.len], path);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (@as(isize, @bitCast(rc)) < 0) return error.SocketFailed;
+        const fd: i32 = @intCast(rc);
+        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = z };
+        if (@as(isize, @bitCast(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) < 0) {
+            _ = linux.close(fd);
+            return error.ConnectFailed;
+        }
+        var c = initFromFd(fd);
+        errdefer c.close();
+        try c.handshake();
+        return c;
+    }
+
+    pub fn close(self: *ElogindClient) void {
+        if (self.fd >= 0) _ = linux.close(self.fd);
+        for (self.rx_fds[0..self.rx_fd_count]) |fd| if (fd >= 0) {
+            _ = linux.close(fd);
+        };
+        while (self.popSignal()) |s| switch (s) {
+            .resume_device => |r| _ = linux.close(r.fd),
+            else => {},
+        };
+        self.fd = -1;
+        self.rx_len = 0;
+        self.rx_fd_count = 0;
+        self.active = false;
+    }
+
+    pub fn sessionPath(self: *const ElogindClient) []const u8 {
+        return self.session_path_buf[0..self.session_path_len];
+    }
+
+    fn setSessionPath(self: *ElogindClient, p: []const u8) !void {
+        if (p.len == 0 or p.len > self.session_path_buf.len) return error.BadSessionPath;
+        @memcpy(self.session_path_buf[0..p.len], p);
+        self.session_path_len = p.len;
+    }
+
+    fn sendAll(self: *const ElogindClient, bytes: []const u8) bool {
+        return sendWithOptionalFd(self.fd, bytes, null);
+    }
+
+    fn readLine(self: *const ElogindClient, out: []u8) ![]const u8 {
+        var n: usize = 0;
+        while (n < out.len) {
+            var ch: [1]u8 = undefined;
+            const rc = linux.read(self.fd, &ch, 1);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return error.AuthReadFailed,
+            }
+            if (rc == 0) return error.Disconnected;
+            out[n] = ch[0];
+            n += 1;
+            if (n >= 2 and out[n - 2] == '\r' and out[n - 1] == '\n') return out[0 .. n - 2];
+        }
+        return error.AuthLineTooLong;
+    }
+
+    /// SASL EXTERNAL with our uid, NEGOTIATE_UNIX_FD, BEGIN.
+    pub fn authenticate(self: *ElogindClient) !void {
+        var uid_buf: [16]u8 = undefined;
+        const uid_txt = std.fmt.bufPrint(&uid_buf, "{d}", .{linux.getuid()}) catch unreachable;
+        var line: [96]u8 = undefined;
+        var w: DbusWriter = .{ .buf = &line };
+        w.putByte(0);
+        w.putBytes("AUTH EXTERNAL ");
+        const hex = "0123456789abcdef";
+        for (uid_txt) |ch| {
+            w.putByte(hex[ch >> 4]);
+            w.putByte(hex[ch & 0xf]);
+        }
+        w.putBytes("\r\n");
+        if (!self.sendAll(w.written())) return error.SendFailed;
+        var rbuf: [256]u8 = undefined;
+        const ok = try self.readLine(&rbuf);
+        if (!std.mem.startsWith(u8, ok, "OK ")) return error.AuthRejected;
+        if (!self.sendAll("NEGOTIATE_UNIX_FD\r\n")) return error.SendFailed;
+        const agree = try self.readLine(&rbuf);
+        if (!std.mem.eql(u8, agree, "AGREE_UNIX_FD")) return error.NoUnixFdPassing;
+        if (!self.sendAll("BEGIN\r\n")) return error.SendFailed;
+    }
+
+    /// authenticate + org.freedesktop.DBus.Hello.
+    pub fn handshake(self: *ElogindClient) !void {
+        try self.authenticate();
+        var r = try self.call("/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "org.freedesktop.DBus", "", &.{});
+        defer r.deinit();
+        if (r.is_error) return error.HelloFailed;
+    }
+
+    fn nextSerial(self: *ElogindClient) u32 {
+        self.serial +%= 1;
+        if (self.serial == 0) self.serial = 1;
+        return self.serial;
+    }
+
+    fn send(self: *ElogindClient, flags: u8, path: []const u8, iface: []const u8, member: []const u8, dest: []const u8, sig: []const u8, body: []const u8) !u32 {
+        var buf: [1024]u8 = undefined;
+        const ser = self.nextSerial();
+        const bytes = encodeDbusMessage(&buf, dbus_wire.dbus_msg_method_call, flags, ser, .{
+            .path = path,
+            .iface = iface,
+            .member = member,
+            .dest = dest,
+            .sig = sig,
+        }, body) orelse return error.MessageTooLarge;
+        if (!self.sendAll(bytes)) return error.SendFailed;
+        return ser;
+    }
+
+    /// One blocking method call; signals that arrive meanwhile are queued.
+    pub fn call(self: *ElogindClient, path: []const u8, iface: []const u8, member: []const u8, dest: []const u8, sig: []const u8, body: []const u8) !Reply {
+        const ser = try self.send(0, path, iface, member, dest, sig, body);
+        var guard: usize = 0;
+        while (guard < 256) : (guard += 1) {
+            if (self.processOne(ser)) |reply| return reply;
+            switch (self.fillRx(true)) {
+                .ok => {},
+                .would_block => return error.Timeout,
+                .closed => return error.Disconnected,
+            }
+        }
+        return error.ProtocolTimeout;
+    }
+
+    fn fillRx(self: *ElogindClient, blocking: bool) enum { ok, would_block, closed } {
+        if (self.fd < 0) return .closed;
+        if (self.rx_len >= self.rx.len) return .closed; // a frame larger than rx: give up
+        var ctrl: [256]u8 align(@alignOf(usize)) = @splat(0);
+        var iov = [_]std.posix.iovec{.{ .base = self.rx[self.rx_len..].ptr, .len = self.rx.len - self.rx_len }};
+        var msg: linux.msghdr = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = 1,
+            .control = &ctrl,
+            .controllen = ctrl.len,
+            .flags = 0,
+        };
+        const flags: u32 = linux.MSG.CMSG_CLOEXEC | (if (blocking) @as(u32, 0) else linux.MSG.DONTWAIT);
+        while (true) {
+            const rc = linux.recvmsg(self.fd, &msg, flags);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return .closed;
+                    self.rx_len += rc;
+                    var off: usize = 0;
+                    const clen: usize = msg.controllen;
+                    while (off + @sizeOf(CmsgHdr) <= clen) {
+                        const chdr: *const CmsgHdr = @ptrCast(@alignCast(&ctrl[off]));
+                        if (chdr.len < @sizeOf(CmsgHdr) or off + chdr.len > clen) break;
+                        if (chdr.level == linux.SOL.SOCKET and chdr.type == 1) {
+                            var p = off + cmsgAlign(@sizeOf(CmsgHdr));
+                            while (p + 4 <= off + chdr.len) : (p += 4) {
+                                const rfd = std.mem.readInt(i32, ctrl[p..][0..4], .little);
+                                if (self.rx_fd_count < self.rx_fds.len) {
+                                    self.rx_fds[self.rx_fd_count] = rfd;
+                                    self.rx_fd_count += 1;
+                                } else _ = linux.close(rfd);
+                            }
+                        }
+                        off += cmsgAlign(chdr.len);
+                    }
+                    return .ok;
+                },
+                .INTR => continue,
+                .AGAIN => return .would_block,
+                else => return .closed,
+            }
+        }
+    }
+
+    fn takeRxFd(self: *ElogindClient) i32 {
+        if (self.rx_fd_count == 0) return -1;
+        const fd = self.rx_fds[0];
+        std.mem.copyForwards(i32, self.rx_fds[0 .. self.rx_fd_count - 1], self.rx_fds[1..self.rx_fd_count]);
+        self.rx_fd_count -= 1;
+        return fd;
+    }
+
+    fn pushSignal(self: *ElogindClient, s: LogindSignal) void {
+        if (self.sig_count >= self.signals.len) {
+            if (s == .resume_device) _ = linux.close(s.resume_device.fd);
+            return;
+        }
+        self.signals[(self.sig_head + self.sig_count) % self.signals.len] = s;
+        self.sig_count += 1;
+    }
+
+    fn popSignal(self: *ElogindClient) ?LogindSignal {
+        if (self.sig_count == 0) return null;
+        const s = self.signals[self.sig_head];
+        self.sig_head = (self.sig_head + 1) % self.signals.len;
+        self.sig_count -= 1;
+        return s;
+    }
+
+    /// Consume one buffered frame: the reply to `want_serial` is returned,
+    /// login1 Session signals are queued, everything else is dropped.
+    fn processOne(self: *ElogindClient, want_serial: ?u32) ?Reply {
+        while (true) {
+            const st = dbusFrameStatus(self.rx[0..self.rx_len]);
+            const len = switch (st) {
+                .need_more => return null,
+                .invalid => {
+                    self.rx_len = 0; // resync impossible: drop the buffer
+                    return null;
+                },
+                .len => |l| l,
+            };
+            var fds: [4]i32 = @splat(-1);
+            var fd_count: usize = 0;
+            var reply: ?Reply = null;
+            if (parseDbusMessage(self.rx[0..len])) |m| {
+                var i: u32 = 0;
+                while (i < m.fields.unix_fds) : (i += 1) {
+                    const fd = self.takeRxFd();
+                    if (fd_count < fds.len) {
+                        fds[fd_count] = fd;
+                        fd_count += 1;
+                    } else if (fd >= 0) _ = linux.close(fd);
+                }
+                const is_reply = m.msg_type == dbus_wire.dbus_msg_method_return or m.msg_type == dbus_wire.dbus_msg_error;
+                if (is_reply and want_serial != null and m.fields.reply_serial == want_serial.?) {
+                    var r: Reply = .{ .is_error = m.msg_type == dbus_wire.dbus_msg_error };
+                    r.body_len = @min(m.body.len, r.body_buf.len);
+                    @memcpy(r.body_buf[0..r.body_len], m.body[0..r.body_len]);
+                    r.sig_len = @min(m.fields.sig.len, r.sig_buf.len);
+                    @memcpy(r.sig_buf[0..r.sig_len], m.fields.sig[0..r.sig_len]);
+                    r.fds = fds;
+                    r.fd_count = fd_count;
+                    fd_count = 0;
+                    reply = r;
+                } else if (m.msg_type == dbus_wire.dbus_msg_signal) {
+                    self.handleSignal(&m, &fds, fd_count);
+                }
+            }
+            for (fds[0..fd_count]) |fd| if (fd >= 0) {
+                _ = linux.close(fd);
+            };
+            const rem = self.rx_len - len;
+            if (rem > 0) std.mem.copyForwards(u8, self.rx[0..rem], self.rx[len..self.rx_len]);
+            self.rx_len = rem;
+            if (reply) |r| return r;
+            if (want_serial == null and self.sig_count > 0) return null;
+        }
+    }
+
+    fn handleSignal(self: *ElogindClient, m: *const DbusMessage, fds: *[4]i32, fd_count: usize) void {
+        if (!optEql(m.fields.iface, login1_session_iface)) return;
+        if (self.session_path_len > 0 and !optEql(m.fields.path, self.sessionPath())) return;
+        var r: DbusReader = .{ .buf = m.body };
+        if (optEql(m.fields.member, "PauseDevice") and std.mem.eql(u8, m.fields.sig, "uus")) {
+            const major = r.u32_() orelse return;
+            const minor = r.u32_() orelse return;
+            const ty = r.string() orelse return;
+            const kind: PauseKind = if (std.mem.eql(u8, ty, "pause")) .pause else if (std.mem.eql(u8, ty, "force")) .force else if (std.mem.eql(u8, ty, "gone")) .gone else .unknown;
+            if (kind == .pause) {
+                // Input devices need no draining: acknowledge at once. The card
+                // waits for ackPause, after the compositor stopped flipping.
+                if (major == DRM_MAJOR) self.drm_pause_pending = .{ major, minor } else self.pauseDeviceComplete(major, minor);
+            }
+            if (major == DRM_MAJOR) self.active = false;
+            self.pushSignal(.{ .pause_device = .{ .major = major, .minor = minor, .kind = kind } });
+        } else if (optEql(m.fields.member, "ResumeDevice") and std.mem.eql(u8, m.fields.sig, "uuh")) {
+            const major = r.u32_() orelse return;
+            const minor = r.u32_() orelse return;
+            const idx = r.u32_() orelse return;
+            if (idx >= fd_count or fds[idx] < 0) return;
+            const fd = fds[idx];
+            fds[idx] = -1;
+            if (major == DRM_MAJOR) self.active = true;
+            self.pushSignal(.{ .resume_device = .{ .major = major, .minor = minor, .fd = fd } });
+        }
+    }
+
+    /// Non-blocking: the next queued PauseDevice/ResumeDevice.
+    pub fn pollSignal(self: *ElogindClient) ?LogindSignal {
+        if (self.popSignal()) |s| return s;
+        var guard: usize = 0;
+        while (guard < 16) : (guard += 1) {
+            _ = self.processOne(null);
+            if (self.popSignal()) |s| return s;
+            if (self.fillRx(false) != .ok) break;
+        }
+        _ = self.processOne(null);
+        return self.popSignal();
+    }
+
+    /// Our session's object path: GetSessionByPID(getpid()), else what
+    /// GetSession("auto") names. Never the literal `session/auto` path:
+    /// logind takes it as a call target but signals from the real path, so
+    /// the AddMatch rule and signal filter must name the real one.
+    pub fn resolveSession(self: *ElogindClient) !void {
+        var body: [16]u8 = undefined;
+        var w: DbusWriter = .{ .buf = &body };
+        w.putU32(@intCast(linux.getpid()));
+        if (try self.sessionFrom("GetSessionByPID", "u", w.written())) return;
+        var aw: DbusWriter = .{ .buf = &body };
+        aw.putString("auto");
+        if (try self.sessionFrom("GetSession", "s", aw.written())) return;
+        return error.NoSession;
+    }
+
+    fn sessionFrom(self: *ElogindClient, member: []const u8, sig: []const u8, body: []const u8) !bool {
+        var r = try self.call(login1_manager_path, login1_manager_iface, member, login1_dest, sig, body);
+        defer r.deinit();
+        if (r.is_error or !std.mem.eql(u8, r.sig(), "o")) return false;
+        var rd: DbusReader = .{ .buf = r.body() };
+        const p = rd.string() orelse return false;
+        try self.setSessionPath(p);
+        return true;
+    }
+
+    /// TakeControl(false) on the session, then subscribe to its signals.
+    pub fn takeControl(self: *ElogindClient) !void {
+        if (self.session_path_len == 0) try self.resolveSession();
+        var body: [8]u8 = undefined;
+        var w: DbusWriter = .{ .buf = &body };
+        w.putBool(false);
+        var r = try self.call(self.sessionPath(), login1_session_iface, "TakeControl", login1_dest, "b", w.written());
+        defer r.deinit();
+        if (r.is_error) return error.TakeControlFailed;
+
+        var rule_buf: [320]u8 = undefined;
+        const rule = std.fmt.bufPrint(&rule_buf, "type='signal',sender='{s}',interface='{s}',path='{s}'", .{ login1_dest, login1_session_iface, self.sessionPath() }) catch return error.NameTooLong;
+        var mb: [400]u8 = undefined;
+        var mw: DbusWriter = .{ .buf = &mb };
+        mw.putString(rule);
+        var mr = try self.call("/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "org.freedesktop.DBus", "s", mw.written());
+        defer mr.deinit();
+        if (mr.is_error) return error.AddMatchFailed;
+    }
+
+    /// Fire-and-forget (no reply expected), so shutdown never waits on the bus.
+    pub fn releaseControl(self: *ElogindClient) bool {
+        if (self.fd < 0 or self.session_path_len == 0) return false;
+        _ = self.send(dbus_flag_no_reply_expected, self.sessionPath(), login1_session_iface, "ReleaseControl", login1_dest, "", &.{}) catch return false;
+        return true;
+    }
+
+    /// TakeDevice(major, minor): logind opens the node and passes its fd.
+    pub fn takeDevice(self: *ElogindClient, major: u32, minor: u32) !TakenDevice {
+        var body: [8]u8 = undefined;
+        var w: DbusWriter = .{ .buf = &body };
+        w.putU32(major);
+        w.putU32(minor);
+        var r = try self.call(self.sessionPath(), login1_session_iface, "TakeDevice", login1_dest, "uu", w.written());
+        defer r.deinit();
+        if (r.is_error) return error.TakeDeviceFailed;
+        if (!std.mem.eql(u8, r.sig(), "hb")) return error.BadReply;
+        var rd: DbusReader = .{ .buf = r.body() };
+        const idx = rd.u32_() orelse return error.BadReply;
+        const inactive = rd.boolean() orelse return error.BadReply;
+        const fd = r.takeFd(idx) orelse return error.MissingFd;
+        return .{ .major = major, .minor = minor, .fd = fd, .inactive = inactive };
+    }
+
+    pub fn takeDevicePath(self: *ElogindClient, path: []const u8) !TakenDevice {
+        const dev = try deviceNumber(path);
+        return self.takeDevice(dev.major, dev.minor);
+    }
+
+    pub fn releaseDevice(self: *ElogindClient, major: u32, minor: u32) bool {
+        var body: [8]u8 = undefined;
+        var w: DbusWriter = .{ .buf = &body };
+        w.putU32(major);
+        w.putU32(minor);
+        // Fire-and-forget, as releaseControl.
+        _ = self.send(dbus_flag_no_reply_expected, self.sessionPath(), login1_session_iface, "ReleaseDevice", login1_dest, "uu", w.written()) catch return false;
+        return true;
+    }
+
+    /// Tell logind we stopped using a paused device (no reply expected).
+    pub fn pauseDeviceComplete(self: *ElogindClient, major: u32, minor: u32) void {
+        var body: [8]u8 = undefined;
+        var w: DbusWriter = .{ .buf = &body };
+        w.putU32(major);
+        w.putU32(minor);
+        _ = self.send(dbus_flag_no_reply_expected, self.sessionPath(), login1_session_iface, "PauseDeviceComplete", login1_dest, "uu", w.written()) catch {};
+    }
+
+    /// Acknowledge a pending DRM pause; true when one was pending.
+    pub fn ackPause(self: *ElogindClient) bool {
+        const p = self.drm_pause_pending orelse return false;
+        self.drm_pause_pending = null;
+        self.pauseDeviceComplete(p[0], p[1]);
+        return true;
+    }
+
+    pub fn switchVt(self: *ElogindClient, vt: u32) bool {
+        var body: [8]u8 = undefined;
+        var w: DbusWriter = .{ .buf = &body };
+        w.putU32(vt);
+        _ = self.send(dbus_flag_no_reply_expected, "/org/freedesktop/login1/seat/seat0", login1_seat_iface, "SwitchTo", login1_dest, "u", w.written()) catch return false;
+        return true;
+    }
+};
+
+// =========================================================================
+// Session: seatd when its socket answers, else elogind over the system bus
+// =========================================================================
+
+pub const SessionKind = enum { none, seatd, elogind };
+
+pub const SessionOptions = struct {
+    seatd_sock_path: ?[]const u8 = null,
+    dbus_sock_path: ?[]const u8 = null,
+};
+
+fn encodeLogindDevId(major: u32, minor: u32) i32 {
+    return @intCast(((major & 0x7ff) << 20) | (minor & 0xfffff));
+}
+
+pub const Session = union(SessionKind) {
+    none,
+    seatd: SeatdClient,
+    elogind: ElogindClient,
+
+    /// seatd when `SEATD_SOCK` / `/run/seatd.sock` is reachable, else take
+    /// control of our logind session on `/run/dbus/system_bus_socket`.
+    pub fn open(opts: SessionOptions) !Session {
+        if (SeatdClient.connect(opts.seatd_sock_path)) |s| {
+            return .{ .seatd = s };
+        } else |_| {}
+        var lc = try ElogindClient.connect(opts.dbus_sock_path);
+        errdefer lc.close();
+        try lc.resolveSession();
+        try lc.takeControl();
+        return .{ .elogind = lc };
+    }
+
+    pub fn kind(self: *const Session) SessionKind {
+        return self.*;
+    }
+
+    pub fn fd(self: *const Session) i32 {
+        return switch (self.*) {
+            .none => -1,
+            .seatd => |*s| s.fd,
+            .elogind => |*e| e.fd,
+        };
+    }
+
+    pub fn isActive(self: *const Session) bool {
+        return switch (self.*) {
+            .none => true,
+            .seatd => |*s| s.active,
+            .elogind => |*e| e.active,
+        };
+    }
+
+    pub fn openDevice(self: *Session, path: []const u8) !OpenedDevice {
+        switch (self.*) {
+            .none => return error.NoSession,
+            .seatd => |*s| return s.openDevice(path),
+            .elogind => |*e| {
+                const d = try e.takeDevicePath(path);
+                return .{ .device_id = encodeLogindDevId(d.major, d.minor), .fd = d.fd };
+            },
+        }
+    }
+
+    pub fn closeDevice(self: *Session, device_id: i32) bool {
+        if (device_id < 0) return false;
+        return switch (self.*) {
+            .none => false,
+            .seatd => |*s| s.closeDevice(device_id),
+            .elogind => |*e| blk: {
+                const id: u32 = @intCast(device_id);
+                break :blk e.releaseDevice(id >> 20, id & 0xfffff);
+            },
+        };
+    }
+
+    /// seatd's events as they are; logind's DRM PauseDevice/ResumeDevice as
+    /// disable_seat/enable_seat (other devices' are acknowledged and dropped).
+    pub fn pollEvent(self: *Session) ?SeatEvent {
+        switch (self.*) {
+            .none => return null,
+            .seatd => |*s| return s.pollEvent(),
+            .elogind => |*e| {
+                while (e.pollSignal()) |sig| switch (sig) {
+                    .pause_device => |p| if (p.major == DRM_MAJOR) return .disable_seat,
+                    .resume_device => |r| {
+                        // logind gave master back on the fd we hold; the new one is a dup.
+                        _ = linux.close(r.fd);
+                        if (r.major == DRM_MAJOR) return .enable_seat;
+                    },
+                };
+                return null;
+            },
+        }
+    }
+
+    /// The compositor stopped scanning out: let the VT switch proceed.
+    pub fn disableSeatAck(self: *Session) bool {
+        return switch (self.*) {
+            .none => false,
+            .seatd => |*s| s.disableSeatAck(),
+            .elogind => |*e| e.ackPause(),
+        };
+    }
+
+    pub fn switchVt(self: *Session, vt: i32) bool {
+        return switch (self.*) {
+            .none => false,
+            .seatd => |*s| s.switchVt(vt),
+            .elogind => |*e| vt > 0 and e.switchVt(@intCast(vt)),
+        };
+    }
+
+    pub fn close(self: *Session) void {
+        switch (self.*) {
+            .none => {},
+            .seatd => |*s| s.close(),
+            .elogind => |*e| {
+                _ = e.releaseControl();
+                e.close();
+            },
+        }
+        self.* = .none;
+    }
+};
+
+// =========================================================================
+// KMS card auto-detection (/sys/class/drm/cardN-<connector>)
+// =========================================================================
+
+/// The first `cardN` among sysfs DRM entry names that has a connector
+/// (`cardN-eDP-1`): a display controller, not a render-only GPU.
+pub fn pickKmsCard(names: []const []const u8) ?u32 {
+    var best: ?u32 = null;
+    for (names) |n| {
+        if (!std.mem.startsWith(u8, n, "card")) continue;
+        const dash = std.mem.indexOfScalar(u8, n, '-') orelse continue;
+        if (dash + 1 >= n.len) continue;
+        const num = std.fmt.parseInt(u32, n[4..dash], 10) catch continue;
+        if (best == null or num < best.?) best = num;
+    }
+    return best;
+}
+
+/// `/dev/dri/cardN` of the first KMS card with a connector, else `/dev/dri/card0`.
+pub fn detectKmsCard(out: *[32]u8) []const u8 {
+    const fallback = "/dev/dri/card0";
+    const rc = linux.open("/sys/class/drm", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return fallback;
+    const dfd: i32 = @intCast(rc);
+    defer _ = linux.close(dfd);
+    var names_store: [64][48]u8 = undefined;
+    var names: [64][]const u8 = undefined;
+    var count: usize = 0;
+    var buf: [4096]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const d: *const linux.dirent64 = @ptrCast(@alignCast(&buf[off]));
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")])), 0);
+            if (count < names.len and name.len <= names_store[0].len) {
+                @memcpy(names_store[count][0..name.len], name);
+                names[count] = names_store[count][0..name.len];
+                count += 1;
+            }
+            off += d.reclen;
+        }
+    }
+    const num = pickKmsCard(names[0..count]) orelse return fallback;
+    return std.fmt.bufPrint(out, "/dev/dri/card{d}", .{num}) catch fallback;
+}
+
+// =========================================================================
 // Direct Linux NETLINK_KOBJECT_UEVENT hotplug monitor (replaces libudev)
 // =========================================================================
 
@@ -497,4 +1402,358 @@ test "seatd client: openDevice SCM_RIGHTS, closeDevice, ping, and VT-switch enab
     try std.testing.expect(client.ping());
     // Interleaved disable_seat must be preserved in pending queue for next pollEvent()!
     try std.testing.expectEqual(SeatEvent.disable_seat, client.pollEvent().?);
+}
+
+// =========================================================================
+// Unit test: mock Unix socketpair D-Bus (org.freedesktop.login1) server
+// =========================================================================
+
+const MockBus = struct {
+    fd: i32,
+    serial: u32 = 1000,
+
+    fn readExact(self: *const MockBus, out: []u8) !void {
+        var got: usize = 0;
+        while (got < out.len) {
+            const rc = linux.read(self.fd, out[got..].ptr, out.len - got);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return error.MockReadFailed;
+            got += rc;
+        }
+    }
+
+    /// Read one request frame into `buf` and parse it.
+    fn request(self: *const MockBus, buf: []u8) !DbusMessage {
+        try self.readExact(buf[0..16]);
+        var have: usize = 16;
+        while (true) switch (dbusFrameStatus(buf[0..have])) {
+            .invalid => return error.MockBadFrame,
+            .len => |l| return parseDbusMessage(buf[0..l]) orelse error.MockBadFrame,
+            .need_more => {
+                const body_len = std.mem.readInt(u32, buf[4..8], .little);
+                const fields_len = std.mem.readInt(u32, buf[12..16], .little);
+                const total = dbus_wire.align8(16 + fields_len) + body_len;
+                try self.readExact(buf[have..total]);
+                have = total;
+            },
+        };
+    }
+
+    fn reply(self: *MockBus, reply_serial: u32, sig: []const u8, body: []const u8, pass_fd: ?i32) !void {
+        var buf: [512]u8 = undefined;
+        self.serial += 1;
+        const bytes = encodeDbusMessage(&buf, dbus_wire.dbus_msg_method_return, 0, self.serial, .{
+            .reply_serial = reply_serial,
+            .sender = login1_dest,
+            .sig = sig,
+            .unix_fds = if (pass_fd != null) 1 else 0,
+        }, body) orelse return error.MockEncode;
+        if (!sendWithOptionalFd(self.fd, bytes, pass_fd)) return error.MockSend;
+    }
+
+    fn signal(self: *MockBus, path: []const u8, member: []const u8, sig: []const u8, body: []const u8, pass_fd: ?i32) !void {
+        var buf: [512]u8 = undefined;
+        self.serial += 1;
+        const bytes = encodeDbusMessage(&buf, dbus_wire.dbus_msg_signal, 0, self.serial, .{
+            .path = path,
+            .iface = login1_session_iface,
+            .member = member,
+            .sender = login1_dest,
+            .sig = sig,
+            .unix_fds = if (pass_fd != null) 1 else 0,
+        }, body) orelse return error.MockEncode;
+        if (!sendWithOptionalFd(self.fd, bytes, pass_fd)) return error.MockSend;
+    }
+};
+
+fn expectCall(m: DbusMessage, serial: u32, member: []const u8, sig: []const u8) !void {
+    try std.testing.expectEqual(dbus_wire.dbus_msg_method_call, m.msg_type);
+    try std.testing.expectEqual(serial, m.serial);
+    try std.testing.expectEqualStrings(member, m.fields.member.?);
+    try std.testing.expectEqualStrings(sig, m.fields.sig);
+}
+
+test "D-Bus message encode/parse roundtrip keeps every header field and the body" {
+    var buf: [256]u8 = undefined;
+    var bb: [16]u8 = undefined;
+    var bw: DbusWriter = .{ .buf = &bb };
+    bw.putU32(226);
+    bw.putU32(2);
+    const bytes = encodeDbusMessage(&buf, dbus_wire.dbus_msg_method_call, 1, 7, .{
+        .path = "/org/freedesktop/login1/session/c2",
+        .iface = login1_session_iface,
+        .member = "TakeDevice",
+        .dest = login1_dest,
+        .sig = "uu",
+        .unix_fds = 2,
+    }, bw.written()).?;
+    try std.testing.expectEqual(FrameStatus{ .len = bytes.len }, dbusFrameStatus(bytes));
+    try std.testing.expectEqual(FrameStatus.need_more, dbusFrameStatus(bytes[0 .. bytes.len - 1]));
+    const m = parseDbusMessage(bytes).?;
+    try std.testing.expectEqual(@as(u32, 7), m.serial);
+    try std.testing.expectEqual(@as(u8, 1), m.flags);
+    try std.testing.expectEqualStrings("/org/freedesktop/login1/session/c2", m.fields.path.?);
+    try std.testing.expectEqualStrings("TakeDevice", m.fields.member.?);
+    try std.testing.expectEqualStrings(login1_dest, m.fields.dest.?);
+    try std.testing.expectEqual(@as(u32, 2), m.fields.unix_fds);
+    var r: DbusReader = .{ .buf = m.body };
+    try std.testing.expectEqual(@as(u32, 226), r.u32_().?);
+    try std.testing.expectEqual(@as(u32, 2), r.u32_().?);
+    try std.testing.expectEqual(@as(?u32, null), r.u32_());
+    // A wrong endianness byte is invalid, not incomplete.
+    var bad = buf;
+    bad[0] = 'B';
+    try std.testing.expectEqual(FrameStatus.invalid, dbusFrameStatus(bad[0..bytes.len]));
+}
+
+test "elogind client: EXTERNAL auth, session lookup, TakeControl, TakeDevice SCM_RIGHTS, PauseDevice/ResumeDevice" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv));
+    defer _ = linux.close(sv[1]);
+    var bus: MockBus = .{ .fd = sv[1] };
+    var rq: [1024]u8 = undefined;
+    const session_path = "/org/freedesktop/login1/session/c2";
+
+    var sess: Session = .{ .elogind = ElogindClient.initFromFd(sv[0]) };
+    defer sess.close();
+    const lc = &sess.elogind;
+
+    // 1. SASL: the server's lines are queued first; the client must send
+    //    \0AUTH EXTERNAL <hex(uid)>, NEGOTIATE_UNIX_FD and BEGIN, in order.
+    const sasl = "OK 1234deadbeef1234deadbeef123456\r\nAGREE_UNIX_FD\r\n";
+    try std.testing.expect(sendWithOptionalFd(sv[1], sasl, null));
+    var hello_body: [32]u8 = undefined;
+    var hw: DbusWriter = .{ .buf = &hello_body };
+    hw.putString(":1.42");
+    try bus.reply(1, "s", hw.written(), null);
+    try lc.handshake();
+    var uid_txt: [16]u8 = undefined;
+    const uid_s = try std.fmt.bufPrint(&uid_txt, "{d}", .{linux.getuid()});
+    var want: [96]u8 = undefined;
+    var ww: DbusWriter = .{ .buf = &want };
+    ww.putByte(0);
+    ww.putBytes("AUTH EXTERNAL ");
+    for (uid_s) |ch| {
+        var hx: [2]u8 = undefined;
+        _ = try std.fmt.bufPrint(&hx, "{x:0>2}", .{ch});
+        ww.putBytes(&hx);
+    }
+    ww.putBytes("\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n");
+    var got: [96]u8 = undefined;
+    try bus.readExact(got[0..ww.pos]);
+    try std.testing.expectEqualStrings(ww.written(), got[0..ww.pos]);
+    try expectCall(try bus.request(&rq), 1, "Hello", "");
+
+    // 2. GetSessionByPID(getpid()) -> our session path.
+    var sp_body: [64]u8 = undefined;
+    var spw: DbusWriter = .{ .buf = &sp_body };
+    spw.putString(session_path);
+    try bus.reply(2, "o", spw.written(), null);
+    try lc.resolveSession();
+    try std.testing.expectEqualStrings(session_path, lc.sessionPath());
+    {
+        const m = try bus.request(&rq);
+        try expectCall(m, 2, "GetSessionByPID", "u");
+        try std.testing.expectEqualStrings(login1_manager_path, m.fields.path.?);
+        var r: DbusReader = .{ .buf = m.body };
+        try std.testing.expectEqual(@as(u32, @intCast(linux.getpid())), r.u32_().?);
+    }
+
+    // 3. TakeControl(false) on the session, then AddMatch for its signals.
+    try bus.reply(3, "", &.{}, null);
+    try bus.reply(4, "", &.{}, null);
+    try lc.takeControl();
+    {
+        const m = try bus.request(&rq);
+        try expectCall(m, 3, "TakeControl", "b");
+        try std.testing.expectEqualStrings(session_path, m.fields.path.?);
+        var r: DbusReader = .{ .buf = m.body };
+        try std.testing.expectEqual(false, r.boolean().?);
+        const am = try bus.request(&rq);
+        try expectCall(am, 4, "AddMatch", "s");
+        var ar: DbusReader = .{ .buf = am.body };
+        try std.testing.expect(std.mem.indexOf(u8, ar.string().?, session_path) != null);
+    }
+
+    // 4. TakeDevice(226, 2): an input PauseDevice arrives before the reply;
+    //    it is acknowledged at once, and the card's fd comes over SCM_RIGHTS.
+    var pause_body: [32]u8 = undefined;
+    var pw: DbusWriter = .{ .buf = &pause_body };
+    pw.putU32(13);
+    pw.putU32(64);
+    pw.putString("pause");
+    try bus.signal(session_path, "PauseDevice", "uus", pw.written(), null);
+    var pfd: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&pfd, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pfd[1]);
+    var tb: [16]u8 = undefined;
+    var tw: DbusWriter = .{ .buf = &tb };
+    tw.putU32(0); // h: fd index 0
+    tw.putBool(false); // inactive
+    try bus.reply(5, "hb", tw.written(), pfd[0]);
+    _ = linux.close(pfd[0]);
+    const dev = try lc.takeDevice(DRM_MAJOR, 2);
+    defer _ = linux.close(dev.fd);
+    try std.testing.expect(!dev.inactive);
+    const marker = "logind-fd";
+    _ = linux.write(pfd[1], marker.ptr, marker.len);
+    var rbuf: [16]u8 = undefined;
+    const rn = linux.read(dev.fd, &rbuf, rbuf.len);
+    try std.testing.expectEqualStrings(marker, rbuf[0..rn]);
+    {
+        const m = try bus.request(&rq);
+        try expectCall(m, 5, "TakeDevice", "uu");
+        var r: DbusReader = .{ .buf = m.body };
+        try std.testing.expectEqual(DRM_MAJOR, r.u32_().?);
+        try std.testing.expectEqual(@as(u32, 2), r.u32_().?);
+        const ack = try bus.request(&rq);
+        try expectCall(ack, 6, "PauseDeviceComplete", "uu");
+        try std.testing.expect(ack.flags & dbus_flag_no_reply_expected != 0);
+        var ar: DbusReader = .{ .buf = ack.body };
+        try std.testing.expectEqual(@as(u32, 13), ar.u32_().?);
+        try std.testing.expectEqual(@as(u32, 64), ar.u32_().?);
+    }
+    // The input pause was queued but is not a seat event.
+    try std.testing.expectEqual(@as(?SeatEvent, null), sess.pollEvent());
+    try std.testing.expect(sess.isActive());
+
+    // 5. The card pauses (VT switch away): disable_seat, and only the
+    //    compositor's ack sends PauseDeviceComplete(226, 2).
+    pw = .{ .buf = &pause_body };
+    pw.putU32(DRM_MAJOR);
+    pw.putU32(2);
+    pw.putString("pause");
+    try bus.signal(session_path, "PauseDevice", "uus", pw.written(), null);
+    // A signal for another session is ignored.
+    try bus.signal("/org/freedesktop/login1/session/c9", "PauseDevice", "uus", pw.written(), null);
+    try std.testing.expectEqual(SeatEvent.disable_seat, sess.pollEvent().?);
+    try std.testing.expectEqual(@as(?SeatEvent, null), sess.pollEvent());
+    try std.testing.expect(!sess.isActive());
+    try std.testing.expect(sess.disableSeatAck());
+    try std.testing.expect(!sess.disableSeatAck()); // acked once
+    {
+        const ack = try bus.request(&rq);
+        try expectCall(ack, 7, "PauseDeviceComplete", "uu");
+        var ar: DbusReader = .{ .buf = ack.body };
+        try std.testing.expectEqual(DRM_MAJOR, ar.u32_().?);
+        try std.testing.expectEqual(@as(u32, 2), ar.u32_().?);
+    }
+
+    // 6. ResumeDevice(226, 2, fd): enable_seat, the dup fd is not leaked.
+    var rfd: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&rfd, .{ .CLOEXEC = true }));
+    defer _ = linux.close(rfd[0]);
+    var resb: [16]u8 = undefined;
+    var resw: DbusWriter = .{ .buf = &resb };
+    resw.putU32(DRM_MAJOR);
+    resw.putU32(2);
+    resw.putU32(0);
+    try bus.signal(session_path, "ResumeDevice", "uuh", resw.written(), rfd[1]);
+    _ = linux.close(rfd[1]);
+    try std.testing.expectEqual(SeatEvent.enable_seat, sess.pollEvent().?);
+    try std.testing.expect(sess.isActive());
+    // Every write end is closed now, so the read end sees EOF.
+    var eof: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.read(rfd[0], &eof, 1));
+
+    // 7. ReleaseDevice through the Session's device id, then ReleaseControl.
+    try std.testing.expect(sess.closeDevice(encodeLogindDevId(DRM_MAJOR, 2)));
+    {
+        const m = try bus.request(&rq);
+        try expectCall(m, 8, "ReleaseDevice", "uu");
+        try std.testing.expect(m.flags & dbus_flag_no_reply_expected != 0);
+        var r: DbusReader = .{ .buf = m.body };
+        try std.testing.expectEqual(DRM_MAJOR, r.u32_().?);
+        try std.testing.expectEqual(@as(u32, 2), r.u32_().?);
+    }
+    try std.testing.expect(lc.releaseControl());
+    try expectCall(try bus.request(&rq), 9, "ReleaseControl", "");
+    // A call the bus never answers times out instead of hanging (100 ms here).
+    const short: linux.timeval = .{ .sec = 0, .usec = 100_000 };
+    _ = linux.setsockopt(sv[0], linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&short), @sizeOf(linux.timeval));
+    try std.testing.expectError(error.Timeout, lc.call(session_path, login1_session_iface, "Activate", login1_dest, "", &.{}));
+}
+
+test "elogind client: no session for our PID resolves GetSession(auto) to the real path, whose signals arrive" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv));
+    defer _ = linux.close(sv[1]);
+    var bus: MockBus = .{ .fd = sv[1] };
+    var rq: [1024]u8 = undefined;
+    var lc = ElogindClient.initFromFd(sv[0]);
+    defer lc.close();
+    const real = "/org/freedesktop/login1/session/c2";
+    var buf: [256]u8 = undefined;
+    var eb: [64]u8 = undefined;
+    var ew: DbusWriter = .{ .buf = &eb };
+    ew.putString("no session");
+    const e1 = encodeDbusMessage(&buf, dbus_wire.dbus_msg_error, 0, 50, .{ .reply_serial = 1, .error_name = "org.freedesktop.login1.NoSessionForPID", .sig = "s" }, ew.written()).?;
+    try std.testing.expect(sendWithOptionalFd(sv[1], e1, null));
+    var pb: [64]u8 = undefined;
+    var pw: DbusWriter = .{ .buf = &pb };
+    pw.putString(real);
+    try bus.reply(2, "o", pw.written(), null);
+    try lc.resolveSession();
+    try std.testing.expectEqualStrings(real, lc.sessionPath());
+    _ = try bus.request(&rq); // GetSessionByPID
+    {
+        const m = try bus.request(&rq);
+        try expectCall(m, 2, "GetSession", "s");
+        var r: DbusReader = .{ .buf = m.body };
+        try std.testing.expectEqualStrings("auto", r.string().?);
+    }
+
+    // TakeControl and AddMatch name the real path, and its PauseDevice reaches us.
+    try bus.reply(3, "", &.{}, null);
+    try bus.reply(4, "", &.{}, null);
+    try lc.takeControl();
+    try std.testing.expectEqualStrings(real, (try bus.request(&rq)).fields.path.?);
+    {
+        const am = try bus.request(&rq);
+        var ar: DbusReader = .{ .buf = am.body };
+        try std.testing.expect(std.mem.indexOf(u8, ar.string().?, real) != null);
+    }
+    var sb: [32]u8 = undefined;
+    var sw: DbusWriter = .{ .buf = &sb };
+    sw.putU32(DRM_MAJOR);
+    sw.putU32(0);
+    sw.putString("pause");
+    try bus.signal(real, "PauseDevice", "uus", sw.written(), null);
+    const sig = lc.pollSignal() orelse return error.NoPauseSignal;
+    try std.testing.expectEqual(PauseKind.pause, sig.pause_device.kind);
+    try std.testing.expect(!lc.active);
+}
+
+test "elogind client: no session by PID nor auto fails cleanly; TakeControl refusal fails" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv));
+    defer _ = linux.close(sv[1]);
+    var lc = ElogindClient.initFromFd(sv[0]);
+    defer lc.close();
+    var buf: [256]u8 = undefined;
+    var eb: [64]u8 = undefined;
+    var ew: DbusWriter = .{ .buf = &eb };
+    ew.putString("no session");
+    for ([_]u32{ 1, 2 }) |rs| {
+        const e = encodeDbusMessage(&buf, dbus_wire.dbus_msg_error, 0, 50 + rs, .{ .reply_serial = rs, .error_name = "org.freedesktop.login1.NoSuchSession", .sig = "s" }, ew.written()).?;
+        try std.testing.expect(sendWithOptionalFd(sv[1], e, null));
+    }
+    try std.testing.expectError(error.NoSession, lc.resolveSession());
+    try lc.setSessionPath("/org/freedesktop/login1/session/c2");
+    const e3 = encodeDbusMessage(&buf, dbus_wire.dbus_msg_error, 0, 53, .{ .reply_serial = 3, .error_name = "org.freedesktop.login1.SessionBusy", .sig = "s" }, ew.written()).?;
+    try std.testing.expect(sendWithOptionalFd(sv[1], e3, null));
+    try std.testing.expectError(error.TakeControlFailed, lc.takeControl());
+}
+
+test "KMS card pick: the lowest card with a connector, never a render-only GPU" {
+    try std.testing.expectEqual(@as(?u32, 2), pickKmsCard(&.{ "card1", "card2", "card2-eDP-1", "renderD128", "version" }));
+    try std.testing.expectEqual(@as(?u32, 0), pickKmsCard(&.{ "card0-HDMI-A-1", "card1-DP-2", "card1" }));
+    try std.testing.expectEqual(@as(?u32, null), pickKmsCard(&.{ "card1", "renderD128", "card-" }));
+    var out: [32]u8 = undefined;
+    const p = detectKmsCard(&out);
+    try std.testing.expect(std.mem.startsWith(u8, p, "/dev/dri/card"));
+}
+
+test "Session.open falls back to elogind when no seatd socket answers, and fails cleanly with no bus" {
+    const r = Session.open(.{ .seatd_sock_path = "/nonexistent/seatd.sock", .dbus_sock_path = "/nonexistent/bus" });
+    try std.testing.expectError(error.ConnectFailed, r);
 }

@@ -4568,3 +4568,807 @@ test "native render: GPU mode without -Dnative_gpu fails cleanly and leaves noth
     defer gpa.destroy(comp);
     try std.testing.expectError(error.NativeGpuDisabled, comp.initHeadless(.{ .output_w = 64, .output_h = 64, .render = .gpu, .text = false }));
 }
+
+
+// ---- Daily-driver Wayland protocols on the native server, at the wire ----
+
+const WlT = struct {
+    const wl_server = @import("native/wl_server.zig");
+    const wl_wire = @import("native/wl_wire_malm.zig");
+    const linux = std.os.linux;
+    const W = wl_server.WlWriter;
+
+    const Msg = struct { obj: u32, op: u16, body: [512]u8 = @splat(0), len: usize = 0, fd: i32 = -1 };
+
+    srv: *wl_server.NativeWaylandServer,
+    fds: [8]i32 = @splat(-1),
+    cis: [8]usize = @splat(0),
+    n: usize = 0,
+
+    fn init() !WlT {
+        const srv = try std.testing.allocator.create(wl_server.NativeWaylandServer);
+        srv.* = .{};
+        srv.output_w = 1600;
+        srv.output_h = 1000;
+        srv.output_scale = 1;
+        return .{ .srv = srv };
+    }
+
+    fn deinit(t: *WlT) void {
+        t.srv.deinit();
+        for (t.fds[0..t.n]) |fd| if (fd >= 0) {
+            _ = linux.close(fd);
+        };
+        std.testing.allocator.destroy(t.srv);
+    }
+
+    /// A new client with wl_registry 2 (its globals drained). Returns its index here.
+    fn connect(t: *WlT) !usize {
+        var sv: [2]i32 = undefined;
+        if (linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &sv) != 0) return error.Socketpair;
+        const ci = t.srv.addClientFd(sv[0]) orelse return error.NoSlot;
+        const k = t.n;
+        t.fds[k] = sv[1];
+        t.cis[k] = ci;
+        t.n += 1;
+        var w: W = .{};
+        w.putU32(2);
+        t.send(k, w.finish(1, 1));
+        t.srv.step();
+        var msgs: [64]Msg = undefined;
+        _ = t.drain(k, &msgs);
+        return k;
+    }
+
+    /// Client `k` hangs up (the server sees EOF on its next step).
+    fn hangup(t: *WlT, k: usize) void {
+        _ = linux.close(t.fds[k]);
+        t.fds[k] = -1;
+    }
+
+    fn send(t: *WlT, k: usize, bytes: []const u8) void {
+        _ = linux.write(t.fds[k], bytes.ptr, bytes.len);
+    }
+
+    /// Send a request carrying `fd` via SCM_RIGHTS.
+    fn sendFd(t: *WlT, k: usize, bytes: []const u8, fd: i32) void {
+        const CmsgHdr = extern struct { len: usize, level: i32, type: i32 };
+        const hdr = (@sizeOf(CmsgHdr) + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+        var ctrl: [64]u8 align(@alignOf(usize)) = @splat(0);
+        const ch: *CmsgHdr = @ptrCast(&ctrl);
+        ch.* = .{ .len = hdr + 4, .level = linux.SOL.SOCKET, .type = 1 };
+        std.mem.writeInt(i32, ctrl[hdr..][0..4], fd, .little);
+        var iov = [_]std.posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+        const m: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &ctrl, .controllen = (hdr + 4 + 7) & ~@as(usize, 7), .flags = 0 };
+        _ = linux.sendmsg(t.fds[k], &m, linux.MSG.NOSIGNAL);
+    }
+
+    fn req(t: *WlT, k: usize, obj: u32, op: u16, args: []const u32) void {
+        var w: W = .{};
+        for (args) |a| w.putU32(a);
+        t.send(k, w.finish(obj, op));
+    }
+
+    fn bind(t: *WlT, k: usize, name: u32, iface: []const u8, ver: u32, id: u32) void {
+        var w: W = .{};
+        w.putU32(name);
+        w.putString(iface);
+        w.putU32(ver);
+        w.putU32(id);
+        t.send(k, w.finish(2, 0));
+    }
+
+    /// Every event waiting for client `k`; an fd that came with the bytes
+    /// goes on the first message (tests close it).
+    fn drain(t: *WlT, k: usize, out: []Msg) usize {
+        var raw: [32768]u8 = undefined;
+        var raw_len: usize = 0;
+        var fds: [16]i32 = @splat(-1);
+        var nfd: usize = 0;
+        const CmsgHdr = extern struct { len: usize, level: i32, type: i32 };
+        while (raw_len < raw.len) {
+            var ctrl: [256]u8 align(@alignOf(usize)) = @splat(0);
+            var iov = [_]std.posix.iovec{.{ .base = raw[raw_len..].ptr, .len = raw.len - raw_len }};
+            var m: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &ctrl, .controllen = ctrl.len, .flags = 0 };
+            const rc = linux.recvmsg(t.fds[k], &m, linux.MSG.DONTWAIT | linux.MSG.CMSG_CLOEXEC);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+            raw_len += rc;
+            if (m.controllen >= @sizeOf(CmsgHdr)) {
+                const ch: *const CmsgHdr = @ptrCast(@alignCast(&ctrl));
+                const data = (@sizeOf(CmsgHdr) + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+                var p = data;
+                while (p + 4 <= ch.len and nfd < fds.len) : (p += 4) {
+                    fds[nfd] = std.mem.readInt(i32, ctrl[p..][0..4], .little);
+                    nfd += 1;
+                }
+            }
+        }
+        var pos: usize = 0;
+        var n: usize = 0;
+        var fi: usize = 0;
+        while (pos + 8 <= raw_len and n < out.len) {
+            const oid = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            const sop = std.mem.readInt(u32, raw[pos + 4 ..][0..4], .little);
+            const h = wl_wire.parse_header(oid, sop, raw_len - pos);
+            if (!h.valid or !h.complete) break;
+            var m: Msg = .{ .obj = oid, .op = h.opcode };
+            m.len = @min(h.msg_bytes - 8, m.body.len);
+            @memcpy(m.body[0..m.len], raw[pos + 8 .. pos + 8 + m.len]);
+            out[n] = m;
+            n += 1;
+            pos += h.msg_bytes;
+        }
+        // Attach fds to the events that carry them: keymap, send, receive.
+        for (out[0..n]) |*m| {
+            if (fi >= nfd) break;
+            if (carriesFd(t, k, m.*)) {
+                m.fd = fds[fi];
+                fi += 1;
+            }
+        }
+        while (fi < nfd) : (fi += 1) _ = linux.close(fds[fi]);
+        return n;
+    }
+
+    fn carriesFd(t: *WlT, k: usize, m: Msg) bool {
+        const cl = &t.srv.clients[t.cis[k]];
+        const o = cl.findObj(m.obj) orelse return false;
+        return switch (o.kind) {
+            .keyboard => m.op == 0,
+            .data_source => m.op == 1,
+            .primary_selection_source, .data_control_source, .ext_data_control_source => m.op == 0,
+            else => false,
+        };
+    }
+
+    fn step(t: *WlT) void {
+        t.srv.step();
+    }
+
+    fn u32At(m: *const Msg, i: usize) u32 {
+        return std.mem.readInt(u32, m.body[i * 4 ..][0..4], .little);
+    }
+
+    fn str(m: *const Msg, at: usize) []const u8 {
+        const l = std.mem.readInt(u32, m.body[at..][0..4], .little);
+        return m.body[at + 4 .. at + 4 + l - 1];
+    }
+
+    fn find(msgs: []const Msg, obj: u32, op: u16) ?*const Msg {
+        for (msgs) |*m| if (m.obj == obj and m.op == op) return m;
+        return null;
+    }
+
+    fn count(msgs: []const Msg, obj: u32, op: u16) usize {
+        var c: usize = 0;
+        for (msgs) |m| if (m.obj == obj and m.op == op) {
+            c += 1;
+        };
+        return c;
+    }
+
+    fn closeFds(msgs: []const Msg) void {
+        for (msgs) |m| if (m.fd >= 0) {
+            _ = linux.close(m.fd);
+        };
+    }
+
+    /// wl_compositor 3, xdg_wm_base 4; surface `sid`, xdg_surface sid+1, toplevel sid+2.
+    fn toplevel(t: *WlT, k: usize, sid: u32) void {
+        t.bind(k, wl_server.GlobalId.compositor, "wl_compositor", 6, 3);
+        t.bind(k, wl_server.GlobalId.xdg_wm_base, "xdg_wm_base", 6, 4);
+        t.req(k, 3, 0, &.{sid}); // create_surface
+        t.req(k, 4, 2, &.{ sid + 1, sid }); // get_xdg_surface
+        t.req(k, sid + 1, 1, &.{sid + 2}); // get_toplevel
+        t.step();
+    }
+};
+
+test "wl_server: registry announces every daily-driver global (syncobj only with ops)" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const want = [_][]const u8{
+        "xdg_toplevel_tag_manager_v1",      "wp_presentation",              "zwp_pointer_gestures_v1",
+        "wp_cursor_shape_manager_v1",       "zwlr_data_control_manager_v1", "ext_data_control_manager_v1",
+        "zwp_primary_selection_device_manager_v1", "zwp_virtual_keyboard_manager_v1", "zwlr_virtual_pointer_manager_v1",
+        "ext_session_lock_manager_v1",      "ext_idle_notifier_v1",         "zwp_idle_inhibit_manager_v1",
+        "zwlr_output_power_manager_v1",     "xdg_activation_v1",
+    };
+    var msgs: [64]WlT.Msg = undefined;
+    for (0..2) |round| {
+        if (round == 1) t.srv.syncobj_ops = .{ .import_timeline = struct {
+            fn f(_: ?*anyopaque, _: i32) ?u32 {
+                return 7;
+            }
+        }.f };
+        var sv: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &sv));
+        _ = t.srv.addClientFd(sv[0]) orelse return error.NoSlot;
+        t.fds[t.n] = sv[1];
+        const k = t.n;
+        t.n += 1;
+        t.req(k, 1, 1, &.{2});
+        t.step();
+        const n = t.drain(k, &msgs);
+        var seen_sync = false;
+        for (want) |iface| {
+            var found = false;
+            for (msgs[0..n]) |*m| if (m.obj == 2 and m.op == 0 and std.mem.eql(u8, WlT.str(m, 4), iface)) {
+                found = true;
+            };
+            if (!found) {
+                std.debug.print("missing global {s}; got {d}:\n", .{ iface, n });
+                for (msgs[0..n]) |*m| std.debug.print("  {d}.{d} {s}\n", .{ m.obj, m.op, if (m.obj == 2) WlT.str(m, 4) else "" });
+            }
+            try std.testing.expect(found);
+        }
+        for (msgs[0..n]) |*m| if (m.obj == 2 and std.mem.eql(u8, WlT.str(m, 4), "wp_linux_drm_syncobj_manager_v1")) {
+            seen_sync = true;
+        };
+        try std.testing.expectEqual(round == 1, seen_sync);
+    }
+}
+
+test "wl_server: xdg_toplevel_tag sets kaj's pane tag and description on the toplevel" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, WlT.wl_server.GlobalId.toplevel_tag_manager, "xdg_toplevel_tag_manager_v1", 1, 20);
+    var w: WlT.W = .{};
+    w.putU32(12);
+    w.putString("kaj-pane-42");
+    t.send(a, w.finish(20, 1));
+    w = .{};
+    w.putU32(12);
+    w.putString("kaj: build log");
+    t.send(a, w.finish(20, 2));
+    t.step();
+    const tl = t.srv.findToplevelByTag("kaj-pane-42") orelse return error.TagNotSet;
+    try std.testing.expectEqualStrings("kaj: build log", tl.description());
+    try std.testing.expect(t.srv.findToplevelByTag("kaj-pane-1") == null);
+    // A tag aimed at a non-toplevel object is ignored.
+    w = .{};
+    w.putU32(10);
+    w.putString("bogus");
+    t.send(a, w.finish(20, 1));
+    t.step();
+    try std.testing.expect(t.srv.findToplevelByTag("bogus") == null);
+}
+
+test "wl_server: virtual keyboard types into the focused client with its own keymap, then the seat's returns" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const linux = std.os.linux;
+    const target = try t.connect();
+    const typer = try t.connect();
+    t.toplevel(target, 10);
+    t.bind(target, WlT.wl_server.GlobalId.seat, "wl_seat", 9, 30);
+    t.req(target, 30, 1, &.{31}); // get_keyboard
+    t.step();
+    var msgs: [64]WlT.Msg = undefined;
+    WlT.closeFds(msgs[0..t.drain(target, &msgs)]);
+    t.srv.sendKeyboardEnter(t.cis[target], 10, &.{});
+
+    t.bind(typer, WlT.wl_server.GlobalId.virtual_keyboard_manager, "zwp_virtual_keyboard_manager_v1", 1, 40);
+    t.req(typer, 40, 0, &.{ 0, 41 }); // create_virtual_keyboard(seat, id)
+    t.req(typer, 41, 1, &.{ 5, 30, 1 }); // key before keymap: protocol error
+    t.step();
+    var n = t.drain(typer, &msgs);
+    const err = WlT.find(msgs[0..n], 1, 0) orelse return error.NoError;
+    try std.testing.expectEqual(@as(u32, 41), WlT.u32At(err, 0));
+    try std.testing.expectEqual(@as(u32, 0), WlT.u32At(err, 1)); // no_keymap
+
+    // keymap(format, fd, size): a memfd with a distinct map.
+    const km = "xkb_keymap { virtual }";
+    const mfd: i32 = @intCast(linux.memfd_create("vk", 0));
+    defer _ = linux.close(mfd);
+    _ = linux.write(mfd, km.ptr, km.len);
+    var w: WlT.W = .{};
+    w.putU32(1);
+    w.putU32(km.len);
+    t.sendFd(typer, w.finish(41, 0), mfd);
+    t.req(typer, 41, 1, &.{ 6, 30, 1 }); // key(time, KEY_A, pressed)
+    t.req(typer, 41, 2, &.{ 1, 0, 0, 0 }); // modifiers(shift)
+    t.step();
+    n = t.drain(target, &msgs);
+    defer WlT.closeFds(msgs[0..n]);
+    const keymap = WlT.find(msgs[0..n], 31, 0) orelse return error.NoKeymap;
+    try std.testing.expectEqual(@as(u32, km.len), WlT.u32At(keymap, 1));
+    try std.testing.expect(keymap.fd >= 0);
+    var buf: [64]u8 = undefined;
+    const got = linux.pread(keymap.fd, &buf, buf.len, 0);
+    try std.testing.expectEqualStrings(km, buf[0..got]);
+    const key = WlT.find(msgs[0..n], 31, 3) orelse return error.NoKey;
+    try std.testing.expectEqual(@as(u32, 30), WlT.u32At(key, 2));
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(key, 3));
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(WlT.find(msgs[0..n], 31, 4) orelse return error.NoMods, 1));
+    // The keymap goes before the key.
+    var ki: usize = 0;
+    var kk: usize = 0;
+    for (msgs[0..n], 0..) |m, i| if (m.obj == 31) {
+        if (m.op == 0) ki = i;
+        if (m.op == 3) kk = i;
+    };
+    try std.testing.expect(ki < kk);
+
+    // A second virtual key reuses the map; a real key brings the seat's back.
+    t.req(typer, 41, 1, &.{ 7, 30, 0 });
+    t.step();
+    var m2: [64]WlT.Msg = undefined;
+    var n2 = t.drain(target, &m2);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(m2[0..n2], 31, 0));
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(m2[0..n2], 31, 3));
+    t.srv.sendKeyboardKey(t.cis[target], 8, 31, true);
+    n2 = t.drain(target, &m2);
+    defer WlT.closeFds(m2[0..n2]);
+    const seat_km = WlT.find(m2[0..n2], 31, 0) orelse return error.NoSeatKeymap;
+    try std.testing.expect(WlT.u32At(seat_km, 1) != km.len);
+}
+
+test "wl_server: virtual pointer motion, absolute motion, button, axis and frame queue for the compositor" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const a = try t.connect();
+    t.bind(a, WlT.wl_server.GlobalId.virtual_pointer_manager, "zwlr_virtual_pointer_manager_v1", 2, 50);
+    t.req(a, 50, 0, &.{ 0, 51 });
+    t.req(a, 51, 0, &.{ 1, 10 * 256, @bitCast(@as(i32, -5 * 256)) });
+    t.req(a, 51, 1, &.{ 2, 300, 200, 1600, 1000 });
+    t.req(a, 51, 2, &.{ 3, 0x110, 1 });
+    t.req(a, 51, 3, &.{ 4, 0, 15 * 256 });
+    t.req(a, 51, 4, &.{});
+    t.step();
+    const ev1 = t.srv.popVirtualInput() orelse return error.NoMotion;
+    try std.testing.expectEqual(@as(f32, 10), ev1.motion.dx);
+    try std.testing.expectEqual(@as(f32, -5), ev1.motion.dy);
+    const ev2 = t.srv.popVirtualInput() orelse return error.NoAbs;
+    try std.testing.expectEqual(@as(u32, 300), ev2.motion_absolute.x);
+    try std.testing.expectEqual(@as(u32, 1000), ev2.motion_absolute.y_extent);
+    const ev3 = t.srv.popVirtualInput() orelse return error.NoButton;
+    try std.testing.expectEqual(@as(u32, 0x110), ev3.button.button);
+    try std.testing.expect(ev3.button.pressed);
+    const ev4 = t.srv.popVirtualInput() orelse return error.NoAxis;
+    try std.testing.expectEqual(@as(f32, 15), ev4.axis.value);
+    try std.testing.expect((t.srv.popVirtualInput() orelse return error.NoFrame) == .frame);
+    try std.testing.expect(t.srv.popVirtualInput() == null);
+}
+
+test "wl_server: clipboard and primary selection cross wl_data_device, primary-selection, wlr and ext data-control" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const linux = std.os.linux;
+    const G = WlT.wl_server.GlobalId;
+    const app = try t.connect(); // wl_data_device + primary selection
+    const ctl = try t.connect(); // wlr data-control v2 (a clipboard manager)
+    const ext = try t.connect(); // ext data-control
+    var msgs: [64]WlT.Msg = undefined;
+
+    t.bind(app, G.seat, "wl_seat", 9, 3);
+    t.bind(app, G.data_device_manager, "wl_data_device_manager", 3, 4);
+    t.req(app, 4, 1, &.{ 5, 3 }); // get_data_device
+    t.bind(app, G.primary_selection_manager, "zwp_primary_selection_device_manager_v1", 1, 6);
+    t.req(app, 6, 1, &.{ 7, 3 }); // get_device
+    t.bind(ctl, G.data_control_manager, "zwlr_data_control_manager_v1", 2, 4);
+    t.req(ctl, 4, 1, &.{ 5, 0 });
+    t.bind(ext, G.ext_data_control_manager, "ext_data_control_manager_v1", 1, 4);
+    t.req(ext, 4, 1, &.{ 5, 0 });
+    t.step();
+    for ([_]usize{ app, ctl, ext }) |k| _ = t.drain(k, &msgs);
+
+    // The app copies: the data-control devices see the clipboard offer.
+    t.req(app, 4, 0, &.{20}); // create_data_source
+    var w: WlT.W = .{};
+    w.putString("text/plain");
+    t.send(app, w.finish(20, 0));
+    t.req(app, 5, 1, &.{ 20, 1 }); // set_selection
+    t.step();
+    var n = t.drain(ctl, &msgs);
+    const sel = WlT.find(msgs[0..n], 5, 1) orelse return error.NoCtlSelection;
+    const offer = WlT.u32At(sel, 0);
+    try std.testing.expect(offer != 0);
+    try std.testing.expectEqualStrings("text/plain", WlT.str(WlT.find(msgs[0..n], offer, 0) orelse return error.NoMime, 0));
+    n = t.drain(ext, &msgs);
+    try std.testing.expect(WlT.u32At(WlT.find(msgs[0..n], 5, 1) orelse return error.NoExtSelection, 0) != 0);
+
+    // The manager pastes through its offer: the app's source gets send(mime, fd).
+    var pipe: [2]i32 = undefined;
+    _ = linux.pipe2(&pipe, .{ .CLOEXEC = true });
+    defer _ = linux.close(pipe[0]);
+    w = .{};
+    w.putString("text/plain");
+    t.sendFd(ctl, w.finish(offer, 0), pipe[1]);
+    _ = linux.close(pipe[1]);
+    t.step();
+    n = t.drain(app, &msgs);
+    const send = WlT.find(msgs[0..n], 20, 1) orelse return error.NoSend;
+    try std.testing.expect(send.fd >= 0);
+    _ = linux.write(send.fd, "hi", 2);
+    WlT.closeFds(msgs[0..n]);
+    var rb: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), linux.read(pipe[0], &rb, rb.len));
+
+    // The manager takes over the clipboard: the app's source is cancelled,
+    // its wl_data_device gets the manager's offer.
+    t.req(ctl, 4, 0, &.{30});
+    w = .{};
+    w.putString("text/html");
+    t.send(ctl, w.finish(30, 0));
+    t.req(ctl, 5, 0, &.{30}); // set_selection
+    t.step();
+    n = t.drain(app, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 20, 2) != null); // cancelled
+    const app_sel = WlT.find(msgs[0..n], 5, 5) orelse return error.NoAppSelection;
+    try std.testing.expectEqualStrings("text/html", WlT.str(WlT.find(msgs[0..n], WlT.u32At(app_sel, 0), 0) orelse return error.NoHtml, 0));
+
+    // Primary selection: the app's primary device and the v2 manager both see it.
+    t.req(app, 6, 0, &.{40}); // create_source
+    w = .{};
+    w.putString("UTF8_STRING");
+    t.send(app, w.finish(40, 0));
+    t.req(app, 7, 0, &.{ 40, 2 }); // set_selection(source, serial)
+    t.step();
+    n = t.drain(ctl, &msgs);
+    try std.testing.expect(WlT.u32At(WlT.find(msgs[0..n], 5, 3) orelse return error.NoPrimary, 0) != 0);
+    n = t.drain(ext, &msgs);
+    try std.testing.expect(WlT.u32At(WlT.find(msgs[0..n], 5, 3) orelse return error.NoExtPrimary, 0) != 0);
+    try std.testing.expect(t.srv.primary_source_idx != null);
+
+    // The manager disconnects: its clipboard source goes, every device sees an empty selection.
+    t.hangup(ctl);
+    t.step();
+    try std.testing.expect(t.srv.selection_source_idx == null);
+    n = t.drain(app, &msgs);
+    const cleared = WlT.find(msgs[0..n], 5, 5) orelse return error.NoClear;
+    try std.testing.expectEqual(@as(u32, 0), WlT.u32At(cleared, 0));
+}
+
+test "wl_server: session lock locks, refuses a second locker, survives the locker's death, unlocks" {
+    var t = try WlT.init();
+    defer t.deinit();
+
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const locker = try t.connect();
+    const rival = try t.connect();
+    t.toplevel(locker, 10);
+    t.bind(locker, G.session_lock_manager, "ext_session_lock_manager_v1", 1, 20);
+    t.req(locker, 20, 1, &.{21}); // lock
+    t.req(locker, 21, 1, &.{ 22, 10, 0 }); // get_lock_surface
+    t.step();
+    var n = t.drain(locker, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 21, 0) != null); // locked
+    const cfg = WlT.find(msgs[0..n], 22, 0) orelse return error.NoConfigure;
+    try std.testing.expectEqual(@as(u32, 1600), WlT.u32At(cfg, 1));
+    try std.testing.expectEqual(@as(u32, 1000), WlT.u32At(cfg, 2));
+    try std.testing.expect(t.srv.session_locked);
+    try std.testing.expectEqual(@as(?usize, t.cis[locker]), t.srv.lockSurfaceClient());
+
+    t.bind(rival, G.session_lock_manager, "ext_session_lock_manager_v1", 1, 20);
+    t.req(rival, 20, 1, &.{21});
+    t.step();
+    n = t.drain(rival, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 21, 1) != null); // finished
+
+    // The locker crashes: fail closed.
+    t.hangup(locker);
+    t.step();
+    try std.testing.expect(t.srv.session_locked);
+    try std.testing.expect(t.srv.lockSurfaceClient() == null);
+
+    // A new locker may take over, and only it unlocks.
+    t.req(rival, 20, 1, &.{23});
+    t.step();
+    n = t.drain(rival, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 23, 0) != null);
+    t.req(rival, 23, 2, &.{}); // unlock_and_destroy
+    t.step();
+    try std.testing.expect(!t.srv.session_locked);
+}
+
+test "wl_server: output power reports and switches DPMS mode, rejects bad modes" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    const b = try t.connect();
+    for ([_]usize{ a, b }) |k| {
+        t.bind(k, G.output, "wl_output", 4, 3);
+        t.bind(k, G.output_power_manager, "zwlr_output_power_manager_v1", 1, 4);
+        t.req(k, 4, 0, &.{ 5, 3 });
+    }
+    t.step();
+    var n = t.drain(b, &msgs);
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(WlT.find(msgs[0..n], 5, 0) orelse return error.NoMode, 0));
+    _ = t.drain(a, &msgs);
+    t.req(a, 5, 0, &.{0}); // off
+    t.step();
+    try std.testing.expectEqual(@as(u32, 0), t.srv.output_power_mode);
+    n = t.drain(b, &msgs);
+    try std.testing.expectEqual(@as(u32, 0), WlT.u32At(WlT.find(msgs[0..n], 5, 0) orelse return error.NoBroadcast, 0));
+    t.req(a, 5, 0, &.{7});
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 1, 0) != null); // invalid_mode
+    try std.testing.expectEqual(@as(u32, 0), t.srv.output_power_mode);
+}
+
+test "wl_server: pointer gestures deliver swipe, pinch and hold begin/update/end" {
+    var t = try WlT.init();
+    defer t.deinit();
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.bind(a, WlT.wl_server.GlobalId.pointer_gestures, "zwp_pointer_gestures_v1", 3, 20);
+    t.req(a, 20, 0, &.{ 21, 0 });
+    t.req(a, 20, 1, &.{ 22, 0 });
+    t.req(a, 20, 3, &.{ 23, 0 });
+    t.step();
+    const ci = t.cis[a];
+    t.srv.sendGestureBegin(ci, .swipe, 100, 10, 3);
+    t.srv.sendGestureUpdate(ci, .swipe, 101, 4, -2, 1, 0);
+    t.srv.sendGestureEnd(ci, .swipe, 102, false);
+    t.srv.sendGestureBegin(ci, .pinch, 200, 10, 2);
+    t.srv.sendGestureUpdate(ci, .pinch, 201, 0, 0, 1.5, 90);
+    t.srv.sendGestureEnd(ci, .pinch, 202, true);
+    t.srv.sendGestureBegin(ci, .hold, 300, 10, 1);
+    t.srv.sendGestureEnd(ci, .hold, 301, false);
+    const n = t.drain(a, &msgs);
+    const sb = WlT.find(msgs[0..n], 21, 0) orelse return error.NoSwipeBegin;
+    try std.testing.expectEqual(@as(u32, 3), WlT.u32At(sb, 3));
+    const su = WlT.find(msgs[0..n], 21, 1) orelse return error.NoSwipeUpdate;
+    try std.testing.expectEqual(@as(u32, 4 * 256), WlT.u32At(su, 1));
+    try std.testing.expectEqual(@as(u32, 12), su.len);
+    try std.testing.expect(WlT.find(msgs[0..n], 21, 2) != null);
+    const pu = WlT.find(msgs[0..n], 22, 1) orelse return error.NoPinchUpdate;
+    try std.testing.expectEqual(@as(u32, 384), WlT.u32At(pu, 3)); // scale 1.5
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(WlT.find(msgs[0..n], 22, 2) orelse return error.NoPinchEnd, 2)); // cancelled
+    try std.testing.expect(WlT.find(msgs[0..n], 23, 0) != null);
+    try std.testing.expect(WlT.find(msgs[0..n], 23, 1) != null); // hold end is opcode 1
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 23, 2));
+}
+
+test "wl_server: xdg_activation focuses only with a token from input in the focused client" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const launcher = try t.connect();
+    const app = try t.connect();
+    t.toplevel(launcher, 10);
+    t.toplevel(app, 10);
+    t.srv.focused_client = t.cis[launcher];
+    for ([_]usize{ launcher, app }) |k| t.bind(k, G.activation, "xdg_activation_v1", 1, 20);
+
+    // The focused launcher asks with a seat serial: done(token).
+    t.req(launcher, 20, 1, &.{21});
+    t.req(launcher, 21, 0, &.{ 9, 0 }); // set_serial
+    t.req(launcher, 21, 3, &.{}); // commit
+    t.step();
+    var n = t.drain(launcher, &msgs);
+    const done = WlT.find(msgs[0..n], 21, 0) orelse return error.NoToken;
+    var tok_buf: [64]u8 = undefined;
+    const tok = tok_buf[0..WlT.str(done, 0).len];
+    @memcpy(tok, WlT.str(done, 0));
+    t.req(launcher, 21, 4, &.{}); // the token object goes, the token stays valid
+    t.step();
+    t.hangup(launcher); // and so does the launcher, as launchers do
+    t.step();
+
+    // The app activates with it: focus may move.
+    var w: WlT.W = .{};
+    w.putString(tok);
+    w.putU32(10);
+    t.send(app, w.finish(20, 2));
+    t.step();
+    const r = t.srv.takeActivation() orelse return error.NoActivation;
+    try std.testing.expectEqual(t.cis[app], r.client_idx);
+    try std.testing.expect(r.focus);
+    try std.testing.expectEqual(@as(u32, 10), r.surface_obj_id);
+    // One use only.
+    t.send(app, w.finish(20, 2));
+    t.step();
+    try std.testing.expect(t.srv.takeActivation() == null);
+
+    // An unfocused client's token (or one without a serial) only marks urgent.
+    const editor = try t.connect();
+    t.toplevel(editor, 10);
+    t.srv.focused_client = t.cis[editor];
+    t.req(app, 20, 1, &.{22});
+    t.req(app, 22, 0, &.{ 9, 0 });
+    t.req(app, 22, 3, &.{});
+    t.step();
+    n = t.drain(app, &msgs);
+    const d2 = WlT.find(msgs[0..n], 22, 0) orelse return error.NoToken2;
+    w = .{};
+    w.putString(WlT.str(d2, 0));
+    w.putU32(10);
+    t.send(app, w.finish(20, 2));
+    t.step();
+    try std.testing.expect(!(t.srv.takeActivation() orelse return error.NoActivation2).focus);
+    // An unknown token does nothing.
+    w = .{};
+    w.putString("segel-forged");
+    w.putU32(10);
+    t.send(app, w.finish(20, 2));
+    t.step();
+    try std.testing.expect(t.srv.takeActivation() == null);
+}
+
+test "wl_server: presentation feedback is presented after the frame, discarded when superseded" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, G.output, "wl_output", 4, 5);
+    t.bind(a, G.presentation, "wp_presentation", 1, 20);
+    t.step();
+    var n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(WlT.find(msgs[0..n], 20, 0) orelse return error.NoClock, 0));
+
+    t.req(a, 20, 1, &.{ 10, 21 }); // feedback for commit 1
+    t.req(a, 10, 6, &.{}); // commit
+    t.req(a, 20, 1, &.{ 10, 22 }); // feedback for commit 2 supersedes 1
+    t.req(a, 10, 6, &.{});
+    t.req(a, 20, 1, &.{ 10, 23 }); // not committed yet: waits
+    t.step();
+    try std.testing.expectEqual(@as(usize, 1), t.srv.presentFeedback(5 * std.time.ns_per_s + 123, 16_666_666, 77, 0x1));
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 21, 2) != null); // discarded
+    try std.testing.expectEqual(@as(u32, 5), WlT.u32At(WlT.find(msgs[0..n], 22, 0) orelse return error.NoSyncOutput, 0));
+    const p = WlT.find(msgs[0..n], 22, 1) orelse return error.NoPresented;
+    try std.testing.expectEqual(@as(u32, 5), WlT.u32At(p, 1));
+    try std.testing.expectEqual(@as(u32, 123), WlT.u32At(p, 2));
+    try std.testing.expectEqual(@as(u32, 77), WlT.u32At(p, 5));
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 23, 1));
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(usize, 1), t.srv.presentFeedback(6 * std.time.ns_per_s, 0, 78, 0));
+}
+
+const FakeSync = struct {
+    next: u32 = 100,
+    waits: [8][2]u64 = undefined,
+    n_waits: usize = 0,
+    signals: [8][2]u64 = undefined,
+    n_signals: usize = 0,
+    destroyed: usize = 0,
+
+    fn ops(self: *FakeSync) @import("native/wl_server.zig").SyncobjOps {
+        return .{ .ctx = self, .import_timeline = imp, .wait = wait, .signal = signal, .destroy_timeline = destroy };
+    }
+    fn imp(ctx: ?*anyopaque, fd: i32) ?u32 {
+        const s: *FakeSync = @ptrCast(@alignCast(ctx));
+        if (fd < 0) return null;
+        s.next += 1;
+        return s.next;
+    }
+    fn wait(ctx: ?*anyopaque, h: u32, point: u64) void {
+        const s: *FakeSync = @ptrCast(@alignCast(ctx));
+        s.waits[s.n_waits] = .{ h, point };
+        s.n_waits += 1;
+    }
+    fn signal(ctx: ?*anyopaque, h: u32, point: u64) void {
+        const s: *FakeSync = @ptrCast(@alignCast(ctx));
+        s.signals[s.n_signals] = .{ h, point };
+        s.n_signals += 1;
+    }
+    fn destroy(ctx: ?*anyopaque, _: u32) void {
+        const s: *FakeSync = @ptrCast(@alignCast(ctx));
+        s.destroyed += 1;
+    }
+};
+
+test "wl_server: linux-drm-syncobj imports a timeline, waits acquire points, signals the replaced buffer's release" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const linux = std.os.linux;
+    var fake: FakeSync = .{};
+    t.srv.syncobj_ops = fake.ops();
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, WlT.wl_server.GlobalId.syncobj_manager, "wp_linux_drm_syncobj_manager_v1", 1, 20);
+    const efd: i32 = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC));
+    defer _ = linux.close(efd);
+    var w: WlT.W = .{};
+    w.putU32(21);
+    t.sendFd(a, w.finish(20, 2), efd); // import_timeline(21, fd)
+    t.req(a, 20, 1, &.{ 22, 10 }); // get_surface(22, surface 10)
+    t.req(a, 20, 1, &.{ 23, 10 }); // again: surface_exists
+    t.step();
+    var n = t.drain(a, &msgs);
+    const dup = WlT.find(msgs[0..n], 1, 0) orelse return error.NoSurfaceExists;
+    try std.testing.expectEqual(@as(u32, 20), WlT.u32At(dup, 0));
+    try std.testing.expectEqual(@as(u32, 0), WlT.u32At(dup, 1));
+
+    // A buffer without points is a protocol error (no_acquire_point).
+    t.req(a, 10, 1, &.{ 500, 0, 0 }); // attach
+    t.req(a, 10, 6, &.{});
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(u32, 4), WlT.u32At(WlT.find(msgs[0..n], 1, 0) orelse return error.NoAcquireErr, 1));
+
+    // acquire 1 / release 2, commit; then acquire 3 / release 4, commit.
+    t.req(a, 10, 1, &.{ 500, 0, 0 });
+    t.req(a, 22, 1, &.{ 21, 0, 1 });
+    t.req(a, 22, 2, &.{ 21, 0, 2 });
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(usize, 1), fake.n_waits);
+    try std.testing.expectEqual(@as(u64, 1), fake.waits[0][1]);
+    try std.testing.expectEqual(@as(usize, 0), fake.n_signals);
+    t.req(a, 10, 1, &.{ 501, 0, 0 });
+    t.req(a, 22, 1, &.{ 21, 0, 3 });
+    t.req(a, 22, 2, &.{ 21, 0, 4 });
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(usize, 1), fake.n_signals);
+    try std.testing.expectEqual(@as(u64, 2), fake.signals[0][1]); // the first buffer's release
+    try std.testing.expectEqual(@as(u64, 101), fake.signals[0][0]);
+    // A commit with no new buffer and no points is fine.
+    t.req(a, 10, 6, &.{});
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 1, 0));
+    // Destroying the syncobj surface releases the held buffer.
+    t.req(a, 22, 0, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(usize, 2), fake.n_signals);
+    try std.testing.expectEqual(@as(u64, 4), fake.signals[1][1]);
+}
+
+test "wl_server: idle notifications idle after their timeout, resume on input, respect inhibitors" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, G.idle_notifier, "ext_idle_notifier_v1", 2, 20);
+    t.req(a, 20, 1, &.{ 21, 1000, 0 }); // idle notification, 1 s
+    t.req(a, 20, 2, &.{ 22, 1000, 0 }); // input-idle notification, 1 s
+    t.step();
+    try std.testing.expectEqual(@as(usize, 0), t.srv.tickIdle(500));
+    try std.testing.expectEqual(@as(usize, 2), t.srv.tickIdle(1000));
+    var n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 21, 0) != null);
+    try std.testing.expect(WlT.find(msgs[0..n], 22, 0) != null);
+    t.srv.notifyActivity(1500);
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 21, 1) != null); // resumed
+    try std.testing.expect(WlT.find(msgs[0..n], 22, 1) != null);
+
+    // An inhibitor (a playing video) holds back all but the input-idle one.
+    t.bind(a, G.idle_inhibit_manager, "zwp_idle_inhibit_manager_v1", 1, 30);
+    t.req(a, 30, 1, &.{ 31, 10 });
+    t.step();
+    try std.testing.expect(t.srv.idleInhibited());
+    try std.testing.expectEqual(@as(usize, 1), t.srv.tickIdle(3000));
+    n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 21, 0));
+    try std.testing.expect(WlT.find(msgs[0..n], 22, 0) != null);
+    t.req(a, 31, 0, &.{}); // destroy inhibitor
+    t.step();
+    try std.testing.expect(!t.srv.idleInhibited());
+    try std.testing.expectEqual(@as(usize, 1), t.srv.tickIdle(3001));
+}
+
+test "wl_server: cursor shape sets the pointer's shape and rejects unknown shapes" {
+    var t = try WlT.init();
+    defer t.deinit();
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.bind(a, WlT.wl_server.GlobalId.cursor_shape_manager, "wp_cursor_shape_manager_v1", 1, 20);
+    t.req(a, 20, 1, &.{ 21, 0 });
+    t.req(a, 21, 1, &.{ 1, 9 }); // text
+    t.step();
+    try std.testing.expectEqual(@as(u32, 9), t.srv.cursor_shape);
+    try std.testing.expectEqual(@as(?u16, @intCast(t.cis[a])), t.srv.cursor_shape_client);
+    t.req(a, 21, 1, &.{ 2, 99 });
+    t.step();
+    const n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(WlT.find(msgs[0..n], 1, 0) orelse return error.NoErr, 1));
+    try std.testing.expectEqual(@as(u32, 9), t.srv.cursor_shape);
+}

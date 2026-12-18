@@ -3,7 +3,7 @@
 //! Unites the zero-C-library stack on a single Linux `epoll` loop:
 //!   - `native/wl_server.zig`     (Wayland wire server + SCM_RIGHTS + Phoenix)
 //!   - `native/drm_dcp.zig`       (Direct DRM/KMS atomic + Apple M1 DCP 2-plane)
-//!   - `native/session.zig`       (Direct seatd client + netlink hotplug)
+//!   - `native/session.zig`       (seatd or elogind session + netlink hotplug)
 //!   - `input/evdev.zig`          (Direct evdev + Force Touch + US/SE keymap)
 //!   - `render/sgtg2_pool.zig`    (SGTG v2 slabs via backend-neutral `FdWatcher`)
 //!   - `render/scene.zig` + `clip`(Window layout, configure barriers, partial damage)
@@ -36,7 +36,10 @@ pub const Config = struct {
     wayland_sock_path: ?[]const u8 = null,
     sgtg2_sock_path: ?[]const u8 = null,
     seatd_sock_path: ?[]const u8 = null,
-    drm_card_path: []const u8 = "/dev/dri/card0",
+    /// The system bus, for elogind when seatd does not answer.
+    dbus_sock_path: ?[]const u8 = null,
+    /// null: the first KMS card with a connector (`session.detectKmsCard`).
+    drm_card_path: ?[]const u8 = null,
     layout: keymap.Layout = .us,
     natural_scroll: bool = true,
     pointer_speed: f32 = 0.0,
@@ -415,7 +418,8 @@ pub const NativeCompositor = struct {
     wl: wl_server.NativeWaylandServer = .{},
     drm: drm_dcp.DrmDevice = .{},
     drm_dev_id: i32 = -1,
-    seat: session.SeatdClient = .{},
+    seat: session.Session = .none,
+    drm_card_buf: [32]u8 = @splat(0),
     hotplug: session.HotplugMonitor = .{},
     evdev_mgr: evdev.EvdevManager = .{},
     sgtg2: sgtg2_pool.Sgtg2Pool = .{},
@@ -431,6 +435,7 @@ pub const NativeCompositor = struct {
     cursor_y: f32 = 400.0,
     frame_count: u64 = 0,
     last_page_flip_seq: u32 = 0,
+    last_power_mode: u32 = 1,
     watched_client_fds: [wl_server.MAX_CLIENTS]i32 = @splat(-1),
     last_layout_hash: u64 = 0,
     placed: [wl_server.MAX_TOPLEVELS]scene_mod.PlacedWindow = undefined,
@@ -503,16 +508,18 @@ pub const NativeCompositor = struct {
         }
     }
 
-    /// Initialize DRM/KMS + seatd + uevent hotplug native compositor (bare-metal Apple M1 DCP).
+    /// Initialize DRM/KMS + session (seatd, else elogind) + uevent hotplug
+    /// native compositor (bare-metal Apple M1 DCP).
     pub fn initDrm(self: *NativeCompositor, cfg: Config) !void {
         try self.initCore(cfg);
         errdefer self.deinit();
 
-        self.seat = try session.SeatdClient.connect(cfg.seatd_sock_path);
-        self.epollAdd(self.seat.fd);
-        self.session_active = self.seat.active;
+        self.seat = try session.Session.open(.{ .seatd_sock_path = cfg.seatd_sock_path, .dbus_sock_path = cfg.dbus_sock_path });
+        self.epollAdd(self.seat.fd());
+        self.session_active = self.seat.isActive();
 
-        const opened = try self.seat.openDevice(cfg.drm_card_path);
+        const card = cfg.drm_card_path orelse session.detectKmsCard(&self.drm_card_buf);
+        const opened = try self.seat.openDevice(card);
         self.drm_dev_id = opened.device_id;
         self.drm = drm_dcp.DrmDevice.init(opened.fd);
         const topo = self.drm.discoverTopology();
@@ -547,7 +554,7 @@ pub const NativeCompositor = struct {
         self.wl.commit_hook = .{};
         self.evdev_mgr.deinit();
         self.hotplug.close();
-        if (self.drm_dev_id >= 0 and self.seat.fd >= 0) {
+        if (self.drm_dev_id >= 0 and self.seat.fd() >= 0) {
             _ = self.seat.closeDevice(self.drm_dev_id);
             self.drm_dev_id = -1;
         }
@@ -562,9 +569,9 @@ pub const NativeCompositor = struct {
 
     /// Attach an external seatd client fd (for deterministic VT-switch testing).
     pub fn attachSeatFd(self: *NativeCompositor, fd: i32) void {
-        self.seat = session.SeatdClient.initFromFd(fd);
-        self.session_active = self.seat.active;
-        self.epollAdd(self.seat.fd);
+        self.seat = .{ .seatd = session.SeatdClient.initFromFd(fd) };
+        self.session_active = self.seat.isActive();
+        self.epollAdd(self.seat.fd());
     }
 
     /// Attach an external DRM fd (or mock pipe fd in tests).
@@ -628,7 +635,16 @@ pub const NativeCompositor = struct {
         const log_h: f32 = @floatFromInt(@divTrunc(self.wl.output_h, @max(self.wl.output_scale, 1)));
         const time_ms: u32 = @truncate(self.frame_count * 16);
 
-        self.ensureFocus();
+        self.wl.notifyActivity(monoMs());
+        // Locked: only the lock surface's client gets input (none if its locker died).
+        if (self.wl.session_locked) {
+            const lc = self.wl.lockSurfaceClient();
+            if (lc) |c| if (self.wl.focused_client != c) {
+                if (self.wl.focused_client) |old| self.wl.sendKeyboardLeave(old, self.wl.focused_surface_id);
+                self.wl.sendKeyboardEnter(c, self.wl.lockSurfaceObjId(), &.{});
+            };
+            if (lc == null) return;
+        } else self.ensureFocus();
         const target_ci = self.wl.focused_client;
 
         for (events) |ev| {
@@ -723,6 +739,55 @@ pub const NativeCompositor = struct {
         return count;
     }
 
+    /// What clients asked of the compositor this step: virtual pointer input
+    /// (wlr-virtual-pointer), xdg-activation focus, DPMS coming back on.
+    fn applyProtocolRequests(self: *NativeCompositor) void {
+        var evs: [wl_server.MAX_VIRTUAL_INPUT]evdev.EmittedEvent = undefined;
+        var n: usize = 0;
+        while (self.wl.popVirtualInput()) |vi| {
+            switch (vi) {
+                .motion => |m| {
+                    evs[n] = .{ .pointer_motion = .{ .dx = m.dx, .dy = m.dy } };
+                    n += 1;
+                },
+                .motion_absolute => |m| {
+                    // Absolute: move by the difference to the target point.
+                    const log_w: f32 = @floatFromInt(@divTrunc(self.wl.output_w, @max(self.wl.output_scale, 1)));
+                    const log_h: f32 = @floatFromInt(@divTrunc(self.wl.output_h, @max(self.wl.output_scale, 1)));
+                    const tx = @as(f32, @floatFromInt(m.x)) * log_w / @as(f32, @floatFromInt(m.x_extent));
+                    const ty = @as(f32, @floatFromInt(m.y)) * log_h / @as(f32, @floatFromInt(m.y_extent));
+                    evs[n] = .{ .pointer_motion = .{ .dx = tx - self.cursor_x, .dy = ty - self.cursor_y } };
+                    n += 1;
+                },
+                .button => |b| {
+                    evs[n] = .{ .pointer_button = .{ .button = b.button, .pressed = b.pressed } };
+                    n += 1;
+                },
+                .axis => |a| {
+                    evs[n] = .{ .scroll = if (a.axis == 0) .{ .dx = 0, .dy = a.value } else .{ .dx = a.value, .dy = 0 } };
+                    n += 1;
+                },
+                .frame => {},
+            }
+        }
+        if (n > 0 and self.session_active) self.routeInputEvents(evs[0..n]);
+
+        if (self.wl.takeActivation()) |act| {
+            if (act.focus and !self.wl.session_locked) {
+                if (self.wl.focused_client) |old| self.wl.sendKeyboardLeave(old, self.wl.focused_surface_id);
+                self.wl.sendKeyboardEnter(act.client_idx, act.surface_obj_id, &.{});
+            }
+        }
+
+        if (self.wl.output_power_mode != self.last_power_mode) {
+            self.last_power_mode = self.wl.output_power_mode;
+            if (self.last_power_mode != 0) {
+                self.scene.full_damage = true;
+                self.out.dirty = true;
+            }
+        }
+    }
+
     /// Execute one non-blocking or timed iteration of the native `epoll` event loop.
     pub fn stepOnce(self: *NativeCompositor, timeout_ms: i32) StepStats {
         var stats: StepStats = .{};
@@ -777,6 +842,7 @@ pub const NativeCompositor = struct {
         // 4. Wayland client wire protocol dispatch
         self.wl.step();
         self.syncClientEpoll();
+        self.applyProtocolRequests();
 
         // 5. SGTG v2 slab pool step (via FdWatcher)
         stats.sgtg2_woke = self.sgtg2.step();
@@ -794,6 +860,8 @@ pub const NativeCompositor = struct {
                 .flip_complete => |fc| {
                     self.last_page_flip_seq = fc.sequence;
                     _ = self.out.state.flipComplete(fc.sequence);
+                    // VSYNC | HW_COMPLETION: shown at this flip (our clock, not the hardware's).
+                    _ = self.wl.presentFeedback(monoNs(), 16_666_666, fc.sequence, 0x1 | 0x4);
                 },
                 .vblank => |vb| self.last_page_flip_seq = vb.sequence,
                 else => {},
@@ -801,17 +869,31 @@ pub const NativeCompositor = struct {
         }
 
         // 7. Compose and present when anything changed.
-        if (self.out.mode != .none and self.session_active) {
+        // DPMS off (zwlr_output_power_v1): compose nothing until it is back on.
+        if (self.out.mode != .none and self.session_active and self.wl.output_power_mode != 0) {
             if (stats.sgtg2_woke) self.out.dirty = true;
             if (self.out.dirty) {
                 self.sgtg2.uploadPendingImages();
                 self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
                 stats.frame = self.out.render(if (self.drm.fd >= 0) &self.drm else null);
+                // Without a KMS flip to wait for, the frame is shown once rendered.
+                if (self.drm.fd < 0) _ = self.wl.presentFeedback(monoNs(), 0, self.frame_count, 0);
             }
         }
+        _ = self.wl.tickIdle(monoMs());
 
         self.frame_count += 1;
         stats.frame_number = self.frame_count;
         return stats;
     }
 };
+
+fn monoNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn monoMs() i64 {
+    return @intCast(monoNs() / std.time.ns_per_ms);
+}

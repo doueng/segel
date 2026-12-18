@@ -163,7 +163,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var max_frames: u64 = 0;
     var sock_path: ?[]const u8 = null;
     var sgtg2_path: ?[]const u8 = null;
-    var drm_card: []const u8 = "/dev/dri/card0";
+    var drm_card: ?[]const u8 = null; // auto-detect a KMS card
     var layout: keymap.Layout = .us;
     var render_smoke: ?native_comp.RenderMode = null;
     var dump_path: ?[]const u8 = null;
@@ -178,7 +178,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             writeStdout(
                 "segel-native: pure Zig + Malm Wayland compositor (zero C libraries)\n" ++
                     "  --headless             headless mode (default)\n" ++
-                    "  --drm [CARD]           bare-metal DRM/KMS + seatd + evdev\n" ++
+                    "  --drm [CARD]           bare-metal DRM/KMS (default: first KMS card) + seatd or elogind + evdev\n" ++
                     "  --drm-probe [CARD]     modeset + N page flips with fences on CARD (default /dev/dri/card2), report, exit\n" ++
                     "  --socket PATH          Wayland listening socket path\n" ++
                     "  --sgtg2-socket PATH    SGTG v2 socket path\n" ++
