@@ -7,6 +7,7 @@
             [segel.compat :as compat]
             [segel.core :as core]
             [segel.default :as defaults]
+            [segel.facts :as sfacts]
             [segel.keys :as keys]
             [segel.state :as state]
             [segel.ui :as ui]))
@@ -688,13 +689,14 @@
 (defonce ^:private saved-snapshot (atom nil))
 
 (defn save-snapshot!
-  "Writes restore.edn when the windows moved since the last write."
+  "Writes restore.edn and emits a virke.facts Desktop Time Machine keyframe when windows moved."
   []
   ;; Windows still expected back stay in it, so a restart or crash before
   ;; they return keeps them.
   (let [s (update (state/snapshot @wm) :windows into (:restore @wm))]
     (when (not= s @saved-snapshot)
       (reset! saved-snapshot s)
+      (sfacts/emit-state-checkpoint! @wm)
       (try (spit (restore-path) (pr-str s))
            (catch Exception _ nil)))))
 
@@ -710,13 +712,15 @@
   :ok)
 
 (defn restore-session!
-  "In a restarted segel: the windows of restore.edn, which the segel before
-  it wrote this login, go back as they map, the workspace that was
-  active is again, and relaunch-on-restart!'s programs start. Returns the
-  classes it relaunched."
+  "In a restarted segel: reads the latest virke.facts keyframe (unless
+  VIRKE_FACTS_RESTORE=0, falling back to restore.edn), pre-populates :restore
+  rules so every relaunched window draws its first frame at its final rect,
+  switches to the active workspace, and relaunches registered programs."
   []
   (let [now (System/currentTimeMillis)
-        s (try (read-string (slurp (restore-path))) (catch Exception _ nil))]
+        use-facts? (not= "0" (System/getenv "VIRKE_FACTS_RESTORE"))
+        s (or (when use-facts? (sfacts/latest-checkpoint))
+              (try (read-string (slurp (restore-path))) (catch Exception _ nil)))]
     (when (map? s)
       (swap! wm assoc :restore (vec (:windows s)) :restore-until (+ now restore-ms))
       (when-let [ws (:active-ws s)] (switch-workspace! ws))
@@ -724,6 +728,44 @@
                  :let [argv (get @relaunch cls)]
                  :when (seq argv)]
              (do (apply defaults/spawn! argv) cls))))))
+
+(defn scrub-to!
+  "Desktop Time Machine live scrub: applies historical checkpoint at T-NS
+  via declarative layout diff (100% reversible via scrub-undo!)."
+  [t-ns]
+  (if-let [ckpt (sfacts/latest-checkpoint t-ns)]
+    (do
+      (sfacts/push-undo-checkpoint! @wm)
+      (swap! wm sfacts/apply-checkpoint-diff ckpt)
+      (when-let [ws (:active-ws ckpt)] (switch-workspace! ws))
+      {:scrubbed true :as-of t-ns :active-ws (:active-ws ckpt) :windows (count (:windows ckpt))})
+    {:scrubbed false :reason :no-checkpoint}))
+
+(defn scrub-undo!
+  "Reverts the last Desktop Time Machine scrub back to the pre-scrub state."
+  []
+  (if-let [prev (sfacts/pop-undo-checkpoint!)]
+    (do
+      (swap! wm sfacts/apply-checkpoint-diff prev)
+      (when-let [ws (:active-ws prev)] (switch-workspace! ws))
+      {:undone true :active-ws (:active-ws prev)})
+    {:undone false :reason :empty-undo-stack}))
+
+(defn open-scrub-palette!
+  "Opens a glass timeline picker overlay of recent virke.facts keyframes."
+  []
+  (let [kfs (sfacts/list-keyframes 40)
+        items (mapv (fn [{:keys [t active-ws window-count]}]
+                      {:label (str "ws " active-ws " · " window-count " windows · " (java.time.Instant/ofEpochMilli (quot t 1000000)))
+                       :value t
+                       :source :time-machine})
+                    kfs)]
+    (if (empty? items)
+      {:open false :reason :no-keyframes}
+      (do
+        (open-palette! items "Time Machine Scrub..."
+                       {:on-pick (fn [t-ns] (when t-ns (scrub-to! t-ns)))})
+        {:open true :count (count items)}))))
 
 (defn- expire-restore! []
   (when (some-> (:restore-until @wm) (< (System/currentTimeMillis)))
@@ -734,6 +776,7 @@
   segel binary takes over, and windows close but you stay logged in; the
   restarted segel puts them back as their programs return (restore-session!)."
   []
+  (sfacts/emit-state-checkpoint! @wm :durable? true)
   (save-snapshot!)
   (reset! restart-requested true)
   (core/quit!)
@@ -755,6 +798,26 @@
         ;; Fast shorthand for hyprctl compat shim: [:hyprctl "clients"]
         (and (vector? form) (= :hyprctl (first form)))
         (compat/hyprctl-json @wm (core/output-size) (second form))
+
+        ;; Desktop Time Machine IPC shorthands
+        (= form [:state])
+        (pr-str (sfacts/checkpoint-of @wm))
+
+        (and (vector? form) (= :restore-checkpoint (first form)))
+        (do
+          (sfacts/push-undo-checkpoint! @wm)
+          (swap! wm sfacts/apply-checkpoint-diff (second form))
+          (when-let [ws (:active-ws (second form))] (switch-workspace! ws))
+          (pr-str {:restored true :active-ws (:active-ws (second form))}))
+
+        (= form [:scrub])
+        (pr-str (open-scrub-palette!))
+
+        (and (vector? form) (= :scrub-to (first form)))
+        (pr-str (scrub-to! (second form)))
+
+        (= form [:scrub-undo])
+        (pr-str (scrub-undo!))
 
         :else
         (binding [*ns* (find-ns 'segel.main)]

@@ -37,6 +37,7 @@ const libs = [_]snabb.Lib{
     .{ .name = "segel.keys", .src = @embedFile("clj/segel/keys.clj") },
     .{ .name = "segel.ui", .src = @embedFile("clj/segel/ui.clj") },
     .{ .name = "segel.compat", .src = @embedFile("clj/segel/compat.clj") },
+    .{ .name = "segel.facts", .src = @embedFile("clj/segel/facts.clj") },
     .{ .name = "segel.levels", .src = @embedFile("clj/segel/levels.clj") },
     .{ .name = "segel.default", .src = @embedFile("clj/segel/default.clj") },
     .{ .name = "segel.main", .src = @embedFile("clj/segel/main.clj") },
@@ -95,7 +96,7 @@ fn initImage() anyerror!void {
     try natives.define();
     _ = try evalStr(
         \\(require 'segel.layout 'segel.state 'segel.clipboard 'segel.keys
-        \\         'segel.ui 'segel.compat 'segel.levels 'segel.default 'segel.main
+        \\         'segel.ui 'segel.compat 'segel.facts 'segel.levels 'segel.default 'segel.main
         \\         'segel.greeter)
     );
 }
