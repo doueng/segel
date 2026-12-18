@@ -197,6 +197,10 @@ pub const Gpu = struct {
     }
 };
 
+comptime {
+    std.debug.assert(limits.outputs_max == wl_server.MAX_OUTPUTS);
+}
+
 pub const Compositor = struct {
     running: bool = false,
     mode: BackendMode = .auto,
@@ -207,6 +211,13 @@ pub const Compositor = struct {
     socket_name_len: usize = 0,
     output_name: []const u8 = "HEADLESS-1",
     internal: bool = false,
+    /// Hotplugged headless outputs' names by wl_server slot (HEADLESS-2, ...).
+    head_names: [limits.outputs_max][16]u8 = @splat(@splat(0)),
+    head_name_len: [limits.outputs_max]usize = @splat(0),
+    next_headless: u32 = 2,
+    /// lock-software-cursors!: NativeCompositor has no cursor plane, so
+    /// every output's cursor is a software one; the lock is reported.
+    sw_cursors_locked: bool = false,
 
     next_win_id: u64 = 1,
     focused_win_id: u64 = 0,
@@ -320,8 +331,10 @@ pub const Compositor = struct {
                 self.internal = true;
             },
         }
+        self.nc.wl.primary_label = self.output_name;
         if (self.gpu.atlas.isReady()) self.nc.out.atlas = &self.gpu.atlas;
         self.nc.wl.defer_initial_configure = true;
+        self.nc.wl.presence_managed = true;
         self.nc.policy = .{ .ctx = @ptrCast(self), .input = onInput, .compose = onCompose };
         self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
@@ -387,6 +400,7 @@ pub const Compositor = struct {
         const stats = self.nc.stepOnce(wait);
         if (stats.frame.rendered) self.afterFrame();
         self.syncWindows();
+        self.syncPresence();
 
         const now = nowMs();
         self.ipc.acceptPending(now);
@@ -861,6 +875,24 @@ pub const Compositor = struct {
         self.flushClients();
     }
 
+    /// A window's surfaces are on every output while segel shows it and on
+    /// none while it is hidden (wlroots' scene enters the outputs a buffer
+    /// overlaps; every output here mirrors the one layout).
+    fn syncPresence(self: *Compositor) void {
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const tl = self.toplevelOf(w) orelse continue;
+            var shown = false;
+            if (w.mapped) for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
+                if (pw.win_id == w.id) {
+                    shown = true;
+                    break;
+                }
+            };
+            self.nc.wl.setShown(tl.surface_idx, shown);
+        }
+    }
+
     fn initialConfigureFallback(self: *Compositor, now_ms: i64) void {
         for (&self.windows) |*w| {
             if (w.used and w.awaiting_initial and now_ms - w.created_ms >= limits.initial_configure_ms) {
@@ -925,7 +957,13 @@ pub const Compositor = struct {
             .windows = if (sc.glass_enabled) sc.glass else null,
             .cards = if (sc.glass_enabled and sc.blur_enabled) sc.glass else null,
         };
-        self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, .{ .ctx = @ptrCast(self), .func = surfaceOf }, &sc.ui_tree, look);
+        const surface_of: nc_mod.OutputRenderer.SurfaceOf = .{ .ctx = @ptrCast(self), .func = surfaceOf };
+        self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
+        // Every other output mirrors the layout at the scale that fits it.
+        for (self.nc.mirrors[1..], 1..) |*m, i| {
+            if (m.share == null or !self.nc.wl.outputActive(i)) continue;
+            m.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.nc.mirror_scale[i], sc.corner_radius, surface_of, &sc.ui_tree, look);
+        }
     }
 
     fn afterFrame(self: *Compositor) void {
@@ -943,6 +981,9 @@ pub const Compositor = struct {
         const drm: ?*const @TypeOf(self.nc.drm) = if (self.nc.drm.fd >= 0) &self.nc.drm else null;
         const report = self.nc.out.render(drm);
         if (!report.rendered) return false;
+        for (self.nc.mirrors[1..], 1..) |*m, i| {
+            if (m.share != null and self.nc.wl.outputActive(i)) _ = m.render(null);
+        }
         self.afterFrame();
         if (self.nc.drm.fd < 0) _ = self.nc.wl.presentFeedback(@intCast(nowUs() * 1000), 0, self.nc.frame_count, 0);
         return true;
@@ -1215,11 +1256,23 @@ pub const Compositor = struct {
         };
     }
 
-    /// The one output NativeCompositor drives.
+    /// The outputs in slot order: the primary, then hotplugged mirrors.
     pub fn outputInfos(self: *Compositor, buf: *[limits.outputs_max]types.OutputInfo) []types.OutputInfo {
         if (self.nc.out.mode == .none and self.nc.drm.fd < 0 and self.nc.wl.output_w <= 0) return buf[0..0];
         buf[0] = self.outputInfo();
-        return buf[0..1];
+        var n: usize = 1;
+        for (self.nc.mirrors[1..], 1..) |m, i| {
+            if (m.share == null or !self.nc.wl.outputActive(i) or n == buf.len) continue;
+            buf[n] = .{
+                .name = self.head_names[i][0..self.head_name_len[i]],
+                .enabled = self.nc.wl.output_power_mode != 0,
+                .w = @intCast(m.width),
+                .h = @intCast(m.height),
+                .scale = self.nc.mirror_scale[i],
+            };
+            n += 1;
+        }
+        return buf[0..n];
     }
 
     pub fn primaryOutput(self: *Compositor) ?types.OutputInfo {
@@ -1233,19 +1286,65 @@ pub const Compositor = struct {
     /// The cursor is the client's or none; segel draws no cursor plane.
     pub fn cursorInfos(self: *Compositor, buf: []types.CursorInfo) []types.CursorInfo {
         if (buf.len == 0) return buf[0..0];
-        buf[0] = .{ .enabled = true, .visible = !self.cursor_hidden, .x = self.nc.cursor_x, .y = self.nc.cursor_y };
-        return buf[0..1];
+        var rbuf: [limits.outputs_max]*nc_mod.OutputRenderer = undefined;
+        const outs = self.nc.renderers(&rbuf);
+        const n = @min(outs.len, buf.len);
+        for (buf[0..n]) |*ci| ci.* = .{ .enabled = true, .visible = !self.cursor_hidden, .hw = false, .x = self.nc.cursor_x, .y = self.nc.cursor_y };
+        return buf[0..n];
     }
 
-    pub fn lockSoftwareCursors(_: *Compositor, _: bool) void {}
-
-    /// One output only: no headless hotplug.
-    pub fn addHeadlessOutput(_: *Compositor, _: u32, _: u32) bool {
-        return false;
+    /// NativeCompositor's cursors are software ones on every output already.
+    pub fn lockSoftwareCursors(self: *Compositor, lock: bool) void {
+        self.sw_cursors_locked = lock;
     }
 
-    pub fn removeOutput(_: *Compositor, _: i64) bool {
-        return false;
+    /// Plug in a headless output of W x H pixels that mirrors the layout at
+    /// the scale that fits it (as wlroots' applyOutputRoles); false outside
+    /// --headless or when limits.outputs_max are plugged in.
+    pub fn addHeadlessOutput(self: *Compositor, w: u32, h: u32) bool {
+        if (self.mode != .headless) return false;
+        const lw: f32 = @floatFromInt(@max(1, self.logicalW()));
+        const lh: f32 = @floatFromInt(@max(1, self.logicalH()));
+        const fit = @min(@as(f32, @floatFromInt(w)) / lw, @as(f32, @floatFromInt(h)) / lh);
+        const s = std.math.clamp(@floor(fit * 120.0) / 120.0, 0.5, 4.0);
+        var name_buf: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "HEADLESS-{d}", .{self.next_headless}) catch return false;
+        const slot = self.nc.addHeadlessOutput(w, h, s, name) orelse return false;
+        self.next_headless += 1;
+        @memcpy(self.head_names[slot][0..name.len], name);
+        self.head_name_len[slot] = name.len;
+        self.outputsChanged();
+        return true;
+    }
+
+    /// Unplug the I-th output (negative counts from the last); the primary
+    /// (index 0) cannot be unplugged. False outside --headless or when there
+    /// is no such output.
+    pub fn removeOutput(self: *Compositor, want: i64) bool {
+        if (self.mode != .headless) return false;
+        var rbuf: [limits.outputs_max]*nc_mod.OutputRenderer = undefined;
+        const outs = self.nc.renderers(&rbuf);
+        const n: i64 = @intCast(outs.len);
+        const i: i64 = if (want < 0) n + want else want;
+        if (i <= 0 or i >= n) return false;
+        // renderers() lists mirrors in slot order after the primary.
+        var k: i64 = 0;
+        const slot = for (self.nc.mirrors[1..], 1..) |m, s| {
+            if (m.share == null or !self.nc.wl.outputActive(s)) continue;
+            k += 1;
+            if (k == i) break s;
+        } else return false;
+        if (!self.nc.removeHeadlessOutput(slot)) return false;
+        self.head_name_len[slot] = 0;
+        self.outputsChanged();
+        return true;
+    }
+
+    /// Outputs came or went: everything repaints (more than one output shares
+    /// the scene's damage), and Clojure hears :output-change.
+    fn outputsChanged(self: *Compositor) void {
+        self.scheduleAllOutputs();
+        self.events.push(.{ .kind = .output_change });
     }
 
     pub fn popupState(self: *const Compositor) types.PopupState {

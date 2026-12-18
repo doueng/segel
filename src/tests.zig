@@ -4816,6 +4816,84 @@ test "wl_server: registry announces every daily-driver global (syncobj only with
     }
 }
 
+test "wl_server: hotplugged wl_output globals come and go; surfaces enter and leave them; layer surfaces fill theirs" {
+    const wl_server = WlT.wl_server;
+    const W = WlT.W;
+    var t = try WlT.init();
+    defer t.deinit();
+    const k = try t.connect();
+    var msgs: [64]WlT.Msg = undefined;
+    // The primary: geometry, mode, scale, name and done.
+    t.bind(k, wl_server.GlobalId.output, "wl_output", 4, 10);
+    t.step();
+    var n = t.drain(k, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 10, 0) != null);
+    try std.testing.expectEqual(@as(u32, 1600), WlT.u32At(WlT.find(msgs[0..n], 10, 1).?, 1));
+    try std.testing.expectEqualStrings("HEADLESS-1", WlT.str(WlT.find(msgs[0..n], 10, 4).?, 0));
+    try std.testing.expect(WlT.find(msgs[0..n], 10, 2) != null);
+    // A surface's first commit enters the bound output.
+    t.bind(k, wl_server.GlobalId.compositor, "wl_compositor", 6, 3);
+    t.req(k, 3, 0, &.{20});
+    t.req(k, 20, 6, &.{});
+    t.step();
+    n = t.drain(k, &msgs);
+    try std.testing.expectEqual(@as(u32, 10), WlT.u32At(WlT.find(msgs[0..n], 20, 0).?, 0));
+
+    // Hotplug: a new wl_output global on the registry, with its own name.
+    const slot = t.srv.addOutput(1920, 1080, 1, "HEADLESS-2").?;
+    try std.testing.expectEqual(@as(usize, 2), t.srv.outputCount());
+    t.step();
+    n = t.drain(k, &msgs);
+    const g = WlT.find(msgs[0..n], 2, 0).?;
+    try std.testing.expectEqualStrings("wl_output", WlT.str(g, 4));
+    const name = WlT.u32At(g, 0);
+    try std.testing.expect(name != wl_server.GlobalId.output);
+    // Binding it describes it and enters the surface already shown.
+    t.bind(k, name, "wl_output", 4, 11);
+    t.step();
+    n = t.drain(k, &msgs);
+    try std.testing.expectEqual(@as(u32, 1920), WlT.u32At(WlT.find(msgs[0..n], 11, 1).?, 1));
+    try std.testing.expectEqualStrings("HEADLESS-2", WlT.str(WlT.find(msgs[0..n], 11, 4).?, 0));
+    try std.testing.expectEqual(@as(u32, 11), WlT.u32At(WlT.find(msgs[0..n], 20, 0).?, 0));
+    // A layer surface on it is sized to it, not to the primary.
+    t.bind(k, wl_server.GlobalId.layer_shell, "zwlr_layer_shell_v1", 4, 12);
+    t.req(k, 3, 0, &.{21});
+    var lw: W = .{};
+    lw.putU32(30);
+    lw.putU32(21);
+    lw.putU32(11);
+    lw.putU32(2);
+    lw.putString("bar");
+    t.send(k, lw.finish(12, 0));
+    t.req(k, 21, 6, &.{});
+    t.step();
+    n = t.drain(k, &msgs);
+    const cfg = WlT.find(msgs[0..n], 30, 0).?;
+    try std.testing.expectEqual(@as(u32, 1920), WlT.u32At(cfg, 1));
+    try std.testing.expectEqual(@as(u32, 1080), WlT.u32At(cfg, 2));
+
+    // Unplug: global_remove, leave for what showed on it, its layer surface closed.
+    try std.testing.expect(t.srv.removeOutput(slot));
+    try std.testing.expect(!t.srv.removeOutput(slot));
+    try std.testing.expect(!t.srv.removeOutput(0));
+    try std.testing.expectEqual(@as(usize, 1), t.srv.outputCount());
+    t.step();
+    n = t.drain(k, &msgs);
+    try std.testing.expectEqual(name, WlT.u32At(WlT.find(msgs[0..n], 2, 1).?, 0));
+    try std.testing.expectEqual(@as(u32, 11), WlT.u32At(WlT.find(msgs[0..n], 20, 1).?, 0));
+    try std.testing.expect(WlT.find(msgs[0..n], 30, 1) != null);
+    // Every leave names the unplugged output, never the primary.
+    for (msgs[0..n]) |*m| if ((m.obj == 20 or m.obj == 21) and m.op == 1) try std.testing.expectEqual(@as(u32, 11), WlT.u32At(m, 0));
+    // A bind racing the removal makes an inert object; the next output gets a fresh name.
+    t.bind(k, name, "wl_output", 4, 13);
+    const slot2 = t.srv.addOutput(800, 600, 1, "HEADLESS-3").?;
+    t.step();
+    n = t.drain(k, &msgs);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 13, 1));
+    try std.testing.expect(WlT.u32At(WlT.find(msgs[0..n], 2, 0).?, 0) != name);
+    try std.testing.expect(t.srv.removeOutput(slot2));
+}
+
 test "wl_server: xdg_toplevel_tag sets kaj's pane tag and description on the toplevel" {
     var t = try WlT.init();
     defer t.deinit();

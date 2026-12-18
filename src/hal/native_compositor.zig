@@ -169,8 +169,47 @@ pub const OutputRenderer = struct {
     /// The last compose was of a locked session: nothing but the lock
     /// surface reaches the screen, not even a video on the overlay plane.
     locked: bool = false,
+    /// A mirror (hotplugged) output: it draws with this renderer's surfaces,
+    /// wallpaper, atlas and GPU context into its own framebuffer or target.
+    share: ?*OutputRenderer = null,
 
     const gpa = std.heap.page_allocator;
+
+    /// The renderer that owns surfaces, wallpaper and the GPU context.
+    fn res(self: *OutputRenderer) *OutputRenderer {
+        return self.share orelse self;
+    }
+
+    /// A `width` x `height` mirror of `primary`'s resources (initMirror's
+    /// output draws its own list; deinit leaves `primary` alone).
+    pub fn initMirror(self: *OutputRenderer, primary: *OutputRenderer, width: u32, height: u32) !void {
+        self.* = .{ .share = primary, .clear = primary.clear, .atlas = primary.atlas };
+        self.mode = primary.mode;
+        self.width = width;
+        self.height = height;
+        if (self.mode == .none) return;
+        self.cmds = try gpa.alloc(dl.Cmd, MAX_DRAW_CMDS);
+        errdefer self.deinitMirror();
+        self.list = dl.DrawList.init(self.cmds, width, height, self.clear);
+        switch (self.mode) {
+            .none => {},
+            .soft => self.soft_fb = try gpa.alloc(u32, @as(usize, width) * height),
+            .gpu => {
+                if (!primary.gpu_ready) return error.NoGpu;
+                self.offscreen = try primary.gpu.createOffscreenTarget(width, height);
+            },
+        }
+    }
+
+    fn deinitMirror(self: *OutputRenderer) void {
+        const p = self.share orelse return;
+        if (self.soft_fb.len > 0) gpa.free(self.soft_fb);
+        self.soft_fb = &.{};
+        if (self.offscreen.fbo != 0 and p.gpu_ready) p.gpu.destroyTarget(&self.offscreen);
+        if (self.cmds.len > 0) gpa.free(self.cmds);
+        self.cmds = &.{};
+        self.* = .{};
+    }
 
     /// Allocate the draw list (and the soft framebuffer, or the GPU) for a
     /// `width` x `height` output. `drm_fd` >= 0 creates GBM on that device.
@@ -193,6 +232,7 @@ pub const OutputRenderer = struct {
     }
 
     pub fn deinit(self: *OutputRenderer, drm: ?*const drm_dcp.DrmDevice) void {
+        if (self.share != null) return self.deinitMirror();
         for (&self.soft_surfaces) |*s| self.dropSoft(s);
         self.dropSoft(&self.wallpaper);
         self.has_wallpaper = false;
@@ -281,7 +321,8 @@ pub const OutputRenderer = struct {
     }
 
     fn softLookup(ctx: ?*anyopaque, src: dl.TexSource) ?dl.SoftImage {
-        const self: *OutputRenderer = @ptrCast(@alignCast(ctx orelse return null));
+        const me: *OutputRenderer = @ptrCast(@alignCast(ctx orelse return null));
+        const self = me.res();
         return switch (src) {
             .surface => |idx| blk: {
                 if (idx >= wl_server.MAX_SURFACES) break :blk null;
@@ -364,10 +405,12 @@ pub const OutputRenderer = struct {
         }
         self.list.reset(self.width, self.height, self.clear);
         const s: f32 = if (scale > 0) scale else 1;
-        const images: dl.ImageLookup = if (self.gpu_ready) .{ .ctx = @ptrCast(pool), .find = imageLookup } else .{};
-        if (self.has_wallpaper) {
+        const r0 = self.res();
+        if (self.share != null) self.atlas = r0.atlas;
+        const images: dl.ImageLookup = if (r0.gpu_ready) .{ .ctx = @ptrCast(pool), .find = imageLookup } else .{};
+        if (r0.has_wallpaper) {
             const out = self.list.output();
-            const c = scene_mod.coverRect(@intCast(self.wallpaper.width), @intCast(self.wallpaper.height), out.w, out.h);
+            const c = scene_mod.coverRect(@intCast(r0.wallpaper.width), @intCast(r0.wallpaper.height), out.w, out.h);
             self.list.addTexture(.{ .src = .wallpaper, .rect = .{ .x = c.x, .y = c.y, .w = c.w, .h = c.h }, .has_alpha = false, .clip = out });
         }
         for (wins) |w| {
@@ -405,10 +448,11 @@ pub const OutputRenderer = struct {
                 rep.rendered = true;
             },
             .gpu => {
-                if (!self.gpu_ready) return rep;
+                const g = self.res();
+                if (!g.gpu_ready) return rep;
                 if (drm != null and self.pipe != null) return self.renderScanout(drm.?, rep);
-                const st = self.gpu.draw(&self.list, &self.offscreen, self.atlas);
-                self.gpu.finish();
+                const st = g.gpu.draw(&self.list, &self.offscreen, self.atlas);
+                g.gpu.finish();
                 rep.skipped = st.skipped;
                 rep.rendered = true;
             },
@@ -503,7 +547,7 @@ pub const OutputRenderer = struct {
                 @memcpy(out[0..self.soft_fb.len], self.soft_fb);
                 break :blk true;
             },
-            .gpu => self.gpu_ready and self.gpu.readPixels(if (self.pipe != null) &self.scanout[self.state.front orelse 0].target else &self.offscreen, out),
+            .gpu => self.res().gpu_ready and self.res().gpu.readPixels(if (self.pipe != null) &self.scanout[self.state.front orelse 0].target else &self.offscreen, out),
         };
     }
 };
@@ -659,6 +703,10 @@ pub const NativeCompositor = struct {
     placed: [wl_server.MAX_TOPLEVELS]scene_mod.PlacedWindow = undefined,
     placed_count: usize = 0,
     out: OutputRenderer = .{},
+    /// Hotplugged headless outputs by wl_server output slot (0, the primary,
+    /// is `out`): each mirrors the primary's layout at `mirror_scale`.
+    mirrors: [wl_server.MAX_OUTPUTS]OutputRenderer = @splat(.{}),
+    mirror_scale: [wl_server.MAX_OUTPUTS]f32 = @splat(1.0),
     /// drmSyncobjOps' context (points into this struct: the compositor stays put once initialised).
     syncobj: DrmSyncobj = .{ .drm = undefined },
 
@@ -766,6 +814,7 @@ pub const NativeCompositor = struct {
 
     pub fn deinit(self: *NativeCompositor) void {
         self.sgtg2.deinit();
+        for (&self.mirrors) |*m| m.deinit(null);
         self.out.deinit(&self.drm);
         if (self.out.atlas) |a| {
             a.deinit();
@@ -1031,6 +1080,51 @@ pub const NativeCompositor = struct {
         }
     }
 
+    /// Plug in a headless output of `w` x `h` px mirroring the primary at
+    /// `scale` (its wl_output advertises the ceiling): its wl_server slot.
+    pub fn addHeadlessOutput(self: *NativeCompositor, w: u32, h: u32, scale: f32, label: []const u8) ?usize {
+        if (self.out.mode == .none or self.drm.fd >= 0 or w == 0 or h == 0) return null;
+        const slot = self.wl.addOutput(@intCast(w), @intCast(h), @intFromFloat(@ceil(scale)), label) orelse return null;
+        self.mirrors[slot].initMirror(&self.out, w, h) catch {
+            _ = self.wl.removeOutput(slot);
+            return null;
+        };
+        self.mirror_scale[slot] = scale;
+        self.out.dirty = true;
+        return slot;
+    }
+
+    /// Unplug hotplugged output `slot` (the primary stays).
+    pub fn removeHeadlessOutput(self: *NativeCompositor, slot: usize) bool {
+        if (slot == 0 or slot >= wl_server.MAX_OUTPUTS or !self.wl.removeOutput(slot)) return false;
+        self.mirrors[slot].deinit(null);
+        self.out.dirty = true;
+        return true;
+    }
+
+    /// The renderers of every output in slot order (primary first), into `buf`.
+    pub fn renderers(self: *NativeCompositor, buf: *[wl_server.MAX_OUTPUTS]*OutputRenderer) []*OutputRenderer {
+        buf[0] = &self.out;
+        var n: usize = 1;
+        for (self.mirrors[1..], 1..) |*m, i| {
+            if (m.share != null and self.wl.outputActive(i)) {
+                buf[n] = m;
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    /// Draw every mirror (after the primary): what each composed, else the
+    /// standalone layout at its scale.
+    fn renderMirrors(self: *NativeCompositor) void {
+        for (self.mirrors[1..], 1..) |*m, i| {
+            if (m.share == null or !self.wl.outputActive(i)) continue;
+            if (self.policy == null) m.composeWith(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.mirror_scale[i], 0, .{}, null, .{});
+            _ = m.render(null);
+        }
+    }
+
     /// Execute one non-blocking or timed iteration of the native `epoll` event loop.
     pub fn stepOnce(self: *NativeCompositor, timeout_ms: i32) StepStats {
         var stats: StepStats = .{};
@@ -1126,6 +1220,7 @@ pub const NativeCompositor = struct {
                 self.sgtg2.uploadPendingImages();
                 if (self.policy) |p| p.compose(p.ctx) else self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
                 stats.frame = self.out.render(if (self.drm.fd >= 0) &self.drm else null);
+                if (stats.frame.rendered) self.renderMirrors();
                 // Without a KMS flip to wait for, the frame is shown once rendered.
                 if (self.drm.fd < 0) _ = self.wl.presentFeedback(monoNs(), 0, self.frame_count, 0);
             }

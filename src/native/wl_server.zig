@@ -262,7 +262,14 @@ pub const Surface = struct {
     pending: SurfaceState = .{},
     current: SurfaceState = .{},
     commit_count: u64 = 0,
+    /// The surface has committed and been entered on every output its
+    /// client bound (outputs mirror one layout: each shows every surface).
     entered_output: bool = false,
+    /// wl_output slots this surface was sent wl_surface.enter for (bit per slot).
+    entered: u8 = 0,
+    /// The output slots this surface belongs on (bit per slot): every one
+    /// once shown, its own for a layer surface, none while hidden.
+    out_mask: u8 = 0,
 };
 
 pub const Subsurface = struct {
@@ -371,6 +378,8 @@ pub const LayerSurface = struct {
     margin_bottom: i32 = 0,
     margin_left: i32 = 0,
     keyboard_interactivity: u32 = 0,
+    /// The wl_output slot get_layer_surface named (0, the primary, when none).
+    output_slot: u8 = 0,
     last_configure_serial: u32 = 0,
     acked_serial: u32 = 0,
     configured: bool = false,
@@ -596,6 +605,27 @@ pub const ActivationRequest = struct {
     surface_obj_id: u32,
     /// false: not allowed to steal focus (mark urgent instead).
     focus: bool,
+};
+
+/// wl_output globals: slot 0 is the primary (output_w/output_h/output_scale);
+/// slots 1.. come and go with hotplug, each with a fresh global name.
+pub const MAX_OUTPUTS: usize = 4;
+/// An output object whose global was removed: it gets no more events.
+pub const OUTPUT_GONE: u16 = 0xffff;
+
+pub const OutputHead = struct {
+    used: bool = false,
+    /// Global name on wl_registry (GlobalId.output for slot 0).
+    name: u32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    scale: i32 = 1,
+    label_buf: [16]u8 = @splat(0),
+    label_len: usize = 0,
+
+    pub fn label(self: *const OutputHead) []const u8 {
+        return self.label_buf[0..self.label_len];
+    }
 };
 
 /// Global names announced on `wl_registry.global`.
@@ -947,6 +977,16 @@ pub const NativeWaylandServer = struct {
     last_activity_ms: i64 = 0,
     /// zwlr_output_power_v1 mode: 1 on, 0 off (DPMS).
     output_power_mode: u32 = 1,
+    /// wl_output slots 1.. (hotplugged); slot 0 is output_w/output_h/output_scale.
+    heads: [MAX_OUTPUTS]OutputHead = @splat(.{}),
+    /// The next hotplugged output's global name (never reused, as libwayland).
+    next_output_name: u32 = 64,
+    /// The primary output's wl_output.name.
+    primary_label: []const u8 = "HEADLESS-1",
+    /// The compositor says which surfaces are shown (setShown): they are on
+    /// every output, hidden ones on none. Otherwise a surface enters every
+    /// output on its first commit and stays.
+    presence_managed: bool = false,
     activation_tokens: [MAX_ACTIVATION_TOKENS]ActivationToken = @splat(.{}),
     activation_counter: u32 = 0,
     pending_activation: ?ActivationRequest = null,
@@ -1148,22 +1188,240 @@ pub const NativeWaylandServer = struct {
         cl.queueTx(w.finish(buffer_obj_id, 0)); // wl_buffer.release = opcode 0
     }
 
+    /// wl_surface.enter for every live wl_output the client bound.
     pub fn sendSurfaceEnter(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32) void {
         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
         const cl = &self.clients[ci];
-        const out_id = cl.findFirstObjOfKind(.output) orelse return;
-        var w: WlWriter = .{};
-        w.putU32(out_id);
-        cl.queueTx(w.finish(surface_obj_id, 0)); // wl_surface.enter = opcode 0
+        for (cl.objects) |o| {
+            if (!o.used or o.kind != .output or !self.outputActive(o.slot_idx)) continue;
+            sendSurfaceOutput(cl, surface_obj_id, o.id, 0);
+        }
     }
 
+    /// wl_surface.leave for every live wl_output the client bound.
     pub fn sendSurfaceLeave(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32) void {
         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
         const cl = &self.clients[ci];
-        const out_id = cl.findFirstObjOfKind(.output) orelse return;
+        for (cl.objects) |o| {
+            if (!o.used or o.kind != .output or !self.outputActive(o.slot_idx)) continue;
+            sendSurfaceOutput(cl, surface_obj_id, o.id, 1);
+        }
+    }
+
+    /// wl_surface.enter (opcode 0) or leave (1) naming output object `out_id`.
+    fn sendSurfaceOutput(cl: *Client, surface_obj_id: u32, out_id: u32, opcode: u16) void {
         var w: WlWriter = .{};
         w.putU32(out_id);
-        cl.queueTx(w.finish(surface_obj_id, 1)); // wl_surface.leave = opcode 1
+        cl.queueTx(w.finish(surface_obj_id, opcode));
+    }
+
+    // ---- outputs: slot 0 the primary, 1.. hotplugged (all mirror one layout) ----
+
+    pub fn outputActive(self: *const NativeWaylandServer, slot: usize) bool {
+        return slot == 0 or (slot < MAX_OUTPUTS and self.heads[slot].used);
+    }
+
+    /// Physical size and integer scale of output `slot`.
+    pub fn outputGeom(self: *const NativeWaylandServer, slot: usize) [3]i32 {
+        if (slot == 0 or slot >= MAX_OUTPUTS) return .{ self.output_w, self.output_h, self.output_scale };
+        const hd = &self.heads[slot];
+        return .{ hd.w, hd.h, hd.scale };
+    }
+
+    /// Logical size of output `slot` (what layer and lock surfaces fill).
+    pub fn outputLogical(self: *const NativeWaylandServer, slot: usize) [2]i32 {
+        const g = self.outputGeom(if (self.outputActive(slot)) slot else 0);
+        const s = @max(g[2], 1);
+        return .{ @max(@divTrunc(g[0], s), 1), @max(@divTrunc(g[1], s), 1) };
+    }
+
+    pub fn outputCount(self: *const NativeWaylandServer) usize {
+        var n: usize = 1;
+        for (self.heads[1..]) |hd| {
+            if (hd.used) n += 1;
+        }
+        return n;
+    }
+
+    fn outputSlotOfName(self: *const NativeWaylandServer, name: u32) ?u16 {
+        if (name == GlobalId.output) return 0;
+        for (self.heads[1..], 1..) |hd, i| {
+            if (hd.used and hd.name == name) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// wl_output's description of `slot` to a freshly bound object.
+    fn sendOutputInfo(self: *const NativeWaylandServer, cl: *Client, obj_id: u32, slot: usize, ver: u32) void {
+        const g = self.outputGeom(slot);
+        var gw: WlWriter = .{};
+        gw.putI32(0); // x
+        gw.putI32(0); // y: every output mirrors the one layout
+        gw.putI32(0);
+        gw.putI32(0); // physical size unknown
+        gw.putI32(0); // subpixel unknown
+        gw.putString("segel");
+        gw.putString("native");
+        gw.putI32(0); // transform normal
+        cl.queueTx(gw.finish(obj_id, 0)); // wl_output.geometry
+        var mw: WlWriter = .{};
+        mw.putU32(3); // CURRENT | PREFERRED
+        mw.putI32(g[0]);
+        mw.putI32(g[1]);
+        mw.putI32(60000);
+        cl.queueTx(mw.finish(obj_id, 1)); // wl_output.mode
+        if (ver >= 2) {
+            var sw: WlWriter = .{};
+            sw.putI32(g[2]);
+            cl.queueTx(sw.finish(obj_id, 3)); // wl_output.scale
+        }
+        if (ver >= 4) {
+            var nw: WlWriter = .{};
+            nw.putString(if (slot == 0) self.primary_label else self.heads[slot].label());
+            cl.queueTx(nw.finish(obj_id, 4)); // wl_output.name
+        }
+        if (ver >= 2) {
+            var dw: WlWriter = .{};
+            cl.queueTx(dw.finish(obj_id, 2)); // wl_output.done
+        }
+    }
+
+    /// wl_registry.bind of output `slot`: describe it, then enter the
+    /// client's shown surfaces on it.
+    fn bindOutput(self: *NativeWaylandServer, ci: usize, new_id: u32, slot: u16, ver: u32) void {
+        const cl = &self.clients[ci];
+        const v = @min(ver, 4);
+        if (!cl.addObj(new_id, .output, v, slot)) return;
+        self.sendOutputInfo(cl, new_id, slot, v);
+        self.enterBoundOutput(ci, new_id, slot);
+    }
+
+    /// A client bound output `slot`: its surfaces that belong there enter it.
+    fn enterBoundOutput(self: *NativeWaylandServer, ci: usize, obj_id: u32, slot: u16) void {
+        _ = obj_id;
+        _ = slot;
+        for (&self.surfaces, 0..) |*s, i| {
+            if (s.used and s.client_idx == ci and s.out_mask != 0) self.applyPresence(@intCast(i));
+        }
+    }
+
+    /// wl_surface.enter or leave to each output object of the surface's
+    /// client whose slot joins or leaves the surface's `out_mask`.
+    fn applyPresence(self: *NativeWaylandServer, idx: u16) void {
+        const s = &self.surfaces[idx];
+        if (!s.used or s.client_idx >= MAX_CLIENTS) return;
+        const cl = &self.clients[s.client_idx];
+        if (!cl.used) return;
+        var now: u8 = 0;
+        for (cl.objects) |o| {
+            if (!o.used or o.kind != .output or !self.outputActive(o.slot_idx)) continue;
+            const bit = @as(u8, 1) << @intCast(o.slot_idx);
+            const want = (s.out_mask & bit) != 0;
+            if (want and (s.entered & bit) == 0) {
+                sendSurfaceOutput(cl, s.obj_id, o.id, 0);
+            } else if (!want and (s.entered & bit) != 0) {
+                sendSurfaceOutput(cl, s.obj_id, o.id, 1);
+            }
+            if (want) now |= bit;
+        }
+        s.entered = now;
+    }
+
+    /// presence_managed: surface `idx` (and its subsurfaces) is shown on
+    /// every output, or on none.
+    pub fn setShown(self: *NativeWaylandServer, idx: u16, on: bool) void {
+        self.setShownDepth(idx, on, 0);
+    }
+
+    fn setShownDepth(self: *NativeWaylandServer, idx: u16, on: bool, depth: u8) void {
+        if (idx >= self.surfaces.len or depth > 4 or !self.surfaces[idx].used) return;
+        const mask: u8 = if (on) 0xff else 0;
+        if (self.surfaces[idx].out_mask != mask or (on and !self.surfaces[idx].entered_output)) {
+            self.surfaces[idx].out_mask = mask;
+            self.surfaces[idx].entered_output = true;
+            self.applyPresence(idx);
+        }
+        for (&self.subsurfaces) |*ss| {
+            if (ss.used and ss.parent_surface_idx == idx and ss.surface_idx != idx) self.setShownDepth(ss.surface_idx, on, depth + 1);
+        }
+    }
+
+    /// First commit: a layer surface enters its output, a lock surface (and,
+    /// unless presence_managed, any surface) every output.
+    fn enterOnFirstCommit(self: *NativeWaylandServer, idx: u16) void {
+        const s = &self.surfaces[idx];
+        s.entered_output = true;
+        for (self.layer_surfaces) |ls| {
+            if (ls.used and ls.surface_idx == idx) {
+                s.out_mask = @as(u8, 1) << @intCast(ls.output_slot);
+                return self.applyPresence(idx);
+            }
+        }
+        const lock = if (self.lockSurfaceIdx()) |li| li == idx else false;
+        if (self.presence_managed and !lock) return;
+        s.out_mask = 0xff;
+        self.applyPresence(idx);
+    }
+
+    /// Plug in an output of `w` x `h` physical px at integer `scale`: a new
+    /// wl_output global on every registry. Its slot, or null when full.
+    pub fn addOutput(self: *NativeWaylandServer, w: i32, h: i32, scale: i32, label: []const u8) ?usize {
+        const slot = for (self.heads[1..], 1..) |hd, i| {
+            if (!hd.used) break i;
+        } else return null;
+        const hd = &self.heads[slot];
+        hd.* = .{ .used = true, .name = self.next_output_name, .w = w, .h = h, .scale = @max(scale, 1) };
+        self.next_output_name +%= 1;
+        hd.label_len = @min(label.len, hd.label_buf.len);
+        @memcpy(hd.label_buf[0..hd.label_len], label[0..hd.label_len]);
+        for (&self.clients) |*cl| {
+            if (!cl.used) continue;
+            for (cl.objects) |o| {
+                if (o.used and o.kind == .registry) sendRegistryGlobal(cl, o.id, hd.name, "wl_output", 4);
+            }
+        }
+        return slot;
+    }
+
+    /// Unplug output `slot` (not the primary): wl_registry.global_remove,
+    /// wl_surface.leave for what showed on it, layer surfaces on it closed,
+    /// and its objects inert.
+    pub fn removeOutput(self: *NativeWaylandServer, slot: usize) bool {
+        if (slot == 0 or slot >= MAX_OUTPUTS or !self.heads[slot].used) return false;
+        const name = self.heads[slot].name;
+        const bit = @as(u8, 1) << @intCast(slot);
+        for (&self.clients, 0..) |*cl, ci| {
+            if (!cl.used) continue;
+            // Leave first, while the client still knows the output (wlroots
+            // tears the scene output down before the global).
+            for (cl.objects) |o| {
+                if (!o.used or o.kind != .output or o.slot_idx != slot) continue;
+                for (&self.surfaces) |*s| {
+                    if (s.used and s.client_idx == ci and (s.entered & bit) != 0) sendSurfaceOutput(cl, s.obj_id, o.id, 1);
+                }
+            }
+            for (cl.objects) |o| {
+                if (!o.used or o.kind != .registry) continue;
+                var w: WlWriter = .{};
+                w.putU32(name);
+                cl.queueTx(w.finish(o.id, 1)); // wl_registry.global_remove
+            }
+            for (&cl.objects) |*o| {
+                if (o.used and o.kind == .output and o.slot_idx == slot) o.slot_idx = OUTPUT_GONE;
+            }
+        }
+        for (&self.surfaces) |*s| s.entered &= ~bit;
+        for (&self.layer_surfaces) |*ls| {
+            if (!ls.used or ls.output_slot != slot or ls.client_idx >= MAX_CLIENTS) continue;
+            const cl = &self.clients[ls.client_idx];
+            if (!cl.used) continue;
+            var w: WlWriter = .{};
+            cl.queueTx(w.finish(ls.obj_id, 1)); // zwlr_layer_surface_v1.closed
+            ls.output_slot = 0;
+            if (ls.surface_idx < self.surfaces.len) self.surfaces[ls.surface_idx].out_mask = 0;
+        }
+        self.heads[slot] = .{};
+        return true;
     }
 
     pub fn sendXdgPing(self: *NativeWaylandServer, ci: usize) ?u32 {
@@ -1691,13 +1949,9 @@ pub const NativeWaylandServer = struct {
             self.sendBufferRelease(ci, surf.current.buffer_obj_id);
         }
 
-        // Emit wl_surface.enter on first commit if client bound wl_output
-        if (!surf.entered_output) {
-            if (cl.findFirstObjOfKind(.output) != null) {
-                self.sendSurfaceEnter(ci, surf.obj_id);
-                surf.entered_output = true;
-            }
-        }
+        // First commit: wl_surface.enter on every output the client bound
+        // (outputs bound later are entered as they are bound).
+        if (!surf.entered_output) self.enterOnFirstCommit(slot_idx);
 
         if (surf.current.frame_cb_id != 0) {
             sendCallbackDone(cl, surf.current.frame_cb_id, @truncate(surf.commit_count * 16));
@@ -2193,8 +2447,9 @@ pub const NativeWaylandServer = struct {
     }
 
     fn sendLayerConfigure(self: *NativeWaylandServer, cl: *Client, ls: *LayerSurface) void {
-        const lw: u32 = if (ls.width > 0) ls.width else @intCast(@max(@divTrunc(self.output_w, @max(self.output_scale, 1)), 1));
-        const lh: u32 = if (ls.height > 0) ls.height else @intCast(@max(@divTrunc(self.output_h, @max(self.output_scale, 1)), 1));
+        const log = self.outputLogical(ls.output_slot);
+        const lw: u32 = if (ls.width > 0) ls.width else @intCast(log[0]);
+        const lh: u32 = if (ls.height > 0) ls.height else @intCast(log[1]);
         const ser = self.nextSerial();
         ls.last_configure_serial = ser;
         ls.configured = true;
@@ -2233,6 +2488,9 @@ pub const NativeWaylandServer = struct {
                     sendRegistryGlobal(cl, reg_id, GlobalId.xdg_wm_base, "xdg_wm_base", 6);
                     sendRegistryGlobal(cl, reg_id, GlobalId.seat, "wl_seat", 9);
                     sendRegistryGlobal(cl, reg_id, GlobalId.output, "wl_output", 4);
+                    for (self.heads[1..]) |hd| {
+                        if (hd.used) sendRegistryGlobal(cl, reg_id, hd.name, "wl_output", 4);
+                    }
                     sendRegistryGlobal(cl, reg_id, GlobalId.viewporter, "wp_viewporter", 1);
                     sendRegistryGlobal(cl, reg_id, GlobalId.fractional_scale_manager, "wp_fractional_scale_manager_v1", 1);
                     sendRegistryGlobal(cl, reg_id, GlobalId.xdg_decoration_manager, "zxdg_decoration_manager_v1", 1);
@@ -2286,20 +2544,7 @@ pub const NativeWaylandServer = struct {
                             nw.putString("seat0");
                             cl.queueTx(nw.finish(new_id, 1));
                         },
-                        GlobalId.output => {
-                            _ = cl.addObj(new_id, .output, ver, 0);
-                            var mw: WlWriter = .{};
-                            mw.putU32(3); // CURRENT | PREFERRED
-                            mw.putI32(self.output_w);
-                            mw.putI32(self.output_h);
-                            mw.putI32(60000);
-                            cl.queueTx(mw.finish(new_id, 1)); // wl_output.mode
-                            var sw: WlWriter = .{};
-                            sw.putI32(self.output_scale);
-                            cl.queueTx(sw.finish(new_id, 3)); // wl_output.scale
-                            var dw: WlWriter = .{};
-                            cl.queueTx(dw.finish(new_id, 2)); // wl_output.done
-                        },
+                        GlobalId.output => self.bindOutput(ci, new_id, 0, ver),
                         GlobalId.viewporter => _ = cl.addObj(new_id, .viewporter, ver, 0),
                         GlobalId.fractional_scale_manager => _ = cl.addObj(new_id, .fractional_scale_manager, ver, 0),
                         GlobalId.xdg_decoration_manager => _ = cl.addObj(new_id, .xdg_decoration_manager, ver, 0),
@@ -2343,7 +2588,12 @@ pub const NativeWaylandServer = struct {
                         GlobalId.idle_inhibit_manager => _ = cl.addObj(new_id, .idle_inhibit_manager, @min(ver, 1), 0),
                         GlobalId.output_power_manager => _ = cl.addObj(new_id, .output_power_manager, @min(ver, 1), 0),
                         GlobalId.activation => _ = cl.addObj(new_id, .activation, @min(ver, 1), 0),
-                        else => {},
+                        else => if (self.outputSlotOfName(gname)) |slot| {
+                            self.bindOutput(ci, new_id, slot, ver);
+                        } else if (gname >= 64) {
+                            // A wl_output removed before the bind arrived: inert.
+                            _ = cl.addObj(new_id, .output, @min(ver, 4), OUTPUT_GONE);
+                        },
                     }
                 }
             },
@@ -2806,8 +3056,9 @@ pub const NativeWaylandServer = struct {
                 0 => { // get_layer_surface(id, surface, output, layer, namespace)
                     const lsid = readU32(body, &pos) orelse return;
                     const surf_id = readU32(body, &pos) orelse return;
-                    _ = readU32(body, &pos) orelse return; // output (optional)
+                    const out_obj = readU32(body, &pos) orelse return; // output (optional)
                     const layer = readU32(body, &pos) orelse return;
+                    const out_slot: u8 = if (cl.findObj(out_obj)) |o| (if (o.kind == .output and self.outputActive(o.slot_idx)) @intCast(o.slot_idx) else 0) else 0;
                     const ns = readString(body, &pos) orelse return;
                     const s_obj = cl.findObj(surf_id) orelse return;
                     for (&self.layer_surfaces, 0..) |*ls, lsi| {
@@ -2818,6 +3069,7 @@ pub const NativeWaylandServer = struct {
                                 .surface_idx = s_obj.slot_idx,
                                 .obj_id = lsid,
                                 .layer = layer,
+                                .output_slot = out_slot,
                             };
                             const n = @min(ns.len, ls.namespace_buf.len);
                             @memcpy(ls.namespace_buf[0..n], ns[0..n]);
