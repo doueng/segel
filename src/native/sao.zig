@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const dl = @import("draw_list.zig");
+const font = @import("../render/font.zig");
 
 pub const SaoState = enum(u8) {
     idle = 0, // Normal compositing; screencopy & virtual input permitted
@@ -132,6 +133,11 @@ pub const SaoController = struct {
     sock_fd: i32 = -1,
     rx_buf: [512]u8 = @splat(0),
     rx_len: usize = 0,
+    settle_until_ms: i64 = 0,
+    last_connect_attempt_ms: i64 = -10_000,
+
+    pub const settle_duration_ms: i64 = 450;
+    pub const reconnect_backoff_ms: i64 = 2000;
 
     pub fn trustPhrase(self: *const SaoController) []const u8 {
         return self.trust_phrase_buf[0..self.trust_phrase_len];
@@ -161,7 +167,15 @@ pub const SaoController = struct {
             return false;
         }
         self.sock_fd = fd;
+        self.rx_len = 0;
         return true;
+    }
+
+    pub fn connectIfNeeded(self: *SaoController, path: []const u8, now_ms: i64) bool {
+        if (self.sock_fd >= 0) return false;
+        if (now_ms - self.last_connect_attempt_ms < reconnect_backoff_ms) return false;
+        self.last_connect_attempt_ms = now_ms;
+        return self.connectSocket(path);
     }
 
     pub fn deinit(self: *SaoController) void {
@@ -171,20 +185,54 @@ pub const SaoController = struct {
         }
     }
 
+    pub fn sendCancel(self: *SaoController) void {
+        if (self.sock_fd < 0 or self.prompt.req_id == 0) return;
+        var buf: [64]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "CANCEL {d}\n", .{self.prompt.req_id}) catch return;
+        _ = linux.write(self.sock_fd, line.ptr, line.len);
+    }
+
     pub fn applyEvent(self: *SaoController, ev: SaoEvent) void {
         switch (ev) {
             .biogate_show => |p| {
-                if (self.state == .idle) self.prompt = p;
+                if (self.state == .idle) {
+                    self.prompt = p;
+                    self.last_ok = false;
+                }
             },
             .biogate_match_ok => |m| {
                 self.last_ok = true;
                 if (m == .pam_password) self.boot_pw_cleared = true;
             },
             .biogate_cancel => self.last_ok = false,
+            .physical_key => |k| {
+                if (k == .escape) self.last_ok = false;
+            },
             .lock_requested => self.prompt = .{},
             else => {},
         }
         self.state = stepSao(self.state, ev, self.boot_pw_cleared);
+    }
+
+    pub fn handlePhysicalKey(self: *SaoController, k: PhysicalKey, now_ms: i64) bool {
+        const prev = self.state;
+        if (k == .escape and (self.state == .prompting or self.state == .pw_fallback)) {
+            self.sendCancel();
+        }
+        self.applyEvent(.{ .physical_key = k });
+        if (self.state == .settling and prev != .settling) {
+            self.settle_until_ms = now_ms + settle_duration_ms;
+        }
+        return self.state != prev;
+    }
+
+    pub fn tick(self: *SaoController, now_ms: i64) bool {
+        if (self.state == .settling and self.settle_until_ms > 0 and now_ms >= self.settle_until_ms) {
+            self.settle_until_ms = 0;
+            self.applyEvent(.settle_timer_done);
+            return true;
+        }
+        return false;
     }
 
     /// Parse one line from /run/biogate/sao.sock:
@@ -192,6 +240,10 @@ pub const SaoController = struct {
     ///   SHOW <req_id> <action> <risk> <hash8> <trust_phrase> <summary...>
     ///   RESULT <req_id> OK|DENIED <detail>
     pub fn handleLine(self: *SaoController, line: []const u8) void {
+        self.handleLineAt(line, 0);
+    }
+
+    pub fn handleLineAt(self: *SaoController, line: []const u8, now_ms: i64) void {
         var it = std.mem.tokenizeScalar(u8, line, ' ');
         const verb = it.next() orelse return;
         if (std.mem.eql(u8, verb, "HELLO")) {
@@ -221,27 +273,53 @@ pub const SaoController = struct {
                 @memcpy(self.trust_phrase_buf[0..pn], phrase[0..pn]);
                 self.trust_phrase_len = pn;
             }
+            self.settle_until_ms = 0;
             self.applyEvent(.{ .biogate_show = p });
         } else if (std.mem.eql(u8, verb, "RESULT")) {
             _ = it.next() orelse return; // req_id
             const status = it.next() orelse return;
+            const prev = self.state;
             if (std.mem.eql(u8, status, "OK")) {
                 self.applyEvent(.{ .biogate_match_ok = .touchid_sep });
             } else {
                 self.applyEvent(.biogate_cancel);
             }
+            if (self.state == .settling and prev != .settling and now_ms > 0) {
+                self.settle_until_ms = now_ms + settle_duration_ms;
+            }
         }
     }
 
-    pub fn pollSocket(self: *SaoController) bool {
+    pub fn pollSocket(self: *SaoController, now_ms: i64) bool {
         if (self.sock_fd < 0) return false;
         var changed = false;
         while (self.rx_len < self.rx_buf.len) {
             const rc = linux.read(self.sock_fd, self.rx_buf[self.rx_len..].ptr, self.rx_buf.len - self.rx_len);
-            if (@as(isize, @bitCast(rc)) <= 0) break;
+            const s: isize = @bitCast(rc);
+            if (s == 0) {
+                // biogate closed connection (e.g. daemon restart): close and clear any stale prompt.
+                _ = linux.close(self.sock_fd);
+                self.sock_fd = -1;
+                self.rx_len = 0;
+                if (self.state == .prompting or self.state == .pw_fallback) {
+                    self.state = .idle;
+                    self.settle_until_ms = 0;
+                    changed = true;
+                }
+                break;
+            }
+            if (s < 0) {
+                const err = linux.errno(rc);
+                if (err != .AGAIN and err != .INTR) {
+                    _ = linux.close(self.sock_fd);
+                    self.sock_fd = -1;
+                    self.rx_len = 0;
+                }
+                break;
+            }
             self.rx_len += rc;
             while (std.mem.indexOfScalar(u8, self.rx_buf[0..self.rx_len], '\n')) |nl| {
-                self.handleLine(std.mem.trimEnd(u8, self.rx_buf[0..nl], "\r"));
+                self.handleLineAt(std.mem.trimEnd(u8, self.rx_buf[0..nl], "\r"), now_ms);
                 changed = true;
                 const rem = self.rx_len - (nl + 1);
                 if (rem > 0) std.mem.copyForwards(u8, self.rx_buf[0..rem], self.rx_buf[nl + 1 .. self.rx_len]);
@@ -251,10 +329,53 @@ pub const SaoController = struct {
         return changed;
     }
 
+    fn drawText(
+        list: *dl.DrawList,
+        atlas: *font.FontAtlas,
+        text: []const u8,
+        x: f32,
+        base_y: f32,
+        max_w: f32,
+        px: u16,
+        bold: bool,
+        color: dl.Color,
+        clip: dl.Rect,
+    ) void {
+        if (text.len == 0 or max_w <= 0) return;
+        var it = atlas.layout(text, px, bold);
+        while (it.next()) |p| {
+            if (p.pen_x > max_w) break;
+            if (p.g.w <= 0 or p.g.h <= 0) continue;
+            list.addGlyph(.{
+                .rect = .{
+                    .x = @round(x + p.pen_x) + @as(f32, @floatFromInt(p.g.bearing_x)),
+                    .y = @round(base_y) - @as(f32, @floatFromInt(p.g.bearing_y)),
+                    .w = @floatFromInt(p.g.w),
+                    .h = @floatFromInt(p.g.h),
+                },
+                .uv = .{ p.g.u0, p.g.v0, p.g.u1, p.g.v1 },
+                .color = color,
+                .color_glyph = p.g.color,
+                .clip = clip,
+            });
+        }
+    }
+
+    /// Backwards-compatible SAO draw helper (no atlas / glass blur).
+    pub fn renderIntoDrawList(self: *const SaoController, list: *dl.DrawList, scale: f32) void {
+        self.renderIntoDrawListEx(list, null, null, scale);
+    }
+
     /// Render the top-most Liquid Glass SAO backdrop wash + top-right Touch ID pill
     /// anchored near the J313 physical power button, strictly AFTER all Wayland
     /// client surfaces and ui_tree so no client can occlude a single pixel.
-    pub fn renderIntoDrawList(self: *const SaoController, list: *dl.DrawList, scale: f32) void {
+    pub fn renderIntoDrawListEx(
+        self: *const SaoController,
+        list: *dl.DrawList,
+        atlas: ?*font.FontAtlas,
+        glass: ?dl.GlassParams,
+        scale: f32,
+    ) void {
         if (self.state == .idle) return;
         const out = list.output();
         const s: f32 = if (scale > 0) scale else 1.0;
@@ -268,8 +389,8 @@ pub const SaoController = struct {
         });
 
         // 2. Top-right Liquid Glass Touch ID pill anchored near the J313 power key
-        const pill_w: f32 = @min(420.0 * s, out.w - 32.0 * s);
-        const pill_h: f32 = @min(148.0 * s, out.h - 32.0 * s);
+        const pill_w: f32 = @min(440.0 * s, out.w - 32.0 * s);
+        const pill_h: f32 = @min(164.0 * s, out.h - 32.0 * s);
         const margin: f32 = 20.0 * s;
         const pill: dl.Rect = .{
             .x = @max(out.w - pill_w - margin, 0),
@@ -277,7 +398,7 @@ pub const SaoController = struct {
             .w = @max(pill_w, 1),
             .h = @max(pill_h, 1),
         };
-        const radius: f32 = 11.0 * s; // :radius :lg
+        const radius: f32 = 12.0 * s;
 
         // Border frame tinted by risk level (or green/red during settling)
         const border_col: dl.Color = switch (self.state) {
@@ -285,28 +406,101 @@ pub const SaoController = struct {
             .locked => dl.Color.fromArgb(0xFF89B4FA),
             else => self.prompt.risk.borderColor(),
         };
+
+        // Liquid Glass Kawase blur backdrop when compositor supplies glass params
+        const pane = if (glass) |base|
+            list.addGlass(pill, radius, 1.0, dl.scaledGlass(base, s), out)
+        else
+            null;
+
+        const fill_alpha: f32 = if (pane != null) 0.78 else 0.92;
         list.addRect(.{
             .rect = pill,
-            .fill = .{ .r = 30.0 / 255.0, .g = 30.0 / 255.0, .b = 46.0 / 255.0, .a = 0.92 },
+            .fill = .{ .r = 30.0 / 255.0, .g = 30.0 / 255.0, .b = 46.0 / 255.0, .a = fill_alpha },
             .border = border_col,
             .border_w = 2.0 * s,
             .radius = radius,
             .clip = out,
         });
+        list.addGlassRim(pane);
 
         // Touch ID ring indicator in top-right corner of the pill pointing to the sensor
-        const ring_sz: f32 = 28.0 * s;
+        const ring_sz: f32 = 30.0 * s;
+        const ring_rect: dl.Rect = .{
+            .x = pill.x + pill.w - ring_sz - 16.0 * s,
+            .y = pill.y + 16.0 * s,
+            .w = ring_sz,
+            .h = ring_sz,
+        };
         list.addRect(.{
-            .rect = .{
-                .x = pill.x + pill.w - ring_sz - 14.0 * s,
-                .y = pill.y + 14.0 * s,
-                .w = ring_sz,
-                .h = ring_sz,
-            },
-            .fill = border_col,
+            .rect = ring_rect,
+            .fill = .{ .r = border_col.r, .g = border_col.g, .b = border_col.b, .a = 0.22 },
+            .border = border_col,
+            .border_w = 2.0 * s,
             .radius = ring_sz * 0.5,
             .clip = out,
         });
+        const core_sz: f32 = 12.0 * s;
+        list.addRect(.{
+            .rect = .{
+                .x = ring_rect.x + (ring_sz - core_sz) * 0.5,
+                .y = ring_rect.y + (ring_sz - core_sz) * 0.5,
+                .w = core_sz,
+                .h = core_sz,
+            },
+            .fill = border_col,
+            .radius = core_sz * 0.5,
+            .clip = out,
+        });
+
+        // 3. Crisp compositor-rendered text (immune to client spoofing)
+        const a = atlas orelse return;
+        const pad_x = 18.0 * s;
+        const tx = pill.x + pad_x;
+        const max_w = @max(pill.w - pad_x * 2.0 - ring_sz - 12.0 * s, 40.0 * s);
+        const full_w = @max(pill.w - pad_x * 2.0, 40.0 * s);
+        const clip = pill;
+
+        const title: []const u8 = switch (self.state) {
+            .prompting => "Touch ID",
+            .pw_fallback => "Password Required",
+            .settling => if (self.last_ok) "Approved" else "Denied",
+            .locked => "Locked",
+            .idle => "",
+        };
+        const title_px: u16 = @intFromFloat(@max(10.0, @round(16.0 * s)));
+        const body_px: u16 = @intFromFloat(@max(9.0, @round(13.0 * s)));
+        const hint_px: u16 = @intFromFloat(@max(8.0, @round(11.0 * s)));
+
+        drawText(list, a, title, tx, pill.y + 32.0 * s, max_w, title_px, true, dl.Color.fromArgb(0xFFCDD6F4), clip);
+
+        if (self.trust_phrase_len > 0) {
+            var phrase_buf: [64]u8 = undefined;
+            const pline = std.fmt.bufPrint(&phrase_buf, "trust: {s}", .{self.trustPhrase()}) catch self.trustPhrase();
+            drawText(list, a, pline, tx, pill.y + 52.0 * s, max_w, hint_px, false, dl.Color.fromArgb(0xFFA6ADC8), clip);
+        }
+
+        if (self.prompt.action_len > 0) {
+            var act_buf: [80]u8 = undefined;
+            const act_line = if (self.prompt.hash8_len > 0)
+                std.fmt.bufPrint(&act_buf, "{s}  [{s}]", .{ self.prompt.action(), self.prompt.hash8_buf[0..self.prompt.hash8_len] }) catch self.prompt.action()
+            else
+                self.prompt.action();
+            drawText(list, a, act_line, tx, pill.y + 82.0 * s, full_w, body_px, true, border_col, clip);
+        }
+
+        if (self.prompt.summary_len > 0) {
+            drawText(list, a, self.prompt.summary(), tx, pill.y + 108.0 * s, full_w, body_px, false, dl.Color.fromArgb(0xFFCDD6F4), clip);
+        }
+
+        const footer: []const u8 = switch (self.state) {
+            .prompting => "Touch power key or approve on iPhone  ·  Esc cancels",
+            .pw_fallback => "Enter password  ·  Esc cancels",
+            .settling => if (self.last_ok) "Capability minted" else "Request cancelled",
+            .locked => "Touch ID or password to unlock",
+            .idle => "",
+        };
+        drawText(list, a, footer, tx, pill.y + pill.h - 18.0 * s, full_w, hint_px, false, dl.Color.fromArgb(0xFF9399B2), clip);
     }
 };
 
@@ -385,4 +579,46 @@ test "SAO adversarial spoof test: renders strictly above fullscreen solid-red cl
     const pill_b = pill_px & 0xFF;
     try t.expect(pill_r < 80);
     try t.expect(pill_b > 25);
+}
+
+test "SAO settle timer, Liquid Glass cmd, and Esc CANCEL wire-back" {
+    const t = std.testing;
+    var fds: [2]i32 = undefined;
+    try t.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &fds));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+
+    var ctrl = SaoController{ .sock_fd = fds[0] };
+    // Avoid double-closing fds[0] on deinit by detaching at end.
+    defer ctrl.sock_fd = -1;
+
+    const show = "HELLO falcon-cobalt\nSHOW 19 root_herd_op warn 8f4a21c0 falcon-cobalt Shepherd service op: restart tailscaled\n";
+    _ = linux.write(fds[1], show.ptr, show.len);
+    try t.expect(ctrl.pollSocket(1000));
+    try t.expectEqual(SaoState.prompting, ctrl.state);
+    try t.expectEqualStrings("falcon-cobalt", ctrl.trustPhrase());
+    try t.expectEqualStrings("root_herd_op", ctrl.prompt.action());
+
+    // Render with Liquid Glass params emits a GlassCmd + rim
+    var cmds: [64]dl.Cmd = undefined;
+    var list = dl.DrawList.init(&cmds, 1280, 800, dl.Color.fromArgb(0xFF000000));
+    ctrl.renderIntoDrawListEx(&list, null, .{}, 1.0);
+    var glass_count: usize = 0;
+    for (list.items()) |cmd| {
+        if (cmd == .glass) glass_count += 1;
+    }
+    try t.expect(glass_count >= 1);
+
+    // Physical Esc cancels and writes CANCEL 19 back to biogate
+    try t.expect(ctrl.handlePhysicalKey(.escape, 1200));
+    try t.expectEqual(SaoState.settling, ctrl.state);
+    var buf: [64]u8 = undefined;
+    const n = linux.read(fds[1], &buf, buf.len);
+    try t.expectEqualStrings("CANCEL 19\n", buf[0..n]);
+
+    // Settle timer completes after settle_duration_ms
+    try t.expect(!ctrl.tick(1500));
+    try t.expectEqual(SaoState.settling, ctrl.state);
+    try t.expect(ctrl.tick(1200 + SaoController.settle_duration_ms));
+    try t.expectEqual(SaoState.idle, ctrl.state);
 }

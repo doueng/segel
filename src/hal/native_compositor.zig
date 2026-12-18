@@ -49,6 +49,8 @@ pub const Config = struct {
     render: RenderMode = .none,
     /// Load system fonts for SGTG v2 text (render != .none).
     text: bool = true,
+    /// Optional biogate SAO socket path (e.g. "/run/biogate/sao.sock").
+    sao_sock_path: ?[]const u8 = null,
 };
 
 pub const StepStats = struct {
@@ -481,10 +483,10 @@ pub const OutputRenderer = struct {
 
     /// Render the Secure Attention Overlay in the final top-most compositor pass
     /// and suppress Apple DCP hardware overlay plane + direct scanout while active.
-    pub fn composeSao(self: *OutputRenderer, ctrl: *const sao_mod.SaoController, scale: f32) void {
+    pub fn composeSao(self: *OutputRenderer, ctrl: *const sao_mod.SaoController, scale: f32, glass: ?dl.GlassParams) void {
         self.sao_active = ctrl.blocksUntrustedIo();
         if (self.sao_active) {
-            ctrl.renderIntoDrawList(&self.list, scale);
+            ctrl.renderIntoDrawListEx(&self.list, self.atlas, glass, scale);
         }
     }
 
@@ -830,6 +832,10 @@ pub const NativeCompositor = struct {
     placed_count: usize = 0,
     out: OutputRenderer = .{},
     sao: sao_mod.SaoController = .{},
+    sao_path_buf: [128]u8 = @splat(0),
+    sao_path_len: usize = 0,
+    sao_watched_fd: i32 = -1,
+    sao_last_active: bool = false,
     /// Hotplugged headless outputs by wl_server output slot (0, the primary,
     /// is `out`): each mirrors the primary's layout at `mirror_scale`.
     mirrors: [wl_server.MAX_OUTPUTS]OutputRenderer = @splat(.{}),
@@ -840,11 +846,37 @@ pub const NativeCompositor = struct {
     /// drmSyncobjOps' context (points into this struct: the compositor stays put once initialised).
     syncobj: DrmSyncobj = .{ .drm = undefined },
 
-    fn syncSaoGuards(self: *NativeCompositor) void {
+    pub fn syncSaoGuards(self: *NativeCompositor) void {
         const active = self.sao.blocksUntrustedIo();
         self.wl.sao_active = active;
         self.evdev_mgr.drop_virtual = active;
         self.out.sao_active = active;
+    }
+
+    fn syncSaoWatch(self: *NativeCompositor) void {
+        const want = self.sao.sock_fd;
+        if (self.sao_watched_fd == want) return;
+        if (self.sao_watched_fd >= 0) self.epollDel(self.sao_watched_fd);
+        if (want >= 0) self.epollAdd(want);
+        self.sao_watched_fd = want;
+    }
+
+    fn tickSao(self: *NativeCompositor, now_ms: i64) void {
+        if (self.sao_path_len > 0 and self.sao.sock_fd < 0) {
+            _ = self.sao.connectIfNeeded(self.sao_path_buf[0..self.sao_path_len], now_ms);
+        }
+        self.syncSaoWatch();
+        var changed = self.sao.pollSocket(now_ms);
+        // pollSocket may close sock_fd on EOF; sync epoll state immediately.
+        self.syncSaoWatch();
+        if (self.sao.tick(now_ms)) changed = true;
+        const active = self.sao.blocksUntrustedIo();
+        self.syncSaoGuards();
+        if (changed or active != self.sao_last_active) {
+            self.sao_last_active = active;
+            self.scene.full_damage = true;
+            self.out.dirty = true;
+        }
     }
 
     fn epollAdd(self: *const NativeCompositor, fd: i32) void {
@@ -911,6 +943,14 @@ pub const NativeCompositor = struct {
         if (cfg.sgtg2_sock_path) |spath| {
             self.sgtg2.initAtPath(spath, self.sgtg2_watcher.watcher(), null);
         }
+
+        if (cfg.sao_sock_path) |saopath| {
+            const n = @min(saopath.len, self.sao_path_buf.len);
+            @memcpy(self.sao_path_buf[0..n], saopath[0..n]);
+            self.sao_path_len = n;
+            _ = self.sao.connectIfNeeded(self.sao_path_buf[0..self.sao_path_len], monoMs());
+            self.syncSaoWatch();
+        }
     }
 
     /// Initialize DRM/KMS + session (seatd, else elogind) + uevent hotplug
@@ -950,6 +990,11 @@ pub const NativeCompositor = struct {
     }
 
     pub fn deinit(self: *NativeCompositor) void {
+        if (self.sao_watched_fd >= 0) {
+            self.epollDel(self.sao_watched_fd);
+            self.sao_watched_fd = -1;
+        }
+        self.sao.deinit();
         self.sgtg2.deinit();
         for (&self.mirrors) |*m| m.deinit(null);
         self.out.deinit(&self.drm);
@@ -1272,12 +1317,16 @@ pub const NativeCompositor = struct {
         if (self.epoll_fd >= 0) {
             var evs: [32]linux.epoll_event = undefined;
             // A held commit without an acquire eventfd (pre-6.6 kernel) is re-checked soon.
-            const wait_ms = if (self.wl.heldCommits(true) > 0 and (timeout_ms < 0 or timeout_ms > 2)) 2 else timeout_ms;
+            var wait_ms = if (self.wl.heldCommits(true) > 0 and (timeout_ms < 0 or timeout_ms > 2)) 2 else timeout_ms;
+            if (self.sao.state == .settling and (wait_ms < 0 or wait_ms > 50)) wait_ms = 50;
             const rc = linux.epoll_wait(self.epoll_fd, &evs, evs.len, wait_ms);
             if (@as(isize, @bitCast(rc)) > 0) {
                 stats.epoll_events = @intCast(rc);
             }
         }
+
+        // 0. Secure Attention Overlay (biogate /run/biogate/sao.sock) before input/compose
+        self.tickSao(monoMs());
 
         // 1. Session VT switch events (suspend/resume)
         while (self.seat.pollEvent()) |sev| {
@@ -1360,7 +1409,10 @@ pub const NativeCompositor = struct {
             }
             if (self.out.dirty) {
                 self.sgtg2.uploadPendingImages();
-                if (self.policy) |p| p.compose(p.ctx) else self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
+                if (self.policy) |p| p.compose(p.ctx) else {
+                    self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
+                    self.out.composeSao(&self.sao, @floatFromInt(@max(self.wl.output_scale, 1)), null);
+                }
                 stats.frame = self.out.render(if (self.drm.fd >= 0) &self.drm else null);
                 if (stats.frame.rendered) self.renderMirrors();
                 // Without a KMS flip to wait for, the frame is shown once rendered.

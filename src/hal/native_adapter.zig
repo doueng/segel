@@ -247,6 +247,8 @@ pub const Compositor = struct {
     surf_commit_seen: [wl_server.MAX_SURFACES]u64 = @splat(0),
     /// The last frame showed the lock screen (a change repaints everything).
     was_locked: bool = false,
+    /// The last frame showed the Secure Attention Overlay (a change repaints everything).
+    was_sao: bool = false,
 
     router: router_mod.Router = .{},
     scene: scene_mod.Scene = .{},
@@ -323,6 +325,7 @@ pub const Compositor = struct {
             .wayland_sock_path = sock_path,
             .render = if (native_options.native_gpu) .gpu else .soft,
             .text = false,
+            .sao_sock_path = if (!self.greeter) (sys.getenv("SEGEL_SAO_SOCKET") orelse "/run/biogate/sao.sock") else null,
         };
         switch (mode) {
             .headless, .sim => self.nc.initHeadless(cfg) catch |err| {
@@ -406,6 +409,7 @@ pub const Compositor = struct {
         var wait: i32 = if (self.events.len() > 0 or self.ipc.busy) 0 else timeout_ms;
         if (self.scene.msUntilDeadline(nowMs())) |left| wait = @min(wait, @as(i32, @intCast(@min(left + 1, 1000))));
         if (self.animating) wait = @min(wait, 8);
+        if (self.nc.sao.state == .settling) wait = @min(wait, 50);
         for (self.windows) |w| {
             if (w.used and w.awaiting_initial) wait = @min(wait, @as(i32, @intCast(limits.initial_configure_ms)));
         }
@@ -975,11 +979,13 @@ pub const Compositor = struct {
         };
         const surface_of: nc_mod.OutputRenderer.SurfaceOf = .{ .ctx = @ptrCast(self), .func = surfaceOf };
         self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
+        self.nc.out.composeSao(&self.nc.sao, self.scale, look.cards);
         self.planFrame();
         // Every other output mirrors the layout at the scale that fits it.
         for (self.nc.mirrors[1..], 1..) |*m, i| {
             if (m.share == null or !self.nc.wl.outputActive(i)) continue;
             m.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.nc.mirror_scale[i], sc.corner_radius, surface_of, &sc.ui_tree, look);
+            m.composeSao(&self.nc.sao, self.nc.mirror_scale[i], look.cards);
         }
     }
 
@@ -998,8 +1004,10 @@ pub const Compositor = struct {
             self.nc.sgtg2_dirty = false;
             sc.markFullDamage();
         }
-        if (self.gliding or out.locked or out.locked != self.was_locked) sc.markFullDamage();
+        const sao_active = self.nc.sao.blocksUntrustedIo();
+        if (self.gliding or out.locked or out.locked != self.was_locked or sao_active or sao_active != self.was_sao) sc.markFullDamage();
         self.was_locked = out.locked;
+        self.was_sao = sao_active;
         const items = out.list.cmds[0..out.list.len];
         var lives: usize = 0;
         for (items) |*cmd| switch (cmd.*) {
@@ -1148,6 +1156,28 @@ pub const Compositor = struct {
         const self: *Compositor = @ptrCast(@alignCast(ctx));
         // Locked: the lock surface's client gets everything, as standalone.
         if (self.nc.wl.session_locked) return self.nc.routeInputEvents(events);
+        // Secure Attention Overlay active: physical Esc cancels, physical Tab switches to
+        // password fallback, and ALL other input is swallowed so untrusted windows cannot
+        // observe or interfere with a biometric approval prompt.
+        if (self.nc.sao.blocksUntrustedIo()) {
+            const now = nowMs();
+            for (events) |ev| switch (ev) {
+                .key => |k| if (k.pressed) {
+                    const changed = switch (k.evdev_code) {
+                        1 => self.nc.sao.handlePhysicalKey(.escape, now), // KEY_ESC
+                        15 => self.nc.sao.handlePhysicalKey(.tab_password, now), // KEY_TAB
+                        else => self.nc.sao.handlePhysicalKey(.other, now),
+                    };
+                    if (changed) {
+                        self.nc.syncSaoGuards();
+                        self.scheduleAllOutputs();
+                    }
+                },
+                .lid => |l| self.setLid(l.closed),
+                else => {},
+            };
+            return;
+        }
         self.nc.wl.notifyActivity(nowMs());
         const t = timeMs();
         for (events) |ev| switch (ev) {
