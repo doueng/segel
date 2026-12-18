@@ -162,6 +162,9 @@ pub const OutputRenderer = struct {
     state: drm_dcp.ScanoutState = .{},
     /// The overlay plane's content for scanout commits (off by default).
     plan: drm_dcp.DcpPlanePlan = .{},
+    /// The last compose was of a locked session: nothing but the lock
+    /// surface reaches the screen, not even a video on the overlay plane.
+    locked: bool = false,
 
     const gpa = std.heap.page_allocator;
 
@@ -284,9 +287,21 @@ pub const OutputRenderer = struct {
         };
     }
 
+    /// What a locked session shows where the lock surface has no buffer.
+    pub const lock_clear: dl.Color = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
+
     /// Build this frame's draw list: each placed window (physical px) shows
     /// its SGTG v2 slab when one is bound, else its surface's last buffer.
+    /// While the session is locked (ext-session-lock) it shows only the lock
+    /// surface over the whole output, or black, so no window's pixels leak.
     pub fn compose(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: i32) void {
+        self.locked = wl.session_locked;
+        if (self.locked) {
+            self.list.reset(self.width, self.height, lock_clear);
+            const full: dl.Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(self.width), .h = @floatFromInt(self.height) };
+            if (wl.lockSurfaceIdx()) |sidx| self.list.addSurface(sidx, full, true, 0);
+            return;
+        }
         self.list.reset(self.width, self.height, self.clear);
         const s: f32 = @floatFromInt(@max(scale, 1));
         const images: dl.ImageLookup = if (self.gpu_ready) .{ .ctx = @ptrCast(pool), .find = imageLookup } else .{};
@@ -363,7 +378,7 @@ pub const OutputRenderer = struct {
         defer closeFd(&in_fence);
         if (in_fence < 0) self.gpu.finish();
         var out_fence: i32 = -1;
-        const frame: drm_dcp.FrameCommit = .{ .primary_fb_id = self.fb_ids[slot], .plan = self.plan, .in_fence_fd = in_fence, .out_fence = &out_fence };
+        const frame: drm_dcp.FrameCommit = .{ .primary_fb_id = self.fb_ids[slot], .plan = if (self.locked) .{} else self.plan, .in_fence_fd = in_fence, .out_fence = &out_fence };
         var batch: drm_dcp.AtomicBatch = .{};
         const built = if (self.state.needs_modeset)
             drm_dcp.buildModeset(&batch, pipe, self.mode_blob, frame)
@@ -388,6 +403,29 @@ pub const OutputRenderer = struct {
         return rep;
     }
 
+    /// DPMS (zwlr_output_power_v1) on the scanout CRTC: ACTIVE=0 for off,
+    /// ACTIVE=1 for on. Nothing to do without a pipe or while the seat is
+    /// paused (resume re-applies it). False when not applied yet: a flip is
+    /// still pending (a modeset then fails with EBUSY) or the kernel refused
+    /// the commit; the caller retries next step.
+    pub fn setPower(self: *OutputRenderer, drm: *const drm_dcp.DrmDevice, on: bool) bool {
+        if (self.pipe == null or self.state.paused) return true;
+        const pipe = &self.pipe.?;
+        const active = self.state.powerCommit(on) orelse {
+            self.state.powered(on);
+            return true;
+        };
+        if (self.state.pending != null) return false;
+        var batch: drm_dcp.AtomicBatch = .{};
+        if (!drm_dcp.buildCrtcPower(&batch, pipe, active, self.mode_blob) or !drm.commitBatch(&batch, drm_dcp.ScanoutState.power_flags)) {
+            self.state.commitFailed();
+            return false;
+        }
+        self.state.powered(on);
+        if (on) self.dirty = true;
+        return true;
+    }
+
     /// The composed pixels as 0xAARRGGBB (soft framebuffer, or read back from the GPU).
     pub fn readback(self: *OutputRenderer, out: []u32) bool {
         if (out.len < @as(usize, self.width) * self.height) return false;
@@ -401,6 +439,105 @@ pub const OutputRenderer = struct {
         };
     }
 };
+
+/// Turns evdev's per-frame touchpad pinch/swipe deltas into
+/// zwp_pointer_gestures_v1 begin/update/end for the focused pointer client:
+/// a gesture begins on its first frame; a change of kind, finger count or
+/// client cancels it and begins the next; evdev's gesture_end ends it.
+pub const GestureTracker = struct {
+    const Gesture = wl_server.NativeWaylandServer.Gesture;
+    /// Touchpad millimetres to surface-local units (as for 2-finger scroll).
+    pub const mm_to_px: f32 = 8.0;
+
+    active: ?Gesture = null,
+    fingers: u8 = 0,
+    client: usize = 0,
+    /// The pinch's scale relative to its begin (the product of frame ratios).
+    scale: f32 = 1.0,
+
+    /// Feed one input event; events other than pinch, swipe and gesture_end are ignored.
+    pub fn feed(self: *GestureTracker, wl: *wl_server.NativeWaylandServer, target: ?usize, surface_obj_id: u32, time_ms: u32, ev: evdev.EmittedEvent) void {
+        switch (ev) {
+            .swipe => |s| if (self.want(wl, target, surface_obj_id, time_ms, .swipe, s.fingers)) {
+                wl.sendGestureUpdate(self.client, .swipe, time_ms, s.dx_mm * mm_to_px, s.dy_mm * mm_to_px, 1.0, 0);
+            },
+            .pinch => |p| if (self.want(wl, target, surface_obj_id, time_ms, .pinch, p.fingers)) {
+                self.scale *= p.scale_delta;
+                wl.sendGestureUpdate(self.client, .pinch, time_ms, p.dx_mm * mm_to_px, p.dy_mm * mm_to_px, self.scale, 0);
+            },
+            .gesture_end => |e| self.end(wl, time_ms, e.cancelled),
+            else => {},
+        }
+    }
+
+    /// Make `g` with `fingers` to `target` the gesture in progress; false when there is no target.
+    fn want(self: *GestureTracker, wl: *wl_server.NativeWaylandServer, target: ?usize, surface_obj_id: u32, time_ms: u32, g: Gesture, fingers: u8) bool {
+        if (self.active) |a| {
+            if (a == g and self.fingers == fingers and target != null and target.? == self.client) return true;
+            self.end(wl, time_ms, true);
+        }
+        const ci = target orelse return false;
+        self.* = .{ .active = g, .fingers = fingers, .client = ci };
+        wl.sendGestureBegin(ci, g, time_ms, surface_obj_id, fingers);
+        return true;
+    }
+
+    pub fn end(self: *GestureTracker, wl: *wl_server.NativeWaylandServer, time_ms: u32, cancelled: bool) void {
+        const g = self.active orelse return;
+        wl.sendGestureEnd(self.client, g, time_ms, cancelled);
+        self.* = .{};
+    }
+};
+
+/// What drmSyncobjOps works on: the DRM device, and the event loop's epoll
+/// that acquire-point eventfds join (-1: none; held commits are polled per step).
+pub const DrmSyncobj = struct {
+    drm: *const drm_dcp.DrmDevice,
+    epoll_fd: i32 = -1,
+};
+
+/// linux-drm-syncobj-v1 on the DRM device's timeline syncobj ioctls. Nothing
+/// here blocks: acquire points are polled, and watched through eventfds in epoll.
+pub fn drmSyncobjOps(s: *const DrmSyncobj) wl_server.SyncobjOps {
+    const S = struct {
+        fn get(ctx: ?*anyopaque) *const DrmSyncobj {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn import(ctx: ?*anyopaque, fd: i32) ?u32 {
+            return get(ctx).drm.syncobjFdToHandle(fd, 0);
+        }
+        fn ready(ctx: ?*anyopaque, handle: u32, point: u64) bool {
+            return get(ctx).drm.syncobjSignaled(handle, point);
+        }
+        fn watch(ctx: ?*anyopaque, handle: u32, point: u64) i32 {
+            const c = get(ctx);
+            const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+            if (@as(isize, @bitCast(rc)) < 0) return -1;
+            const efd: i32 = @intCast(rc);
+            if (!c.drm.syncobjEventfd(handle, point, efd)) {
+                _ = linux.close(efd);
+                return -1;
+            }
+            if (c.epoll_fd >= 0) {
+                var ev: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .fd = efd } };
+                _ = linux.epoll_ctl(c.epoll_fd, linux.EPOLL.CTL_ADD, efd, &ev);
+            }
+            return efd;
+        }
+        fn unwatch(ctx: ?*anyopaque, fd: i32) void {
+            const c = get(ctx);
+            if (c.epoll_fd >= 0) _ = linux.epoll_ctl(c.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
+            _ = linux.close(fd);
+        }
+        fn signal(ctx: ?*anyopaque, handle: u32, point: u64) void {
+            _ = get(ctx).drm.syncobjTimelineSignal(handle, point);
+        }
+        fn destroy(ctx: ?*anyopaque, handle: u32) void {
+            _ = get(ctx).drm.syncobjDestroy(handle);
+        }
+    };
+    return .{ .ctx = @ptrCast(@constCast(s)), .import_timeline = S.import, .ready = S.ready, .watch = S.watch, .unwatch = S.unwatch, .signal = S.signal, .destroy_timeline = S.destroy };
+}
 
 fn dmabufDesc(b: *const wl_server.Buffer) egl.DmabufDesc {
     var d: egl.DmabufDesc = .{ .width = @intCast(@max(b.width, 0)), .height = @intCast(@max(b.height, 0)), .format = b.format };
@@ -436,11 +573,15 @@ pub const NativeCompositor = struct {
     frame_count: u64 = 0,
     last_page_flip_seq: u32 = 0,
     last_power_mode: u32 = 1,
+    last_locked: bool = false,
+    gestures: GestureTracker = .{},
     watched_client_fds: [wl_server.MAX_CLIENTS]i32 = @splat(-1),
     last_layout_hash: u64 = 0,
     placed: [wl_server.MAX_TOPLEVELS]scene_mod.PlacedWindow = undefined,
     placed_count: usize = 0,
     out: OutputRenderer = .{},
+    /// drmSyncobjOps' context (points into this struct: the compositor stays put once initialised).
+    syncobj: DrmSyncobj = .{ .drm = undefined },
 
     fn epollAdd(self: *const NativeCompositor, fd: i32) void {
         if (self.epoll_fd < 0 or fd < 0) return;
@@ -522,6 +663,7 @@ pub const NativeCompositor = struct {
         const opened = try self.seat.openDevice(card);
         self.drm_dev_id = opened.device_id;
         self.drm = drm_dcp.DrmDevice.init(opened.fd);
+        self.enableSyncobj();
         const topo = self.drm.discoverTopology();
         for (topo.connectors[0..topo.connector_count]) |conn| {
             if (conn.connected and conn.pref_w > 0 and conn.pref_h > 0) {
@@ -600,8 +742,16 @@ pub const NativeCompositor = struct {
         if (snap.drm_fd >= 0) {
             self.drm = drm_dcp.DrmDevice.init(snap.drm_fd);
             self.epollAdd(self.drm.fd);
+            self.enableSyncobj();
         }
         self.syncClientEpoll();
+    }
+
+    /// Advertise wp_linux_drm_syncobj_manager_v1 when the DRM device has timeline syncobjs.
+    fn enableSyncobj(self: *NativeCompositor) void {
+        if (!self.drm.supportsSyncobjTimeline()) return;
+        self.syncobj = .{ .drm = &self.drm, .epoll_fd = self.epoll_fd };
+        self.wl.syncobj_ops = drmSyncobjOps(&self.syncobj);
     }
 
     fn syncClientEpoll(self: *NativeCompositor) void {
@@ -630,7 +780,8 @@ pub const NativeCompositor = struct {
         }
     }
 
-    fn routeInputEvents(self: *NativeCompositor, events: []const evdev.EmittedEvent) void {
+    /// Deliver input to the focused client (only the lock surface's while locked).
+    pub fn routeInputEvents(self: *NativeCompositor, events: []const evdev.EmittedEvent) void {
         const log_w: f32 = @floatFromInt(@divTrunc(self.wl.output_w, @max(self.wl.output_scale, 1)));
         const log_h: f32 = @floatFromInt(@divTrunc(self.wl.output_h, @max(self.wl.output_scale, 1)));
         const time_ms: u32 = @truncate(self.frame_count * 16);
@@ -686,6 +837,7 @@ pub const NativeCompositor = struct {
                         if (s.dx != 0) self.wl.sendPointerAxis(ci, time_ms, 1, s.dx);
                     }
                 },
+                .swipe, .pinch, .gesture_end => self.gestures.feed(&self.wl, target_ci, self.wl.focused_surface_id, time_ms, ev),
                 else => {},
             }
         }
@@ -786,6 +938,14 @@ pub const NativeCompositor = struct {
                 self.out.dirty = true;
             }
         }
+
+        // Locking and unlocking change everything on screen.
+        if (self.wl.session_locked != self.last_locked) {
+            self.last_locked = self.wl.session_locked;
+            self.scene.full_damage = true;
+            self.out.dirty = true;
+            if (self.last_locked) self.gestures.end(&self.wl, @truncate(self.frame_count * 16), true);
+        }
     }
 
     /// Execute one non-blocking or timed iteration of the native `epoll` event loop.
@@ -795,7 +955,9 @@ pub const NativeCompositor = struct {
 
         if (self.epoll_fd >= 0) {
             var evs: [32]linux.epoll_event = undefined;
-            const rc = linux.epoll_wait(self.epoll_fd, &evs, evs.len, timeout_ms);
+            // A held commit without an acquire eventfd (pre-6.6 kernel) is re-checked soon.
+            const wait_ms = if (self.wl.heldCommits(true) > 0 and (timeout_ms < 0 or timeout_ms > 2)) 2 else timeout_ms;
+            const rc = linux.epoll_wait(self.epoll_fd, &evs, evs.len, wait_ms);
             if (@as(isize, @bitCast(rc)) > 0) {
                 stats.epoll_events = @intCast(rc);
             }
@@ -867,6 +1029,11 @@ pub const NativeCompositor = struct {
                 else => {},
             };
         }
+
+        // DPMS: every step until the CRTC matches (a no-op then), after the flip
+        // drain so a commit put off by a pending flip, refused, or lost to a VT
+        // switch is retried as soon as it can be.
+        if (self.drm.fd >= 0 and self.session_active) _ = self.out.setPower(&self.drm, self.wl.output_power_mode != 0);
 
         // 7. Compose and present when anything changed.
         // DPMS off (zwlr_output_power_v1): compose nothing until it is back on.

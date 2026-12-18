@@ -30,6 +30,14 @@ pub const DRM_IOCTL_SYNCOBJ_DESTROY: u32 = 0xC008_64C0;
 pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u32 = 0xC010_64C1;
 pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u32 = 0xC010_64C2;
 pub const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u32 = 0xC030_64CA;
+pub const DRM_IOCTL_SYNCOBJ_QUERY: u32 = 0xC018_64CB;
+pub const DRM_IOCTL_SYNCOBJ_TRANSFER: u32 = 0xC020_64CC;
+pub const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u32 = 0xC018_64CD;
+pub const DRM_IOCTL_SYNCOBJ_EVENTFD: u32 = 0xC018_64CF;
+pub const DRM_IOCTL_GET_CAP: u32 = 0xC010_640C;
+
+pub const DRM_CAP_SYNCOBJ: u64 = 0x13;
+pub const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
 
 pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
@@ -55,6 +63,9 @@ pub const DRM_EVENT_CRTC_SEQUENCE: u32 = 0x03;
 pub const DRM_SYNCOBJ_CREATE_SIGNALED: u32 = 1 << 0;
 pub const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1 << 0;
 pub const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE: u32 = 1 << 0;
+pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL: u32 = 1 << 0;
+pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 1 << 1;
+pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE: u32 = 1 << 2;
 
 pub const DrmSetClientCap = extern struct {
     capability: u64,
@@ -195,6 +206,64 @@ pub const DrmSyncobjHandle = extern struct {
     fd: i32 = -1,
     pad: u32 = 0,
 };
+
+/// `struct drm_get_cap` (DRM_IOCTL_GET_CAP).
+pub const DrmGetCap = extern struct {
+    capability: u64 = 0,
+    value: u64 = 0,
+};
+
+/// `struct drm_syncobj_timeline_wait`: wait until every (handle, point) has
+/// signalled, or until the absolute CLOCK_MONOTONIC `timeout_nsec`.
+pub const DrmSyncobjTimelineWait = extern struct {
+    handles: u64 = 0,
+    points: u64 = 0,
+    timeout_nsec: i64 = 0,
+    count_handles: u32 = 0,
+    flags: u32 = 0,
+    first_signaled: u32 = 0,
+    pad: u32 = 0,
+    deadline_nsec: u64 = 0,
+};
+
+/// `struct drm_syncobj_timeline_array` (TIMELINE_SIGNAL and QUERY).
+pub const DrmSyncobjTimelineArray = extern struct {
+    handles: u64 = 0,
+    points: u64 = 0,
+    count_handles: u32 = 0,
+    flags: u32 = 0,
+};
+
+/// `struct drm_syncobj_transfer`: copy the fence at (src, src_point) to (dst, dst_point).
+pub const DrmSyncobjTransfer = extern struct {
+    src_handle: u32 = 0,
+    dst_handle: u32 = 0,
+    src_point: u64 = 0,
+    dst_point: u64 = 0,
+    flags: u32 = 0,
+    pad: u32 = 0,
+};
+
+/// `struct drm_syncobj_eventfd`: bump eventfd `fd` once `point` on `handle` signals.
+pub const DrmSyncobjEventfd = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    point: u64 = 0,
+    fd: i32 = -1,
+    pad: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(DrmSyncobjEventfd) == (DRM_IOCTL_SYNCOBJ_EVENTFD >> 16) & 0x3FFF);
+    // The ioctl numbers encode these sizes (_IOC_SIZE, bits 16..29).
+    std.debug.assert(@sizeOf(DrmGetCap) == (DRM_IOCTL_GET_CAP >> 16) & 0x3FFF);
+    std.debug.assert(@sizeOf(DrmSyncobjTimelineWait) == (DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT >> 16) & 0x3FFF);
+    std.debug.assert(@sizeOf(DrmSyncobjTimelineArray) == (DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL >> 16) & 0x3FFF);
+    std.debug.assert(@sizeOf(DrmSyncobjTimelineArray) == (DRM_IOCTL_SYNCOBJ_QUERY >> 16) & 0x3FFF);
+    std.debug.assert(@sizeOf(DrmSyncobjTransfer) == (DRM_IOCTL_SYNCOBJ_TRANSFER >> 16) & 0x3FFF);
+    std.debug.assert(@sizeOf(DrmSyncobjHandle) == (DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE >> 16) & 0x3FFF);
+    std.debug.assert(@sizeOf(DrmSyncobjDestroy) == (DRM_IOCTL_SYNCOBJ_DESTROY >> 16) & 0x3FFF);
+}
 
 pub const DrmEventHdr = extern struct {
     type: u32,
@@ -638,6 +707,19 @@ pub fn buildPageFlip(batch: *AtomicBatch, pipe: *const OutputPipe, frame: FrameC
     return addFramePlanes(batch, pipe, frame);
 }
 
+/// DPMS through the CRTC's ACTIVE property (zwlr_output_power_v1): off sets
+/// ACTIVE=0 and keeps the mode and plane state, so on is ACTIVE=1 with the
+/// mode blob again. Commit with DRM_MODE_ATOMIC_ALLOW_MODESET (blocking, no event).
+pub fn buildCrtcPower(batch: *AtomicBatch, pipe: *const OutputPipe, on: bool, mode_blob_id: u32) bool {
+    batch.* = .{};
+    if (pipe.crtc.prop_active == 0 or !batch.beginObj(pipe.crtc.crtc_id)) return false;
+    if (on) {
+        if (mode_blob_id == 0 or pipe.crtc.prop_mode_id == 0) return false;
+        if (!batch.addProp(pipe.crtc.prop_mode_id, mode_blob_id)) return false;
+    }
+    return batch.addProp(pipe.crtc.prop_active, if (on) 1 else 0);
+}
+
 /// The page-flip state of one output's swapchain: which buffer the display
 /// shows (front), which a commit has queued (pending, at most one), and
 /// whether the next commit must be a modeset. Pure, so its transitions are
@@ -652,6 +734,8 @@ pub const ScanoutState = struct {
     needs_modeset: bool = true,
     /// The seat is disabled (VT switched away): no commits until resume.
     paused: bool = false,
+    /// DPMS off: the CRTC is inactive (ACTIVE=0), so no frames until power on.
+    dpms_off: bool = false,
     submitted: u64 = 0,
     completed: u64 = 0,
     failed: u64 = 0,
@@ -660,7 +744,7 @@ pub const ScanoutState = struct {
     /// A buffer to draw the next frame into: not on screen, not queued.
     /// Null while a flip is pending (one in flight) or the seat is paused.
     pub fn acquire(self: *const ScanoutState) ?u8 {
-        if (self.paused or self.pending != null) return null;
+        if (self.paused or self.dpms_off or self.pending != null) return null;
         var i: u8 = 0;
         while (i < self.slot_count) : (i += 1) {
             if (self.front == null or self.front.? != i) return i;
@@ -702,6 +786,23 @@ pub const ScanoutState = struct {
         return old;
     }
 
+    /// The atomic flags of a DPMS commit (buildCrtcPower): a blocking modeset.
+    pub const power_flags: u32 = DRM_MODE_ATOMIC_ALLOW_MODESET;
+
+    /// What a DPMS change must commit (the seat must not be paused): null
+    /// when nothing (the state already matches), else the ACTIVE value to set.
+    /// Power on before the first modeset needs no commit: the modeset sets ACTIVE=1.
+    pub fn powerCommit(self: *const ScanoutState, on: bool) ?bool {
+        if (self.dpms_off == !on) return null;
+        if (on and self.needs_modeset) return null;
+        return on;
+    }
+
+    /// The CRTC's ACTIVE now matches `on` (its commit succeeded, or none was needed).
+    pub fn powered(self: *ScanoutState, on: bool) void {
+        self.dpms_off = !on;
+    }
+
     /// seatd disabled the seat: DRM master is gone until resume.
     pub fn pause(self: *ScanoutState) void {
         self.paused = true;
@@ -713,6 +814,8 @@ pub const ScanoutState = struct {
     pub fn resumeSeat(self: *ScanoutState) void {
         self.paused = false;
         self.needs_modeset = true;
+        // Another DRM master may have powered the CRTC: re-apply DPMS after resume.
+        self.dpms_off = false;
         self.pending = null;
     }
 };
@@ -1024,6 +1127,75 @@ pub const DrmDevice = struct {
             batch.values[0..batch.prop_len],
             flags,
         );
+    }
+
+    /// DRM_IOCTL_GET_CAP: the device's value for `cap`, or null when unknown.
+    pub fn getCap(self: *const DrmDevice, cap: u64) ?u64 {
+        if (self.fd < 0) return null;
+        var req: DrmGetCap = .{ .capability = cap };
+        if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_GET_CAP, @intFromPtr(&req)))) < 0) return null;
+        return req.value;
+    }
+
+    /// Timeline syncobjs (linux-drm-syncobj-v1 needs them).
+    pub fn supportsSyncobjTimeline(self: *const DrmDevice) bool {
+        return (self.getCap(DRM_CAP_SYNCOBJ_TIMELINE) orelse 0) != 0;
+    }
+
+    /// Wait until `point` on timeline `handle` signals, or until the absolute
+    /// CLOCK_MONOTONIC `deadline_ns`. True when it signalled. `flags`
+    /// DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT also waits for the point's fence to exist.
+    pub fn syncobjTimelineWait(self: *const DrmDevice, handle: u32, point: u64, deadline_ns: i64, flags: u32) bool {
+        if (self.fd < 0 or handle == 0) return false;
+        var h = handle;
+        var p = point;
+        var req: DrmSyncobjTimelineWait = .{
+            .handles = @intFromPtr(&h),
+            .points = @intFromPtr(&p),
+            .timeout_nsec = deadline_ns,
+            .count_handles = 1,
+            .flags = flags | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+        };
+        return @as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, @intFromPtr(&req)))) >= 0;
+    }
+
+    /// Signal `point` on timeline `handle` (a release point).
+    pub fn syncobjTimelineSignal(self: *const DrmDevice, handle: u32, point: u64) bool {
+        if (self.fd < 0 or handle == 0) return false;
+        var h = handle;
+        var p = point;
+        var req: DrmSyncobjTimelineArray = .{ .handles = @intFromPtr(&h), .points = @intFromPtr(&p), .count_handles = 1 };
+        return @as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, @intFromPtr(&req)))) >= 0;
+    }
+
+    /// Has `point` on timeline `handle` signalled? Never blocks (a zero deadline);
+    /// a point with no fence submitted yet has not.
+    pub fn syncobjSignaled(self: *const DrmDevice, handle: u32, point: u64) bool {
+        return self.syncobjTimelineWait(handle, point, 0, 0);
+    }
+
+    /// Make eventfd `event_fd` readable once `point` on `handle` signals (Linux 6.6+).
+    pub fn syncobjEventfd(self: *const DrmDevice, handle: u32, point: u64, event_fd: i32) bool {
+        if (self.fd < 0 or handle == 0 or event_fd < 0) return false;
+        var req: DrmSyncobjEventfd = .{ .handle = handle, .point = point, .fd = event_fd };
+        return @as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_EVENTFD, @intFromPtr(&req)))) >= 0;
+    }
+
+    /// The last signalled point on timeline `handle`.
+    pub fn syncobjQuery(self: *const DrmDevice, handle: u32) ?u64 {
+        if (self.fd < 0 or handle == 0) return null;
+        var h = handle;
+        var p: u64 = 0;
+        var req: DrmSyncobjTimelineArray = .{ .handles = @intFromPtr(&h), .points = @intFromPtr(&p), .count_handles = 1 };
+        if (@as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_QUERY, @intFromPtr(&req)))) < 0) return null;
+        return p;
+    }
+
+    /// Copy the fence at (`src`, `src_point`) to (`dst`, `dst_point`); point 0 is a binary syncobj.
+    pub fn syncobjTransfer(self: *const DrmDevice, src: u32, src_point: u64, dst: u32, dst_point: u64) bool {
+        if (self.fd < 0 or src == 0 or dst == 0) return false;
+        var req: DrmSyncobjTransfer = .{ .src_handle = src, .dst_handle = dst, .src_point = src_point, .dst_point = dst_point };
+        return @as(isize, @bitCast(linux.ioctl(self.fd, DRM_IOCTL_SYNCOBJ_TRANSFER, @intFromPtr(&req)))) >= 0;
     }
 
     /// Non-blocking read of pending DRM page-flip / vblank completion events from `self.fd`.

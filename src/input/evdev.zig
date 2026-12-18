@@ -88,11 +88,22 @@ pub const EmittedEvent = union(enum) {
     pointer_motion: struct { dx: f32, dy: f32 },
     pointer_button: struct { button: u32, pressed: bool },
     scroll: struct { dx: f32, dy: f32 },
-    pinch: struct { scale_delta: f32, fingers: u8 },
+    /// One touchpad frame of a 2-finger pinch: the span ratio to the last frame and the centroid's move.
+    pinch: struct { scale_delta: f32, fingers: u8, dx_mm: f32 = 0, dy_mm: f32 = 0 },
     swipe: struct { dx_mm: f32, dy_mm: f32, fingers: u8 },
+    /// The pinch or swipe in progress ended: its fingers lifted or became a pointer or scroll.
+    gesture_end: struct { cancelled: bool = false },
     force_click: struct { fingers: u8 },
     lid: struct { closed: bool },
 };
+
+/// Pinch and swipe: the touchpad gestures zwp_pointer_gestures_v1 carries.
+fn isMultiFinger(g: gesture.GestureKind) bool {
+    return switch (g) {
+        .pinch_2f, .swipe_3f, .swipe_4f => true,
+        else => false,
+    };
+}
 
 pub const EvdevDevice = struct {
     fd: i32 = -1,
@@ -273,7 +284,12 @@ pub const EvdevDevice = struct {
                     const dt_ms = if (self.last_syn_ms > 0 and now_ms > self.last_syn_ms) now_ms - self.last_syn_ms else 8;
                     self.last_syn_ms = now_ms;
                     const dt_s: f32 = @as(f32, @floatFromInt(@min(dt_ms, 100))) / 1000.0;
+                    const was = self.tp.gesture;
                     const delta = gesture.commit_frame(&self.tp, now_ms, dt_s, user_speed, tp_cfg.dwt, natural_scroll);
+                    if (isMultiFinger(was) and !isMultiFinger(delta.gesture) and n < out.len) {
+                        out[n] = .{ .gesture_end = .{} };
+                        n += 1;
+                    }
                     if (delta.force_click_edge and n < out.len) {
                         out[n] = .{ .force_click = .{ .fingers = delta.fingers } };
                         n += 1;
@@ -302,7 +318,7 @@ pub const EvdevDevice = struct {
                         },
                         .pinch_2f => {
                             if (n < out.len) {
-                                out[n] = .{ .pinch = .{ .scale_delta = delta.scale_delta, .fingers = delta.fingers } };
+                                out[n] = .{ .pinch = .{ .scale_delta = delta.scale_delta, .fingers = delta.fingers, .dx_mm = delta.dx, .dy_mm = delta.dy } };
                                 n += 1;
                             }
                         },

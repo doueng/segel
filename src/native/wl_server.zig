@@ -476,6 +476,18 @@ pub const SyncSurface = struct {
     held_release: ?SyncPoint = null,
     /// A buffer was attached since the last commit (points are required then).
     pending_attach: bool = false,
+    /// A commit whose acquire point has not signalled yet: the event loop never
+    /// waits for a client's GPU, so it is held here and applied by `step` once it has.
+    held_commit: ?HeldCommit = null,
+};
+
+/// A wl_surface commit held back until its acquire point signals.
+pub const HeldCommit = struct {
+    state: SurfaceState,
+    acquire: SyncPoint,
+    release: SyncPoint,
+    /// SyncobjOps.watch's fd (readable once `acquire` signals), or -1.
+    watch_fd: i32 = -1,
 };
 
 /// The compositor's DRM syncobj operations (nothing advertised without them).
@@ -483,8 +495,14 @@ pub const SyncobjOps = struct {
     ctx: ?*anyopaque = null,
     /// A syncobj handle for the client's timeline fd (fd stays the caller's).
     import_timeline: ?*const fn (ctx: ?*anyopaque, fd: i32) ?u32 = null,
-    /// Wait (bounded) until `point` on `handle` is signalled: the acquire point.
-    wait: ?*const fn (ctx: ?*anyopaque, handle: u32, point: u64) void = null,
+    /// Non-blocking: has `point` on `handle` signalled (the acquire point)?
+    /// Null: every point counts as signalled.
+    ready: ?*const fn (ctx: ?*anyopaque, handle: u32, point: u64) bool = null,
+    /// An fd the event loop watches that becomes readable once `point` signals,
+    /// so a held commit is applied on time (-1: none; held commits are re-checked every step).
+    watch: ?*const fn (ctx: ?*anyopaque, handle: u32, point: u64) i32 = null,
+    /// Stop watching and close a `watch` fd.
+    unwatch: ?*const fn (ctx: ?*anyopaque, fd: i32) void = null,
     /// Signal `point` on `handle`: the release point.
     signal: ?*const fn (ctx: ?*anyopaque, handle: u32, point: u64) void = null,
     destroy_timeline: ?*const fn (ctx: ?*anyopaque, handle: u32) void = null,
@@ -1440,6 +1458,67 @@ pub const NativeWaylandServer = struct {
         if (self.syncobj_ops.signal) |f| f(self.syncobj_ops.ctx, self.sync_timelines[sp.timeline_idx].handle, sp.point);
     }
 
+    /// Has acquire point `sp` signalled? (A destroyed timeline: yes, nothing to wait for.)
+    fn acquireReady(self: *NativeWaylandServer, sp: SyncPoint) bool {
+        if (sp.timeline_idx >= self.sync_timelines.len or !self.sync_timelines[sp.timeline_idx].used) return true;
+        const f = self.syncobj_ops.ready orelse return true;
+        return f(self.syncobj_ops.ctx, self.sync_timelines[sp.timeline_idx].handle, sp.point);
+    }
+
+    fn unwatchHeld(self: *NativeWaylandServer, h: *const HeldCommit) void {
+        if (h.watch_fd < 0) return;
+        if (self.syncobj_ops.unwatch) |f| f(self.syncobj_ops.ctx, h.watch_fd);
+    }
+
+    /// Drop a held commit that will never be shown (superseded, or its surface
+    /// gone): its buffer is released at once.
+    fn dropHeld(self: *NativeWaylandServer, ss: *SyncSurface) void {
+        const h = ss.held_commit orelse return;
+        ss.held_commit = null;
+        self.unwatchHeld(&h);
+        self.signalRelease(h.release);
+        if (ss.surface_idx < self.surfaces.len and self.surfaces[ss.surface_idx].current.buffer_obj_id != h.state.buffer_obj_id)
+            self.sendBufferRelease(ss.client_idx, h.state.buffer_obj_id);
+    }
+
+    /// A sync surface going away: release what it holds.
+    fn resetSyncSurface(self: *NativeWaylandServer, ss: *SyncSurface) void {
+        self.dropHeld(ss);
+        if (ss.held_release) |sp| self.signalRelease(sp);
+        ss.* = .{};
+    }
+
+    /// The surface's pending state, latched by a commit (frame callback and damage are per commit).
+    fn takePending(surf: *Surface) SurfaceState {
+        const s = surf.pending;
+        surf.pending.frame_cb_id = 0;
+        surf.pending.has_damage = false;
+        return s;
+    }
+
+    /// Apply the held commits whose acquire points have signalled.
+    fn applyReadyCommits(self: *NativeWaylandServer) void {
+        for (&self.sync_surfaces) |*ss| {
+            const h = ss.held_commit orelse continue;
+            if (!ss.used or !self.acquireReady(h.acquire)) continue;
+            ss.held_commit = null;
+            self.unwatchHeld(&h);
+            if (ss.surface_idx >= self.surfaces.len or !self.surfaces[ss.surface_idx].used or !self.clients[ss.client_idx].used) continue;
+            self.applyCommit(ss.client_idx, ss.surface_idx, h.state, h.release);
+        }
+    }
+
+    /// Surfaces with a commit waiting for its acquire point; `unwatched_only`:
+    /// just those with no watch fd, which only a step re-checks.
+    pub fn heldCommits(self: *const NativeWaylandServer, unwatched_only: bool) usize {
+        var n: usize = 0;
+        for (self.sync_surfaces) |ss| {
+            const h = ss.held_commit orelse continue;
+            if (ss.used and (!unwatched_only or h.watch_fd < 0)) n += 1;
+        }
+        return n;
+    }
+
     /// presented (or discarded) for every feedback a commit latched.
     pub fn presentFeedback(self: *NativeWaylandServer, ts_ns: u64, refresh_ns: u32, seq: u64, flags: u32) usize {
         var n: usize = 0;
@@ -1497,10 +1576,7 @@ pub const NativeWaylandServer = struct {
     /// A destroyed wl_surface takes its sync surface, feedback, inhibitors
     /// and lock surfaces with it.
     fn forgetSurface(self: *NativeWaylandServer, surface_idx: u16) void {
-        for (&self.sync_surfaces) |*ss| if (ss.used and ss.surface_idx == surface_idx) {
-            if (ss.held_release) |sp| self.signalRelease(sp);
-            ss.* = .{};
-        };
+        for (&self.sync_surfaces) |*ss| if (ss.used and ss.surface_idx == surface_idx) self.resetSyncSurface(ss);
         for (&self.feedbacks) |*fb| if (fb.used and fb.surface_idx == surface_idx) self.discardFeedback(fb);
         for (&self.idle_inhibitors) |*ih| if (ih.used and ih.surface_idx == surface_idx) {
             ih.* = .{};
@@ -1511,10 +1587,15 @@ pub const NativeWaylandServer = struct {
     }
 
     /// linux-drm-syncobj on commit: a newly attached buffer needs both points
-    /// (protocol errors otherwise); wait for acquire, signal the release point
-    /// of the buffer it replaces, hold the new one. False: commit rejected.
-    fn commitSync(self: *NativeWaylandServer, cl: *Client, surface_idx: u16) bool {
-        const ss = self.syncSurfaceFor(surface_idx) orelse return true;
+    /// (protocol errors otherwise). Never waits: a commit whose acquire point
+    /// has not signalled is held (later commits queue behind it).
+    /// .apply: apply the commit now, holding `release` (if any) for its buffer;
+    /// .hold: commitSync held it (applyReadyCommits applies it); .reject: a protocol error.
+    const SyncDecision = union(enum) { reject, apply: ?SyncPoint, hold };
+
+    fn commitSync(self: *NativeWaylandServer, cl: *Client, surface_idx: u16) SyncDecision {
+        const ss = self.syncSurfaceFor(surface_idx) orelse return .{ .apply = null };
+        const surf = &self.surfaces[surface_idx];
         defer {
             ss.pending_acquire = null;
             ss.pending_release = null;
@@ -1523,29 +1604,100 @@ pub const NativeWaylandServer = struct {
         if (!ss.pending_attach) {
             if (ss.pending_acquire != null or ss.pending_release != null) {
                 postError(cl, ss.obj_id, 3, "sync points without a buffer"); // no_buffer
-                return false;
+                return .reject;
             }
-            return true;
+            // No new buffer: queue behind a held commit (merged into it), else apply.
+            if (ss.held_commit == null) return .{ .apply = null };
+            const h = &ss.held_commit.?;
+            var next = takePending(surf);
+            if (h.state.frame_cb_id != 0) {
+                if (next.frame_cb_id == 0) next.frame_cb_id = h.state.frame_cb_id else sendCallbackDone(cl, h.state.frame_cb_id, @truncate(surf.commit_count * 16));
+            }
+            if (!next.has_damage and h.state.has_damage) {
+                next.damage = h.state.damage;
+                next.has_damage = true;
+            }
+            h.state = next;
+            return .hold;
         }
         const acq = ss.pending_acquire orelse {
             postError(cl, ss.obj_id, 4, "no acquire point"); // no_acquire_point
-            return false;
+            return .reject;
         };
         const rel = ss.pending_release orelse {
             postError(cl, ss.obj_id, 5, "no release point"); // no_release_point
-            return false;
+            return .reject;
         };
         if (acq.timeline_idx == rel.timeline_idx and rel.point <= acq.point) {
             postError(cl, ss.obj_id, 6, "release point not after acquire point"); // conflicting_points
-            return false;
+            return .reject;
         }
+        // A newer buffer supersedes a held one, which is never shown.
+        if (ss.held_commit) |old| {
+            if (old.state.frame_cb_id != 0) sendCallbackDone(cl, old.state.frame_cb_id, @truncate(surf.commit_count * 16));
+            self.dropHeld(ss);
+        }
+        if (self.acquireReady(acq)) return .{ .apply = rel };
         const tl = self.sync_timelines[acq.timeline_idx];
-        if (tl.used) {
-            if (self.syncobj_ops.wait) |f| f(self.syncobj_ops.ctx, tl.handle, acq.point);
+        const fd = if (self.syncobj_ops.watch) |f| f(self.syncobj_ops.ctx, tl.handle, acq.point) else -1;
+        ss.held_commit = .{ .state = takePending(surf), .acquire = acq, .release = rel, .watch_fd = fd };
+        return .hold;
+    }
+
+    /// Make `state` (a commit's latched pending state) current on surface
+    /// `slot_idx`: the commit hook, buffer releases, frame callbacks, first configures.
+    fn applyCommit(self: *NativeWaylandServer, ci: usize, slot_idx: u16, state: SurfaceState, release: ?SyncPoint) void {
+        const cl = &self.clients[ci];
+        const surf = &self.surfaces[slot_idx];
+        if (release) |rel| if (self.syncSurfaceFor(slot_idx)) |ss| {
+            if (ss.held_release) |old| self.signalRelease(old);
+            ss.held_release = rel;
+        };
+        self.latchFeedback(slot_idx);
+        const prev_buf = surf.current.buffer_obj_id;
+        surf.current = state;
+        surf.commit_count += 1;
+        if (surf.current.buffer_obj_id != prev_buf or surf.current.has_damage) {
+            self.reportCommit(cl, slot_idx, surf.current.buffer_obj_id);
         }
-        if (ss.held_release) |old| self.signalRelease(old);
-        ss.held_release = rel;
-        return true;
+
+        // Release replaced previous buffer (or immediate release for SHM copy-on-commit)
+        if (prev_buf != 0 and prev_buf != surf.current.buffer_obj_id) {
+            self.sendBufferRelease(ci, prev_buf);
+        } else if (surf.current.buffer_obj_id != 0) {
+            self.sendBufferRelease(ci, surf.current.buffer_obj_id);
+        }
+
+        // Emit wl_surface.enter on first commit if client bound wl_output
+        if (!surf.entered_output) {
+            if (cl.findFirstObjOfKind(.output) != null) {
+                self.sendSurfaceEnter(ci, surf.obj_id);
+                surf.entered_output = true;
+            }
+        }
+
+        if (surf.current.frame_cb_id != 0) {
+            sendCallbackDone(cl, surf.current.frame_cb_id, @truncate(surf.commit_count * 16));
+            surf.current.frame_cb_id = 0;
+        }
+        // Send initial xdg configure on first commit of any toplevel/popup/layer on this surface
+        const log_w = @divTrunc(self.output_w, @max(self.output_scale, 1));
+        const log_h = @divTrunc(self.output_h, @max(self.output_scale, 1));
+        for (&self.toplevels) |*tl| {
+            if (tl.used and tl.surface_idx == slot_idx and !tl.configured) {
+                self.sendXdgConfigure(cl, tl, log_w, log_h);
+            }
+        }
+        for (&self.popups) |*pp| {
+            if (pp.used and pp.surface_idx == slot_idx and !pp.configured) {
+                self.sendPopupConfigure(cl, pp);
+            }
+        }
+        for (&self.layer_surfaces) |*ls| {
+            if (ls.used and ls.surface_idx == slot_idx and !ls.configured) {
+                self.sendLayerConfigure(cl, ls);
+            }
+        }
     }
 
     fn timelinePoint(self: *NativeWaylandServer, cl: *Client, body: []const u8, pos: *usize) ?SyncPoint {
@@ -1559,10 +1711,7 @@ pub const NativeWaylandServer = struct {
 
     /// Everything of the daily-driver protocols that client `ci16` owns.
     fn cleanupProtocolState(self: *NativeWaylandServer, ci16: u16) void {
-        for (&self.sync_surfaces) |*ss| if (ss.used and ss.client_idx == ci16) {
-            if (ss.held_release) |sp| self.signalRelease(sp);
-            ss.* = .{};
-        };
+        for (&self.sync_surfaces) |*ss| if (ss.used and ss.client_idx == ci16) self.resetSyncSurface(ss);
         for (&self.sync_timelines) |*t| if (t.used and t.client_idx == ci16) {
             if (self.syncobj_ops.destroy_timeline) |f| f(self.syncobj_ops.ctx, t.handle);
             t.* = .{};
@@ -1672,6 +1821,15 @@ pub const NativeWaylandServer = struct {
     /// The client whose lock surface gets input while the session is locked.
     pub fn lockSurfaceClient(self: *const NativeWaylandServer) ?usize {
         for (self.lock_surfaces) |ls| if (ls.used and self.clients[ls.client_idx].used) return ls.client_idx;
+        return null;
+    }
+
+    /// The surface the locked session shows: a live locker's lock surface.
+    pub fn lockSurfaceIdx(self: *const NativeWaylandServer) ?u16 {
+        for (self.lock_surfaces) |ls| {
+            if (!ls.used or !self.clients[ls.client_idx].used or ls.surface_idx >= self.surfaces.len) continue;
+            if (self.surfaces[ls.surface_idx].used) return ls.surface_idx;
+        }
         return null;
     }
 
@@ -1877,6 +2035,7 @@ pub const NativeWaylandServer = struct {
                 if (self.addClientFd(cfd) == null) _ = linux.close(cfd);
             }
         }
+        self.applyReadyCommits();
         for (&self.clients, 0..) |*cl, ci| {
             if (!cl.used) continue;
             if (!cl.pumpRx()) {
@@ -2305,55 +2464,9 @@ pub const NativeWaylandServer = struct {
                     3 => { // frame(callback)
                         surf.pending.frame_cb_id = readU32(body, &pos) orelse return;
                     },
-                    6 => { // commit
-                        if (!self.commitSync(cl, slot_idx)) return;
-                        self.latchFeedback(slot_idx);
-                        const prev_buf = surf.current.buffer_obj_id;
-                        surf.current = surf.pending;
-                        surf.pending.frame_cb_id = 0;
-                        surf.pending.has_damage = false;
-                        surf.commit_count += 1;
-                        if (surf.current.buffer_obj_id != prev_buf or surf.current.has_damage) {
-                            self.reportCommit(cl, slot_idx, surf.current.buffer_obj_id);
-                        }
-
-                        // Release replaced previous buffer (or immediate release for SHM copy-on-commit)
-                        if (prev_buf != 0 and prev_buf != surf.current.buffer_obj_id) {
-                            self.sendBufferRelease(ci, prev_buf);
-                        } else if (surf.current.buffer_obj_id != 0) {
-                            self.sendBufferRelease(ci, surf.current.buffer_obj_id);
-                        }
-
-                        // Emit wl_surface.enter on first commit if client bound wl_output
-                        if (!surf.entered_output) {
-                            if (cl.findFirstObjOfKind(.output) != null) {
-                                self.sendSurfaceEnter(ci, surf.obj_id);
-                                surf.entered_output = true;
-                            }
-                        }
-
-                        if (surf.current.frame_cb_id != 0) {
-                            sendCallbackDone(cl, surf.current.frame_cb_id, @truncate(surf.commit_count * 16));
-                            surf.current.frame_cb_id = 0;
-                        }
-                        // Send initial xdg configure on first commit of any toplevel/popup/layer on this surface
-                        const log_w = @divTrunc(self.output_w, @max(self.output_scale, 1));
-                        const log_h = @divTrunc(self.output_h, @max(self.output_scale, 1));
-                        for (&self.toplevels) |*tl| {
-                            if (tl.used and tl.surface_idx == slot_idx and !tl.configured) {
-                                self.sendXdgConfigure(cl, tl, log_w, log_h);
-                            }
-                        }
-                        for (&self.popups) |*pp| {
-                            if (pp.used and pp.surface_idx == slot_idx and !pp.configured) {
-                                self.sendPopupConfigure(cl, pp);
-                            }
-                        }
-                        for (&self.layer_surfaces) |*ls| {
-                            if (ls.used and ls.surface_idx == slot_idx and !ls.configured) {
-                                self.sendLayerConfigure(cl, ls);
-                            }
-                        }
+                    6 => switch (self.commitSync(cl, slot_idx)) { // commit
+                        .reject, .hold => {},
+                        .apply => |rel| self.applyCommit(ci, slot_idx, takePending(surf), rel),
                     },
                     else => {},
                 }
@@ -2964,8 +3077,7 @@ pub const NativeWaylandServer = struct {
                 const ss = &self.sync_surfaces[slot_idx];
                 switch (opcode) {
                     0 => {
-                        if (ss.held_release) |sp| self.signalRelease(sp);
-                        ss.* = .{};
+                        self.resetSyncSurface(ss);
                         destroyObj(cl, obj_id);
                     },
                     1, 2 => { // set_acquire_point / set_release_point(timeline, hi, lo)

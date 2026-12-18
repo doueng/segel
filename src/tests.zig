@@ -4581,6 +4581,8 @@ const WlT = struct {
     const Msg = struct { obj: u32, op: u16, body: [512]u8 = @splat(0), len: usize = 0, fd: i32 = -1 };
 
     srv: *wl_server.NativeWaylandServer,
+    /// init's server (freed by deinit), not wrap's (a NativeCompositor's).
+    owned: bool = true,
     fds: [8]i32 = @splat(-1),
     cis: [8]usize = @splat(0),
     n: usize = 0,
@@ -4594,12 +4596,17 @@ const WlT = struct {
         return .{ .srv = srv };
     }
 
+    /// Clients of `srv`, which stays the caller's.
+    fn wrap(srv: *wl_server.NativeWaylandServer) WlT {
+        return .{ .srv = srv, .owned = false };
+    }
+
     fn deinit(t: *WlT) void {
-        t.srv.deinit();
+        if (t.owned) t.srv.deinit();
         for (t.fds[0..t.n]) |fd| if (fd >= 0) {
             _ = linux.close(fd);
         };
-        std.testing.allocator.destroy(t.srv);
+        if (t.owned) std.testing.allocator.destroy(t.srv);
     }
 
     /// A new client with wl_registry 2 (its globals drained). Returns its index here.
@@ -5227,16 +5234,18 @@ test "wl_server: presentation feedback is presented after the frame, discarded w
     try std.testing.expectEqual(@as(usize, 1), t.srv.presentFeedback(6 * std.time.ns_per_s, 0, 78, 0));
 }
 
+/// Timelines whose acquire points count as signalled up to `reached`.
 const FakeSync = struct {
     next: u32 = 100,
-    waits: [8][2]u64 = undefined,
-    n_waits: usize = 0,
+    reached: u64 = 0,
+    watches: usize = 0,
+    unwatches: usize = 0,
     signals: [8][2]u64 = undefined,
     n_signals: usize = 0,
     destroyed: usize = 0,
 
     fn ops(self: *FakeSync) @import("native/wl_server.zig").SyncobjOps {
-        return .{ .ctx = self, .import_timeline = imp, .wait = wait, .signal = signal, .destroy_timeline = destroy };
+        return .{ .ctx = self, .import_timeline = imp, .ready = ready, .watch = watch, .unwatch = unwatch, .signal = signal, .destroy_timeline = destroy };
     }
     fn imp(ctx: ?*anyopaque, fd: i32) ?u32 {
         const s: *FakeSync = @ptrCast(@alignCast(ctx));
@@ -5244,10 +5253,18 @@ const FakeSync = struct {
         s.next += 1;
         return s.next;
     }
-    fn wait(ctx: ?*anyopaque, h: u32, point: u64) void {
+    fn ready(ctx: ?*anyopaque, _: u32, point: u64) bool {
         const s: *FakeSync = @ptrCast(@alignCast(ctx));
-        s.waits[s.n_waits] = .{ h, point };
-        s.n_waits += 1;
+        return point <= s.reached;
+    }
+    fn watch(ctx: ?*anyopaque, _: u32, _: u64) i32 {
+        const s: *FakeSync = @ptrCast(@alignCast(ctx));
+        s.watches += 1;
+        return 1000 + @as(i32, @intCast(s.watches)); // never polled: the fake has no epoll
+    }
+    fn unwatch(ctx: ?*anyopaque, _: i32) void {
+        const s: *FakeSync = @ptrCast(@alignCast(ctx));
+        s.unwatches += 1;
     }
     fn signal(ctx: ?*anyopaque, h: u32, point: u64) void {
         const s: *FakeSync = @ptrCast(@alignCast(ctx));
@@ -5260,7 +5277,21 @@ const FakeSync = struct {
     }
 };
 
-test "wl_server: linux-drm-syncobj imports a timeline, waits acquire points, signals the replaced buffer's release" {
+fn monoNsT() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// The buffer currently shown on client `k`'s surface `sid` (0: none).
+fn currentBuffer(t: *WlT, k: usize, sid: u32) u32 {
+    for (t.srv.surfaces) |s| {
+        if (s.used and s.client_idx == t.cis[k] and s.obj_id == sid) return s.current.buffer_obj_id;
+    }
+    return 0;
+}
+
+test "wl_server: linux-drm-syncobj imports a timeline, holds commits until their acquire point, signals the replaced buffer's release" {
     var t = try WlT.init();
     defer t.deinit();
     const linux = std.os.linux;
@@ -5290,23 +5321,65 @@ test "wl_server: linux-drm-syncobj imports a timeline, waits acquire points, sig
     n = t.drain(a, &msgs);
     try std.testing.expectEqual(@as(u32, 4), WlT.u32At(WlT.find(msgs[0..n], 1, 0) orelse return error.NoAcquireErr, 1));
 
-    // acquire 1 / release 2, commit; then acquire 3 / release 4, commit.
+    // acquire 1 / release 2, commit: point 1 has not signalled, so the commit
+    // is held (watched), not applied, and nothing waits.
     t.req(a, 10, 1, &.{ 500, 0, 0 });
     t.req(a, 22, 1, &.{ 21, 0, 1 });
     t.req(a, 22, 2, &.{ 21, 0, 2 });
+    t.req(a, 10, 3, &.{70}); // frame callback
     t.req(a, 10, 6, &.{});
     t.step();
-    try std.testing.expectEqual(@as(usize, 1), fake.n_waits);
-    try std.testing.expectEqual(@as(u64, 1), fake.waits[0][1]);
+    try std.testing.expectEqual(@as(usize, 1), t.srv.heldCommits(false));
+    try std.testing.expectEqual(@as(usize, 1), fake.watches);
+    try std.testing.expectEqual(@as(u32, 0), currentBuffer(&t, a, 10));
+    n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 70, 0)); // no frame done yet
+    // A commit with no buffer queues behind it rather than overtaking it.
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(u32, 0), currentBuffer(&t, a, 10));
+    // The point signals: the next step applies the commit.
+    fake.reached = 1;
+    t.step();
+    try std.testing.expectEqual(@as(usize, 0), t.srv.heldCommits(false));
+    try std.testing.expectEqual(@as(usize, 1), fake.unwatches);
+    try std.testing.expectEqual(@as(u32, 500), currentBuffer(&t, a, 10));
+    n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..n], 70, 0));
     try std.testing.expectEqual(@as(usize, 0), fake.n_signals);
-    t.req(a, 10, 1, &.{ 501, 0, 0 });
-    t.req(a, 22, 1, &.{ 21, 0, 3 });
-    t.req(a, 22, 2, &.{ 21, 0, 4 });
+
+    // Buffer 502 (acquire 5) is held; buffer 503 (acquire 7) supersedes it
+    // before it signals, so 502 is never shown: its release 6 is signalled at once.
+    t.req(a, 10, 1, &.{ 502, 0, 0 });
+    t.req(a, 22, 1, &.{ 21, 0, 5 });
+    t.req(a, 22, 2, &.{ 21, 0, 6 });
+    t.req(a, 10, 6, &.{});
+    t.req(a, 10, 1, &.{ 503, 0, 0 });
+    t.req(a, 22, 1, &.{ 21, 0, 7 });
+    t.req(a, 22, 2, &.{ 21, 0, 8 });
     t.req(a, 10, 6, &.{});
     t.step();
     try std.testing.expectEqual(@as(usize, 1), fake.n_signals);
-    try std.testing.expectEqual(@as(u64, 2), fake.signals[0][1]); // the first buffer's release
+    try std.testing.expectEqual(@as(u64, 6), fake.signals[0][1]);
     try std.testing.expectEqual(@as(u64, 101), fake.signals[0][0]);
+    try std.testing.expectEqual(@as(u32, 500), currentBuffer(&t, a, 10));
+    // 503's point signals: it replaces 500, whose release 2 is signalled.
+    fake.reached = 7;
+    t.step();
+    try std.testing.expectEqual(@as(u32, 503), currentBuffer(&t, a, 10));
+    try std.testing.expectEqual(@as(usize, 2), fake.n_signals);
+    try std.testing.expectEqual(@as(u64, 2), fake.signals[1][1]);
+    // An already-signalled point is applied in the same step, unwatched.
+    fake.reached = 9;
+    t.req(a, 10, 1, &.{ 501, 0, 0 });
+    t.req(a, 22, 1, &.{ 21, 0, 9 });
+    t.req(a, 22, 2, &.{ 21, 0, 10 });
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(u32, 501), currentBuffer(&t, a, 10));
+    try std.testing.expectEqual(@as(usize, 3), fake.watches); // 502 and 503 were watched, 501 not
+    try std.testing.expectEqual(@as(usize, 3), fake.n_signals);
+    try std.testing.expectEqual(@as(u64, 8), fake.signals[2][1]); // 503's release
     // A commit with no new buffer and no points is fine.
     t.req(a, 10, 6, &.{});
     t.step();
@@ -5315,8 +5388,8 @@ test "wl_server: linux-drm-syncobj imports a timeline, waits acquire points, sig
     // Destroying the syncobj surface releases the held buffer.
     t.req(a, 22, 0, &.{});
     t.step();
-    try std.testing.expectEqual(@as(usize, 2), fake.n_signals);
-    try std.testing.expectEqual(@as(u64, 4), fake.signals[1][1]);
+    try std.testing.expectEqual(@as(usize, 4), fake.n_signals);
+    try std.testing.expectEqual(@as(u64, 10), fake.signals[3][1]);
 }
 
 test "wl_server: idle notifications idle after their timeout, resume on input, respect inhibitors" {
@@ -5371,4 +5444,473 @@ test "wl_server: cursor shape sets the pointer's shape and rejects unknown shape
     const n = t.drain(a, &msgs);
     try std.testing.expectEqual(@as(u32, 1), WlT.u32At(WlT.find(msgs[0..n], 1, 0) orelse return error.NoErr, 1));
     try std.testing.expectEqual(@as(u32, 9), t.srv.cursor_shape);
+}
+
+
+// ---------------------------------------------------------------------------
+// T561: session-lock isolation, CRTC DPMS, touchpad gestures, DRM syncobj
+// ---------------------------------------------------------------------------
+
+/// A memfd wl_shm pool of one solid `argb` w x h buffer for client `k`:
+/// wl_shm `shm_id` (bound here), pool `shm_id + 1`, buffer `buf_id`.
+fn shmSolid(t: *WlT, k: usize, shm_id: u32, buf_id: u32, w: i32, h: i32, argb: u32) !void {
+    const sgtg2 = @import("sgtg2");
+    const linux = std.os.linux;
+    t.bind(k, WlT.wl_server.GlobalId.shm, "wl_shm", 1, shm_id);
+    const size: usize = @intCast(w * h * 4);
+    const fd = try sgtg2.createSealedMemfd("t561-shm", size);
+    defer _ = linux.close(fd);
+    const px = try std.testing.allocator.alloc(u32, @intCast(w * h));
+    defer std.testing.allocator.free(px);
+    @memset(px, argb);
+    _ = linux.pwrite(fd, std.mem.sliceAsBytes(px).ptr, size, 0);
+    var wr: WlT.W = .{};
+    wr.putU32(shm_id + 1);
+    wr.putI32(@intCast(size));
+    t.sendFd(k, wr.finish(shm_id, 0), fd); // create_pool
+    wr = .{};
+    wr.putU32(buf_id);
+    wr.putI32(0);
+    wr.putI32(w);
+    wr.putI32(h);
+    wr.putI32(w * 4);
+    wr.putU32(0); // ARGB8888
+    t.send(k, wr.finish(shm_id + 1, 0)); // create_buffer
+}
+
+fn countPx(px: []const u32, argb: u32) usize {
+    var c: usize = 0;
+    for (px) |p| {
+        if ((p & 0x00FFFFFF) == (argb & 0x00FFFFFF)) c += 1;
+    }
+    return c;
+}
+
+test "native render: a locked session shows only the lock surface or black, never a window (SoftRaster)" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const gpa = std.heap.page_allocator;
+    const W = 256;
+    const H = 160;
+    const comp = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp);
+    try comp.initHeadless(.{ .output_w = W, .output_h = H, .output_scale = 1, .render = .soft, .text = false });
+    defer comp.deinit();
+    const px = try gpa.alloc(u32, W * H);
+    defer gpa.free(px);
+
+    const frame = struct {
+        fn of(c: *native_comp.NativeCompositor, out: []u32) !void {
+            c.out.dirty = true;
+            const st = c.stepOnce(0);
+            try std.testing.expect(st.frame.rendered);
+            try std.testing.expect(c.out.readback(out));
+        }
+    }.of;
+    // A real SHM window covering the output, composed by the compositor's own loop.
+    var t = WlT.wrap(&comp.wl);
+    defer t.deinit();
+    var msgs: [64]WlT.Msg = undefined;
+    const win_argb: u32 = 0xFFE04030;
+    const kw = try t.connect();
+    t.toplevel(kw, 10);
+    try shmSolid(&t, kw, 30, 40, 64, 64, win_argb);
+    t.req(kw, 10, 1, &.{ 40, 0, 0 }); // attach
+    t.req(kw, 10, 6, &.{}); // commit
+    _ = comp.stepOnce(0);
+    try frame(comp, px);
+    try std.testing.expectEqual(@as(usize, W * H), countPx(px, win_argb));
+
+    // A locker locks; its lock surface has no buffer yet: black, no window pixel.
+    const k = try t.connect();
+    t.bind(k, WlT.wl_server.GlobalId.compositor, "wl_compositor", 6, 3);
+    t.bind(k, WlT.wl_server.GlobalId.session_lock_manager, "ext_session_lock_manager_v1", 1, 20);
+    t.req(k, 3, 0, &.{10}); // create_surface(10)
+    t.req(k, 20, 1, &.{21}); // lock(21)
+    t.req(k, 21, 1, &.{ 22, 10, 0 }); // get_lock_surface(22, 10, output)
+    _ = comp.stepOnce(0);
+    try std.testing.expect(comp.wl.session_locked);
+    try frame(comp, px); // (the lock repaints without being asked, too)
+    try std.testing.expectEqual(@as(usize, 0), countPx(px, win_argb));
+    try std.testing.expectEqual(@as(usize, W * H), countPx(px, 0xFF000000));
+
+    // The lock surface commits a buffer: only its colour is on screen.
+    const lock_argb: u32 = 0xFF2050C0;
+    const n = t.drain(k, &msgs);
+    const cfg = WlT.find(msgs[0..n], 22, 0) orelse return error.NoLockConfigure;
+    t.req(k, 22, 1, &.{WlT.u32At(cfg, 0)}); // ack_configure
+    try shmSolid(&t, k, 30, 40, 32, 20, lock_argb);
+    t.req(k, 10, 1, &.{ 40, 0, 0 }); // attach
+    t.req(k, 10, 6, &.{}); // commit
+    _ = comp.stepOnce(0);
+    try frame(comp, px);
+    try std.testing.expectEqual(@as(usize, 0), countPx(px, win_argb));
+    try std.testing.expectEqual(@as(usize, W * H), countPx(px, lock_argb));
+
+    // The locker dies: still locked, back to black (fail closed).
+    t.hangup(k);
+    _ = comp.stepOnce(0);
+    try std.testing.expect(comp.wl.session_locked);
+    try frame(comp, px);
+    try std.testing.expectEqual(@as(usize, 0), countPx(px, win_argb));
+    try std.testing.expectEqual(@as(usize, 0), countPx(px, lock_argb));
+
+    // A new locker takes over and unlocks: the window's pixels return.
+    const k2 = try t.connect();
+    t.bind(k2, WlT.wl_server.GlobalId.session_lock_manager, "ext_session_lock_manager_v1", 1, 20);
+    t.req(k2, 20, 1, &.{21});
+    _ = comp.stepOnce(0);
+    t.req(k2, 21, 2, &.{}); // unlock_and_destroy
+    _ = comp.stepOnce(0);
+    try std.testing.expect(!comp.wl.session_locked);
+    try frame(comp, px);
+    try std.testing.expectEqual(@as(usize, W * H), countPx(px, win_argb));
+}
+
+test "drm_dcp: DPMS off commits CRTC ACTIVE=0, on commits ACTIVE=1 with the mode, frames wait while off" {
+    const drm = @import("native/drm_dcp.zig");
+    var topo = testTopology();
+    const pipe = drm.selectOutputPipe(&topo).?;
+    var batch: drm.AtomicBatch = .{};
+
+    try std.testing.expect(drm.buildCrtcPower(&batch, &pipe, false, 77));
+    try std.testing.expectEqual(@as(?u64, 0), batchValue(&batch, 30, 31)); // ACTIVE=0
+    try std.testing.expectEqual(@as(?u64, null), batchValue(&batch, 30, 32)); // the mode stays
+    try std.testing.expectEqual(@as(?u64, null), batchValue(&batch, 41, 100)); // planes untouched
+    try std.testing.expectEqual(@as(usize, 1), batch.obj_len);
+
+    try std.testing.expect(drm.buildCrtcPower(&batch, &pipe, true, 77));
+    try std.testing.expectEqual(@as(?u64, 1), batchValue(&batch, 30, 31)); // ACTIVE=1
+    try std.testing.expectEqual(@as(?u64, 77), batchValue(&batch, 30, 32)); // MODE_ID
+    try std.testing.expectEqual(@as(usize, 1), batch.obj_len);
+    try std.testing.expect(!drm.buildCrtcPower(&batch, &pipe, true, 0)); // no mode blob
+    var no_active = pipe;
+    no_active.crtc.prop_active = 0;
+    try std.testing.expect(!drm.buildCrtcPower(&batch, &no_active, false, 77));
+    try std.testing.expectEqual(drm.DRM_MODE_ATOMIC_ALLOW_MODESET, drm.ScanoutState.power_flags);
+
+    // The state: off stops frames; on restores them; repeats commit nothing.
+    var s: drm.ScanoutState = .{ .slot_count = 2 };
+    try std.testing.expectEqual(@as(?bool, null), s.powerCommit(true)); // before the modeset: nothing
+    s.committed(0);
+    _ = s.flipComplete(1);
+    try std.testing.expectEqual(@as(?bool, false), s.powerCommit(false));
+    s.powered(false);
+    try std.testing.expect(s.dpms_off);
+    try std.testing.expectEqual(@as(?u8, null), s.acquire()); // no frames while off
+    try std.testing.expectEqual(@as(?bool, null), s.powerCommit(false)); // already off
+    try std.testing.expectEqual(@as(?bool, true), s.powerCommit(true));
+    s.powered(true);
+    try std.testing.expectEqual(@as(?u8, 1), s.acquire());
+    // A VT switch forgets the power state, which the compositor re-applies.
+    s.powered(false);
+    s.pause();
+    s.resumeSeat();
+    try std.testing.expect(!s.dpms_off);
+    try std.testing.expectEqual(@as(?bool, false), s.powerCommit(false));
+}
+
+test "native: OutputRenderer.setPower turns the scanout CRTC off and on, and survives a refused commit" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const drm = @import("native/drm_dcp.zig");
+    var topo = testTopology();
+    var out: native_comp.OutputRenderer = .{ .pipe = drm.selectOutputPipe(&topo).?, .mode_blob = 77 };
+    out.state.committed(0);
+    _ = out.state.flipComplete(1);
+    // A non-DRM fd: the kernel refuses, nothing changes.
+    const dev: drm.DrmDevice = .{ .fd = -1 };
+    try std.testing.expect(!out.setPower(&dev, false));
+    try std.testing.expect(!out.state.dpms_off);
+    try std.testing.expectEqual(@as(u64, 1), out.state.failed);
+    // A flip still pending: put off (the modeset would be EBUSY), not attempted.
+    out.state.committed(1);
+    try std.testing.expect(!out.setPower(&dev, false));
+    try std.testing.expectEqual(@as(u64, 1), out.state.failed);
+    try std.testing.expect(!out.state.dpms_off);
+    _ = out.state.flipComplete(2);
+    // Paused: nothing to commit until resume.
+    out.state.pause();
+    try std.testing.expect(out.setPower(&dev, false));
+    try std.testing.expect(!out.state.dpms_off);
+    // Headless (no pipe): nothing to do.
+    var headless: native_comp.OutputRenderer = .{};
+    try std.testing.expect(headless.setPower(&dev, false));
+}
+
+/// Touchpad frames: each contact (slot, x, y) or a lift (x < 0), then SYN_REPORT at `ms`.
+fn tpFrame(dev: anytype, comptime contacts: []const [3]i32, ms: i64, out: []@import("input/evdev.zig").EmittedEvent) usize {
+    const evdev = @import("input/evdev.zig");
+    const sec = @divTrunc(ms, 1000);
+    const usec = @mod(ms, 1000) * 1000;
+    var n: usize = 0;
+    var scratch: [8]evdev.EmittedEvent = undefined;
+    inline for (contacts) |c| {
+        const evs = [_]evdev.InputEvent{
+            .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_SLOT, .value = c[0] },
+            .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = if (c[1] < 0) -1 else 100 + c[0] },
+            .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = @max(c[1], 0) },
+            .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = c[2] },
+        };
+        for (evs, 0..) |e, i| {
+            if (c[1] < 0 and i > 1) break;
+            _ = dev.processEvent(e, .{}, 0.0, true, &scratch);
+        }
+    }
+    const syn: evdev.InputEvent = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 };
+    n += dev.processEvent(syn, .{}, 0.0, true, out[n..]);
+    return n;
+}
+
+test "native: touchpad swipe and pinch reach the focused client as zwp_pointer_gestures_v1 begin/update/end" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const evdev = @import("input/evdev.zig");
+    const gpa = std.heap.page_allocator;
+    const comp = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp);
+    try comp.initHeadless(.{ .output_w = 1600, .output_h = 1000, .output_scale = 1 });
+    defer comp.deinit();
+    var t = WlT.wrap(&comp.wl);
+    defer t.deinit();
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, WlT.wl_server.GlobalId.seat, "wl_seat", 7, 15);
+    t.req(a, 15, 0, &.{16}); // get_pointer(16)
+    t.req(a, 15, 1, &.{17}); // get_keyboard(17)
+    t.bind(a, WlT.wl_server.GlobalId.pointer_gestures, "zwp_pointer_gestures_v1", 3, 20);
+    t.req(a, 20, 0, &.{ 21, 16 }); // get_swipe_gesture(21, pointer)
+    t.req(a, 20, 1, &.{ 22, 16 }); // get_pinch_gesture(22, pointer)
+    _ = comp.stepOnce(0);
+    WlT.closeFds(msgs[0..t.drain(a, &msgs)]);
+
+    var dev: evdev.EvdevDevice = .{
+        .kind = .touchpad,
+        .cal_x = .{ .min = 0, .max = 10260, .res_per_mm = 90.0 },
+        .cal_y = .{ .min = 0, .max = 6750, .res_per_mm = 90.0 },
+    };
+    dev.tp.width_mm = dev.cal_x.spanMm();
+    dev.tp.height_mm = dev.cal_y.spanMm();
+    var evs: [64]evdev.EmittedEvent = undefined;
+    var n: usize = 0;
+    // Three fingers down, then two frames moving right 5 mm each, then lifted.
+    n += tpFrame(&dev, &.{ .{ 0, 3000, 3000 }, .{ 1, 4500, 3000 }, .{ 2, 6000, 3000 } }, 1000, evs[n..]);
+    n += tpFrame(&dev, &.{ .{ 0, 3450, 3000 }, .{ 1, 4950, 3000 }, .{ 2, 6450, 3000 } }, 1100, evs[n..]);
+    n += tpFrame(&dev, &.{ .{ 0, 3900, 3000 }, .{ 1, 5400, 3000 }, .{ 2, 6900, 3000 } }, 1200, evs[n..]);
+    n += tpFrame(&dev, &.{ .{ 0, -1, 0 }, .{ 1, -1, 0 }, .{ 2, -1, 0 } }, 1300, evs[n..]);
+    // Two fingers spreading: span 22 mm -> 33 mm -> 44 mm (x1.5, x1.333), then lifted.
+    n += tpFrame(&dev, &.{ .{ 0, 4000, 3000 }, .{ 1, 6000, 3000 } }, 2000, evs[n..]);
+    n += tpFrame(&dev, &.{ .{ 0, 3500, 3000 }, .{ 1, 6500, 3000 } }, 2100, evs[n..]);
+    n += tpFrame(&dev, &.{ .{ 0, 3000, 3000 }, .{ 1, 7000, 3000 } }, 2200, evs[n..]);
+    n += tpFrame(&dev, &.{ .{ 0, -1, 0 }, .{ 1, -1, 0 } }, 2300, evs[n..]);
+    comp.routeInputEvents(evs[0..n]);
+
+    const m = t.drain(a, &msgs);
+    defer WlT.closeFds(msgs[0..m]);
+    const sb = WlT.find(msgs[0..m], 21, 0) orelse return error.NoSwipeBegin;
+    try std.testing.expectEqual(@as(u32, 10), WlT.u32At(sb, 2)); // the focused surface
+    try std.testing.expectEqual(@as(u32, 3), WlT.u32At(sb, 3)); // fingers
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..m], 21, 0));
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..m], 21, 1));
+    const su = WlT.find(msgs[0..m], 21, 1).?;
+    const dx: f32 = @as(f32, @floatFromInt(@as(i32, @bitCast(WlT.u32At(su, 1))))) / 256.0;
+    try std.testing.expectApproxEqAbs(5.0 * native_comp.GestureTracker.mm_to_px, dx, 0.5); // 5 mm right
+    const se = WlT.find(msgs[0..m], 21, 2) orelse return error.NoSwipeEnd;
+    try std.testing.expectEqual(@as(u32, 0), WlT.u32At(se, 2)); // not cancelled
+
+    const pb = WlT.find(msgs[0..m], 22, 0) orelse return error.NoPinchBegin;
+    try std.testing.expectEqual(@as(u32, 2), WlT.u32At(pb, 3));
+    var last_scale: f32 = 0;
+    for (msgs[0..m]) |*msg| if (msg.obj == 22 and msg.op == 1) {
+        last_scale = @as(f32, @floatFromInt(WlT.u32At(msg, 3))) / 256.0;
+    };
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), last_scale, 0.02); // relative to the begin
+    const pe = WlT.find(msgs[0..m], 22, 2) orelse return error.NoPinchEnd;
+    try std.testing.expectEqual(@as(u32, 0), WlT.u32At(pe, 2));
+    // Order on the wire: swipe begin < update < end < pinch begin.
+    const idx = struct {
+        fn of(ms: []const WlT.Msg, obj: u32, op: u16) usize {
+            for (ms, 0..) |x, i| if (x.obj == obj and x.op == op) return i;
+            return ms.len;
+        }
+    }.of;
+    try std.testing.expect(idx(msgs[0..m], 21, 0) < idx(msgs[0..m], 21, 1));
+    try std.testing.expect(idx(msgs[0..m], 21, 1) < idx(msgs[0..m], 21, 2));
+    try std.testing.expect(idx(msgs[0..m], 21, 2) < idx(msgs[0..m], 22, 0));
+
+    // Three fingers becoming four cancel the 3-finger swipe and begin a 4-finger one.
+    comp.routeInputEvents(&.{
+        .{ .swipe = .{ .dx_mm = 1, .dy_mm = 0, .fingers = 3 } },
+        .{ .swipe = .{ .dx_mm = 1, .dy_mm = 0, .fingers = 4 } },
+        .{ .gesture_end = .{} },
+    });
+    const m2 = t.drain(a, &msgs);
+    defer WlT.closeFds(msgs[0..m2]);
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..m2], 21, 0));
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..m2], 21, 2));
+    var cancelled: usize = 0;
+    for (msgs[0..m2]) |*msg| if (msg.obj == 21 and msg.op == 2 and WlT.u32At(msg, 2) == 1) {
+        cancelled += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), cancelled);
+    try std.testing.expect(comp.gestures.active == null);
+}
+
+/// The first DRM render node, or null (no GPU, or not allowed).
+fn openRenderNode() ?i32 {
+    const linux = std.os.linux;
+    var path: [32]u8 = undefined;
+    for (128..136) |minor| {
+        const s = std.fmt.bufPrint(&path, "/dev/dri/renderD{d}\x00", .{minor}) catch return null;
+        const p: [*:0]const u8 = @ptrCast(s.ptr);
+        const rc = linux.open(p, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) == .SUCCESS) return @intCast(rc);
+    }
+    return null;
+}
+
+test "drm_dcp: timeline syncobj ioctls (import, signal, query, wait, transfer, destroy) on a real render node" {
+    const drm = @import("native/drm_dcp.zig");
+    const linux = std.os.linux;
+    const fd = openRenderNode() orelse return error.SkipZigTest;
+    defer _ = linux.close(fd);
+    const dev: drm.DrmDevice = .{ .fd = fd };
+    if (!dev.supportsSyncobjTimeline()) return error.SkipZigTest;
+
+    // A client's timeline, shared by fd, imported as the compositor's own handle.
+    const client = dev.syncobjCreate(0) orelse return error.NoSyncobj;
+    const shared = dev.syncobjHandleToFd(client, 0) orelse return error.NoExport;
+    defer _ = linux.close(shared);
+    const ours = dev.syncobjFdToHandle(shared, 0) orelse return error.NoImport;
+    try std.testing.expect(ours != client);
+    try std.testing.expectEqual(@as(?u64, 0), dev.syncobjQuery(ours));
+
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const soon: i64 = ts.sec * std.time.ns_per_s + ts.nsec + 5 * std.time.ns_per_ms;
+    // Point 5 is not signalled yet: a bounded wait times out.
+    try std.testing.expect(!dev.syncobjTimelineWait(ours, 5, soon, drm.DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT));
+    // The client signals 5 on its handle; our import sees it.
+    try std.testing.expect(dev.syncobjTimelineSignal(client, 5));
+    try std.testing.expectEqual(@as(?u64, 5), dev.syncobjQuery(ours));
+    try std.testing.expect(dev.syncobjTimelineWait(ours, 5, soon, 0));
+    try std.testing.expect(dev.syncobjTimelineWait(ours, 3, soon, 0)); // earlier points too
+    // Transfer point 5 into a binary syncobj, then onto point 9.
+    const bin = dev.syncobjCreate(0) orelse return error.NoSyncobj;
+    try std.testing.expect(dev.syncobjTransfer(ours, 5, bin, 0));
+    try std.testing.expect(dev.syncobjTransfer(bin, 0, ours, 9));
+    try std.testing.expectEqual(@as(?u64, 9), dev.syncobjQuery(client));
+
+    try std.testing.expect(dev.syncobjDestroy(bin));
+    try std.testing.expect(dev.syncobjDestroy(ours));
+    try std.testing.expect(!dev.syncobjDestroy(ours)); // gone
+    try std.testing.expect(dev.syncobjDestroy(client));
+    // A non-DRM fd fails every call cleanly.
+    const bogus: drm.DrmDevice = .{ .fd = shared };
+    try std.testing.expect(!bogus.supportsSyncobjTimeline());
+    try std.testing.expect(!bogus.syncobjTimelineSignal(1, 1));
+    try std.testing.expectEqual(@as(?u64, null), bogus.syncobjQuery(1));
+}
+
+test "wl_server: linux-drm-syncobj over the kernel's timeline syncobjs: advertised, commits held until acquire signals (eventfd), release signalled" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const drm = @import("native/drm_dcp.zig");
+    const linux = std.os.linux;
+    const fd = openRenderNode() orelse return error.SkipZigTest;
+    defer _ = linux.close(fd);
+    const dev: drm.DrmDevice = .{ .fd = fd };
+    if (!dev.supportsSyncobjTimeline()) return error.SkipZigTest;
+
+    var t = try WlT.init();
+    defer t.deinit();
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    try std.testing.expect(@as(isize, @bitCast(ep_rc)) >= 0);
+    const ep: i32 = @intCast(ep_rc);
+    defer _ = linux.close(ep);
+    const ctx: native_comp.DrmSyncobj = .{ .drm = &dev, .epoll_fd = ep };
+    t.srv.syncobj_ops = native_comp.drmSyncobjOps(&ctx);
+    var msgs: [128]WlT.Msg = undefined;
+    // The global is announced with the kernel ops.
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &sv));
+    t.cis[t.n] = t.srv.addClientFd(sv[0]) orelse return error.NoSlot;
+    t.fds[t.n] = sv[1];
+    const a = t.n;
+    t.n += 1;
+    t.req(a, 1, 1, &.{2});
+    t.step();
+    var n = t.drain(a, &msgs);
+    var advertised = false;
+    for (msgs[0..n]) |*m| if (m.obj == 2 and m.op == 0 and std.mem.eql(u8, WlT.str(m, 4), "wp_linux_drm_syncobj_manager_v1")) {
+        advertised = true;
+    };
+    try std.testing.expect(advertised);
+
+    // The client's timelines: acquire points on `tl`, release points on `rl`
+    // (separate, so a release point shows only what the compositor signalled).
+    const tl = dev.syncobjCreate(0) orelse return error.NoSyncobj;
+    defer _ = dev.syncobjDestroy(tl);
+    const tl_fd = dev.syncobjHandleToFd(tl, 0) orelse return error.NoExport;
+    defer _ = linux.close(tl_fd);
+    const rl = dev.syncobjCreate(0) orelse return error.NoSyncobj;
+    defer _ = dev.syncobjDestroy(rl);
+    const rl_fd = dev.syncobjHandleToFd(rl, 0) orelse return error.NoExport;
+    defer _ = linux.close(rl_fd);
+
+    t.toplevel(a, 10);
+    t.bind(a, WlT.wl_server.GlobalId.syncobj_manager, "wp_linux_drm_syncobj_manager_v1", 1, 20);
+    var w: WlT.W = .{};
+    w.putU32(21);
+    t.sendFd(a, w.finish(20, 2), tl_fd); // import_timeline(21, fd)
+    w = .{};
+    w.putU32(23);
+    t.sendFd(a, w.finish(20, 2), rl_fd); // import_timeline(23, fd)
+    t.req(a, 20, 1, &.{ 22, 10 }); // get_surface(22, 10)
+    try shmSolid(&t, a, 30, 40, 4, 4, 0xFF00FF00);
+    try shmSolid(&t, a, 50, 60, 4, 4, 0xFF0000FF);
+    // Ten commits (buffers 40, 60, 40, ...; acquire and release point k on
+    // commit k) whose acquire points nothing has signalled, or even
+    // submitted: the step neither blocks nor applies them.
+    const t0 = monoNsT();
+    for (1..11) |k| {
+        const p: u32 = @intCast(k);
+        t.req(a, 10, 1, &.{ if (k % 2 == 1) 40 else 60, 0, 0 });
+        t.req(a, 22, 1, &.{ 21, 0, p });
+        t.req(a, 22, 2, &.{ 23, 0, p });
+        t.req(a, 10, 6, &.{});
+    }
+    t.step();
+    try std.testing.expect(monoNsT() - t0 < 20 * std.time.ns_per_ms);
+    n = t.drain(a, &msgs);
+    WlT.closeFds(msgs[0..n]);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 1, 0)); // no protocol error
+    try std.testing.expectEqual(@as(u32, 0), currentBuffer(&t, a, 10));
+    try std.testing.expectEqual(@as(usize, 1), t.srv.heldCommits(false));
+    try std.testing.expectEqual(@as(usize, 0), t.srv.heldCommits(true)); // watched by an eventfd
+    // The nine superseded commits released their buffers: release points 1..9.
+    try std.testing.expectEqual(@as(?u64, 9), dev.syncobjQuery(rl));
+    var evs: [4]linux.epoll_event = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.epoll_wait(ep, &evs, evs.len, 0));
+
+    // The client's GPU signals acquire 10: the eventfd wakes epoll, the step applies it.
+    try std.testing.expect(dev.syncobjTimelineSignal(tl, 10));
+    try std.testing.expectEqual(@as(usize, 1), linux.epoll_wait(ep, &evs, evs.len, 1000));
+    t.step();
+    try std.testing.expectEqual(@as(u32, 60), currentBuffer(&t, a, 10));
+    try std.testing.expectEqual(@as(usize, 0), t.srv.heldCommits(false));
+    try std.testing.expectEqual(@as(usize, 0), linux.epoll_wait(ep, &evs, evs.len, 0)); // unwatched
+    try std.testing.expectEqual(@as(?u64, 9), dev.syncobjQuery(rl)); // 60 is shown: release 10 waits
+
+    // Buffer 40 (acquire 11 already signalled) is applied in the same step and
+    // replaces 60, which only now gets release point 10.
+    try std.testing.expect(dev.syncobjTimelineSignal(tl, 11));
+    t.req(a, 10, 1, &.{ 40, 0, 0 });
+    t.req(a, 22, 1, &.{ 21, 0, 11 });
+    t.req(a, 22, 2, &.{ 23, 0, 11 });
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(u32, 40), currentBuffer(&t, a, 10));
+    try std.testing.expectEqual(@as(?u64, 10), dev.syncobjQuery(rl));
+    // Destroying the syncobj surface releases buffer 40: point 11.
+    t.req(a, 22, 0, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(?u64, 11), dev.syncobjQuery(rl));
 }
