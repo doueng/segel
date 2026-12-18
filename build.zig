@@ -14,6 +14,11 @@ const std = @import("std");
 const Backend = enum {
     wlroots,
     native,
+    /// Full segel (main.zig, snabb, natives, IPC, UI) over NativeCompositor
+    /// (hal/native_adapter.zig): libc, sqlite (snabb's) and, with
+    /// -Dnative_gpu, EGL + GLESv2 + gbm; no wlroots, wayland-server,
+    /// libinput, xkbcommon, pixman, libdrm or wayland-scanner.
+    native_full,
 };
 
 pub fn build(b: *std.Build) void {
@@ -23,7 +28,7 @@ pub fn build(b: *std.Build) void {
         .default_target = .{ .cpu_model = .native },
     });
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
-    const backend = b.option(Backend, "backend", "Compositor backend: wlroots (default) or native (pure Zig+Malm, zero C libs)") orelse .wlroots;
+    const backend = b.option(Backend, "backend", "Compositor backend: wlroots (default), native (standalone pure Zig+Malm, zero C libs) or native_full (full segel on the native stack)") orelse .wlroots;
     const home = b.graph.environ_map.get("HOME") orelse "/";
     const sqlite_dir = b.option([]const u8, "sqlite", "unpacked sqlite-autoconf source directory") orelse
         b.pathJoin(&.{ home, ".cache/snabb/src/sqlite-autoconf-3530400" });
@@ -35,7 +40,8 @@ pub fn build(b: *std.Build) void {
     // libgbm (Mesa) for src/native/egl_gles.zig; without it the native binary
     // and both test suites stay libc-free and GPU calls fail with
     // error.NativeGpuDisabled.
-    const native_gpu = b.option(bool, "native_gpu", "segel-native: link EGL + GLESv2 + GBM for GPU composition (default false)") orelse false;
+    // native_full defaults to it on, since segel draws its windows with GLES2.
+    const native_gpu = b.option(bool, "native_gpu", "native backends: link EGL + GLESv2 + GBM for GPU composition (default false; true for native_full)") orelse (backend == .native_full);
     const native_opts = b.addOptions();
     native_opts.addOption(bool, "native_gpu", native_gpu);
     // The test suites never link a GPU library.
@@ -95,21 +101,9 @@ pub fn build(b: *std.Build) void {
         });
         const snabb = snabb_dep.module("snabb");
 
-        // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
-        // xdg-shell-enum.h and other staging enums itself, but still includes this header).
-        const scan_layer = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
-        scan_layer.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
-        const layer_hdr = scan_layer.addOutputFileArg("wlr-layer-shell-unstable-v1-protocol.h");
-
-        // And for wlr-output-power-management-unstable-v1 (DPMS, T399), which
-        // wlroots' wlr_output_power_management_v1.h includes the same way.
-        const scan_power = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
-        scan_power.addFileArg(b.path("protocols/wlr-output-power-management-unstable-v1.xml"));
-        const power_hdr = scan_power.addOutputFileArg("wlr-output-power-management-unstable-v1-protocol.h");
-
-        const gen_headers = b.addWriteFiles();
-        _ = gen_headers.addCopyFile(layer_hdr, "wlr-layer-shell-unstable-v1-protocol.h");
-        _ = gen_headers.addCopyFile(power_hdr, "wlr-output-power-management-unstable-v1-protocol.h");
+        const full_native = backend == .native_full;
+        const backend_opts = b.addOptions();
+        backend_opts.addOption(bool, "native_full", full_native);
 
         const mod = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
@@ -124,28 +118,57 @@ pub fn build(b: *std.Build) void {
         mod.addImport("snabb", snabb);
         mod.addImport("sys", snabb.import_table.get("sys").?);
         mod.addImport("sgtg2", sgtg2);
-        mod.addIncludePath(gen_headers.getDirectory());
-        mod.addCMacro("WLR_USE_UNSTABLE", "1");
+        mod.addOptions("backend_options", backend_opts);
+        mod.addOptions("native_options", native_opts);
 
-        // Zig 0.17 has no @cImport: src/c.h is translated here, with the
-        // libraries' pkg-config include paths, into the module src/c.zig re-exports.
-        const tc = b.addTranslateC(.{
-            .root_source_file = b.path("src/c.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        tc.addIncludePath(gen_headers.getDirectory());
-        for (system_libs) |lib| tc.linkSystemLibrary(lib, .{});
-        mod.addImport("segel_c", tc.createModule());
+        if (full_native) {
+            // GPU composition through src/native/egl_gles.zig; nothing else.
+            if (native_gpu) {
+                for ([_][]const u8{ "EGL", "GLESv2", "gbm" }) |lib| mod.linkSystemLibrary(lib, .{});
+            }
+        } else {
+            // Generate server header for wlr-layer-shell-unstable-v1 (wlroots 0.20 ships
+            // xdg-shell-enum.h and other staging enums itself, but still includes this header).
+            const scan_layer = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
+            scan_layer.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
+            const layer_hdr = scan_layer.addOutputFileArg("wlr-layer-shell-unstable-v1-protocol.h");
 
-        linkSystemLibs(mod);
+            // And for wlr-output-power-management-unstable-v1 (DPMS, T399), which
+            // wlroots' wlr_output_power_management_v1.h includes the same way.
+            const scan_power = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
+            scan_power.addFileArg(b.path("protocols/wlr-output-power-management-unstable-v1.xml"));
+            const power_hdr = scan_power.addOutputFileArg("wlr-output-power-management-unstable-v1-protocol.h");
+
+            const gen_headers = b.addWriteFiles();
+            _ = gen_headers.addCopyFile(layer_hdr, "wlr-layer-shell-unstable-v1-protocol.h");
+            _ = gen_headers.addCopyFile(power_hdr, "wlr-output-power-management-unstable-v1-protocol.h");
+            mod.addIncludePath(gen_headers.getDirectory());
+            mod.addCMacro("WLR_USE_UNSTABLE", "1");
+
+            // Zig 0.17 has no @cImport: src/c.h is translated here, with the
+            // libraries' pkg-config include paths, into the module src/c.zig re-exports.
+            const tc = b.addTranslateC(.{
+                .root_source_file = b.path("src/c.h"),
+                .target = target,
+                .optimize = optimize,
+            });
+            tc.addIncludePath(gen_headers.getDirectory());
+            for (system_libs) |lib| tc.linkSystemLibrary(lib, .{});
+            mod.addImport("segel_c", tc.createModule());
+
+            linkSystemLibs(mod);
+        }
         // A non-native target gets no RUNPATH from the library paths (Guix's own
         // Zig is patched to add one; the release Zig 0.17 is not), so a package
         // build names them: -Drpath=dir:dir:...
         const rpath_opt = b.option([]const u8, "rpath", "Colon-separated RUNPATH directories");
         if (rpath_opt) |rpath| {
             var dirs = std.mem.tokenizeScalar(u8, rpath, ':');
-            while (dirs.next()) |dir| mod.addRPath(.{ .cwd_relative = dir });
+            while (dirs.next()) |dir| {
+                mod.addRPath(.{ .cwd_relative = dir });
+                // native_full finds EGL, GLESv2 and gbm here: no pkg-config.
+                if (full_native) mod.addLibraryPath(.{ .cwd_relative = dir });
+            }
         }
 
         // The core id names everything compiled into segel's executable except its

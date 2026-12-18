@@ -1,0 +1,1247 @@
+//! Full segel on the native stack (`-Dbackend=native_full`): the compositor
+//! surface main.zig and bridge/natives.zig use (hal/backend.zig picks it),
+//! backed by NativeCompositor (pure-Zig Wayland server, evdev, DRM/KMS,
+//! seatd/elogind) and its OutputRenderer (GLES2 or SoftRaster DrawList).
+//!
+//! NativeCompositor runs the epoll loop; this adapter is its Policy: it gets
+//! every input event (segel's key router, ui clicks, click to focus), places
+//! the windows Clojure lays out (configure barriers, suspended states) and
+//! composes them with segel's UI tree on top. Window lifecycle is read from
+//! the server's toplevel and surface tables after each step and queued as the
+//! same Events the wlroots backend queues, so segel.core/step! sees no
+//! difference. No C library besides libc (and EGL/GLESv2/gbm with
+//! -Dnative_gpu) is reachable from here.
+const std = @import("std");
+const sys = @import("sys");
+const linux = std.os.linux;
+const limits = @import("../limits.zig");
+const types = @import("types.zig");
+const router_mod = @import("../input/router.zig");
+const scene_mod = @import("../render/scene.zig");
+const ui_mod = @import("../render/ui.zig");
+const audit_mod = @import("../render/audit.zig");
+const font = @import("../render/font.zig");
+const image = @import("../render/image.zig");
+const roder_mod = @import("roder.zig");
+const ipc_mod = @import("../bridge/ipc.zig");
+const dbus_mod = @import("../bridge/dbus.zig");
+const greetd_mod = @import("../bridge/greetd.zig");
+const touchpad_mod = @import("../input/touchpad.zig");
+const evdev = @import("../input/evdev.zig");
+const keymap = @import("../input/keymap_malm.zig");
+const nc_mod = @import("native_compositor.zig");
+const wl_server = @import("../native/wl_server.zig");
+const sgtg2 = @import("sgtg2");
+const native_options = @import("native_options");
+
+pub const BackendMode = types.BackendMode;
+pub const EventKind = types.EventKind;
+pub const Event = types.Event;
+pub const ipc_payload_slots = types.ipc_payload_slots;
+pub const ipc_payload_cap = types.ipc_payload_cap;
+pub const IpcPayloadSlot = types.IpcPayloadSlot;
+pub const EventQueue = types.EventQueue;
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+fn nowMs() i64 {
+    return @intCast(@divTrunc(sys.nanoTimestamp(), 1_000_000));
+}
+
+fn nowUs() i64 {
+    return @intCast(@divTrunc(sys.nanoTimestamp(), 1_000));
+}
+
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+fn copyInto(dst: []u8, len: *usize, src: []const u8) bool {
+    const n = @min(src.len, dst.len);
+    if (len.* == n and std.mem.eql(u8, dst[0..n], src[0..n])) return false;
+    @memcpy(dst[0..n], src[0..n]);
+    len.* = n;
+    return true;
+}
+
+/// One xdg_toplevel as segel knows it: the server's toplevel slot it is,
+/// and what was last reported of it, so each step reports only changes.
+pub const Window = struct {
+    used: bool = false,
+    mapped: bool = false,
+    id: u64 = 0,
+    /// wl_server toplevel slot, and who held it (a reused slot is a new window).
+    tl_idx: usize = 0,
+    client_idx: u16 = 0,
+    toplevel_id: u32 = 0,
+    app_id: [128]u8 = @splat(0),
+    app_id_len: usize = 0,
+    title: [128]u8 = @splat(0),
+    title_len: usize = 0,
+    tag: [64]u8 = @splat(0),
+    tag_len: usize = 0,
+    mapped_us: i64 = 0,
+    shown_us: i64 = 0,
+    /// window_new is out; its initial configure is Clojure's until it answers.
+    announced: bool = false,
+    awaiting_initial: bool = false,
+    created_ms: i64 = 0,
+    commit_seen: u64 = 0,
+    /// The fullscreen state segel last configured (a change is the client's request).
+    fs_sent: bool = false,
+    last_w: i32 = 0,
+    last_h: i32 = 0,
+    last_serial: u32 = 0,
+    has_preconfig: bool = false,
+    preconfig_w: i32 = 0,
+    preconfig_h: i32 = 0,
+    preconfig_fs: bool = false,
+
+    pub fn appIdSlice(self: *const Window) []const u8 {
+        return self.app_id[0..self.app_id_len];
+    }
+    pub fn titleSlice(self: *const Window) []const u8 {
+        return self.title[0..self.title_len];
+    }
+    pub fn tagSlice(self: *const Window) []const u8 {
+        return self.tag[0..self.tag_len];
+    }
+};
+
+/// idle-state's view: the server tracks inhibitors itself (idleInhibited).
+pub const InhibitorSlot = struct { used: bool = false };
+
+/// No Liquid Glass blur on the DrawList renderer: :glass cards draw as their
+/// translucent fill.
+pub const NoGlass = struct {
+    pub fn invalidateAll(_: *NoGlass) void {}
+};
+
+/// What natives reads of gpu.zig's GpuRenderer, for the DrawList renderer.
+pub const Gpu = struct {
+    atlas: font.FontAtlas = .{},
+    audit: audit_mod.FrameAudit = .{},
+    glass: NoGlass = .{},
+    damage_check: bool = false,
+    video_plane_off: bool = false,
+    last_pixel_hash: u64 = 0,
+    wp_rgb: ?[]u8 = null,
+    wp_w: u32 = 0,
+    wp_h: u32 = 0,
+    shot_path: [256]u8 = @splat(0),
+    shot_len: usize = 0,
+
+    pub fn requestScreenshot(self: *Gpu, path: []const u8) void {
+        const n = @min(path.len, self.shot_path.len - 1);
+        @memcpy(self.shot_path[0..n], path[0..n]);
+        self.shot_len = n;
+    }
+
+    /// Decode a JPEG or PNG wallpaper (pure Zig), kept on the CPU.
+    pub fn loadWallpaperJpeg(self: *Gpu, path: []const u8) bool {
+        const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return false;
+        defer sys.close(fd);
+        const st = sys.fstat(fd) catch return false;
+        if (st.size <= 0 or st.size > 64 * 1024 * 1024) return false;
+        const size: usize = @intCast(st.size);
+        const bytes = std.heap.page_allocator.alloc(u8, size) catch return false;
+        defer std.heap.page_allocator.free(bytes);
+        var off: usize = 0;
+        while (off < size) {
+            const n = sys.pread(fd, bytes[off..], off) catch return false;
+            if (n == 0) break;
+            off += n;
+        }
+        const decoded = image.decodeRgb(std.heap.page_allocator, bytes[0..off]) catch return false;
+        if (self.wp_rgb) |old| std.heap.page_allocator.free(old);
+        self.wp_rgb = decoded.pixels;
+        self.wp_w = @intCast(decoded.width);
+        self.wp_h = @intCast(decoded.height);
+        return true;
+    }
+
+    pub fn wallpaperCpuBytes(self: *const Gpu) usize {
+        return if (self.wp_rgb) |b| b.len else 0;
+    }
+
+    /// Hash the frame and, when asked, write it as a binary PPM (as gpu.zig does).
+    fn capture(self: *Gpu, out: *nc_mod.OutputRenderer) void {
+        const w: usize = out.width;
+        const h: usize = out.height;
+        if (w == 0 or h == 0) return;
+        const px = std.heap.page_allocator.alloc(u32, w * h) catch return;
+        defer std.heap.page_allocator.free(px);
+        if (!out.readback(px)) return;
+        const rgb = std.heap.page_allocator.alloc(u8, w * h * 3) catch return;
+        defer std.heap.page_allocator.free(rgb);
+        for (px, 0..) |p, i| {
+            rgb[i * 3] = @truncate(p >> 16);
+            rgb[i * 3 + 1] = @truncate(p >> 8);
+            rgb[i * 3 + 2] = @truncate(p);
+        }
+        self.last_pixel_hash = std.hash.Wyhash.hash(0, rgb);
+        if (self.shot_len == 0) return;
+        defer self.shot_len = 0;
+        const file = std.Io.Dir.cwd().createFile(sys.io(), self.shot_path[0..self.shot_len], .{}) catch return;
+        defer file.close(sys.io());
+        var hdr_buf: [64]u8 = undefined;
+        const hdr = std.fmt.bufPrint(&hdr_buf, "P6\n{d} {d}\n255\n", .{ w, h }) catch return;
+        file.writeStreamingAll(sys.io(), hdr) catch return;
+        file.writeStreamingAll(sys.io(), rgb) catch return;
+    }
+};
+
+pub const Compositor = struct {
+    running: bool = false,
+    mode: BackendMode = .auto,
+    nc: nc_mod.NativeCompositor = .{},
+    /// Logical to physical px, the primary output's.
+    scale: f32 = limits.m1_scale,
+    socket_name_buf: [64]u8 = @splat(0),
+    socket_name_len: usize = 0,
+    output_name: []const u8 = "HEADLESS-1",
+    internal: bool = false,
+
+    next_win_id: u64 = 1,
+    focused_win_id: u64 = 0,
+    cursor_last_move_ms: i64 = 0,
+    cursor_hidden: bool = false,
+    dbus_wanted: bool = false,
+    windows: [limits.windows_max]Window = @splat(.{}),
+    inhibitors: [limits.idle_inhibitors_max]InhibitorSlot = @splat(.{}),
+    idle_inhibited: bool = false,
+    /// Buttons whose press went to segel's UI: their release goes there too.
+    ui_buttons: u8 = 0,
+    /// The client and surface under the pointer (wl_pointer focus).
+    ptr_client: ?usize = null,
+    ptr_surface: u32 = 0,
+    ptr_win: u64 = 0,
+    /// Modifiers last sent with a key, for sendSyntheticKey to restore.
+    mods_depressed: u32 = 0,
+    mods_locked: u32 = 0,
+    touchpad: touchpad_mod.Config = .{},
+    /// A resize glide or UI spring wants the next frame too.
+    animating: bool = false,
+    frame_start_us: i64 = 0,
+
+    router: router_mod.Router = .{},
+    scene: scene_mod.Scene = .{},
+    staged_ui_tree: ui_mod.UiTree = .{},
+    has_staged_ui: bool = false,
+    staged_visual_focus: u64 = 0,
+    has_staged_focus: bool = false,
+    lid_closed: bool = false,
+    gpu: Gpu = .{},
+    roder: roder_mod.RoderClient = .{},
+    ipc: ipc_mod.IpcServer = .{},
+    ipc_payloads: [ipc_payload_slots]IpcPayloadSlot = @splat(.{}),
+    /// Which IPC fds the epoll set holds (-1: none), as ipcWatch wants them.
+    ipc_listen_watched: bool = false,
+    ipc_client_fd: [limits.ipc_clients_max]i32 = @splat(-1),
+    dbus: dbus_mod.DbusNotifications = .{},
+    greeter: bool = false,
+    greetd: greetd_mod.Client = .{},
+    greetd_fd: i32 = -1,
+    events: EventQueue = .{},
+    ipc_queued: usize = 0,
+
+    pub const GestureKind = types.GestureKind;
+    pub const GesturePhase = types.GesturePhase;
+
+    pub fn socketName(self: *const Compositor) []const u8 {
+        return self.socket_name_buf[0..self.socket_name_len];
+    }
+
+    /// The first free $XDG_RUNTIME_DIR/wayland-N, as wl_display_add_socket_auto picks.
+    fn pickSocket(self: *Compositor, path_buf: *[108]u8) ![]const u8 {
+        const rt = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
+        var n: u32 = 1;
+        while (n < 64) : (n += 1) {
+            const name = std.fmt.bufPrint(&self.socket_name_buf, "wayland-{d}", .{n}) catch unreachable;
+            const full = bufPrintZ(path_buf, "{s}/{s}", .{ rt, name }) catch return error.NameTooLong;
+            var lock_buf: [112]u8 = undefined;
+            const lock = bufPrintZ(&lock_buf, "{s}.lock", .{full}) catch return error.NameTooLong;
+            if (linux.access(full, 0) == 0 or linux.access(lock, 0) == 0) continue;
+            self.socket_name_len = name.len;
+            return full;
+        }
+        return error.NoFreeSocket;
+    }
+
+    pub fn init(self: *Compositor, mode: BackendMode, head_w: i32, head_h: i32, scale: f32) !void {
+        const greeter = self.greeter;
+        self.* = .{};
+        self.greeter = greeter;
+        self.mode = mode;
+        self.scale = if (scale > 0) scale else limits.m1_scale;
+        self.scene.full_damage = true;
+        self.scene.blur_enabled = true;
+        self.scene.blur_passes = 2;
+        self.scene.blur_offset = 2.0;
+        self.scene.corner_radius = 11.0;
+        self.scene.resetVisuals();
+        self.scene.barrier_timeout_ms = limits.barrier_timeout_ms;
+        self.ipc.listen_fd = -1;
+        for (&self.ipc.clients) |*cl| cl.fd = -1;
+        self.dbus.next_id = 1;
+        self.roder = roder_mod.RoderClient.init(sys.getenv("RODER_SOCKET") orelse "/run/roder.sock");
+        self.gpu.atlas.init();
+
+        var sock_buf: [108]u8 = @splat(0);
+        const sock_path = try self.pickSocket(&sock_buf);
+        var cfg: nc_mod.Config = .{
+            .output_w = head_w,
+            .output_h = head_h,
+            .output_scale = @intFromFloat(@ceil(self.scale)),
+            .output_scale_120 = @intFromFloat(@round(self.scale * 120)),
+            .wayland_sock_path = sock_path,
+            .render = if (native_options.native_gpu) .gpu else .soft,
+            .text = false,
+        };
+        switch (mode) {
+            .headless => self.nc.initHeadless(cfg) catch |err| {
+                if (cfg.render != .gpu) return err;
+                // No render node here: draw with SoftRaster instead.
+                std.debug.print("segel: GPU composition unavailable ({s}); using SoftRaster\n", .{@errorName(err)});
+                cfg.render = .soft;
+                try self.nc.initHeadless(cfg);
+            },
+            .nested => return error.NestedUnsupported,
+            .auto => {
+                if (sys.getenv("WAYLAND_DISPLAY") != null) return error.NestedUnsupported;
+                try self.nc.initDrm(cfg);
+                self.output_name = "eDP-1";
+                self.internal = true;
+            },
+        }
+        if (self.gpu.atlas.isReady()) self.nc.out.atlas = &self.gpu.atlas;
+        self.nc.wl.defer_initial_configure = true;
+        self.nc.policy = .{ .ctx = @ptrCast(self), .input = onInput, .compose = onCompose };
+        self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
+        self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
+        self.nc.cursor_y = @as(f32, @floatFromInt(self.logicalH())) / 2;
+
+        var ipc_buf: [256]u8 = undefined;
+        const ipc_path = if (sys.getenv("SEGEL_LISTEN_SOCKET")) |p| p else blk: {
+            const rt_dir = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
+            break :blk std.fmt.bufPrint(&ipc_buf, "{s}/segel-{s}.sock", .{ rt_dir, self.socketName() }) catch "/tmp/segel.sock";
+        };
+        if (!self.greeter) self.ipc.start(ipc_path) catch {};
+        self.ipcWatch();
+
+        var zname: [65]u8 = @splat(0);
+        @memcpy(zname[0..self.socket_name_len], self.socketName());
+        _ = setenv("SEGEL_MODE", if (mode == .headless) "headless" else "session", 1);
+        _ = setenv("WAYLAND_DISPLAY", @ptrCast(&zname), 1);
+        if (self.ipc.path_len > 0) _ = setenv("SEGEL_SOCKET", @ptrCast(&self.ipc.path_buf[0]), 1);
+        _ = setenv("XDG_CURRENT_DESKTOP", "segel", 1);
+        _ = setenv("XDG_SESSION_TYPE", "wayland", 1);
+        _ = unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        _ = unsetenv("SWAYSOCK");
+        self.dbus_wanted = !self.greeter and (mode != .headless or sys.getenv("SEGEL_DBUS") != null);
+        self.cursor_last_move_ms = nowMs();
+        self.running = true;
+    }
+
+    pub fn deinit(self: *Compositor) void {
+        self.running = false;
+        self.ipcUnwatchAll();
+        self.ipc.stop();
+        self.dbus.close();
+        self.greetdClose();
+        self.nc.policy = null;
+        self.nc.out.atlas = null;
+        self.nc.deinit();
+        self.gpu.atlas.deinit();
+        if (self.gpu.wp_rgb) |b| std.heap.page_allocator.free(b);
+        self.gpu.wp_rgb = null;
+    }
+
+    fn logicalW(self: *const Compositor) i32 {
+        return @intFromFloat(@round(@as(f32, @floatFromInt(self.nc.wl.output_w)) / self.scale));
+    }
+
+    fn logicalH(self: *const Compositor) i32 {
+        return @intFromFloat(@round(@as(f32, @floatFromInt(self.nc.wl.output_h)) / self.scale));
+    }
+
+    // ---- the event loop ----
+
+    pub fn step(self: *Compositor, timeout_ms: i32) void {
+        if (!self.running) return;
+        var wait: i32 = if (self.events.len() > 0 or self.ipc.busy) 0 else timeout_ms;
+        if (self.scene.msUntilDeadline(nowMs())) |left| wait = @min(wait, @as(i32, @intCast(@min(left + 1, 1000))));
+        if (self.animating) wait = @min(wait, 8);
+        for (self.windows) |w| {
+            if (w.used and w.awaiting_initial) wait = @min(wait, @as(i32, @intCast(limits.initial_configure_ms)));
+        }
+        if (self.animating) self.nc.out.dirty = true;
+        self.flushClients();
+        self.ipcWatch();
+        const stats = self.nc.stepOnce(wait);
+        if (stats.frame.rendered) self.afterFrame();
+        self.syncWindows();
+
+        const now = nowMs();
+        self.ipc.acceptPending(now);
+        self.ipc.drainClients(self, onIpcLine, now);
+        self.ipcWatch();
+        if (self.nc.sgtg2.takeTopologyChanged() or self.nc.sgtg2.hasUnboundSurface()) self.bindSgtg2();
+        self.drainGreetd();
+        if (self.dbus_wanted) self.dbus.tick(now, @ptrCast(self), onDbusNotification, onDbusNotificationClose);
+        self.initialConfigureFallback(now);
+        if (self.scene.checkBarrierTimeout(now)) {
+            self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
+            self.layoutFlipped();
+        }
+        self.idle_inhibited = self.nc.wl.idleInhibited();
+        if (!self.cursor_hidden and now - self.cursor_last_move_ms >= limits.cursor_hide_ms) {
+            self.cursor_hidden = true;
+            self.scheduleAllOutputs();
+        }
+        if (!self.nc.running) self.running = false;
+    }
+
+    /// A layout flipped (its barrier completed or timed out, or it needed none).
+    fn layoutFlipped(self: *Compositor) void {
+        self.applyStagedTransaction();
+        self.syncSuspendedStates();
+        self.scheduleAllOutputs();
+    }
+
+    fn bindSgtg2(self: *Compositor) void {
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const sid = self.surfaceObjId(w);
+            if (w.tag_len > 0) self.nc.sgtg2.bindWindow(w.id, sid, w.tagSlice());
+            if (w.title_len > 0) self.nc.sgtg2.bindWindow(w.id, sid, w.titleSlice());
+            if (w.tag_len == 0 and w.title_len == 0) self.nc.sgtg2.bindWindow(w.id, sid, "");
+        }
+        self.scheduleAllOutputs();
+    }
+
+    /// Watch the control socket's fds on the compositor's epoll set so a
+    /// request wakes the step at once: the listen fd while a client slot is
+    /// free, and each client step would read now (open, not closing, no
+    /// reply waiting), as the wlroots backend's ipcWatch does.
+    fn ipcWatch(self: *Compositor) void {
+        const ep = self.nc.epoll_fd;
+        if (ep < 0) return;
+        for (&self.ipc.clients, 0..) |*cl, i| {
+            const want: i32 = if (cl.fd >= 0 and !cl.eof and !cl.closing and cl.out.pending() == 0) cl.fd else -1;
+            if (want == self.ipc_client_fd[i]) continue;
+            if (self.ipc_client_fd[i] >= 0) _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, self.ipc_client_fd[i], null);
+            self.ipc_client_fd[i] = -1;
+            if (want >= 0 and epollAdd(ep, want)) self.ipc_client_fd[i] = want;
+        }
+        if (self.ipc.listen_fd < 0) return;
+        const full = for (self.ipc.clients) |cl| {
+            if (cl.fd < 0) break false;
+        } else true;
+        if (full and self.ipc_listen_watched) {
+            _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, self.ipc.listen_fd, null);
+            self.ipc_listen_watched = false;
+        } else if (!full and !self.ipc_listen_watched) {
+            self.ipc_listen_watched = epollAdd(ep, self.ipc.listen_fd);
+        }
+    }
+
+    fn ipcUnwatchAll(self: *Compositor) void {
+        const ep = self.nc.epoll_fd;
+        for (&self.ipc_client_fd) |*fd| {
+            if (fd.* >= 0 and ep >= 0) _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, fd.*, null);
+            fd.* = -1;
+        }
+        if (self.ipc_listen_watched and ep >= 0) _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, self.ipc.listen_fd, null);
+        self.ipc_listen_watched = false;
+    }
+
+    fn epollAdd(ep: i32, fd: i32) bool {
+        var ev: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .fd = fd } };
+        return linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, fd, &ev) == 0;
+    }
+
+    fn onIpcLine(self: *Compositor, ticket: u64, line: []const u8) bool {
+        if (self.ipc_queued >= limits.ipc_events_max) return false;
+        var ev = Event{ .kind = .ipc_eval, .id = ticket };
+        if (line.len <= ev.text_buf.len) {
+            ev.setText(line);
+        } else {
+            const sidx = for (&self.ipc_payloads, 0..) |*slot, i| {
+                if (!slot.used) break i;
+            } else return false;
+            const slot = &self.ipc_payloads[sidx];
+            const n = @min(line.len, ipc_payload_cap);
+            @memcpy(slot.buf[0..n], line[0..n]);
+            slot.len = n;
+            slot.used = true;
+            ev.a = @intCast(sidx + 1);
+        }
+        self.events.push(ev);
+        self.ipc_queued += 1;
+        return true;
+    }
+
+    fn onDbusNotification(ctx: *anyopaque, notif: *const dbus_mod.Notification) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        var ev = Event{ .kind = .notification, .id = notif.id, .a = notif.urgency, .b = @bitCast(notif.timeout_ms) };
+        ev.setText(notif.summarySlice());
+        ev.setExtra(notif.bodySlice());
+        self.events.push(ev);
+    }
+
+    fn onDbusNotificationClose(ctx: *anyopaque, id: u32) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        self.events.push(.{ .kind = .notification_close, .id = id });
+    }
+
+    pub fn greetdConnect(self: *Compositor, path: []const u8) !void {
+        self.greetdClose();
+        try self.greetd.connect(path);
+        if (self.nc.epoll_fd >= 0 and epollAdd(self.nc.epoll_fd, self.greetd.fd)) self.greetd_fd = self.greetd.fd;
+    }
+
+    fn greetdUnwatch(self: *Compositor) void {
+        if (self.greetd_fd >= 0 and self.nc.epoll_fd >= 0) _ = linux.epoll_ctl(self.nc.epoll_fd, linux.EPOLL.CTL_DEL, self.greetd_fd, null);
+        self.greetd_fd = -1;
+    }
+
+    pub fn greetdClose(self: *Compositor) void {
+        self.greetdUnwatch();
+        self.greetd.close();
+    }
+
+    fn drainGreetd(self: *Compositor) void {
+        if (!self.greetd.connected()) return;
+        var scratch: [greetd_mod.frame_max * 2]u8 = undefined;
+        while (self.greetd.next(&scratch)) |r| {
+            var ev: Event = .{ .kind = .greetd, .a = @intFromEnum(r.kind) };
+            ev.setText(r.text);
+            ev.setExtra(r.subtype);
+            self.events.push(ev);
+            if (r.kind == .lost) {
+                self.greetdUnwatch();
+                break;
+            }
+        }
+    }
+
+    // ---- windows: the server's toplevels, reported as Events ----
+
+    pub fn getWindowById(self: *Compositor, win_id: u64) ?*Window {
+        if (win_id == 0) return null;
+        for (&self.windows) |*w| {
+            if (w.used and w.id == win_id) return w;
+        }
+        return null;
+    }
+
+    fn toplevelOf(self: *Compositor, w: *const Window) ?*wl_server.Toplevel {
+        if (w.tl_idx >= self.nc.wl.toplevels.len) return null;
+        const tl = &self.nc.wl.toplevels[w.tl_idx];
+        if (!tl.used or tl.client_idx != w.client_idx or tl.toplevel_id != w.toplevel_id) return null;
+        return tl;
+    }
+
+    fn surfaceObjId(self: *Compositor, w: *const Window) u32 {
+        const tl = self.toplevelOf(w) orelse return 0;
+        if (tl.surface_idx >= self.nc.wl.surfaces.len) return 0;
+        return self.nc.wl.surfaces[tl.surface_idx].obj_id;
+    }
+
+    fn push(self: *Compositor, kind: EventKind, id: u64, text: []const u8, extra: []const u8) void {
+        var ev = Event{ .kind = kind, .id = id };
+        ev.setText(text);
+        ev.setExtra(extra);
+        self.events.push(ev);
+    }
+
+    /// Report what changed in the server's toplevels since the last step:
+    /// new (first commit), mapped (a buffer after its configure), title,
+    /// app id, tag, fullscreen requests, unmapped and destroyed; and feed
+    /// each commit to the layout barrier.
+    fn syncWindows(self: *Compositor) void {
+        const wl = &self.nc.wl;
+        for (&self.windows) |*w| {
+            if (!w.used or self.toplevelOf(w) != null) continue;
+            self.destroyWindow(w);
+        }
+        for (&wl.toplevels, 0..) |*tl, ti| {
+            if (!tl.used) continue;
+            const known = for (&self.windows) |*w| {
+                if (w.used and w.tl_idx == ti and w.client_idx == tl.client_idx and w.toplevel_id == tl.toplevel_id) break true;
+            } else false;
+            if (known) continue;
+            const slot = for (&self.windows) |*w| {
+                if (!w.used) break w;
+            } else {
+                wl.sendToplevelClose(ti);
+                continue;
+            };
+            slot.* = .{ .used = true, .id = self.next_win_id, .tl_idx = ti, .client_idx = tl.client_idx, .toplevel_id = tl.toplevel_id, .fs_sent = tl.fullscreen };
+            self.next_win_id += 1;
+            tl.activated = false;
+        }
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const tl = self.toplevelOf(w) orelse continue;
+            const sid = self.surfaceObjId(w);
+            if (copyInto(&w.app_id, &w.app_id_len, tl.appId()) and w.announced) self.push(.window_class, w.id, w.appIdSlice(), "");
+            if (copyInto(&w.title, &w.title_len, tl.title())) {
+                self.nc.sgtg2.bindWindow(w.id, sid, w.titleSlice());
+                if (w.announced) self.push(.window_title, w.id, w.titleSlice(), "");
+            }
+            if (copyInto(&w.tag, &w.tag_len, tl.tag())) {
+                self.nc.sgtg2.bindWindow(w.id, sid, w.tagSlice());
+                if (w.announced) self.push(.window_tag, w.id, w.tagSlice(), "");
+            }
+            if (!w.announced and (tl.initial_committed or tl.configured)) {
+                w.announced = true;
+                w.awaiting_initial = !tl.configured;
+                w.created_ms = nowMs();
+                self.push(.window_new, w.id, w.appIdSlice(), w.titleSlice());
+                if (w.tag_len > 0) self.push(.window_tag, w.id, w.tagSlice(), "");
+            }
+            if (tl.fullscreen != w.fs_sent) {
+                w.fs_sent = tl.fullscreen;
+                self.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = if (tl.fullscreen) 1 else 0 });
+            }
+            if (tl.surface_idx >= wl.surfaces.len) continue;
+            const surf = &wl.surfaces[tl.surface_idx];
+            if (surf.commit_count == w.commit_seen) continue;
+            w.commit_seen = surf.commit_count;
+            const has_buffer = surf.current.buffer_obj_id != 0;
+            if (!w.mapped and has_buffer and tl.configured and !w.awaiting_initial) {
+                w.mapped = true;
+                w.mapped_us = nowUs();
+                w.shown_us = 0;
+                self.push(.window_map, w.id, w.appIdSlice(), w.titleSlice());
+            } else if (w.mapped and !has_buffer) {
+                w.mapped = false;
+                self.events.push(.{ .kind = .window_unmap, .id = w.id });
+            }
+            if (self.scene.onClientCommit(w.id, tl.acked_serial)) {
+                self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
+                self.layoutFlipped();
+            }
+            if (self.scene.placed(w.id) != null) {
+                self.scene.perf.client_commits += 1;
+                self.scheduleAllOutputs();
+            }
+        }
+    }
+
+    fn destroyWindow(self: *Compositor, w: *Window) void {
+        const wid = w.id;
+        if (w.mapped) self.events.push(.{ .kind = .window_unmap, .id = wid });
+        self.nc.sgtg2.removeWindow(wid);
+        if (self.focused_win_id == wid) self.focused_win_id = 0;
+        if (self.ptr_win == wid) {
+            self.ptr_win = 0;
+            self.ptr_client = null;
+            self.ptr_surface = 0;
+        }
+        w.* = .{};
+        self.events.push(.{ .kind = .window_destroy, .id = wid });
+        self.scheduleAllOutputs();
+    }
+
+    /// Configure WIN's toplevel at W x H with its tl states as set; its serial.
+    fn configure(self: *Compositor, w: *Window, tl: *wl_server.Toplevel, width: i32, height: i32) u32 {
+        _ = tl;
+        const serial = self.nc.wl.configureToplevel(w.tl_idx, width, height);
+        if (width > 0 and height > 0) {
+            w.last_w = width;
+            w.last_h = height;
+        }
+        if (serial != 0) w.last_serial = serial;
+        return serial;
+    }
+
+    fn configureInFlight(w: *const Window, tl: *const wl_server.Toplevel) bool {
+        return w.last_serial != 0 and tl.acked_serial < w.last_serial;
+    }
+
+    /// The size a window drew itself at, logical: its xdg geometry, else
+    /// its viewport, else its buffer at the output's scale.
+    pub fn windowDrawnSize(self: *Compositor, win_id: u64) [2]i32 {
+        const w = self.getWindowById(win_id) orelse return .{ 0, 0 };
+        const tl = self.toplevelOf(w) orelse return .{ 0, 0 };
+        const wl = &self.nc.wl;
+        if (tl.surface_idx >= wl.surfaces.len) return .{ 0, 0 };
+        const cur = &wl.surfaces[tl.surface_idx].current;
+        if (cur.has_window_geom and cur.window_geom.w > 0 and cur.window_geom.h > 0) return .{ cur.window_geom.w, cur.window_geom.h };
+        if (cur.viewport_dst_w > 0 and cur.viewport_dst_h > 0) return .{ cur.viewport_dst_w, cur.viewport_dst_h };
+        if (cur.buffer_obj_id == 0) return .{ 0, 0 };
+        for (&wl.buffers) |*b| {
+            if (b.used and b.client_idx == tl.client_idx and b.obj_id == cur.buffer_obj_id) {
+                const s: f32 = @floatFromInt(@max(self.nc.wl.output_scale, 1));
+                return .{ @intFromFloat(@round(@as(f32, @floatFromInt(b.width)) / s)), @intFromFloat(@round(@as(f32, @floatFromInt(b.height)) / s)) };
+            }
+        }
+        return .{ 0, 0 };
+    }
+
+    fn sizeDiffers(self: *Compositor, w: *const Window, width: i32, height: i32) bool {
+        const d = self.windowDrawnSize(w.id);
+        if (d[0] <= 0 or d[1] <= 0) return false;
+        return @abs(d[0] - width) > 1 or @abs(d[1] - height) > 1;
+    }
+
+    pub fn getFocusedClass(self: *Compositor) []const u8 {
+        const w = self.getWindowById(self.focused_win_id) orelse return "";
+        return w.appIdSlice();
+    }
+
+    fn applyVisualActivation(self: *Compositor, target: u64) void {
+        for (&self.windows) |*w| {
+            if (!w.used or !w.mapped) continue;
+            const tl = self.toplevelOf(w) orelse continue;
+            const want = w.id == target;
+            if (tl.activated == want) continue;
+            tl.activated = want;
+            _ = self.configure(w, tl, w.last_w, w.last_h);
+        }
+    }
+
+    pub fn applyStagedTransaction(self: *Compositor) void {
+        if (self.has_staged_ui) {
+            self.scene.ui_motion.capture(&self.scene.ui_tree);
+            self.scene.ui_tree = self.staged_ui_tree;
+            self.has_staged_ui = false;
+            self.scene.ui_motion.start(&self.scene.ui_tree);
+        }
+        if (self.has_staged_focus) {
+            self.has_staged_focus = false;
+            self.applyVisualActivation(self.staged_visual_focus);
+        }
+    }
+
+    pub fn focusWindow(self: *Compositor, win_id: u64) void {
+        self.focused_win_id = win_id;
+        if (self.scene.has_pending) {
+            self.staged_visual_focus = win_id;
+            self.has_staged_focus = true;
+        } else {
+            self.has_staged_focus = false;
+            self.applyVisualActivation(win_id);
+        }
+        const wl = &self.nc.wl;
+        if (wl.session_locked) return;
+        const w = self.getWindowById(win_id) orelse {
+            if (wl.focused_client) |old| wl.sendKeyboardLeave(old, wl.focused_surface_id);
+            self.roder.pushFocus("");
+            return;
+        };
+        const sid = self.surfaceObjId(w);
+        if (sid == 0) return;
+        if (wl.focused_client) |fc| {
+            if (fc == w.client_idx and wl.focused_surface_id == sid) return;
+            wl.sendKeyboardLeave(fc, wl.focused_surface_id);
+        }
+        wl.sendKeyboardEnter(w.client_idx, sid, &.{});
+        wl.sendKeyboardModifiers(w.client_idx, self.mods_depressed, 0, self.mods_locked, 0);
+        self.roder.pushFocus(w.appIdSlice());
+    }
+
+    pub fn closeWindow(self: *Compositor, win_id: u64) void {
+        const w = self.getWindowById(win_id) orelse return;
+        if (self.toplevelOf(w) != null) self.nc.wl.sendToplevelClose(w.tl_idx);
+    }
+
+    /// Clojure's layout: configure each window that changes size or state in
+    /// one batch and arm the configure-serial barrier across them.
+    pub fn commitLayout(self: *Compositor, placed: []const scene_mod.PlacedWindow) void {
+        var barriers: [limits.barrier_slots_max]scene_mod.BarrierEntry = undefined;
+        var b_len: usize = 0;
+        for (placed) |pw| {
+            const win = self.getWindowById(pw.win_id) orelse continue;
+            win.has_preconfig = false;
+            const tl = self.toplevelOf(win) orelse continue;
+            const want_tiled = !(pw.floating or pw.fullscreen);
+            const was_suspended = tl.suspended;
+            const states = tl.tiled != want_tiled or tl.fullscreen != pw.fullscreen or was_suspended;
+            tl.tiled = want_tiled;
+            tl.fullscreen = pw.fullscreen;
+            tl.suspended = false;
+            win.fs_sent = pw.fullscreen;
+            const resize = pw.w > 0 and pw.h > 0 and (pw.w != win.last_w or pw.h != win.last_h);
+            var serial: u32 = 0;
+            if (resize or states) serial = self.configure(win, tl, if (resize) pw.w else win.last_w, if (resize) pw.h else win.last_h);
+            if (b_len >= limits.barrier_slots_max or !win.mapped) continue;
+            if (resize and serial != 0) {
+                barriers[b_len] = .{ .win_id = pw.win_id, .serial = serial, .acked = false };
+                b_len += 1;
+            } else if (configureInFlight(win, tl) and self.sizeDiffers(win, pw.w, pw.h)) {
+                barriers[b_len] = .{ .win_id = pw.win_id, .serial = win.last_serial, .acked = false };
+                b_len += 1;
+            } else if (was_suspended and serial != 0 and !self.nc.sgtg2.hasReadySurface(pw.win_id)) {
+                barriers[b_len] = .{ .win_id = pw.win_id, .serial = serial, .acked = false };
+                b_len += 1;
+            }
+        }
+        self.flushClients();
+        self.scene.perf.staged_at_us = nowUs();
+        self.scene.stageLayout(placed, barriers[0..b_len], nowMs());
+        if (!self.scene.has_pending) {
+            self.scene.perf.last_flip_wait_us = 0;
+            self.layoutFlipped();
+        }
+    }
+
+    /// Mapped windows not on screen are SUSPENDED (xdg-shell v6), with any
+    /// size preconfigure! held for them while they still showed.
+    fn syncSuspendedStates(self: *Compositor) void {
+        for (&self.windows) |*w| {
+            if (!w.used or !w.mapped) continue;
+            const tl = self.toplevelOf(w) orelse continue;
+            const want = !self.scene.isPlaced(w.id);
+            var width = w.last_w;
+            var height = w.last_h;
+            var send = tl.suspended != want;
+            if (want and w.has_preconfig) {
+                w.has_preconfig = false;
+                if (w.preconfig_w != w.last_w or w.preconfig_h != w.last_h) {
+                    tl.tiled = false;
+                    tl.fullscreen = w.preconfig_fs;
+                    w.fs_sent = w.preconfig_fs;
+                    width = w.preconfig_w;
+                    height = w.preconfig_h;
+                    send = true;
+                }
+            }
+            tl.suspended = want;
+            if (send) _ = self.configure(w, tl, width, height);
+        }
+    }
+
+    pub fn flushClients(self: *Compositor) void {
+        for (&self.nc.wl.clients) |*cl| {
+            if (cl.used) _ = cl.flushTx();
+        }
+    }
+
+    pub fn preconfigure(self: *Compositor, id: u64, width: i32, height: i32, fullscreen: bool) bool {
+        if (width <= 0 or height <= 0) return false;
+        if (self.scene.willBePlaced(id)) return false;
+        const win = self.getWindowById(id) orelse return false;
+        if (!win.mapped) return false;
+        const tl = self.toplevelOf(win) orelse return false;
+        if (self.scene.isPlaced(id)) {
+            win.preconfig_w = width;
+            win.preconfig_h = height;
+            win.preconfig_fs = fullscreen;
+            win.has_preconfig = true;
+            return false;
+        }
+        win.has_preconfig = false;
+        if (width == win.last_w and height == win.last_h) return false;
+        tl.tiled = false;
+        tl.fullscreen = fullscreen;
+        win.fs_sent = fullscreen;
+        _ = self.configure(win, tl, width, height);
+        return true;
+    }
+
+    pub fn initialConfigure(self: *Compositor, id: u64, width: i32, height: i32, tiled: bool, fullscreen: bool) void {
+        const win = self.getWindowById(id) orelse return;
+        if (!win.awaiting_initial) return;
+        const tl = self.toplevelOf(win) orelse return;
+        win.awaiting_initial = false;
+        tl.tiled = tiled and !fullscreen;
+        tl.fullscreen = fullscreen;
+        win.fs_sent = fullscreen;
+        _ = self.configure(win, tl, @max(0, width), @max(0, height));
+        self.flushClients();
+    }
+
+    fn initialConfigureFallback(self: *Compositor, now_ms: i64) void {
+        for (&self.windows) |*w| {
+            if (w.used and w.awaiting_initial and now_ms - w.created_ms >= limits.initial_configure_ms) {
+                self.initialConfigure(w.id, 0, 0, false, false);
+            }
+        }
+    }
+
+    // ---- frames ----
+
+    pub fn scheduleAllOutputs(self: *Compositor) void {
+        self.scene.markFullDamage();
+        self.nc.out.dirty = true;
+    }
+
+    pub fn scheduleDamaged(self: *Compositor) void {
+        self.nc.out.dirty = true;
+    }
+
+    fn surfaceOf(ctx: ?*const anyopaque, wl: *const wl_server.NativeWaylandServer, win_id: u64) ?u16 {
+        _ = wl;
+        const self: *Compositor = @ptrCast(@alignCast(@constCast(ctx orelse return null)));
+        const w = self.getWindowById(win_id) orelse return null;
+        if (!w.mapped) return null;
+        const tl = self.toplevelOf(w) orelse return null;
+        return tl.surface_idx;
+    }
+
+    /// NativeCompositor's compose step: the windows where this frame shows
+    /// them (on the way to their slot while a resize glides), then segel's
+    /// UI tree over them.
+    fn onCompose(ctx: *anyopaque) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        self.frame_start_us = nowUs();
+        self.scene.perf.recordFrameStart(self.frame_start_us);
+        const now = nowMs();
+        const gliding = self.scene.tickMotion(now);
+        const springing = self.scene.tickUi(now, self.scale);
+        self.animating = gliding or springing;
+        var wins: [limits.layout_rects_max]scene_mod.PlacedWindow = undefined;
+        var n: usize = 0;
+        for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
+            if (n == wins.len) break;
+            var p = pw;
+            if (pw.draw.w > 0 and pw.draw.h > 0) {
+                p.x = @intFromFloat(@round(pw.draw.x));
+                p.y = @intFromFloat(@round(pw.draw.y));
+                p.w = @intFromFloat(@round(pw.draw.w));
+                p.h = @intFromFloat(@round(pw.draw.h));
+            }
+            if (self.getWindowById(pw.win_id)) |w| {
+                if (w.mapped and w.shown_us == 0) w.shown_us = nowUs();
+            }
+            wins[n] = p;
+            n += 1;
+        }
+        self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, self.scene.corner_radius, .{ .ctx = @ptrCast(self), .func = surfaceOf }, &self.scene.ui_tree);
+    }
+
+    fn afterFrame(self: *Compositor) void {
+        const dt: i64 = nowUs() - self.frame_start_us;
+        self.scene.perf.recordFrame(@intCast(std.math.clamp(dt, 0, std.math.maxInt(u32))), false);
+        self.scene.clearDamage();
+        if (self.gpu.shot_len > 0 or self.gpu.audit.enabled) self.gpu.capture(&self.nc.out);
+    }
+
+    /// Compose and draw a frame now (headless tests and screenshots).
+    pub fn renderNow(self: *Compositor) bool {
+        if (self.nc.out.mode == .none) return false;
+        self.nc.sgtg2.uploadPendingImages();
+        onCompose(@ptrCast(self));
+        const drm: ?*const @TypeOf(self.nc.drm) = if (self.nc.drm.fd >= 0) &self.nc.drm else null;
+        const report = self.nc.out.render(drm);
+        if (!report.rendered) return false;
+        self.afterFrame();
+        if (self.nc.drm.fd < 0) _ = self.nc.wl.presentFeedback(@intCast(nowUs() * 1000), 0, self.nc.frame_count, 0);
+        return true;
+    }
+
+    // ---- input ----
+
+    fn timeMs() u32 {
+        return @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+    }
+
+    /// NativeCompositor's input step: every evdev and virtual-pointer event.
+    fn onInput(ctx: *anyopaque, events: []const evdev.EmittedEvent) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
+        // Locked: the lock surface's client gets everything, as standalone.
+        if (self.nc.wl.session_locked) return self.nc.routeInputEvents(events);
+        self.nc.wl.notifyActivity(nowMs());
+        const t = timeMs();
+        for (events) |ev| switch (ev) {
+            .key => |k| self.dispatchKeyDecision(k.mods, k.evdev_code, k.pressed, false, t, k.keysym, k.codepoint),
+            .pointer_motion => |m| self.moveCursor(self.nc.cursor_x + m.dx, self.nc.cursor_y + m.dy, t),
+            .pointer_button => |b| self.handlePointerButton(t, b.button, b.pressed),
+            .scroll => |s| {
+                if (self.ptr_client) |ci| {
+                    if (s.dy != 0) self.nc.wl.sendPointerAxis(ci, t, 0, s.dy);
+                    if (s.dx != 0) self.nc.wl.sendPointerAxis(ci, t, 1, s.dx);
+                    self.nc.wl.sendPointerFrame(ci);
+                }
+            },
+            .swipe, .pinch, .gesture_end => self.nc.gestures.feed(&self.nc.wl, self.ptr_client, self.ptr_surface, t, ev),
+            .lid => |l| self.setLid(l.closed),
+            .force_click => {},
+        };
+    }
+
+    fn wlMods(mods: u8) [2]u32 {
+        const depressed: u32 =
+            (if ((mods & keymap.km_mod_shift) != 0) @as(u32, 1) else 0) |
+            (if ((mods & keymap.km_mod_ctrl) != 0) @as(u32, 4) else 0) |
+            (if ((mods & keymap.km_mod_alt) != 0) @as(u32, 8) else 0) |
+            (if ((mods & keymap.km_mod_super) != 0) @as(u32, 64) else 0);
+        const locked: u32 = if ((mods & keymap.km_mod_caps) != 0) 2 else 0;
+        return .{ depressed, locked };
+    }
+
+    /// A key to the focused window: its modifiers, the key, and SGTG v2's copy.
+    fn forwardKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool, time_ms: u32, keysym: u32) void {
+        const wl = &self.nc.wl;
+        const ci = wl.focused_client orelse return;
+        const m = wlMods(mods);
+        if (m[0] != self.mods_depressed or m[1] != self.mods_locked) {
+            self.mods_depressed = m[0];
+            self.mods_locked = m[1];
+            wl.sendKeyboardModifiers(ci, m[0], 0, m[1], 0);
+        }
+        wl.sendKeyboardKey(ci, time_ms, keycode, pressed);
+        _ = self.nc.sgtg2.forwardInput(self.focused_win_id, .{
+            .kind = @intFromEnum(sgtg2.InputKind.key),
+            .mods = mods,
+            .state = if (pressed) 1 else 0,
+            .keysym = keysym,
+            .keycode = keycode,
+        });
+    }
+
+    fn dispatchKeyDecision(self: *Compositor, mods: u8, keycode: u32, pressed: bool, is_repeat: bool, time_ms: u32, keysym: u32, codepoint: u32) void {
+        const rmods = mods & (router_mod.Mod.shift | router_mod.Mod.ctrl | router_mod.Mod.alt | router_mod.Mod.super);
+        const decision = self.router.process(self.getFocusedClass(), rmods, keycode, pressed, is_repeat);
+        switch (decision) {
+            .forward => self.forwardKey(mods, keycode, pressed, time_ms, keysym),
+            .swallow => {},
+            .vt_switch => |vt| {
+                while (self.router.drainActiveHold()) |hid| self.events.push(.{ .kind = .hold_end, .id = hid });
+                _ = self.nc.seat.switchVt(@intCast(vt));
+            },
+            .emergency_exit => self.running = false,
+            .emergency_reload => self.events.push(.{ .kind = .emergency_reload }),
+            .overlay_key => |ok| {
+                var ev: Event = .{
+                    .kind = .overlay_key,
+                    .a = ok.keycode,
+                    .b = (@as(u32, ok.mods) << 1) | (if (ok.pressed) @as(u32, 1) else 0),
+                    .id = keysym,
+                };
+                if ((mods & keymap.km_mod_caps) != 0) ev.b |= 1 << 16;
+                if (ok.pressed and codepoint >= 0x20 and codepoint != 0x7f) {
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(@intCast(codepoint), &buf) catch 0;
+                    ev.setText(buf[0..n]);
+                }
+                ev.setExtra(@tagName(self.nc.wl.layout));
+                self.events.push(ev);
+            },
+            .bind_fire => |id| self.events.push(.{ .kind = .bind_fire, .id = id }),
+            .hold_start => |id| self.events.push(.{ .kind = .hold_start, .id = id }),
+            .hold_end => |id| {
+                self.events.push(.{ .kind = .hold_end, .id = id });
+                while (self.router.drainHoldRelease(keycode)) |hid| self.events.push(.{ .kind = .hold_end, .id = hid });
+            },
+            .leader_enter => |nid| self.events.push(.{ .kind = .leader_enter, .id = nid }),
+            .leader_fire => |aid| self.events.push(.{ .kind = .leader_fire, .id = aid }),
+            .leader_cancel => self.events.push(.{ .kind = .leader_cancel }),
+            .remap_send => |rs| self.sendSyntheticKey(rs.mods, rs.keycode),
+        }
+    }
+
+    pub fn sendSyntheticKey(self: *Compositor, mods: u8, keycode: u32) void {
+        const wl = &self.nc.wl;
+        const ci = wl.focused_client orelse return;
+        const m = wlMods(mods);
+        const t = timeMs();
+        wl.sendKeyboardModifiers(ci, m[0], 0, self.mods_locked, 0);
+        wl.sendKeyboardKey(ci, t, keycode, true);
+        wl.sendKeyboardKey(ci, t, keycode, false);
+        wl.sendKeyboardModifiers(ci, self.mods_depressed, 0, self.mods_locked, 0);
+    }
+
+    pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {
+        self.dispatchKeyDecision(mods, keycode, pressed, false, timeMs(), 0, 0);
+    }
+
+    fn showCursor(self: *Compositor) void {
+        self.cursor_last_move_ms = nowMs();
+        if (self.cursor_hidden) {
+            self.cursor_hidden = false;
+            self.scheduleAllOutputs();
+        }
+    }
+
+    /// Move the cursor to (X, Y) logical and give the pointer to what is under it.
+    fn moveCursor(self: *Compositor, x: f32, y: f32, time_ms: u32) void {
+        self.showCursor();
+        self.nc.cursor_x = std.math.clamp(x, 0, @as(f32, @floatFromInt(self.logicalW())));
+        self.nc.cursor_y = std.math.clamp(y, 0, @as(f32, @floatFromInt(self.logicalH())));
+        self.updatePointerFocus(time_ms);
+    }
+
+    fn updatePointerFocus(self: *Compositor, time_ms: u32) void {
+        const wl = &self.nc.wl;
+        const x = self.nc.cursor_x;
+        const y = self.nc.cursor_y;
+        var client: ?usize = null;
+        var sid: u32 = 0;
+        var win: u64 = 0;
+        var sx: f32 = 0;
+        var sy: f32 = 0;
+        // Held buttons keep the pointer where they were pressed (implicit grab).
+        if (self.scene.windowAt(x, y)) |pw| {
+            if (self.getWindowById(pw.win_id)) |w| if (w.mapped) {
+                client = w.client_idx;
+                sid = self.surfaceObjId(w);
+                win = w.id;
+                sx = x - @as(f32, @floatFromInt(pw.x));
+                sy = y - @as(f32, @floatFromInt(pw.y));
+            };
+        }
+        if (sid == 0) client = null;
+        if (client != self.ptr_client or sid != self.ptr_surface) {
+            if (self.ptr_client) |old| {
+                wl.sendPointerLeave(old, self.ptr_surface);
+                wl.sendPointerFrame(old);
+            }
+            self.ptr_client = client;
+            self.ptr_surface = sid;
+            self.ptr_win = win;
+            if (client) |ci| wl.sendPointerEnter(ci, sid, sx, sy);
+        } else if (client) |ci| {
+            wl.sendPointerMotion(ci, time_ms, sx, sy);
+        }
+        if (client) |ci| wl.sendPointerFrame(ci);
+    }
+
+    fn handlePointerButton(self: *Compositor, time_ms: u32, button: u32, pressed: bool) void {
+        self.showCursor();
+        const btn_mouse: u32 = 0x110;
+        const bit: u8 = if (button >= btn_mouse and button < btn_mouse + 8) @as(u8, 1) << @intCast(button - btn_mouse) else 0;
+        if (!pressed and (self.ui_buttons & bit) != 0) {
+            self.ui_buttons &= ~bit;
+            return;
+        }
+        if (pressed) {
+            if (self.scene.ui_tree.hitTest(self.nc.cursor_x, self.nc.cursor_y)) |click_id| {
+                self.ui_buttons |= bit;
+                self.events.push(.{ .kind = .ui_click, .id = click_id, .a = button });
+                return;
+            }
+            if (self.scene.windowAt(self.nc.cursor_x, self.nc.cursor_y)) |pw| {
+                if (pw.win_id != self.focused_win_id) {
+                    self.focusWindow(pw.win_id);
+                    self.events.push(.{ .kind = .window_focus, .id = pw.win_id });
+                }
+            }
+            self.updatePointerFocus(time_ms);
+        }
+        if (self.ptr_client) |ci| {
+            self.nc.wl.sendPointerButton(ci, time_ms, button, pressed);
+            self.nc.wl.sendPointerFrame(ci);
+        }
+        self.scheduleAllOutputs();
+    }
+
+    pub fn injectPointerMotion(self: *Compositor, lx: f64, ly: f64) void {
+        self.moveCursor(@floatCast(lx), @floatCast(ly), timeMs());
+        self.scheduleAllOutputs();
+    }
+
+    pub fn injectPointerButton(self: *Compositor, button: u32, pressed: bool) void {
+        self.handlePointerButton(timeMs(), button, pressed);
+    }
+
+    pub fn injectTap(self: *Compositor, fingers: u32) ?u32 {
+        const button = self.touchpad.tapButton(fingers) orelse return null;
+        const t = timeMs();
+        self.handlePointerButton(t, button, true);
+        self.handlePointerButton(t +% 1, button, false);
+        return button;
+    }
+
+    pub fn injectScroll(self: *Compositor, dy: f64) bool {
+        const ci = self.ptr_client orelse return true;
+        self.nc.wl.sendPointerAxis(ci, timeMs(), 0, @floatCast(dy));
+        self.nc.wl.sendPointerFrame(ci);
+        return true;
+    }
+
+    pub fn injectGesture(self: *Compositor, kind: GestureKind, phase: GesturePhase, fingers: u32, dx: f64, dy: f64, scale: f64, rotation: f64) bool {
+        const g: wl_server.NativeWaylandServer.Gesture = switch (kind) {
+            .swipe => .swipe,
+            .pinch => .pinch,
+            .hold => .hold,
+        };
+        if (kind == .hold and phase == .update) return false;
+        const ci = self.ptr_client orelse return true;
+        const t = timeMs();
+        switch (phase) {
+            .begin => self.nc.wl.sendGestureBegin(ci, g, t, self.ptr_surface, fingers),
+            .update => self.nc.wl.sendGestureUpdate(ci, g, t, @floatCast(dx), @floatCast(dy), @floatCast(scale), @floatCast(rotation)),
+            .end, .cancel => self.nc.wl.sendGestureEnd(ci, g, t, phase == .cancel),
+        }
+        return true;
+    }
+
+    pub fn setLid(self: *Compositor, closed: bool) void {
+        self.lid_closed = closed;
+        self.events.push(.{ .kind = .lid_toggle, .a = if (closed) 1 else 0 });
+    }
+
+    /// Touchpad settings for evdev's gesture engine; the touchpads open now.
+    pub fn setTouchpad(self: *Compositor, t: touchpad_mod.Config) u32 {
+        self.touchpad = t;
+        self.nc.tp_cfg = t;
+        var n: u32 = 0;
+        for (self.nc.evdev_mgr.slots) |s| {
+            if (s.used and s.dev.kind == .touchpad) n += 1;
+        }
+        return n;
+    }
+
+    // ---- views (hal/types.zig) ----
+
+    fn outputInfo(self: *const Compositor) types.OutputInfo {
+        return .{
+            .name = self.output_name,
+            .enabled = self.nc.wl.output_power_mode != 0,
+            .internal = self.internal,
+            .primary = true,
+            .w = self.nc.wl.output_w,
+            .h = self.nc.wl.output_h,
+            .scale = self.scale,
+        };
+    }
+
+    /// The one output NativeCompositor drives.
+    pub fn outputInfos(self: *Compositor, buf: *[limits.outputs_max]types.OutputInfo) []types.OutputInfo {
+        if (self.nc.out.mode == .none and self.nc.drm.fd < 0 and self.nc.wl.output_w <= 0) return buf[0..0];
+        buf[0] = self.outputInfo();
+        return buf[0..1];
+    }
+
+    pub fn primaryOutput(self: *Compositor) ?types.OutputInfo {
+        return self.outputInfo();
+    }
+
+    pub fn cursorPos(self: *const Compositor) ?[2]f64 {
+        return .{ self.nc.cursor_x, self.nc.cursor_y };
+    }
+
+    /// The cursor is the client's or none; segel draws no cursor plane.
+    pub fn cursorInfos(self: *Compositor, buf: []types.CursorInfo) []types.CursorInfo {
+        if (buf.len == 0) return buf[0..0];
+        buf[0] = .{ .enabled = true, .visible = !self.cursor_hidden, .x = self.nc.cursor_x, .y = self.nc.cursor_y };
+        return buf[0..1];
+    }
+
+    pub fn lockSoftwareCursors(_: *Compositor, _: bool) void {}
+
+    /// One output only: no headless hotplug.
+    pub fn addHeadlessOutput(_: *Compositor, _: u32, _: u32) bool {
+        return false;
+    }
+
+    pub fn removeOutput(_: *Compositor, _: i64) bool {
+        return false;
+    }
+
+    pub fn popupState(self: *const Compositor) types.PopupState {
+        var n: u32 = 0;
+        for (self.nc.wl.popups) |p| {
+            if (p.used) n += 1;
+        }
+        return .{ .mapped = n, .grab = false };
+    }
+};

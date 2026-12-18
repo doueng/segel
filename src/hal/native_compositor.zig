@@ -27,6 +27,7 @@ const hotswap = @import("../hotswap.zig");
 const egl = @import("../native/egl_gles.zig");
 const dl = @import("../native/draw_list.zig");
 const font = @import("../render/font.zig");
+const ui = @import("../render/ui.zig");
 
 pub const Config = struct {
     output_w: i32 = 2560,
@@ -295,6 +296,28 @@ pub const OutputRenderer = struct {
     /// While the session is locked (ext-session-lock) it shows only the lock
     /// surface over the whole output, or black, so no window's pixels leak.
     pub fn compose(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: i32) void {
+        self.composeWith(wl, pool, wins, @floatFromInt(@max(scale, 1)), 0, .{}, null);
+    }
+
+    /// Which wl_server surface slot shows window `win_id` (null: none yet).
+    /// The default is the standalone compositor's: window id = toplevel slot + 1.
+    pub const SurfaceOf = struct {
+        ctx: ?*const anyopaque = null,
+        func: ?*const fn (ctx: ?*const anyopaque, wl: *const wl_server.NativeWaylandServer, win_id: u64) ?u16 = null,
+
+        fn get(self: SurfaceOf, wl: *const wl_server.NativeWaylandServer, win_id: u64) ?u16 {
+            if (self.func) |f| return f(self.ctx, wl, win_id);
+            const ti = win_id -% 1;
+            if (ti >= wl.toplevels.len) return null;
+            return wl.toplevels[ti].surface_idx;
+        }
+    };
+
+    /// compose at a fractional `scale` (logical to physical px) with windows'
+    /// corners rounded to `radius` logical px, finding each window's surface
+    /// with `surface_of`, then `ui_tree` (segel's tab bars, launcher,
+    /// notifications, hints) over the windows.
+    pub fn composeWith(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: f32, radius: f32, surface_of: SurfaceOf, ui_tree: ?*const ui.UiTree) void {
         self.locked = wl.session_locked;
         if (self.locked) {
             self.list.reset(self.width, self.height, lock_clear);
@@ -303,7 +326,7 @@ pub const OutputRenderer = struct {
             return;
         }
         self.list.reset(self.width, self.height, self.clear);
-        const s: f32 = @floatFromInt(@max(scale, 1));
+        const s: f32 = if (scale > 0) scale else 1;
         const images: dl.ImageLookup = if (self.gpu_ready) .{ .ctx = @ptrCast(pool), .find = imageLookup } else .{};
         for (wins) |w| {
             const rect: dl.Rect = .{
@@ -316,12 +339,11 @@ pub const OutputRenderer = struct {
                 self.list.addSgtg2(.{ .surface_id = snap.surface_id, .hdr = &snap.slab.hdr, .meta = snap.res.meta, .slot = snap.res.slot }, rect, 1.0, self.atlas, images);
                 continue;
             }
-            const ti = w.win_id -% 1;
-            if (ti >= wl.toplevels.len) continue;
-            const sidx = wl.toplevels[ti].surface_idx;
+            const sidx = surface_of.get(wl, w.win_id) orelse continue;
             if (sidx >= wl.surfaces.len or !wl.surfaces[sidx].used) continue;
-            self.list.addSurface(sidx, rect, true, 0);
+            self.list.addSurface(sidx, rect, true, if (w.fullscreen) 0 else radius * s);
         }
+        if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas);
     }
 
     /// Execute the draw list. On DRM (`drm` with a selected pipe) draw into a
@@ -549,8 +571,19 @@ fn dmabufDesc(b: *const wl_server.Buffer) egl.DmabufDesc {
     return d;
 }
 
+/// A window manager over the native stack (full segel, native_adapter.zig):
+/// it gets every input event instead of the focused client, places the
+/// windows itself, and composes the frame. Null keeps the standalone
+/// behaviour (focus the first toplevel, tile side by side, compose them).
+pub const Policy = struct {
+    ctx: *anyopaque,
+    input: *const fn (ctx: *anyopaque, events: []const evdev.EmittedEvent) void,
+    compose: *const fn (ctx: *anyopaque) void,
+};
+
 pub const NativeCompositor = struct {
     epoll_fd: i32 = -1,
+    policy: ?Policy = null,
     sgtg2_watcher: EpollFdWatcher = .{},
     wl: wl_server.NativeWaylandServer = .{},
     drm: drm_dcp.DrmDevice = .{},
@@ -843,6 +876,10 @@ pub const NativeCompositor = struct {
         }
     }
 
+    fn deliverInput(self: *NativeCompositor, events: []const evdev.EmittedEvent) void {
+        if (self.policy) |p| p.input(p.ctx, events) else self.routeInputEvents(events);
+    }
+
     fn syncSceneLayout(self: *NativeCompositor) usize {
         var wins: [wl_server.MAX_TOPLEVELS]scene_mod.PlacedWindow = undefined;
         var count: usize = 0;
@@ -922,7 +959,7 @@ pub const NativeCompositor = struct {
                 .frame => {},
             }
         }
-        if (n > 0 and self.session_active) self.routeInputEvents(evs[0..n]);
+        if (n > 0 and self.session_active) self.deliverInput(evs[0..n]);
 
         if (self.wl.takeActivation()) |act| {
             if (act.focus and !self.wl.session_locked) {
@@ -998,7 +1035,7 @@ pub const NativeCompositor = struct {
             var in_buf: [64]evdev.EmittedEvent = undefined;
             const n_in = self.evdev_mgr.pollEvents(0, self.tp_cfg, self.user_speed, self.natural_scroll, &in_buf);
             stats.input_events = n_in;
-            if (n_in > 0) self.routeInputEvents(in_buf[0..n_in]);
+            if (n_in > 0) self.deliverInput(in_buf[0..n_in]);
         }
 
         // 4. Wayland client wire protocol dispatch
@@ -1013,7 +1050,7 @@ pub const NativeCompositor = struct {
         }
 
         // 6. Scene sync + DRM page-flip event drain
-        stats.active_toplevels = self.syncSceneLayout();
+        stats.active_toplevels = if (self.policy == null) self.syncSceneLayout() else self.placed_count;
         if (self.drm.fd >= 0) {
             var drm_evs: [8]drm_dcp.DrmEvent = undefined;
             const n_drm = self.drm.readEvents(&drm_evs);
@@ -1041,7 +1078,7 @@ pub const NativeCompositor = struct {
             if (stats.sgtg2_woke) self.out.dirty = true;
             if (self.out.dirty) {
                 self.sgtg2.uploadPendingImages();
-                self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
+                if (self.policy) |p| p.compose(p.ctx) else self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
                 stats.frame = self.out.render(if (self.drm.fd >= 0) &self.drm else null);
                 // Without a KMS flip to wait for, the frame is shown once rendered.
                 if (self.drm.fd < 0) _ = self.wl.presentFeedback(monoNs(), 0, self.frame_count, 0);

@@ -28,76 +28,14 @@ const touchpad_mod = @import("../input/touchpad.zig");
 const presence = @import("presence.zig");
 const wl_hooks = @import("wl_hooks_malm.zig");
 
-pub const BackendMode = enum {
-    auto,
-    nested,
-    headless,
-};
-
-pub const EventKind = @import("../bridge/codecs_malm.zig").EventKind;
-
-pub const Event = struct {
-    kind: EventKind = .window_map,
-    id: u64 = 0, // win_id, binding_id, leader_node_id, click_id, client_idx
-    a: u32 = 0, // keycode, urgency, lid_closed, etc.
-    b: u32 = 0, // mods, pressed, etc.
-    text_buf: [512]u8 = @splat(0),
-    text_len: usize = 0,
-    extra_buf: [256]u8 = @splat(0),
-    extra_len: usize = 0,
-
-    pub fn setText(self: *Event, s: []const u8) void {
-        const n = @min(s.len, self.text_buf.len);
-        @memcpy(self.text_buf[0..n], s[0..n]);
-        self.text_len = n;
-    }
-
-    pub fn setExtra(self: *Event, s: []const u8) void {
-        const n = @min(s.len, self.extra_buf.len);
-        @memcpy(self.extra_buf[0..n], s[0..n]);
-        self.extra_len = n;
-    }
-
-    pub fn textSlice(self: *const Event) []const u8 {
-        return self.text_buf[0..self.text_len];
-    }
-
-    pub fn extraSlice(self: *const Event) []const u8 {
-        return self.extra_buf[0..self.extra_len];
-    }
-};
-
-pub const ipc_payload_slots: usize = 8;
-pub const ipc_payload_cap: usize = 65536;
-
-pub const IpcPayloadSlot = struct {
-    used: bool = false,
-    len: usize = 0,
-    buf: [ipc_payload_cap]u8 = undefined,
-};
-
-/// Grows to `limits.event_queue_max` events, so a burst of window or input
-/// events (128 windows closing at once is 384 of them) is never cut short.
-/// IPC requests are held back at `limits.ipc_events_max` (see onIpcLine).
-pub const EventQueue = struct {
-    ring: ring_mod.Ring(Event, limits.event_queue_initial, limits.event_queue_max) = .{},
-    dropped: u64 = 0,
-
-    pub fn push(self: *EventQueue, ev: Event) void {
-        if (!self.ring.push(ev, std.heap.c_allocator)) {
-            self.dropped += 1;
-            if (self.dropped == 1) std.debug.print("segel: event queue full at {d}; dropping events\n", .{limits.event_queue_max});
-        }
-    }
-
-    pub fn pop(self: *EventQueue) ?Event {
-        return self.ring.pop();
-    }
-
-    pub fn len(self: *const EventQueue) usize {
-        return self.ring.count;
-    }
-};
+const types = @import("types.zig");
+pub const BackendMode = types.BackendMode;
+pub const EventKind = types.EventKind;
+pub const Event = types.Event;
+pub const ipc_payload_slots = types.ipc_payload_slots;
+pub const ipc_payload_cap = types.ipc_payload_cap;
+pub const IpcPayloadSlot = types.IpcPayloadSlot;
+pub const EventQueue = types.EventQueue;
 
 pub const Window = struct {
     used: bool = false,
@@ -2547,10 +2485,120 @@ pub const Compositor = struct {
         return true;
     }
 
+    // ---- The backend HAL's views (hal/types.zig), what natives reads ----
+
+    fn outputInfoOf(self: *Compositor, slot: *OutputSlot, prim: ?*OutputSlot) ?types.OutputInfo {
+        _ = self;
+        if (!slot.used) return null;
+        const out = slot.wlr_output orelse return null;
+        return .{
+            .name = if (out.name != null) std.mem.span(out.name) else "",
+            .enabled = out.enabled,
+            .internal = slot.internal,
+            .primary = prim == slot,
+            .w = @intCast(out.width),
+            .h = @intCast(out.height),
+            .scale = slot.scale,
+        };
+    }
+
+    /// The outputs in slot order, into BUF.
+    pub fn outputInfos(self: *Compositor, buf: *[limits.outputs_max]types.OutputInfo) []types.OutputInfo {
+        const prim = self.primarySlot();
+        var n: usize = 0;
+        for (&self.outputs) |*slot| {
+            const info = self.outputInfoOf(slot, prim) orelse continue;
+            buf[n] = info;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    /// The primary output: the panel, or the monitor when the lid is closed.
+    pub fn primaryOutput(self: *Compositor) ?types.OutputInfo {
+        const slot = self.primarySlot() orelse return null;
+        return self.outputInfoOf(slot, slot);
+    }
+
+    /// The size a window drew itself at, logical: its xdg geometry when the
+    /// client sets one (its buffer may carry a shadow), else its buffer.
+    pub fn windowDrawnSize(self: *Compositor, win_id: u64) [2]i32 {
+        const w = self.getWindowById(win_id) orelse return .{ 0, 0 };
+        const tl = w.toplevel orelse return .{ 0, 0 };
+        const g = tl.*.base.*.geometry;
+        return .{
+            if (g.width > 0) g.width else tl.*.base.*.surface.*.current.width,
+            if (g.height > 0) g.height else tl.*.base.*.surface.*.current.height,
+        };
+    }
+
+    pub fn cursorPos(self: *const Compositor) ?[2]f64 {
+        const cur = self.cursor orelse return null;
+        return .{ cur.x, cur.y };
+    }
+
+    /// Every output's cursor planes, into BUF.
+    pub fn cursorInfos(self: *Compositor, buf: []types.CursorInfo) []types.CursorInfo {
+        var n: usize = 0;
+        for (&self.outputs) |*slot| {
+            if (!slot.used) continue;
+            const out = slot.wlr_output orelse continue;
+            var link: ?*c.wl_list = out.cursors.next;
+            while (link != null and link.? != &out.cursors and n < buf.len) {
+                const oc: *c.wlr_output_cursor = @fieldParentPtr("link", link.?);
+                link = link.?.next;
+                buf[n] = .{
+                    .enabled = oc.enabled,
+                    .visible = oc.visible,
+                    .hw = oc == out.hardware_cursor,
+                    .has_tex = oc.texture != null,
+                    .w = @intCast(oc.width),
+                    .h = @intCast(oc.height),
+                    .x = oc.x,
+                    .y = oc.y,
+                };
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    pub fn lockSoftwareCursors(self: *Compositor, lock: bool) void {
+        for (&self.outputs) |*slot| {
+            if (!slot.used) continue;
+            if (slot.wlr_output) |out| c.wlr_output_lock_software_cursors(out, lock);
+        }
+    }
+
+    /// Plug in a headless output of W x H pixels; false outside --headless.
+    pub fn addHeadlessOutput(self: *Compositor, w: u32, h: u32) bool {
+        if (self.mode != .headless) return false;
+        const backend = self.backend orelse return false;
+        return c.wlr_headless_add_output(backend, w, h) != null;
+    }
+
+    /// Unplug the I-th output in use (negative counts from the last); false
+    /// outside --headless or when there is no such output.
+    pub fn removeOutput(self: *Compositor, want: i64) bool {
+        if (self.mode != .headless) return false;
+        var used: [limits.outputs_max]*c.wlr_output = undefined;
+        var n: usize = 0;
+        for (&self.outputs) |*slot| {
+            if (slot.used) if (slot.wlr_output) |out| {
+                used[n] = out;
+                n += 1;
+            };
+        }
+        const i: i64 = if (want < 0) @as(i64, @intCast(n)) + want else want;
+        if (i < 0 or i >= @as(i64, @intCast(n))) return false;
+        c.wlr_output_destroy(used[@intCast(i)]);
+        return true;
+    }
+
     /// How many popups are mapped, and whether the seat's pointer is held by
     /// a grab (a popup's): for tests of the rule that no grab outlives its
     /// popup.
-    pub fn popupState(self: *const Compositor) struct { mapped: u32, grab: bool } {
+    pub fn popupState(self: *const Compositor) types.PopupState {
         var n: u32 = 0;
         for (&self.popups) |*slot| {
             if (!slot.used) continue;
@@ -2992,8 +3040,8 @@ pub const Compositor = struct {
         c.wlr_pointer_gestures_v1_send_hold_end(g, seat, ev.time_msec, ev.cancelled);
     }
 
-    pub const GestureKind = enum { swipe, pinch, hold };
-    pub const GesturePhase = enum { begin, update, end, cancel };
+    pub const GestureKind = types.GestureKind;
+    pub const GesturePhase = types.GesturePhase;
 
     /// A touchpad gesture as if libinput had sent it, emitted on the cursor's
     /// signals so it takes a real one's path (for tests and scripts). UPDATE

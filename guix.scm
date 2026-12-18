@@ -1,7 +1,15 @@
 ;; segel for Guix: `guix build -f guix.scm` builds bin/segel from this checkout
-;; and a snabb checkout, dynamically linked against wlroots 0.20, Mesa,
-;; FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libinput, libxkbcommon, and D-Bus, with snabb's
-;; pre-booted core image appended for ~1 ms Clojure startup.
+;; and a snabb checkout, dynamically linked against wlroots 0.20 (with
+;; libliftoff), wayland-server, libinput, libxkbcommon, pixman, libdrm and Mesa,
+;; with snabb's pre-booted core image appended for ~1 ms Clojure startup.
+;; Text, images and D-Bus are pure Zig, so no FreeType, fontconfig, HarfBuzz,
+;; libjpeg-turbo or libdbus is linked.
+;;
+;; segel-native (below) is the same segel on segel's own Wayland server, DRM
+;; and evdev stack (-Dbackend=native_full): it links only libc, EGL, GLESv2
+;; and gbm, so Mesa is its one input. The file still returns segel until the
+;; native stack is flipped to on hardware; build segel-native with
+;;   guix build -e '(begin (load "/path/to/segel/guix.scm") segel-native)'
 (use-modules (guix packages)
              (guix gexp)
              (guix git-download)
@@ -224,5 +232,24 @@ scanout), declarative Clojure window trees and first-class tab groups, a
 Quint-verified input router, and built-in overlays: tab bars, notifications,
 a launcher and window hints.")
     (license license:expat)))
+
+;; Full segel on NativeCompositor: no wlroots, wayland-server, libinput,
+;; xkbcommon, pixman, libdrm or wayland-scanner, so Mesa (EGL, GLESv2, gbm)
+;; is the only input.
+(define-public segel-native
+  (package/inherit segel
+    (name "segel-native")
+    (native-inputs '())
+    (inputs (list mesa))
+    (arguments
+     (substitute-keyword-arguments (package-arguments segel)
+       ((#:zig-build-flags flags)
+        #~(append #$flags (list "-Dbackend=native_full" "-Dnative_gpu=true")))))
+    (synopsis "segel on its own Wayland server, DRM and evdev stack")
+    (description
+     "segel-native is segel built with -Dbackend=native_full: the same Clojure
+window manager, IPC, overlays and SGTG v2 over segel's pure-Zig Wayland server,
+DRM/KMS output and evdev input.  It links only libc and Mesa's EGL, GLESv2 and
+gbm.")))
 
 segel

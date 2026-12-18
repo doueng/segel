@@ -226,6 +226,32 @@ run_in_env zig build -p build --release -Dstrip=true
 echo "== 2b. Guix recipe build (guix build -f guix.scm)"
 guix_recipe_build
 
+echo "== 2c. C-lib-free segel (-Dbackend=native_full): soft and GPU builds link no wlroots,"
+echo "   wayland-server, libinput, xkbcommon, pixman or libdrm; a tagged client maps, tiles, focuses,"
+echo "   answers segel ctl, renders its pixels and closes (test/native_full_e2e.clj)"
+NF_DIR=$(mktemp -d /tmp/segel-native-full-XXXXXX)
+run_in_env sh -c '
+  set -e
+  mkdir -p build
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen $WP/staging/xdg-activation/xdg-activation-v1.xml xdg-activation-v1
+  gen $WP/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml xdg-toplevel-tag-v1
+  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c build/xdg-toplevel-tag-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/scene_client
+  for gpu in false true; do
+    out="$1/gpu-$gpu"
+    zig build -p "$out" -Dbackend=native_full -Dnative_gpu=$gpu --release=safe
+    if readelf -d "$out/segel" | grep NEEDED | grep -E "wlroots|wayland-server|libinput|xkbcommon|pixman|libdrm"; then
+      echo "FAIL: native_full (gpu=$gpu) links a library it must not"; exit 1
+    fi
+    mkdir -p -m 700 "$1/rt-$gpu"
+    env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$1/rt-$gpu" XDG_STATE_HOME="$1/state-$gpu" SEGEL_SCENE_CLIENT=build/scene_client \
+      SEGEL_BIN="$out/segel" NATIVE_FULL_SHOT="$1/frame-$gpu.ppm" \
+      "$out/segel" --headless-eval "(load-file \"test/native_full_e2e.clj\")"
+  done
+' sh "$NF_DIR"
+
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
 run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
 
@@ -276,8 +302,9 @@ run_in_env sh -c '
   gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
   gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
   gen $WP/staging/xdg-activation/xdg-activation-v1.xml xdg-activation-v1
+  gen $WP/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml xdg-toplevel-tag-v1
   WL=$(pkg-config --cflags --libs wayland-client)
-  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c $WL -o build/scene_client
+  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c build/xdg-toplevel-tag-v1-client-protocol.c $WL -o build/scene_client
   zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
   set -o pipefail  # a failed gate must fail the check, not tail
   XDG_STATE_HOME="$1/state" SMOOTH_OUT="$1" SMOOTH_GATE=1 SEGEL_SCENE_CLIENT=build/scene_client ./build/segel --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20

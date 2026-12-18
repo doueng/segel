@@ -10,6 +10,7 @@ const std = @import("std");
 const sgtg2 = @import("sgtg2");
 const sgtg2_core = @import("../render/sgtg2_core.zig");
 const font = @import("../render/font.zig");
+const ui = @import("../render/ui.zig");
 
 /// Straight (non-premultiplied) RGBA in 0..1.
 pub const Color = struct {
@@ -335,6 +336,40 @@ pub const DrawList = struct {
         }
 
         self.addSgtg2Images(frame.surface_id, imgs, 2, win, scroll_x, scroll_y, opacity, images);
+    }
+
+    /// segel's own UI (tab bars, launcher, notifications, which-key, hints),
+    /// a flexbox tree solved in logical px, drawn at `scale` over the windows:
+    /// each card a rounded rect with its border (its drop shadow and :blur
+    /// glass are the GLES renderer's in gpu.zig, not here), then each text run
+    /// on one baseline, clipped to its box. `atlas` null leaves the text out.
+    pub fn addUiTree(self: *DrawList, tree: *const ui.UiTree, scale: f32, atlas: ?*font.FontAtlas) void {
+        const out = self.output();
+        for (tree.quads[0..tree.quads_len]) |q| {
+            if (q.opacity <= 0.001) continue;
+            const r: Rect = .{ .x = q.x * scale, .y = q.y * scale, .w = q.w * scale, .h = q.h * scale };
+            self.addRect(.{
+                .rect = r,
+                .radius = q.radius * scale,
+                .border_w = q.border_w * scale,
+                .fill = .{ .r = q.fill.r, .g = q.fill.g, .b = q.fill.b, .a = q.fill.a * q.opacity },
+                .border = .{ .r = q.border.r, .g = q.border.g, .b = q.border.b, .a = q.border.a * q.opacity },
+                .clip = out,
+            });
+        }
+        const a = atlas orelse return;
+        for (tree.runs[0..tree.runs_len]) |run| {
+            const text = ui.textSlice(tree, run.text_off, run.text_len);
+            const px: u16 = @intFromFloat(@max(8.0, @round(run.font_size * scale)));
+            const box: Rect = .{ .x = run.x * scale, .y = run.y * scale, .w = run.w * scale, .h = run.h * scale };
+            const base_y = @round((run.y + run.h * 0.5 + run.font_size * 0.35) * scale);
+            const color: Color = .{ .r = run.color.r, .g = run.color.g, .b = run.color.b, .a = run.color.a };
+            var it = a.layout(text, px, run.bold);
+            while (it.next()) |p| {
+                if (p.pen_x > box.w) break;
+                self.addGlyphInfo(p.g, @round(box.x + p.pen_x), base_y, color, box);
+            }
+        }
     }
 
     fn addGlyphInfo(self: *DrawList, g: font.GlyphInfo, pen_x: f32, base_y: f32, color: Color, clip: Rect) void {

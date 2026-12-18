@@ -33,6 +33,7 @@
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
+#include "xdg-toplevel-tag-v1-client-protocol.h"
 
 struct app {
     struct wl_display *display;
@@ -42,6 +43,7 @@ struct app {
     struct wl_seat *seat;
     struct wl_keyboard *kbd;
     struct xdg_activation_v1 *activation;
+    struct xdg_toplevel_tag_manager_v1 *tag_mgr;
     uint32_t key_serial;        /* serial of the last key event, for tokens */
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
@@ -206,6 +208,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
         xdg_wm_base_add_listener(a->wm_base, &wm_base_listener, a);
     } else if (strcmp(iface, xdg_activation_v1_interface.name) == 0) {
         a->activation = wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1);
+    } else if (strcmp(iface, xdg_toplevel_tag_manager_v1_interface.name) == 0) {
+        a->tag_mgr = wl_registry_bind(reg, name, &xdg_toplevel_tag_manager_v1_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
         a->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
         wl_seat_add_listener(a->seat, &seat_listener, a);
@@ -267,6 +271,9 @@ int main(int argc, char **argv) {
     xdg_toplevel_add_listener(a.toplevel, &toplevel_listener, &a);
     xdg_toplevel_set_app_id(a.toplevel, argv[1]);
     xdg_toplevel_set_title(a.toplevel, argv[2]);
+    /* SCENE_TAG=T: a stable xdg_toplevel_tag_v1 tag, as kaj sets its pane ids. */
+    if (getenv("SCENE_TAG") && a.tag_mgr)
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(a.tag_mgr, a.toplevel, getenv("SCENE_TAG"));
     wl_surface_commit(a.surface);
 
     char line[512];

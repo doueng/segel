@@ -15,8 +15,8 @@ const Value = api.value.Value;
 const E = api.err.Error;
 
 const limits = @import("../limits.zig");
-const c = @import("../c.zig").c;
-const comp_mod = @import("../hal/compositor.zig");
+const comp_mod = @import("../hal/backend.zig").comp_mod;
+const hal = @import("../hal/types.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
 const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
@@ -149,12 +149,9 @@ fn outputSizeF(args: []Value) E!Value {
     var lh: i32 = limits.m1_logical_height;
     var sc: f32 = limits.m1_scale;
     // The primary output's: the panel, or the monitor when the lid is closed.
-    if (comp.primarySlot()) |slot| {
-        if (slot.wlr_output) |out| {
-            sc = slot.scale;
-            lw = @intFromFloat(@round(@as(f32, @floatFromInt(out.width)) / sc));
-            lh = @intFromFloat(@round(@as(f32, @floatFromInt(out.height)) / sc));
-        }
+    if (comp.primaryOutput()) |o| {
+        sc = o.scale;
+        lw, lh = o.logical();
     }
     return api.coll.vectorFrom(&.{
         Value.makeFix(lw),
@@ -168,18 +165,16 @@ fn outputsF(args: []Value) E!Value {
     try arity(args, 0, "outputs");
     var items: [limits.outputs_max]Value = undefined;
     var n: usize = 0;
-    const prim = comp.primarySlot();
-    for (&comp.outputs) |*slot| {
-        if (!slot.used) continue;
-        const out = slot.wlr_output orelse continue;
+    var infos: [limits.outputs_max]hal.OutputInfo = undefined;
+    for (comp.outputInfos(&infos)) |o| {
         items[n] = try api.coll.mapFromKvs(&.{
-            try kwV("name"),     try strV(if (out.name != null) std.mem.span(out.name) else ""),
-            try kwV("enabled"),  if (out.enabled) Value.true else Value.false,
-            try kwV("internal"), if (slot.internal) Value.true else Value.false,
-            try kwV("primary"),  if (prim == slot) Value.true else Value.false,
-            try kwV("w"),        Value.makeFix(@intCast(out.width)),
-            try kwV("h"),        Value.makeFix(@intCast(out.height)),
-            try kwV("scale"),    try dblV(slot.scale),
+            try kwV("name"),     try strV(o.name),
+            try kwV("enabled"),  if (o.enabled) Value.true else Value.false,
+            try kwV("internal"), if (o.internal) Value.true else Value.false,
+            try kwV("primary"),  if (o.primary) Value.true else Value.false,
+            try kwV("w"),        Value.makeFix(o.w),
+            try kwV("h"),        Value.makeFix(o.h),
+            try kwV("scale"),    try dblV(o.scale),
         }, false);
         n += 1;
     }
@@ -207,9 +202,7 @@ fn addHeadlessOutputF(args: []Value) E!Value {
     try arity(args, 2, "add-headless-output!");
     const w: c_uint = @intCast(std.math.clamp(try asInt(args[0], "add-headless-output!"), 1, 8192));
     const h: c_uint = @intCast(std.math.clamp(try asInt(args[1], "add-headless-output!"), 1, 8192));
-    if (comp.mode != .headless) return .false;
-    const backend = comp.backend orelse return .false;
-    return if (c.wlr_headless_add_output(backend, w, h) != null) .true else .false;
+    return if (comp.addHeadlessOutput(w, h)) .true else .false;
 }
 
 /// (gesture! kind phase fingers dx dy scale rotation): a touchpad gesture as if
@@ -293,20 +286,7 @@ fn idleStateF(args: []Value) E!Value {
 /// monitor that goes away. False outside --headless or when no such output.
 fn removeOutputF(args: []Value) E!Value {
     try arity(args, 1, "remove-output!");
-    if (comp.mode != .headless) return .false;
-    const want = try asInt(args[0], "remove-output!");
-    var used: [limits.outputs_max]*c.wlr_output = undefined;
-    var n: usize = 0;
-    for (&comp.outputs) |*slot| {
-        if (slot.used) if (slot.wlr_output) |out| {
-            used[n] = out;
-            n += 1;
-        };
-    }
-    const i: i64 = if (want < 0) @as(i64, @intCast(n)) + want else want;
-    if (i < 0 or i >= @as(i64, @intCast(n))) return .false;
-    c.wlr_output_destroy(used[@intCast(i)]);
-    return .true;
+    return if (comp.removeOutput(try asInt(args[0], "remove-output!"))) .true else .false;
 }
 
 fn focusF(args: []Value) E!Value {
@@ -353,17 +333,7 @@ fn sceneWindowsF(args: []Value) E!Value {
     var items: [limits.layout_rects_max]Value = undefined;
     var n: usize = 0;
     for (comp.scene.active_wins[0..comp.scene.active_len]) |pw| {
-        var dw: i32 = 0;
-        var dh: i32 = 0;
-        if (comp.getWindowById(pw.win_id)) |w| {
-            if (w.toplevel) |tl| {
-                // The window geometry when the client sets one (its buffer may
-                // carry a shadow around it), else the buffer.
-                const g = tl.*.base.*.geometry;
-                dw = if (g.width > 0) g.width else tl.*.base.*.surface.*.current.width;
-                dh = if (g.height > 0) g.height else tl.*.base.*.surface.*.current.height;
-            }
-        }
+        const dw, const dh = comp.windowDrawnSize(pw.win_id);
         items[n] = try api.coll.mapFromKvs(&.{
             try kwV("id"),         Value.makeFix(@intCast(pw.win_id)),
             try kwV("x"),          Value.makeFix(pw.x),
@@ -592,42 +562,31 @@ fn injectButtonF(args: []Value) E!Value {
 
 fn cursorPosF(args: []Value) E!Value {
     try arity(args, 0, "cursor-pos");
-    if (comp.cursor) |cur| {
-        return api.coll.vectorFrom(&.{ try dblV(cur.x), try dblV(cur.y) });
+    if (comp.cursorPos()) |p| {
+        return api.coll.vectorFrom(&.{ try dblV(p[0]), try dblV(p[1]) });
     }
     return api.coll.vectorFrom(&.{ try dblV(0.0), try dblV(0.0) });
 }
 
 fn cursorInfoF(args: []Value) E!Value {
     try arity(args, 0, "cursor-info");
-    var cx: f64 = 0;
-    var cy: f64 = 0;
-    if (comp.cursor) |cur| {
-        cx = cur.x;
-        cy = cur.y;
-    }
+    const cx, const cy = comp.cursorPos() orelse .{ 0, 0 };
     var list: [16]Value = undefined;
-    var n: usize = 0;
-    for (comp.outputs) |slot| {
-        if (!slot.used) continue;
-        const out = slot.wlr_output orelse continue;
-        var link: ?*c.wl_list = out.cursors.next;
-        while (link != null and link.? != &out.cursors and n < 16) {
-            const oc: *c.wlr_output_cursor = @fieldParentPtr("link", link.?);
-            link = link.?.next;
-            list[n] = try api.coll.mapFromKvs(&.{
-                try kwV("enabled"), if (oc.enabled) .true else .false,
-                try kwV("visible"), if (oc.visible) .true else .false,
-                try kwV("hw"),      if (oc == out.hardware_cursor) .true else .false,
-                try kwV("has-tex"), if (oc.texture != null) .true else .false,
-                try kwV("w"),       Value.makeFix(@intCast(oc.width)),
-                try kwV("h"),       Value.makeFix(@intCast(oc.height)),
-                try kwV("x"),       try dblV(oc.x),
-                try kwV("y"),       try dblV(oc.y),
-            }, false);
-            n += 1;
-        }
+    var cbuf: [16]hal.CursorInfo = undefined;
+    const curs = comp.cursorInfos(&cbuf);
+    for (curs, 0..) |oc, i| {
+        list[i] = try api.coll.mapFromKvs(&.{
+            try kwV("enabled"), if (oc.enabled) .true else .false,
+            try kwV("visible"), if (oc.visible) .true else .false,
+            try kwV("hw"),      if (oc.hw) .true else .false,
+            try kwV("has-tex"), if (oc.has_tex) .true else .false,
+            try kwV("w"),       Value.makeFix(oc.w),
+            try kwV("h"),       Value.makeFix(oc.h),
+            try kwV("x"),       try dblV(oc.x),
+            try kwV("y"),       try dblV(oc.y),
+        }, false);
     }
+    const n = curs.len;
     return api.coll.mapFromKvs(&.{
         try kwV("x"),       try dblV(cx),
         try kwV("y"),       try dblV(cy),
@@ -638,13 +597,7 @@ fn cursorInfoF(args: []Value) E!Value {
 
 fn lockSoftwareCursorsF(args: []Value) E!Value {
     try arity(args, 1, "lock-software-cursors!");
-    const lock = asBool(args[0]);
-    for (comp.outputs) |slot| {
-        if (!slot.used) continue;
-        if (slot.wlr_output) |out| {
-            c.wlr_output_lock_software_cursors(out, lock);
-        }
-    }
+    comp.lockSoftwareCursors(asBool(args[0]));
     return .nil;
 }
 
@@ -706,11 +659,64 @@ fn greetdSendF(args: []Value) E!Value {
     return .true;
 }
 
+/// _exit(2): leave without the parent's atexit handlers.
+fn exitNow(status: u8) noreturn {
+    std.os.linux.exit_group(status);
+}
+
+/// execvp(3) in system calls: FILE as a path when it has a slash, else the
+/// first $PATH directory where execve(2) runs it; the errno it failed with
+/// (EACCES when some match was not executable, as execvp reports). A file
+/// execve(2) rejects as ENOEXEC (a script with no #! line) runs under /bin/sh,
+/// as execvp does.
+fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) std.posix.E {
+    const envp = sys.environZ();
+    const name = std.mem.span(file);
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return execOrSh(file, argv, envp);
+    const path = sys.getenv("PATH") orelse "/run/current-system/profile/bin:/bin:/usr/bin";
+    var saw_eacces = false;
+    var last: std.posix.E = .NOENT;
+    var dirs = std.mem.splitScalar(u8, path, ':');
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    while (dirs.next()) |d| {
+        const dir = if (d.len == 0) "." else d;
+        if (dir.len + 1 + name.len + 1 > buf.len) continue;
+        @memcpy(buf[0..dir.len], dir);
+        buf[dir.len] = '/';
+        @memcpy(buf[dir.len + 1 ..][0..name.len], name);
+        buf[dir.len + 1 + name.len] = 0;
+        last = execOrSh(@ptrCast(&buf), argv, envp);
+        switch (last) {
+            .ACCES => saw_eacces = true,
+            .NOENT, .NOTDIR, .PERM => {},
+            else => return last,
+        }
+    }
+    return if (saw_eacces) .ACCES else last;
+}
+
+/// execve(PATH, ARGV), and on ENOEXEC /bin/sh PATH ARGV[1..]; the errno
+/// (the raw syscall's: std.posix.errno would read libc's errno when it is linked).
+fn execOrSh(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) std.posix.E {
+    const e = std.os.linux.errno(std.os.linux.execve(path, argv, envp));
+    if (e != .NOEXEC) return e;
+    var sh_argv: [66:null]?[*:0]const u8 = @splat(null);
+    sh_argv[0] = "sh";
+    sh_argv[1] = path;
+    var i: usize = 1;
+    while (argv[i]) |a| : (i += 1) {
+        if (i + 1 >= sh_argv.len) return e;
+        sh_argv[i + 1] = a;
+    }
+    _ = std.os.linux.execve("/bin/sh", &sh_argv, envp);
+    return e;
+}
+
 fn spawnDetachedF(args: []Value) E!Value {
     try arity(args, 1, "spawn-detached!");
     var arg_buf: [4096]u8 = undefined;
     var off: usize = 0;
-    var argv: [33][*c]u8 = @splat(null);
+    var argv: [33:null]?[*:0]const u8 = @splat(null);
     var argc: usize = 0;
 
     var seq = try api.seq.seq(args[0]);
@@ -741,9 +747,9 @@ fn spawnDetachedF(args: []Value) E!Value {
         return .false;
     };
     if (pid1 == 0) {
-        const pid2 = sys.fork() catch c._exit(127);
-        if (pid2 > 0) c._exit(0);
-        _ = c.setsid();
+        const pid2 = sys.fork() catch exitNow(127);
+        if (pid2 > 0) exitNow(0);
+        _ = std.os.linux.setsid();
         const devnull = sys.open("/dev/null", .{ .ACCMODE = .RDWR }, 0) catch -1;
         if (devnull >= 0) {
             _ = sys.dup2(devnull, 0) catch {};
@@ -751,10 +757,9 @@ fn spawnDetachedF(args: []Value) E!Value {
             _ = sys.dup2(devnull, 2) catch {};
             if (devnull > 2) sys.close(devnull);
         }
-        _ = c.execvp(argv[0], @ptrCast(&argv[0]));
-        const err: i32 = std.c._errno().*;
+        const err: i32 = @intFromEnum(execvp(argv[0].?, &argv));
         _ = sys.write(pipe[1], std.mem.asBytes(&err)) catch {};
-        c._exit(127);
+        exitNow(127);
     }
     sys.close(pipe[1]);
     defer sys.close(pipe[0]);
@@ -950,16 +955,13 @@ fn commitUiF(args: []Value) E!Value {
     var lw: f32 = @floatFromInt(limits.m1_logical_width);
     var lh: f32 = @floatFromInt(limits.m1_logical_height);
     var scale: ?f32 = null;
-    for (comp.outputs) |slot| {
-        if (slot.used) {
-            if (slot.wlr_output) |out| {
-                lw = @as(f32, @floatFromInt(out.width)) / slot.scale;
-                lh = @as(f32, @floatFromInt(out.height)) / slot.scale;
-                measure_scale = slot.scale;
-                scale = slot.scale;
-                break;
-            }
-        }
+    var infos: [limits.outputs_max]hal.OutputInfo = undefined;
+    if (comp.outputInfos(&infos).len > 0) {
+        const o = infos[0];
+        lw = @as(f32, @floatFromInt(o.w)) / o.scale;
+        lh = @as(f32, @floatFromInt(o.h)) / o.scale;
+        measure_scale = o.scale;
+        scale = o.scale;
     }
     // Atomic SceneTransaction: while a layout barrier is pending, stage the
     // new UI tree separately so the active frame never renders the new tab bar

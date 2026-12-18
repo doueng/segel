@@ -142,6 +142,9 @@ pub const ShmPool = struct {
     fd: i32 = -1,
     size: usize = 0,
     mapped: ?[]align(std.heap.page_size_min) u8 = null,
+    /// wl_shm_pool.destroy came while buffers made from it lived: the pool
+    /// stays mapped for them (as the protocol says) until the last one goes.
+    orphaned: bool = false,
 
     /// The pool's bytes, mapped read-only on first use and again after a
     /// resize. Null when the fd is shorter than the size the client claimed
@@ -312,6 +315,13 @@ pub const Toplevel = struct {
     tag_len: usize = 0,
     description_buf: [128]u8 = @splat(0),
     description_len: usize = 0,
+    /// Its first commit came while `defer_initial_configure` held its configure back.
+    initial_committed: bool = false,
+    /// xdg_toplevel states the next configure carries besides fullscreen
+    /// and maximized: activated (keyboard focus shows) and tiled on all edges.
+    activated: bool = true,
+    tiled: bool = false,
+    suspended: bool = false,
 
     pub fn tag(self: *const Toplevel) []const u8 {
         return self.tag_buf[0..self.tag_len];
@@ -891,6 +901,10 @@ pub const NativeWaylandServer = struct {
     repeat_delay: i32 = 250,
     layout: keymap.Layout = .us,
     commit_hook: CommitHook = .{},
+    /// A window manager answers a toplevel's first commit (full segel's
+    /// initial-configure!, native_adapter.zig): the server then marks it
+    /// `initial_committed` instead of configuring it to the whole output.
+    defer_initial_configure: bool = false,
 
     clients: [MAX_CLIENTS]Client = @splat(.{}),
     pools: [MAX_POOLS]ShmPool = @splat(.{}),
@@ -1089,6 +1103,15 @@ pub const NativeWaylandServer = struct {
         var d: WlWriter = .{};
         d.putU32(id);
         cl.queueTx(d.finish(1, 1)); // wl_display.delete_id = opcode 1
+    }
+
+    /// Free pool `pi` once wl_shm_pool.destroy came and no shm buffer uses it.
+    fn releaseOrphanPool(self: *NativeWaylandServer, pi: u16) void {
+        if (pi >= self.pools.len) return;
+        const p = &self.pools[pi];
+        if (!p.used or !p.orphaned) return;
+        for (self.buffers) |b| if (b.used and b.kind == .shm and b.pool_idx == pi) return;
+        p.deinit();
     }
 
     /// Hand the commit hook what `buffer_obj_id` shows on surface `surface_idx`.
@@ -1685,7 +1708,7 @@ pub const NativeWaylandServer = struct {
         const log_h = @divTrunc(self.output_h, @max(self.output_scale, 1));
         for (&self.toplevels) |*tl| {
             if (tl.used and tl.surface_idx == slot_idx and !tl.configured) {
-                self.sendXdgConfigure(cl, tl, log_w, log_h);
+                if (self.defer_initial_configure) tl.initial_committed = true else self.sendXdgConfigure(cl, tl, log_w, log_h);
             }
         }
         for (&self.popups) |*pp| {
@@ -2103,8 +2126,19 @@ pub const NativeWaylandServer = struct {
         sendDeleteId(cl, cb_id);
     }
 
+    /// Configure toplevel slot `tl_idx` to W x H logical (0 lets the client
+    /// pick) with its `fullscreen`, `tiled`, `activated` and `suspended`
+    /// states; the serial its ack carries, or 0 when there is no such toplevel.
+    pub fn configureToplevel(self: *NativeWaylandServer, tl_idx: usize, width: i32, height: i32) u32 {
+        if (tl_idx >= self.toplevels.len) return 0;
+        const tl = &self.toplevels[tl_idx];
+        if (!tl.used or tl.client_idx >= self.clients.len or !self.clients[tl.client_idx].used) return 0;
+        self.sendXdgConfigure(&self.clients[tl.client_idx], tl, width, height);
+        return tl.last_configure_serial;
+    }
+
     fn sendXdgConfigure(self: *NativeWaylandServer, cl: *Client, tl: *Toplevel, width: i32, height: i32) void {
-        var states_buf: [4]u32 = undefined;
+        var states_buf: [9]u32 = undefined;
         var states_len: usize = 0;
         if (tl.maximized) {
             states_buf[states_len] = 1; // XDG_TOPLEVEL_STATE_MAXIMIZED
@@ -2114,8 +2148,19 @@ pub const NativeWaylandServer = struct {
             states_buf[states_len] = 2; // XDG_TOPLEVEL_STATE_FULLSCREEN
             states_len += 1;
         }
-        states_buf[states_len] = 4; // XDG_TOPLEVEL_STATE_ACTIVATED
-        states_len += 1;
+        if (tl.activated) {
+            states_buf[states_len] = 4; // XDG_TOPLEVEL_STATE_ACTIVATED
+            states_len += 1;
+        }
+        if (tl.tiled) for ([_]u32{ 5, 6, 7, 8 }) |s| { // TILED_LEFT, _RIGHT, _TOP, _BOTTOM
+            states_buf[states_len] = s;
+            states_len += 1;
+        };
+        // SUSPENDED (xdg_wm_base v6): only to clients that bound v6.
+        if (tl.suspended and (if (cl.findObj(tl.toplevel_id)) |o| o.version >= 6 else false)) {
+            states_buf[states_len] = 9;
+            states_len += 1;
+        }
 
         var tw: WlWriter = .{};
         tw.putI32(width);
@@ -2414,8 +2459,11 @@ pub const NativeWaylandServer = struct {
                         }
                     }
                 },
-                1 => { // destroy
-                    if (slot_idx < self.pools.len) self.pools[slot_idx].deinit();
+                1 => { // destroy: buffers made from the pool keep it alive
+                    if (slot_idx < self.pools.len) {
+                        self.pools[slot_idx].orphaned = true;
+                        self.releaseOrphanPool(slot_idx);
+                    }
                     destroyObj(cl, obj_id);
                 },
                 2 => { // resize(size)
@@ -2426,7 +2474,12 @@ pub const NativeWaylandServer = struct {
             },
             .buffer => {
                 if (opcode == 0) { // wl_buffer.destroy
-                    if (slot_idx < self.buffers.len) self.buffers[slot_idx].deinit();
+                    if (slot_idx < self.buffers.len) {
+                        const b = &self.buffers[slot_idx];
+                        const pool: ?u16 = if (b.used and b.kind == .shm) b.pool_idx else null;
+                        b.deinit();
+                        if (pool) |pi| self.releaseOrphanPool(pi);
+                    }
                     destroyObj(cl, obj_id);
                 }
             },
