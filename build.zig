@@ -327,8 +327,13 @@ pub const verified_malm_modules = [_][]const u8{
     "src/render/ttf_math.malm",
     "src/render/ui_motion.malm",
     "src/render/plane.malm",
+    "src/render/sgtg2_core.malm",
+    "src/render/audit_core.malm",
     "src/bridge/dbus_wire.malm",
+    "src/bridge/ipc_core.malm",
     "src/native/wl_wire.malm",
+    "src/native/sao_core.malm",
+    "src/native/draw_list_math.malm",
 };
 
 /// Each Malm source and the Zig module malm emit-module makes of it.
@@ -350,11 +355,16 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/render/emoji.malm", "src/render/emoji_malm.zig" },
     .{ "src/render/ttf_math.malm", "src/render/ttf_math_malm.zig" },
     .{ "src/render/glass.malm", "src/render/glass_malm.zig" },
+    .{ "src/render/sgtg2_core.malm", "src/render/sgtg2_core_malm.zig" },
+    .{ "src/render/audit_core.malm", "src/render/audit_core_malm.zig" },
     .{ "src/bridge/codecs.malm", "src/bridge/codecs_malm.zig" },
     .{ "src/bridge/dbus_wire.malm", "src/bridge/dbus_wire_malm.zig" },
+    .{ "src/bridge/ipc_core.malm", "src/bridge/ipc_core_malm.zig" },
     .{ "src/hal/roder.malm", "src/hal/roder_malm.zig" },
     .{ "src/hal/wl_hooks.malm", "src/hal/wl_hooks_malm.zig" },
     .{ "src/native/wl_wire.malm", "src/native/wl_wire_malm.zig" },
+    .{ "src/native/sao_core.malm", "src/native/sao_core_malm.zig" },
+    .{ "src/native/draw_list_math.malm", "src/native/draw_list_math_malm.zig" },
 };
 
 const system_libs = [_][]const u8{

@@ -12,8 +12,9 @@
 const std = @import("std");
 const sys = @import("sys");
 const scene_mod = @import("scene.zig");
+const core = @import("audit_core_malm.zig");
 
-pub const MAX_TRACKED_WINS = 64;
+pub const MAX_TRACKED_WINS = core.MAX_TRACKED_WINS;
 
 pub const FrameAudit = struct {
     enabled: bool = false,
@@ -30,16 +31,12 @@ pub const FrameAudit = struct {
     base_gap_frames: u64 = 0,
 
     // Previous frame visible window tracking (for newly-appeared / resumed detection & hole check)
-    prev_ids: [MAX_TRACKED_WINS]u64 = @splat(0),
-    prev_len: usize = 0,
+    tracked: core.TrackedWins = .{},
     prev_tiled_area: i64 = 0,
     prev_tiled_count: usize = 0,
 
     // Recent distinct layout signatures for A -> B -> A reversal detection
-    sig_hist: [3]u64 = .{ 0, 0, 0 },
-    sig_ms: [3]i64 = .{ 0, 0, 0 },
-    sig_frames: [3]u32 = .{ 0, 0, 0 },
-    sig_len: usize = 0,
+    sig_history: core.SigHistory = .{},
 
     pub fn init(self: *FrameAudit) void {
         self.* = .{};
@@ -126,63 +123,39 @@ pub const FrameAudit = struct {
             const r = if (pw.draw.w > 0 and pw.draw.h > 0) pw.draw else pw.slot();
             cur_tiled_area += @as(i64, @intFromFloat(@max(r.w, 0.0))) * @as(i64, @intFromFloat(@max(r.h, 0.0)));
         }
-        const out_area: i64 = @as(i64, @max(logical_w, 1)) * @as(i64, @max(logical_h, 1));
-        if (self.prev_tiled_count > 1 and cur_tiled_count > 0 and cur_tiled_count < self.prev_tiled_count) {
-            const covered = cur_tiled_area + ghost_area;
-            if (covered + @divTrunc(out_area * 15, 100) < self.prev_tiled_area) {
-                self.hole_frames += 1;
-            }
+        if (core.is_wallpaper_hole(
+            self.prev_tiled_count,
+            self.prev_tiled_area,
+            cur_tiled_count,
+            cur_tiled_area,
+            ghost_area,
+            logical_w,
+            logical_h,
+        )) {
+            self.hole_frames += 1;
         }
         self.prev_tiled_count = cur_tiled_count;
         self.prev_tiled_area = cur_tiled_area;
 
         // 3. Reversal check (A -> B -> A within 250 ms where B lasted <= 3 frames).
         const sig = layoutSignature(scene.active_wins[0..scene.active_len]);
-        if (self.sig_len > 0 and self.sig_hist[self.sig_len - 1] == sig) {
-            self.sig_frames[self.sig_len - 1] +|= 1;
-            self.sig_ms[self.sig_len - 1] = now_ms;
-        } else {
-            if (self.sig_len >= 2 and
-                self.sig_hist[self.sig_len - 2] == sig and
-                self.sig_frames[self.sig_len - 1] <= 3 and
-                (now_ms - self.sig_ms[self.sig_len - 2]) <= 250)
-            {
-                self.reversal_frames += 1;
-            }
-            if (self.sig_len < 3) {
-                self.sig_hist[self.sig_len] = sig;
-                self.sig_ms[self.sig_len] = now_ms;
-                self.sig_frames[self.sig_len] = 1;
-                self.sig_len += 1;
-            } else {
-                self.sig_hist[0] = self.sig_hist[1];
-                self.sig_hist[1] = self.sig_hist[2];
-                self.sig_hist[2] = sig;
-                self.sig_ms[0] = self.sig_ms[1];
-                self.sig_ms[1] = self.sig_ms[2];
-                self.sig_ms[2] = now_ms;
-                self.sig_frames[0] = self.sig_frames[1];
-                self.sig_frames[1] = self.sig_frames[2];
-                self.sig_frames[2] = 1;
-            }
+        if (self.sig_history.record(sig, now_ms)) {
+            self.reversal_frames += 1;
         }
     }
 
     /// Check whether `win_id` was absent on the previous audited frame
     /// (newly mapped, switched to, or resumed from another workspace).
     pub fn isNewlyVisible(self: *const FrameAudit, win_id: u64) bool {
-        for (self.prev_ids[0..self.prev_len]) |id| {
-            if (id == win_id) return false;
-        }
-        return true;
+        return self.tracked.isNewlyVisible(win_id);
     }
 
     /// Snapshot current visible window IDs at end of frame.
     pub fn commitVisibleIds(self: *FrameAudit, wins: []const scene_mod.PlacedWindow) void {
         if (!self.enabled) return;
-        const n = @min(wins.len, MAX_TRACKED_WINS);
-        for (0..n) |i| self.prev_ids[i] = wins[i].win_id;
-        self.prev_len = n;
+        self.tracked.clear();
+        const n = core.tracked_clamp_len(wins.len);
+        for (wins[0..n]) |pw| _ = self.tracked.push(pw.win_id);
     }
 
     /// Record a blank-pane violation (called by GLES pixel variance sampler).

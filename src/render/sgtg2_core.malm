@@ -1,0 +1,184 @@
+;; Verified pure SGTG v2 frame-helper & LRU GPU image-budget tracker.
+;; Migrated from src/render/sgtg2_core.zig with struct :invariant, (old self)
+;; postconditions, inductive loop :invariant/:variant, ^:opaque contracts,
+;; and ^:total guarantees.
+(use "../limits.malm" :as limits :zig "../limits.zig")
+
+(defconst ^u64 u64-max 0xFFFFFFFFFFFFFFFFu64)
+(defconst ^usize u16-max-usize 65535usize)
+
+(defstruct BgRun
+  [^u16 x0
+   ^u16 x1
+   ^u32 rgba])
+
+(defarray Rgba4 4 f32)
+
+;; Unpack packed little-endian RGBA u32 (R in low byte) into normalized [4]f32.
+(defn ^:total ^Rgba4 unpack-rgba [^u32 rgba]
+  (let-mut [out (uninit Rgba4)]
+    (set! (aget out 0usize) (/ (as f32 (bit-and rgba 0xFFu32)) 255.0f32))
+    (set! (aget out 1usize) (/ (as f32 (bit-and (shr rgba 8u32) 0xFFu32)) 255.0f32))
+    (set! (aget out 2usize) (/ (as f32 (bit-and (shr rgba 16u32) 0xFFu32)) 255.0f32))
+    (set! (aget out 3usize) (/ (as f32 (bit-and (shr rgba 24u32) 0xFFu32)) 255.0f32))
+    out))
+
+;; Clamp row cell count to u16 range before coalescing background runs.
+(defn ^:total ^:opaque ^usize coalesce-limit [^usize row-len]
+  {:ensures {:fits-u16 (<= % u16-max-usize)
+             :le-row (<= % row-len)}}
+  (if (<= row-len u16-max-usize) row-len u16-max-usize))
+
+;; True when frame_gen advances prev_gen by exactly 1 without FLAG_FULL_DAMAGE.
+(defn ^:total ^bool is-incremental-frame [^u64 prev-gen ^u64 frame-gen ^u32 flags ^u32 full-damage-flag]
+  {:ensures {:zero-prev-not-inc (if (= prev-gen 0u64) (not %) true)
+             :max-prev-not-inc (if (= prev-gen u64-max) (not %) true)}}
+  (and (> prev-gen 0u64)
+       (< prev-gen u64-max)
+       (= frame-gen (+ prev-gen 1u64))
+       (= (bit-and flags full-damage-flag) 0u32)))
+
+(defstruct Slot
+  [^bool used
+   ^u64 surface-id
+   ^u32 image-id
+   ^usize bytes
+   ^u64 last-used-frame]
+  {:defaults {:used false
+              :surface-id 0u64
+              :image-id 0u32
+              :bytes 0usize
+              :last-used-frame 0u64}})
+
+(defarray SlotArr limits/sgtg2-images-max Slot)
+
+;; Global 256-slot and 320 MiB budget accounting with Z3-enforced caps.
+(defstruct BudgetStats
+  [^usize total-bytes
+   ^usize used-count
+   ^u64 evictions]
+  {:invariant [(<= total-bytes limits/sgtg2-image-bytes-max)
+               (<= used-count limits/sgtg2-images-max)]
+   :defaults {:total-bytes 0usize
+              :used-count 0usize
+              :evictions 0u64}})
+
+(defn ^:total ^:opaque ^bool bytes-allowed [^usize bytes]
+  {:ensures {:within-cap (= % (<= bytes limits/sgtg2-image-bytes-max))}}
+  (<= bytes limits/sgtg2-image-bytes-max))
+
+;; Overflow-safe check for whether acquiring `bytes` requires evicting a slot.
+(defn ^:total ^:opaque ^bool needs-eviction [^(& BudgetStats) stats ^usize bytes]
+  {:ensures {:cap-exact (= % (or (> bytes (- limits/sgtg2-image-bytes-max (. stats :total-bytes)))
+                                 (>= (. stats :used-count) limits/sgtg2-images-max)))}}
+  (or (> bytes (- limits/sgtg2-image-bytes-max (. stats :total-bytes)))
+      (>= (. stats :used-count) limits/sgtg2-images-max)))
+
+;; Find the slot index holding (surface-id, image-id), or nil if absent.
+(defn ^:total ^(? usize) find-slot [^(& SlotArr) slots ^u64 surface-id ^u32 image-id]
+  {:ensures {:in-bounds (if-some [idx %] (< idx limits/sgtg2-images-max) true)}}
+  (loop [^usize i 0usize]
+    {:invariant [(<= i limits/sgtg2-images-max)]
+     :variant (- limits/sgtg2-images-max i)}
+    (if (< i limits/sgtg2-images-max)
+      (let [s (aget-ref slots i)]
+        (if (and (. s :used)
+                 (= (. s :surface-id) surface-id)
+                 (= (. s :image-id) image-id))
+          (some i)
+          (recur (+ i 1usize))))
+      nil)))
+
+;; Update last-used-frame on a used slot; out-of-range or unused indices are no-ops.
+(defn ^:total ^void touch-slot [^(&mut SlotArr) slots ^usize idx ^u64 frame-no]
+  (if (< idx limits/sgtg2-images-max)
+    (if (. (aget slots idx) :used)
+      (do (set! (. (aget slots idx) :last-used-frame) frame-no)
+          false)
+      false)
+    false))
+
+;; Pick the oldest LRU used slot to evict (returns index, or nil if all unused).
+(defn ^:total ^(? usize) pick-lru-victim [^(& SlotArr) slots]
+  {:ensures {:in-bounds (if-some [idx %] (< idx limits/sgtg2-images-max) true)}}
+  (loop [^usize i 0usize
+         ^(? usize) victim nil
+         ^u64 oldest u64-max]
+    {:invariant [(<= i limits/sgtg2-images-max)
+                 (if-some [v victim] (< v i) true)]
+     :variant (- limits/sgtg2-images-max i)}
+    (if (< i limits/sgtg2-images-max)
+      (let [s (aget-ref slots i)]
+        (if (and (. s :used) (<= (. s :last-used-frame) oldest))
+          (recur (+ i 1usize) (some i) (. s :last-used-frame))
+          (recur (+ i 1usize) victim oldest)))
+      victim)))
+
+;; Release one slot (saturating byte & count decrements; preserves BudgetStats invariant).
+(defn ^:total ^:opaque ^void release-slot [^(&mut SlotArr) slots ^(&mut BudgetStats) stats ^usize idx]
+  {:ensures {:bytes-monotone-down (<= (. stats :total-bytes) (. (old stats) :total-bytes))
+             :used-monotone-down (<= (. stats :used-count) (. (old stats) :used-count))
+             :evictions-unchanged (= (. stats :evictions) (. (old stats) :evictions))}}
+  (if (< idx limits/sgtg2-images-max)
+    (let [^bool is-used (. (aget slots idx) :used)
+          ^usize b (. (aget slots idx) :bytes)]
+      (if is-used
+        (let [^usize tb (. stats :total-bytes)
+              ^usize uc (. stats :used-count)]
+          (set! (. stats :total-bytes) (if (>= tb b) (- tb b) 0usize))
+          (set! (. stats :used-count) (if (> uc 0usize) (- uc 1usize) 0usize))
+          (set! (aget slots idx) (Slot false 0u64 0u32 0usize 0u64))
+          false)
+        false))
+    false))
+
+;; Evict one LRU victim slot and increment eviction counter (saturating at u64-max).
+(defn ^:total ^(? usize) evict-one [^(&mut SlotArr) slots ^(&mut BudgetStats) stats]
+  {:ensures {:in-bounds (if-some [idx %] (< idx limits/sgtg2-images-max) true)
+             :bytes-monotone-down (<= (. stats :total-bytes) (. (old stats) :total-bytes))
+             :used-monotone-down (<= (. stats :used-count) (. (old stats) :used-count))
+             :evictions-monotone (>= (. stats :evictions) (. (old stats) :evictions))}}
+  (if-some [victim (pick-lru-victim slots)]
+    (do (release-slot slots stats victim)
+        (let [^u64 ev (. stats :evictions)]
+          (if (< ev u64-max)
+            (set! (. stats :evictions) (+ ev 1u64))
+            ev))
+        (some victim))
+    nil))
+
+;; Find the first free slot and install (surface-id, image-id, bytes, frame-no).
+;; Precondition guarantees room in both byte budget and slot count.
+(defn ^:total ^(? usize) claim-free-slot
+  [^(&mut SlotArr) slots
+   ^(&mut BudgetStats) stats
+   ^u64 surface-id
+   ^u32 image-id
+   ^usize bytes
+   ^u64 frame-no]
+  {:requires {:bytes-fit (<= bytes (- limits/sgtg2-image-bytes-max (. stats :total-bytes)))
+              :slot-room (< (. stats :used-count) limits/sgtg2-images-max)}
+   :ensures {:in-bounds (if-some [idx %] (< idx limits/sgtg2-images-max) true)
+             :bytes-exact (if-some [idx %]
+                            (= (. stats :total-bytes) (+ (. (old stats) :total-bytes) bytes))
+                            (= (. stats :total-bytes) (. (old stats) :total-bytes)))
+             :used-exact (if-some [idx %]
+                           (= (. stats :used-count) (+ (. (old stats) :used-count) 1usize))
+                           (= (. stats :used-count) (. (old stats) :used-count)))
+             :evictions-unchanged (= (. stats :evictions) (. (old stats) :evictions))}}
+  (let [free-idx
+        (loop [^usize i 0usize]
+          {:invariant [(<= i limits/sgtg2-images-max)]
+           :variant (- limits/sgtg2-images-max i)}
+          (if (< i limits/sgtg2-images-max)
+            (let [s (aget-ref slots i)]
+              (if (not (. s :used))
+                (some i)
+                (recur (+ i 1usize))))
+            nil))]
+    (if-some [idx free-idx]
+      (do (set! (aget slots idx) (Slot true surface-id image-id bytes frame-no))
+          (set! (. stats :total-bytes) (+ (. stats :total-bytes) bytes))
+          (set! (. stats :used-count) (+ (. stats :used-count) 1usize))
+          (some idx))
+      nil)))

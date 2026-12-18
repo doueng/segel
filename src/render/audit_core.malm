@@ -1,0 +1,180 @@
+;; Verified pure layout-audit core for segel's frame-audit oracle.
+;; Migrated from src/render/audit.zig:
+;; - sig_hist[3] A -> B -> A reversal detector (within 250 ms, B <= 3 frames)
+;; - wallpaper hole area-drop predicate (> 15% output area drop on tiled close)
+;; - tracked window ID set (64-entry lookup & insertion)
+
+(defconst ^usize MAX_TRACKED_WINS 64usize)
+(defconst ^i64 reversal-window-ms 250i64)
+(defconst ^u32 reversal-max-frames 3u32)
+(defconst ^u32 u32-max 0xFFFFFFFFu32)
+(defconst ^i32 logical-dim-max 1000000i32)
+(defconst ^i64 area-bound 1000000000000i64)
+
+;; Overflow-safe check for (now-ms - prev-ms) <= 250.
+(defn ^:total ^:opaque ^bool within-reversal-window [^i64 prev-ms ^i64 now-ms]
+  (if (<= now-ms prev-ms)
+    true
+    (if (or (>= prev-ms 0i64) (< now-ms 0i64))
+      (<= (- now-ms prev-ms) reversal-window-ms)
+      (if (and (>= prev-ms (- 0i64 reversal-window-ms))
+               (<= now-ms reversal-window-ms))
+        (<= (- now-ms prev-ms) reversal-window-ms)
+        false))))
+
+(defarray SigHistArr 3 u64)
+(defarray SigMsArr 3 i64)
+(defarray SigFramesArr 3 u32)
+
+;; Recent distinct layout signatures for A -> B -> A reversal detection.
+(defstruct SigHistory
+  [^SigHistArr hist
+   ^SigMsArr ms
+   ^SigFramesArr frames
+   ^usize len]
+  {:invariant [(<= len 3usize)]
+   :defaults {:hist (array-repeat SigHistArr 0u64)
+              :ms (array-repeat SigMsArr 0i64)
+              :frames (array-repeat SigFramesArr 0u32)
+              :len 0usize}
+   :methods {:record sig-history-record}})
+
+;; Record one committed layout signature at `now-ms`; returns true iff an
+;; A -> B -> A reversal occurred (B lasted <= 3 frames, within 250 ms).
+(defn ^:total ^bool sig-history-record [^(&mut SigHistory) self ^u64 sig ^i64 now-ms]
+  {:ensures {:non-empty (>= (. self :len) 1usize)
+             :len-monotone (>= (. self :len) (. (old self) :len))
+             :latest-matches (= (aget (. self :hist) (- (. self :len) 1usize)) sig)
+             :needs-two-prior (if (< (. (old self) :len) 2usize) (not %) true)
+             :same-sig-no-reversal
+             (if (and (> (. (old self) :len) 0usize)
+                      (= (aget (. (old self) :hist) (- (. (old self) :len) 1usize)) sig))
+               (not %)
+               true)}}
+  (let [^usize cur-len (. self :len)]
+    (if (and (> cur-len 0usize)
+             (= (aget (. self :hist) (- cur-len 1usize)) sig))
+      (let [^usize last-idx (- cur-len 1usize)
+            ^u32 cur-f (aget (. self :frames) last-idx)]
+        (if (< cur-f u32-max)
+          (set! (aget (. self :frames) last-idx) (+ cur-f 1u32))
+          cur-f)
+        (set! (aget (. self :ms) last-idx) now-ms)
+        false)
+      (let [^bool reversed
+            (if (>= cur-len 2usize)
+              (and (= (aget (. self :hist) (- cur-len 2usize)) sig)
+                   (<= (aget (. self :frames) (- cur-len 1usize)) reversal-max-frames)
+                   (within-reversal-window (aget (. self :ms) (- cur-len 2usize)) now-ms))
+              false)]
+        (if (< cur-len 3usize)
+          (do (set! (aget (. self :hist) cur-len) sig)
+              (set! (aget (. self :ms) cur-len) now-ms)
+              (set! (aget (. self :frames) cur-len) 1u32)
+              (set! (. self :len) (+ cur-len 1usize))
+              reversed)
+          (do (set! (aget (. self :hist) 0usize) (aget (. self :hist) 1usize))
+              (set! (aget (. self :hist) 1usize) (aget (. self :hist) 2usize))
+              (set! (aget (. self :hist) 2usize) sig)
+              (set! (aget (. self :ms) 0usize) (aget (. self :ms) 1usize))
+              (set! (aget (. self :ms) 1usize) (aget (. self :ms) 2usize))
+              (set! (aget (. self :ms) 2usize) now-ms)
+              (set! (aget (. self :frames) 0usize) (aget (. self :frames) 1usize))
+              (set! (aget (. self :frames) 1usize) (aget (. self :frames) 2usize))
+              (set! (aget (. self :frames) 2usize) 1u32)
+              reversed))))))
+
+;; Clamp a screen dimension to [1, logical-dim-max] so out_area * 15 never overflows i64.
+(defn ^:total ^:opaque ^i64 clamp-dim [^i32 d]
+  {:ensures {:range (and (>= % 1i64) (<= % (as i64 logical-dim-max)))}}
+  (if (<= d 1i32)
+    1i64
+    (if (> d logical-dim-max)
+      (as i64 logical-dim-max)
+      (as i64 d))))
+
+(defn ^:total ^:opaque ^i64 clamp-area [^i64 a]
+  {:ensures {:range (and (>= % 0i64) (<= % area-bound))}}
+  (if (<= a 0i64)
+    0i64
+    (if (> a area-bound) area-bound a)))
+
+;; Wallpaper hole check: when a tiled window disappears while tiled neighbors
+;; remain, total covered area (active tiled + close/fade ghosts) must not drop
+;; by more than 15% of output area.
+(defn ^:total ^bool is-wallpaper-hole
+  [^usize prev-tiled-count
+   ^i64 prev-tiled-area
+   ^usize cur-tiled-count
+   ^i64 cur-tiled-area
+   ^i64 ghost-area
+   ^i32 logical-w
+   ^i32 logical-h]
+  {:ensures {:needs-prev-multi (if (<= prev-tiled-count 1usize) (not %) true)
+             :needs-cur-remaining (if (= cur-tiled-count 0usize) (not %) true)
+             :needs-shrink (if (>= cur-tiled-count prev-tiled-count) (not %) true)}}
+  (if (and (> prev-tiled-count 1usize)
+           (> cur-tiled-count 0usize)
+           (< cur-tiled-count prev-tiled-count))
+    (let [^i64 w (clamp-dim logical-w)
+          ^i64 h (clamp-dim logical-h)
+          ^i64 out-area (* w h)
+          ^i64 margin (quot (* out-area 15i64) 100i64)
+          ^i64 covered (+ (clamp-area cur-tiled-area) (clamp-area ghost-area))
+          ^i64 prev-a (clamp-area prev-tiled-area)]
+      (< (+ covered margin) prev-a))
+    false))
+
+(defarray WinIdArr MAX_TRACKED_WINS u64)
+
+;; Fixed-capacity tracked window ID set for newly-visible / resumed detection.
+(defstruct TrackedWins
+  [^WinIdArr ids
+   ^usize len]
+  {:invariant [(<= len MAX_TRACKED_WINS)]
+   :defaults {:ids (array-repeat WinIdArr 0u64)
+              :len 0usize}
+   :methods {:contains tracked-contains
+             :isNewlyVisible tracked-is-newly-visible
+             :clear tracked-clear
+             :push tracked-push}})
+
+(defn ^:total ^usize tracked-clamp-len [^usize n]
+  {:ensures {:bounded (<= % MAX_TRACKED_WINS)
+             :le-n (<= % n)}}
+  (if (<= n MAX_TRACKED_WINS) n MAX_TRACKED_WINS))
+
+(defn ^:total ^:opaque ^bool tracked-contains [^(& TrackedWins) self ^u64 win-id]
+  {:ensures {:empty-false (if (= (. self :len) 0usize) (not %) true)}}
+  (loop [^usize i 0usize]
+    {:invariant [(<= i (. self :len))]
+     :variant (- (. self :len) i)}
+    (if (< i (. self :len))
+      (if (= (aget (. self :ids) i) win-id)
+        true
+        (recur (+ i 1usize)))
+      false)))
+
+(defn ^:total ^bool tracked-is-newly-visible [^(& TrackedWins) self ^u64 win-id]
+  {:ensures {:empty-is-new (if (= (. self :len) 0usize) % true)}}
+  (not (tracked-contains self win-id)))
+
+(defn ^:total ^void tracked-clear [^(&mut TrackedWins) self]
+  {:ensures {:empty (= (. self :len) 0usize)}}
+  (set! (. self :len) 0usize)
+  false)
+
+(defn ^:total ^bool tracked-push [^(&mut TrackedWins) self ^u64 win-id]
+  {:ensures {:len-monotone (>= (. self :len) (. (old self) :len))
+             :pushed-when-room
+             (if (< (. (old self) :len) MAX_TRACKED_WINS)
+               (and %
+                    (= (. self :len) (+ (. (old self) :len) 1usize))
+                    (= (aget (. self :ids) (. (old self) :len)) win-id))
+               (and (not %) (= (. self :len) (. (old self) :len))))}}
+  (let [^usize cur (. self :len)]
+    (if (< cur MAX_TRACKED_WINS)
+      (do (set! (aget (. self :ids) cur) win-id)
+          (set! (. self :len) (+ cur 1usize))
+          true)
+      false)))

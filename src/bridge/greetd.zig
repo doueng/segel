@@ -13,6 +13,7 @@
 const std = @import("std");
 const sys = @import("sys");
 const posix = std.posix;
+const ipc_core = @import("ipc_core_malm.zig");
 
 pub const Reply = struct {
     pub const Kind = enum(u8) { success, @"error", auth_message, lost };
@@ -31,7 +32,7 @@ pub const Request = union(enum) {
     cancel_session,
 };
 
-pub const frame_max = 16 * 1024;
+pub const frame_max = ipc_core.greetd_frame_max;
 
 pub const Client = struct {
     fd: posix.fd_t = -1,
@@ -96,10 +97,9 @@ pub const Client = struct {
     /// until null. `scratch` holds the reply's strings until the next call.
     pub fn next(self: *Client, scratch: []u8) ?Reply {
         if (self.fd < 0) return null;
-        if (self.frameLen()) |flen| {
-            if (flen > frame_max) return self.lost();
-        }
-        if (!self.hasFrame()) {
+        const pre = self.checkFrame();
+        if (pre.status == .too_large) return self.lost();
+        if (pre.status != .ready) {
             const n = posix.read(self.fd, self.buf[self.len..]) catch |e| switch (e) {
                 error.WouldBlock => return null,
                 else => return self.lost(),
@@ -107,23 +107,24 @@ pub const Client = struct {
             if (n == 0) return self.lost();
             self.len += n;
         }
-        const flen = self.frameLen() orelse return null;
-        if (flen > frame_max) return self.lost();
-        if (self.len < 4 + flen) return null;
-        const reply = parse(self.buf[4 .. 4 + flen], scratch);
-        std.mem.copyForwards(u8, self.buf[0 .. self.len - 4 - flen], self.buf[4 + flen .. self.len]);
-        self.len -= 4 + flen;
+        const chk = self.checkFrame();
+        switch (chk.status) {
+            .need_header, .need_body => return null,
+            .too_large => return self.lost(),
+            .ready => {},
+        }
+        const reply = parse(self.buf[ipc_core.greetd_header_bytes..chk.total_bytes], scratch);
+        std.mem.copyForwards(u8, self.buf[0 .. self.len - chk.total_bytes], self.buf[chk.total_bytes..self.len]);
+        self.len -= chk.total_bytes;
         return reply;
     }
 
-    fn hasFrame(self: *const Client) bool {
-        const flen = self.frameLen() orelse return false;
-        return self.len >= 4 + flen;
-    }
-
-    fn frameLen(self: *const Client) ?usize {
-        if (self.len < 4) return null;
-        return std.mem.readInt(u32, self.buf[0..4], .native);
+    fn checkFrame(self: *const Client) ipc_core.GreetdFrameCheck {
+        const wire_len: u32 = if (self.len >= ipc_core.greetd_header_bytes)
+            std.mem.readInt(u32, self.buf[0..4], .native)
+        else
+            0;
+        return ipc_core.validate_greetd_frame(self.len, wire_len);
     }
 
     fn lost(self: *Client) Reply {

@@ -1,0 +1,323 @@
+;; Verified Secure Attention Overlay (SAO) & Touch ID lockscreen state machine.
+;; Migrated from src/native/sao.zig into pure total Malm with Z3-proved security
+;; invariants (non-idle blocks untrusted IO & DCP overlay, physical keys never
+;; approve, lock_requested always preempts, cold-boot lockscreen requires PAM
+;; password once before Touch ID unlocks).
+
+(defconst ^usize action-buf-max 48usize)
+(defconst ^usize hash8-buf-max 8usize)
+(defconst ^usize summary-buf-max 160usize)
+(defconst ^usize trust-phrase-max 48usize)
+(defconst ^i64 settle-duration-ms 450i64)
+(defconst ^i64 reconnect-backoff-ms 2000i64)
+
+(defenum SaoState u8
+  [:idle
+   :prompting
+   :pw-fallback
+   :settling
+   :locked])
+
+(defenum SaoRisk u8
+  [:normal
+   :warn
+   :danger])
+
+(defenum PhysicalKey
+  [:escape
+   :tab-password
+   :other])
+
+(defenum AuthMethod u8
+  [:touchid-sep
+   :webauthn-phone
+   :pam-password
+   :mock-test])
+
+(defunion SaoEvent
+  [:biogate-show]
+  [:biogate-match-ok AuthMethod]
+  [:biogate-match-fail u8]
+  [:biogate-cancel]
+  [:physical-key PhysicalKey]
+  [:lock-requested]
+  [:settle-timer-done])
+
+;; Single-use linear authorization grant token (E236 enforces consume-once).
+(defstruct ApprovalGrant
+  [^u64 req-id
+   ^AuthMethod method]
+  {:linear true})
+
+(defn ^:total ^bool consume-approval [^ApprovalGrant grant]
+  (consume! grant)
+  true)
+
+;; True whenever SAO or native lockscreen is active:
+;; forces Apple DCP overlay plane & direct scanout OFF, blocks screencopy,
+;; drops BUS_VIRTUAL evdev devices, and drops Wayland virtual input.
+(defn ^:total ^bool blocks-untrusted-io [^SaoState st]
+  {:ensures {:non-idle (= % (not= st :idle))}}
+  (not= st :idle))
+
+;; Screencopy is permitted strictly in :idle and blocked in every active state.
+(defn ^:total ^bool allows-screencopy [^SaoState st]
+  {:ensures {:only-idle (= % (= st :idle))
+             :disjoint-from-blocked (= % (not (blocks-untrusted-io st)))}}
+  (= st :idle))
+
+;; Apple DCP hardware overlay plane & direct scanout must be dropped whenever
+;; SAO or lockscreen is active so no hardware plane can occlude the overlay.
+(defn ^:total ^bool blocks-dcp-overlay [^SaoState st]
+  {:ensures {:matches-untrusted-io (= % (blocks-untrusted-io st))}}
+  (not= st :idle))
+
+;; Catppuccin / design-token ARGB border color per risk level.
+(defn ^:total ^u32 risk-border-argb [^SaoRisk risk]
+  (match risk
+    :normal 0xFF89B4FAu32
+    :warn 0xFFF9E2AFu32
+    :danger 0xFFF38BA8u32))
+
+;; Pure SAO state transition function with Z3-verified security guarantees:
+;; - Physical keyboard NEVER approves a biometric prompt (only Esc cancels, Tab -> pw).
+;; - lock_requested ALWAYS preempts any active state.
+;; - Cold-boot lockscreen requires PAM password once (boot-pw-cleared) before Touch ID unlocks.
+;; - SEP lockout (remaining == 0) forces password fallback.
+;; - Locked state can only exit via :biogate-match-ok.
+(defn ^:total ^SaoState step-sao [^SaoState state ^SaoEvent ev ^bool boot-pw-cleared]
+  {:ensures {:lock-always-preempts
+             (match ev
+               :lock-requested (= % :locked)
+               :biogate-show true
+               :biogate-match-ok true
+               :biogate-match-fail true
+               :biogate-cancel true
+               :physical-key true
+               :settle-timer-done true)
+             :physical-other-never-approves
+             (match ev
+               [:physical-key k]
+               (if (= k :other)
+                 (if (= state :prompting)
+                   (= % :prompting)
+                   (if (= state :pw-fallback)
+                     (= % :pw-fallback)
+                     (if (= state :locked) (= % :locked) true)))
+                 true)
+               :biogate-show true
+               :biogate-match-ok true
+               :biogate-match-fail true
+               :biogate-cancel true
+               :lock-requested true
+               :settle-timer-done true)
+             :cold-boot-requires-password
+             (match ev
+               [:biogate-match-ok m]
+               (if (and (= state :locked) (not boot-pw-cleared) (not= m :pam-password))
+                 (= % :locked)
+                 true)
+               :biogate-show true
+               :biogate-match-fail true
+               :biogate-cancel true
+               :physical-key true
+               :lock-requested true
+               :settle-timer-done true)
+             :sep-lockout-forces-pw-fallback
+             (match ev
+               [:biogate-match-fail rem]
+               (if (and (= state :prompting) (= rem 0u8))
+                 (= % :pw-fallback)
+                 true)
+               :biogate-show true
+               :biogate-match-ok true
+               :biogate-cancel true
+               :physical-key true
+               :lock-requested true
+               :settle-timer-done true)
+             :tab-switches-to-pw-fallback
+             (match ev
+               [:physical-key k]
+               (if (and (= state :prompting) (= k :tab-password))
+                 (= % :pw-fallback)
+                 true)
+               :biogate-show true
+               :biogate-match-ok true
+               :biogate-match-fail true
+               :biogate-cancel true
+               :lock-requested true
+               :settle-timer-done true)
+             :escape-cancels-prompt
+             (match ev
+               [:physical-key k]
+               (if (and (or (= state :prompting) (= state :pw-fallback)) (= k :escape))
+                 (= % :settling)
+                 true)
+               :biogate-show true
+               :biogate-match-ok true
+               :biogate-match-fail true
+               :biogate-cancel true
+               :lock-requested true
+               :settle-timer-done true)
+             :locked-only-exits-on-auth
+             (if (= state :locked)
+               (match ev
+                 [:biogate-match-ok m] (or (= % :locked) (or boot-pw-cleared (= m :pam-password)))
+                 :biogate-show (= % :locked)
+                 :biogate-match-fail (= % :locked)
+                 :biogate-cancel (= % :locked)
+                 :physical-key (= % :locked)
+                 :lock-requested (= % :locked)
+                 :settle-timer-done (= % :locked))
+               true)}}
+  (match state
+    :idle
+    (match ev
+      :biogate-show :prompting
+      :lock-requested :locked
+      :biogate-match-ok :idle
+      :biogate-match-fail :idle
+      :biogate-cancel :idle
+      :physical-key :idle
+      :settle-timer-done :idle)
+
+    :prompting
+    (match ev
+      :biogate-match-ok :settling
+      [:biogate-match-fail rem] (if (= rem 0u8) :pw-fallback :prompting)
+      :biogate-cancel :settling
+      [:physical-key k]
+      (match k
+        :escape :settling
+        :tab-password :pw-fallback
+        :other :prompting)
+      :lock-requested :locked
+      :biogate-show :prompting
+      :settle-timer-done :prompting)
+
+    :pw-fallback
+    (match ev
+      :biogate-match-ok :settling
+      :biogate-cancel :settling
+      [:physical-key k] (if (= k :escape) :settling :pw-fallback)
+      :lock-requested :locked
+      :biogate-show :pw-fallback
+      :biogate-match-fail :pw-fallback
+      :settle-timer-done :pw-fallback)
+
+    :locked
+    (match ev
+      [:biogate-match-ok m] (if (or boot-pw-cleared (= m :pam-password)) :idle :locked)
+      :biogate-show :locked
+      :biogate-match-fail :locked
+      :biogate-cancel :locked
+      :physical-key :locked
+      :lock-requested :locked
+      :settle-timer-done :locked)
+
+    :settling
+    (match ev
+      :settle-timer-done :idle
+      :lock-requested :locked
+      :biogate-show :settling
+      :biogate-match-ok :settling
+      :biogate-match-fail :settling
+      :biogate-cancel :settling
+      :physical-key :settling)))
+
+;; Stateful core of SaoController: tracks state, cold-boot password latch, and last_ok.
+(defstruct SaoMachine
+  [^SaoState state
+   ^bool boot-pw-cleared
+   ^bool last-ok]
+  {:defaults {:state :idle
+              :boot-pw-cleared false
+              :last-ok false}})
+
+(defn ^:total ^void step-machine [^(&mut SaoMachine) m ^SaoEvent ev]
+  {:ensures {:boot-pw-monotone
+             (or (not (. (old m) :boot-pw-cleared)) (. m :boot-pw-cleared))
+             :physical-key-never-sets-ok
+             (match ev
+               [:physical-key k]
+               (if (not (. (old m) :last-ok)) (not (. m :last-ok)) true)
+               :biogate-show true
+               :biogate-match-ok true
+               :biogate-match-fail true
+               :biogate-cancel true
+               :lock-requested true
+               :settle-timer-done true)
+             :escape-clears-ok
+             (match ev
+               [:physical-key k] (if (= k :escape) (not (. m :last-ok)) true)
+               :biogate-show true
+               :biogate-match-ok true
+               :biogate-match-fail true
+               :biogate-cancel true
+               :lock-requested true
+               :settle-timer-done true)
+             :state-matches-step
+             (= (. m :state) (step-sao (. (old m) :state) ev (. m :boot-pw-cleared)))}}
+  (match ev
+    :biogate-show
+    (if (= (. m :state) :idle)
+      (set! (. m :last-ok) false)
+      false)
+
+    [:biogate-match-ok method]
+    (do (set! (. m :last-ok) true)
+        (if (= method :pam-password)
+          (set! (. m :boot-pw-cleared) true)
+          false))
+
+    :biogate-cancel
+    (set! (. m :last-ok) false)
+
+    [:physical-key k]
+    (if (= k :escape)
+      (set! (. m :last-ok) false)
+      false)
+
+    :biogate-match-fail false
+    :lock-requested false
+    :settle-timer-done false)
+  (set! (. m :state) (step-sao (. m :state) ev (. m :boot-pw-cleared)))
+  false)
+
+;; Opaque payload-length clamping helper for fixed-capacity SAO buffers.
+(defn ^:total ^:opaque ^usize clamp-len [^usize raw-len ^usize cap]
+  {:ensures {:le-raw (<= % raw-len)
+             :le-cap (<= % cap)}}
+  (if (<= raw-len cap) raw-len cap))
+
+(defn ^:total ^usize clamp-action-len [^usize raw-len]
+  {:ensures {:bounded (<= % action-buf-max)}}
+  (clamp-len raw-len action-buf-max))
+
+(defn ^:total ^usize clamp-hash8-len [^usize raw-len]
+  {:ensures {:bounded (<= % hash8-buf-max)}}
+  (clamp-len raw-len hash8-buf-max))
+
+(defn ^:total ^usize clamp-summary-len [^usize raw-len]
+  {:ensures {:bounded (<= % summary-buf-max)}}
+  (clamp-len raw-len summary-buf-max))
+
+(defn ^:total ^usize clamp-trust-phrase-len [^usize raw-len]
+  {:ensures {:bounded (<= % trust-phrase-max)}}
+  (clamp-len raw-len trust-phrase-max))
+
+;; True when the settling visual confirmation timer has elapsed.
+(defn ^:total ^bool settle-expired [^SaoState state ^i64 settle-until-ms ^i64 now-ms]
+  {:ensures {:only-settling (if (not= state :settling) (not %) true)}}
+  (and (= state :settling) (> settle-until-ms 0i64) (>= now-ms settle-until-ms)))
+
+;; Overflow-safe check for whether reconnect_backoff_ms has elapsed since last_attempt_ms.
+(defn ^:total ^bool reconnect-allowed [^i64 last-attempt-ms ^i64 now-ms]
+  (if (< now-ms last-attempt-ms)
+    false
+    (if (or (>= last-attempt-ms 0i64) (< now-ms 0i64))
+      (>= (- now-ms last-attempt-ms) reconnect-backoff-ms)
+      (if (and (>= last-attempt-ms (- 0i64 reconnect-backoff-ms))
+               (<= now-ms reconnect-backoff-ms))
+        (>= (- now-ms last-attempt-ms) reconnect-backoff-ms)
+        true))))

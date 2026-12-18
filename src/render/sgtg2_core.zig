@@ -5,26 +5,17 @@
 //! run cleanly without a display server.
 const std = @import("std");
 const sgtg2 = @import("sgtg2");
-const limits = @import("../limits.zig");
+const m = @import("sgtg2_core_malm.zig");
 
-pub const BgRun = struct {
-    x0: u16,
-    x1: u16,
-    rgba: u32,
-};
+pub const BgRun = m.BgRun;
 
 pub fn unpackRgba(rgba: u32) [4]f32 {
-    return .{
-        @as(f32, @floatFromInt((rgba >> 0) & 0xFF)) / 255.0,
-        @as(f32, @floatFromInt((rgba >> 8) & 0xFF)) / 255.0,
-        @as(f32, @floatFromInt((rgba >> 16) & 0xFF)) / 255.0,
-        @as(f32, @floatFromInt((rgba >> 24) & 0xFF)) / 255.0,
-    };
+    return m.unpack_rgba(rgba);
 }
 
 /// Coalesce adjacent custom-background cells in one row into runs (zero alloc).
 pub fn coalesceRowBg(row_cells: []const sgtg2.TermCell, out: []BgRun) usize {
-    const len = @min(row_cells.len, @as(usize, std.math.maxInt(u16)));
+    const len = m.coalesce_limit(row_cells.len);
     var n: usize = 0;
     var x: usize = 0;
     while (x < len) {
@@ -51,55 +42,50 @@ pub fn coalesceRowBg(row_cells: []const sgtg2.TermCell, out: []BgRun) usize {
 }
 
 /// Pure LRU tracker for GPU image slots enforcing global 256-slot and 320 MiB caps.
+/// Delegates all slot lookup, LRU victim selection, release, and capacity accounting
+/// to Z3-verified `sgtg2_core.malm`; keeps mutable `evicted_out` slice glue in Zig.
 pub const ImageBudget = struct {
-    pub const Slot = struct {
-        used: bool = false,
-        surface_id: u64 = 0,
-        image_id: u32 = 0,
-        bytes: usize = 0,
-        last_used_frame: u64 = 0,
-    };
+    pub const Slot = m.Slot;
 
-    slots: [limits.sgtg2_images_max]Slot = @splat(.{}),
+    slots: m.SlotArr = @splat(.{}),
     total_bytes: usize = 0,
     used_count: usize = 0,
     evictions: u64 = 0,
 
+    fn loadStats(self: *const ImageBudget) m.BudgetStats {
+        return .{
+            .total_bytes = self.total_bytes,
+            .used_count = self.used_count,
+            .evictions = self.evictions,
+        };
+    }
+
+    fn storeStats(self: *ImageBudget, st: m.BudgetStats) void {
+        self.total_bytes = st.total_bytes;
+        self.used_count = st.used_count;
+        self.evictions = st.evictions;
+    }
+
     pub fn find(self: *const ImageBudget, surface_id: u64, image_id: u32) ?usize {
-        for (self.slots, 0..) |s, i| {
-            if (s.used and s.surface_id == surface_id and s.image_id == image_id) return i;
-        }
-        return null;
+        return m.find_slot(&self.slots, surface_id, image_id);
     }
 
     pub fn touch(self: *ImageBudget, idx: usize, frame_no: u64) void {
-        if (idx < self.slots.len and self.slots[idx].used) {
-            self.slots[idx].last_used_frame = frame_no;
-        }
+        m.touch_slot(&self.slots, idx, frame_no);
     }
 
     /// Pick the oldest LRU slot to evict (returns index, or null if empty).
     pub fn pickLruVictim(self: *const ImageBudget) ?usize {
-        var victim: ?usize = null;
-        var oldest: u64 = std.math.maxInt(u64);
-        for (self.slots, 0..) |s, i| {
-            if (!s.used) continue;
-            if (s.last_used_frame <= oldest) {
-                oldest = s.last_used_frame;
-                victim = i;
-            }
-        }
-        return victim;
+        return m.pick_lru_victim(&self.slots);
     }
 
     pub fn releaseSlot(self: *ImageBudget, idx: usize) void {
-        if (idx >= self.slots.len or !self.slots[idx].used) return;
-        self.total_bytes -|= self.slots[idx].bytes;
-        self.used_count -|= 1;
-        self.slots[idx] = .{};
+        var st = self.loadStats();
+        m.release_slot(&self.slots, &st, idx);
+        self.storeStats(st);
     }
 
-    /// Reserve a slot for (surface_id, image_id, bytes), calling `on_evict` for any evicted indices.
+    /// Reserve a slot for (surface_id, image_id, bytes), recording evicted indices in `evicted_out`.
     pub fn acquire(
         self: *ImageBudget,
         surface_id: u64,
@@ -108,12 +94,13 @@ pub const ImageBudget = struct {
         frame_no: u64,
         evicted_out: []usize,
     ) ?struct { idx: usize, evicted_len: usize } {
-        if (bytes > limits.sgtg2_image_bytes_max) return null;
+        if (!m.bytes_allowed(bytes)) return null;
+        var st = self.loadStats();
         var ev_len: usize = 0;
 
         // Replace existing image with same (surface_id, image_id) first
-        if (self.find(surface_id, image_id)) |existing| {
-            self.releaseSlot(existing);
+        if (m.find_slot(&self.slots, surface_id, image_id)) |existing| {
+            m.release_slot(&self.slots, &st, existing);
             if (ev_len < evicted_out.len) {
                 evicted_out[ev_len] = existing;
                 ev_len += 1;
@@ -121,31 +108,23 @@ pub const ImageBudget = struct {
         }
 
         // Evict LRU entries until byte cap and slot count have room
-        while (self.total_bytes + bytes > limits.sgtg2_image_bytes_max or self.used_count >= limits.sgtg2_images_max) {
-            const victim = self.pickLruVictim() orelse return null;
-            self.releaseSlot(victim);
-            self.evictions += 1;
+        while (m.needs_eviction(&st, bytes)) {
+            const victim = m.evict_one(&self.slots, &st) orelse {
+                self.storeStats(st);
+                return null;
+            };
             if (ev_len < evicted_out.len) {
                 evicted_out[ev_len] = victim;
                 ev_len += 1;
             }
         }
 
-        for (&self.slots, 0..) |*s, i| {
-            if (!s.used) {
-                s.* = .{
-                    .used = true,
-                    .surface_id = surface_id,
-                    .image_id = image_id,
-                    .bytes = bytes,
-                    .last_used_frame = frame_no,
-                };
-                self.total_bytes += bytes;
-                self.used_count += 1;
-                return .{ .idx = i, .evicted_len = ev_len };
-            }
-        }
-        return null;
+        const idx = m.claim_free_slot(&self.slots, &st, surface_id, image_id, bytes, frame_no) orelse {
+            self.storeStats(st);
+            return null;
+        };
+        self.storeStats(st);
+        return .{ .idx = idx, .evicted_len = ev_len };
     }
 };
 
@@ -170,7 +149,7 @@ pub fn scanFrameZeroAlloc(slab: *const sgtg2.Sgtg2Slab, prev_gen: u64) FrameScan
     const meta = res.meta;
     const slot = res.slot;
 
-    const incremental = (prev_gen > 0 and prev_gen < std.math.maxInt(u64) and meta.frame_gen == prev_gen + 1 and (meta.flags & sgtg2.FLAG_FULL_DAMAGE) == 0);
+    const incremental = m.is_incremental_frame(prev_gen, meta.frame_gen, meta.flags, sgtg2.FLAG_FULL_DAMAGE);
     const cols: usize = meta.cols;
     const rows: usize = meta.rows;
     var runs_buf: [512]BgRun = undefined;

@@ -18,6 +18,7 @@ const std = @import("std");
 const sys = @import("sys");
 const posix = std.posix;
 const limits = @import("../limits.zig");
+const core = @import("ipc_core_malm.zig");
 
 const alloc = if (@import("builtin").link_libc) std.heap.c_allocator else std.heap.page_allocator;
 
@@ -29,15 +30,15 @@ pub const OutBuf = struct {
     tail: usize = 0,
 
     pub fn pending(self: *const OutBuf) usize {
-        return self.tail - self.head;
+        return core.outbuf_pending(self.head, self.tail);
     }
 
     /// Queue `a` then `b` together, or return error.Full (over `cap`
     /// bytes queued) or error.OutOfMemory and queue nothing.
     pub fn append2(self: *OutBuf, a: []const u8, b: []const u8, cap: usize) !void {
         const n = self.pending();
+        if (!core.can_append(n, a.len, b.len, cap)) return error.Full;
         const add = a.len + b.len;
-        if (n + add > cap) return error.Full;
         if (self.tail + add > self.data.len) {
             if (self.head > 0) {
                 std.mem.copyForwards(u8, self.data[0..n], self.data[self.head..self.tail]);
@@ -45,8 +46,7 @@ pub const OutBuf = struct {
                 self.tail = n;
             }
             if (n + add > self.data.len) {
-                var want: usize = @max(self.data.len * 2, 4096);
-                while (want < n + add) want *= 2;
+                const want = core.next_cap(self.data.len, n + add);
                 self.data = try alloc.realloc(self.data, want);
             }
         }
@@ -75,7 +75,7 @@ pub const OutBuf = struct {
         self.head = 0;
         self.tail = 0;
         // Give a large reply's buffer back once it is written.
-        if (self.data.len > limits.ipc_out_keep_bytes) self.deinit();
+        if (core.should_free_outbuf(self.data.len)) self.deinit();
         return wrote;
     }
 
@@ -112,7 +112,7 @@ pub const Client = struct {
 
 /// The id a request carries through the event queue to `reply`.
 pub fn ticket(idx: usize, gen: u32) u64 {
-    return (@as(u64, gen) << 8) | @as(u64, @intCast(idx));
+    return core.pack_ticket(idx, gen);
 }
 
 comptime {
@@ -364,10 +364,10 @@ pub const IpcServer = struct {
     /// Queue a reply for the request `tk` (from `ticket`). A client that has
     /// left, or whose slot now holds another client, gets nothing.
     pub fn reply(self: *IpcServer, tk: u64, payload: []const u8) void {
-        const idx: usize = @intCast(tk & 0xff);
-        if (idx >= limits.ipc_clients_max) return;
-        const cl = &self.clients[idx];
-        if (cl.fd < 0 or cl.gen != @as(u32, @truncate(tk >> 8))) return;
+        if (!core.ticket_slot_valid(tk)) return;
+        const parts = core.unpack_ticket(tk);
+        const cl = &self.clients[parts.idx];
+        if (cl.fd < 0 or cl.gen != parts.gen) return;
         if (cl.pending_replies > 0) cl.pending_replies -= 1;
         const nl: []const u8 = if (payload.len == 0 or payload[payload.len - 1] != '\n') "\n" else "";
         const cap = limits.ipc_reply_out_bytes_max;

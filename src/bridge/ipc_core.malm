@@ -1,0 +1,140 @@
+;; Verified pure IPC ticket bijectivity, OutBuf growth/capacity bounds, and
+;; greetd wire-frame length validation for segel's bridge layer.
+;; Migrated from src/bridge/ipc.zig and src/bridge/greetd.zig.
+(use "../limits.malm" :as limits :zig "../limits.zig")
+
+(defconst ^usize outbuf-min-cap 4096usize)
+(defconst ^usize outbuf-cap-ceiling 0x2000000000000000usize)
+(defconst ^usize greetd-frame-max 16384usize)
+(defconst ^usize greetd-header-bytes 4usize)
+
+;; Unpacked IPC request ticket: client slot index (< 256) + slot generation.
+(defstruct TicketParts
+  [^usize idx
+   ^u32 gen]
+  {:invariant [(< idx 256usize)]})
+
+;; Pack (idx, gen) into a 64-bit ticket: (gen << 8) | idx.
+(defn ^:total ^:opaque ^u64 pack-ticket [^usize idx ^u32 gen]
+  {:requires {:idx-fits (< idx 256usize)}
+   :ensures {:low-byte (= (bit-and % 255u64) (as u64 idx))
+             :high-gen (= (shr % 8u64) (as u64 gen))}}
+  (bit-or (shl (as u64 gen) 8u64) (as u64 idx)))
+
+(defn ^:total ^usize ticket-idx [^u64 tk]
+  {:ensures {:in-byte (< % 256usize)}}
+  (as usize (bit-and tk 255u64)))
+
+(defn ^:total ^u32 ticket-gen [^u64 tk]
+  (trunc u32 (shr tk 8u64)))
+
+(defn ^:total ^TicketParts unpack-ticket [^u64 tk]
+  {:ensures {:idx-exact (= (. % :idx) (as usize (bit-and tk 255u64)))
+             :gen-exact (= (. % :gen) (trunc u32 (shr tk 8u64)))}}
+  (TicketParts (ticket-idx tk) (ticket-gen tk)))
+
+;; Z3-proved bijectivity: unpack(pack(idx, gen)) == (idx, gen) for all idx < 256, all u32 gen.
+(defn ^:total ^TicketParts ticket-roundtrip [^usize idx ^u32 gen]
+  {:requires {:idx-fits (< idx 256usize)}
+   :ensures {:idx-bijective (= (. % :idx) idx)
+             :gen-bijective (= (. % :gen) gen)}}
+  (unpack-ticket (pack-ticket idx gen)))
+
+(defn ^:total ^bool ticket-slot-valid [^u64 tk]
+  {:ensures {:within-max (if % (< (ticket-idx tk) limits/ipc-clients-max) true)}}
+  (< (ticket-idx tk) limits/ipc-clients-max))
+
+;; OutBuf pending byte count.
+(defn ^:total ^usize outbuf-pending [^usize head ^usize tail]
+  {:requires {:ordered (<= head tail)}
+   :ensures {:exact (= % (- tail head))}}
+  (- tail head))
+
+;; Overflow-safe check for whether `pending + a-len + b-len <= cap`.
+(defn ^:total ^bool can-append [^usize pending ^usize a-len ^usize b-len ^usize cap]
+  {:ensures {:fits-without-overflow
+             (if %
+               (and (<= pending cap)
+                    (<= a-len (- cap pending))
+                    (<= b-len (- (- cap pending) a-len)))
+               true)}}
+  (if (> pending cap)
+    false
+    (let [^usize rem1 (- cap pending)]
+      (if (> a-len rem1)
+        false
+        (<= b-len (- rem1 a-len))))))
+
+;; Geometric doubling growth for OutBuf: max(cur_len * 2, 4096), doubled until >= needed.
+;; Proved via a single inductive step (unbounded trip count).
+(defn ^:total ^usize next-cap [^usize cur-len ^usize needed]
+  {:requires {:cur-bounded (<= cur-len outbuf-cap-ceiling)
+              :needed-bounded (<= needed outbuf-cap-ceiling)}
+   :ensures {:at-least-min (>= % outbuf-min-cap)
+             :at-least-double (>= % (* 2usize cur-len))
+             :fits-needed (>= % needed)
+             :bounded (<= % (* 2usize outbuf-cap-ceiling))}}
+  (let [^usize doubled (* 2usize cur-len)
+        ^usize init-want (if (> doubled outbuf-min-cap) doubled outbuf-min-cap)]
+    (loop [^usize want init-want]
+      {:invariant [(>= want outbuf-min-cap)
+                   (>= want doubled)
+                   (<= want (* 2usize outbuf-cap-ceiling))]
+       :variant (if (< want needed) (- needed want) 0usize)}
+      (if (< want needed)
+        (recur (* 2usize want))
+        want))))
+
+;; Whether a large reply buffer should be freed once flushed empty.
+(defn ^:total ^bool should-free-outbuf [^usize buf-len]
+  {:ensures {:exact (= % (> buf-len limits/ipc-out-keep-bytes))}}
+  (> buf-len limits/ipc-out-keep-bytes))
+
+;; greetd IPC wire-frame status (native u32 length prefix + JSON payload <= 16384 bytes).
+(defenum GreetdFrameStatus u8
+  [:need-header
+   :need-body
+   :too-large
+   :ready])
+
+(defstruct GreetdFrameCheck
+  [^GreetdFrameStatus status
+   ^usize payload-len
+   ^usize total-bytes]
+  {:invariant [(<= payload-len greetd-frame-max)
+               (<= total-bytes (+ greetd-header-bytes greetd-frame-max))
+               (or (not= status :ready)
+                   (= total-bytes (+ greetd-header-bytes payload-len)))]
+   :defaults {:status :need-header
+              :payload-len 0usize
+              :total-bytes 0usize}})
+
+(defn ^:total ^bool greetd-len-valid [^usize flen]
+  {:ensures {:bounded (= % (<= flen greetd-frame-max))}}
+  (<= flen greetd-frame-max))
+
+(defn ^:total ^GreetdFrameCheck validate-greetd-frame [^usize buf-len ^u32 wire-len]
+  {:ensures {:short-needs-header
+             (if (< buf-len greetd-header-bytes)
+               (= (. % :status) :need-header)
+               true)
+             :oversize-rejected
+             (if (and (>= buf-len greetd-header-bytes)
+                      (> (as usize wire-len) greetd-frame-max))
+               (= (. % :status) :too-large)
+               true)
+             :ready-in-bounds
+             (if (= (. % :status) :ready)
+               (and (<= (. % :payload-len) greetd-frame-max)
+                    (<= (. % :total-bytes) buf-len)
+                    (= (. % :total-bytes) (+ greetd-header-bytes (. % :payload-len))))
+               true)}}
+  (if (< buf-len greetd-header-bytes)
+    (GreetdFrameCheck :need-header 0usize 0usize)
+    (let [^usize flen (as usize wire-len)]
+      (if (> flen greetd-frame-max)
+        (GreetdFrameCheck :too-large 0usize 0usize)
+        (let [^usize tot (+ greetd-header-bytes flen)]
+          (if (< buf-len tot)
+            (GreetdFrameCheck :need-body flen tot)
+            (GreetdFrameCheck :ready flen tot)))))))

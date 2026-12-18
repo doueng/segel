@@ -12,70 +12,23 @@ const sgtg2_core = @import("../render/sgtg2_core.zig");
 const font = @import("../render/font.zig");
 const ui = @import("../render/ui.zig");
 const geo = @import("../render/scene_malm.zig");
+const limits = @import("../limits.zig");
+const math = @import("draw_list_math_malm.zig");
 
 /// Liquid Glass look (render/scene.malm), the same values gpu.zig takes.
 pub const GlassParams = geo.GlassParams;
 /// Glass panes one frame can blur (backdrops; their rims reuse the blur).
-pub const GLASS_SLOTS = 16;
+pub const GLASS_SLOTS = math.GLASS_SLOTS;
 /// Live blurs kept across frames (limits.glass_live_max, as gpu.zig).
-pub const GLASS_LIVE_MAX = 8;
+pub const GLASS_LIVE_MAX = limits.glass_live_max;
 /// Glass keys of segel's cards: stable by anim_id, else by unshifted quad
 /// index (gpu.zig's uiCardKey).
 pub const card_key: u64 = 1 << 63;
-/// Frames an unused live blur is kept (glass.malm's live-keep-frames).
-const live_keep_frames: u64 = 600;
 
-/// Straight (non-premultiplied) RGBA in 0..1.
-pub const Color = struct {
-    r: f32 = 0,
-    g: f32 = 0,
-    b: f32 = 0,
-    a: f32 = 0,
+/// Straight (non-premultiplied) RGBA in 0..1 (Z3-verified draw_list_math.malm).
+pub const Color = math.Color;
 
-    /// An SGTG v2 colour (r in the low byte, as sgtg2_core.unpackRgba) times `opacity`.
-    pub fn fromSgtg(rgba: u32, opacity: f32) Color {
-        const c = sgtg2_core.unpackRgba(rgba);
-        return .{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] * opacity };
-    }
-
-    /// 0xAARRGGBB, opaque.
-    pub fn fromArgb(argb: u32) Color {
-        return .{
-            .r = @as(f32, @floatFromInt((argb >> 16) & 0xFF)) / 255.0,
-            .g = @as(f32, @floatFromInt((argb >> 8) & 0xFF)) / 255.0,
-            .b = @as(f32, @floatFromInt(argb & 0xFF)) / 255.0,
-            .a = @as(f32, @floatFromInt((argb >> 24) & 0xFF)) / 255.0,
-        };
-    }
-};
-
-pub const Rect = struct {
-    x: f32 = 0,
-    y: f32 = 0,
-    w: f32 = 0,
-    h: f32 = 0,
-
-    pub fn isEmpty(r: Rect) bool {
-        return !(r.w > 0 and r.h > 0);
-    }
-
-    /// The smallest rect holding both (an empty one adds nothing).
-    pub fn unite(a: Rect, b: Rect) Rect {
-        if (a.isEmpty()) return b;
-        if (b.isEmpty()) return a;
-        const x0 = @min(a.x, b.x);
-        const y0 = @min(a.y, b.y);
-        return .{ .x = x0, .y = y0, .w = @max(a.x + a.w, b.x + b.w) - x0, .h = @max(a.y + a.h, b.y + b.h) - y0 };
-    }
-
-    pub fn intersect(a: Rect, b: Rect) Rect {
-        const x0 = @max(a.x, b.x);
-        const y0 = @max(a.y, b.y);
-        const x1 = @min(a.x + a.w, b.x + b.w);
-        const y1 = @min(a.y + a.h, b.y + b.h);
-        return .{ .x = x0, .y = y0, .w = @max(x1 - x0, 0), .h = @max(y1 - y0, 0) };
-    }
-};
+pub const Rect = math.Rect;
 
 /// Where a textured quad's pixels come from.
 pub const TexSource = union(enum) {
@@ -167,8 +120,7 @@ pub fn scaledGlass(prm: GlassParams, scale: f32) GlassParams {
 /// The blur chain's level sizes for a W x H box: a quarter, an eighth and a
 /// sixteenth, never under 8 px (render/glass.malm's chain-ensure).
 pub fn blurLevelSize(w: i32, h: i32, level: usize) [2]i32 {
-    const sh: u5 = @intCast(level + 2);
-    return .{ @max(8, w >> sh), @max(8, h >> sh) };
+    return math.blur_level_size(w, h, level);
 }
 
 pub const Cmd = union(enum) {
@@ -856,14 +808,13 @@ fn shadeGlass(gc: GlassCmd, g: *const SoftGlass, t: *const SoftTarget) void {
 /// SoftRaster's glass blurs kept across frames (render/glass.malm's Glass):
 /// the wallpaper's, which tiled windows read, and up to GLASS_LIVE_MAX live
 /// ones by key, which the adapter reuses while nothing under them changed.
+/// Pure LRU slot selection & expiry delegate to Z3-verified `draw_list_math.malm`.
 pub const SoftGlassCache = struct {
     bg: ?SoftGlass = null,
     bg_levels: u8 = 0,
     bg_size: [2]u32 = .{ 0, 0 },
-    live: [GLASS_LIVE_MAX]Live = @splat(.{}),
-    frame: u64 = 0,
-
-    const Live = struct { key: u64 = 0, g: ?SoftGlass = null, used: u64 = 0 };
+    meta: math.GlassLiveTable = .{},
+    imgs: [GLASS_LIVE_MAX]?SoftGlass = @splat(null),
 
     pub fn deinit(self: *SoftGlassCache) void {
         self.invalidateAll();
@@ -877,42 +828,36 @@ pub const SoftGlassCache = struct {
 
     pub fn invalidateAll(self: *SoftGlassCache) void {
         self.invalidateBackground();
-        for (&self.live) |*l| {
-            if (l.g) |*g| g.deinit();
-            l.* = .{};
+        for (&self.imgs, 0..) |*img, i| {
+            if (img.*) |*g| g.deinit();
+            img.* = null;
+            math.glass_clear_slot(&self.meta, i);
         }
     }
 
     /// A live blur for `key` over exactly `box` is kept.
     pub fn has(self: *const SoftGlassCache, key: u64, box: [4]i32) bool {
-        for (&self.live) |*l| {
-            if (l.key == key) if (l.g) |g| return std.mem.eql(i32, &g.box, &box);
-        }
+        const idx = math.glass_find_key(&self.meta, key) orelse return false;
+        if (self.imgs[idx]) |g| return std.mem.eql(i32, &g.box, &box);
         return false;
     }
 
     fn beginFrame(self: *SoftGlassCache) void {
-        self.frame += 1;
-        for (&self.live) |*l| {
-            if (l.g != null and self.frame - l.used > live_keep_frames) {
-                l.g.?.deinit();
-                l.* = .{};
+        math.glass_advance_frame(&self.meta);
+        for (&self.imgs, 0..) |*img, i| {
+            const m = self.meta.slots[i];
+            if (m.active and math.glass_slot_expired(self.meta.frame, m.used)) {
+                if (img.*) |*g| g.deinit();
+                img.* = null;
+                math.glass_clear_slot(&self.meta, i);
             }
         }
     }
 
-    /// The entry `key` keeps its blur in: its own, a free one, or the one
+    /// The slot index `key` keeps its blur in: its own, a free one, or the one
     /// unused longest (never one used this frame).
-    fn entryFor(self: *SoftGlassCache, key: u64) ?*Live {
-        var free: ?*Live = null;
-        var oldest: ?*Live = null;
-        for (&self.live) |*l| {
-            if (l.g != null and l.key == key) return l;
-            if (l.g == null) {
-                if (free == null) free = l;
-            } else if (l.used != self.frame and (oldest == null or l.used < oldest.?.used)) oldest = l;
-        }
-        return free orelse oldest;
+    fn pickSlot(self: *const SoftGlassCache, key: u64) ?usize {
+        return math.glass_pick_slot(&self.meta, key);
     }
 };
 
@@ -1082,7 +1027,7 @@ pub fn rasterizeCached(list: *const DrawList, target: *const SoftTarget, texture
                 stats.cmds += 1;
             },
             .glass => |gc| {
-                const si = gc.slot % GLASS_SLOTS;
+                const si = math.glass_slot_index(gc.slot);
                 if (!gc.rim) {
                     panes[si] = null;
                     if (owned[si]) |*old| old.deinit();
@@ -1090,15 +1035,17 @@ pub fn rasterizeCached(list: *const DrawList, target: *const SoftTarget, texture
                     if (gc.bg) {
                         panes[si] = backgroundBlur(list, textures, target, cache, &local_bg, gc.prm.levels, &stats);
                     } else if (gc.blurBox(target.width, target.height)) |box| {
-                        const kept = if (gc.key != 0) if (cache) |c| c.entryFor(gc.key) else null else null;
-                        if (kept) |l| {
-                            const reuse = !gc.rebuild and l.g != null and l.key == gc.key and std.mem.eql(i32, &l.g.?.box, &box);
+                        const kept_idx = if (gc.key != 0) if (cache) |c| c.pickSlot(gc.key) else null else null;
+                        if (kept_idx) |ki| {
+                            const c = cache.?;
+                            const m = c.meta.slots[ki];
+                            const reuse = !gc.rebuild and m.active and m.key == gc.key and c.imgs[ki] != null and std.mem.eql(i32, &c.imgs[ki].?.box, &box);
                             if (!reuse) {
-                                if (l.g) |*old| old.deinit();
-                                l.* = .{ .key = gc.key, .g = SoftGlass.build(target, box, gc.prm.levels) };
+                                if (c.imgs[ki]) |*old| old.deinit();
+                                c.imgs[ki] = SoftGlass.build(target, box, gc.prm.levels);
                             }
-                            l.used = cache.?.frame;
-                            if (l.g) |*g| panes[si] = g;
+                            math.glass_mark_used(&c.meta, ki, gc.key, c.imgs[ki] != null);
+                            if (c.imgs[ki]) |*g| panes[si] = g;
                         } else {
                             owned[si] = SoftGlass.build(target, box, gc.prm.levels);
                             if (owned[si]) |*g| panes[si] = g;

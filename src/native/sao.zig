@@ -8,19 +8,22 @@ const std = @import("std");
 const linux = std.os.linux;
 const dl = @import("draw_list.zig");
 const font = @import("../render/font.zig");
+const core = @import("sao_core_malm.zig");
 
-pub const SaoState = enum(u8) {
-    idle = 0, // Normal compositing; screencopy & virtual input permitted
-    prompting = 1, // Liquid Glass SAO pill on top; untrusted IO & DCP overlay blocked
-    pw_fallback = 2, // Password fallback (cold boot, SEP lockout, or physical Tab)
-    settling = 3, // Brief visual confirmation before returning to idle
-    locked = 4, // Native lockscreen active; zero client frames rendered
-};
+pub const SaoState = core.SaoState;
 
 pub const SaoRisk = enum(u8) {
     normal = 0,
     warn = 1,
     danger = 2,
+
+    fn toCore(self: SaoRisk) core.SaoRisk {
+        return switch (self) {
+            .normal => .normal,
+            .warn => .warn,
+            .danger => .danger,
+        };
+    }
 
     pub fn fromSlice(s: []const u8) SaoRisk {
         if (std.mem.eql(u8, s, "danger")) return .danger;
@@ -30,25 +33,26 @@ pub const SaoRisk = enum(u8) {
 
     /// Catppuccin / design-token border tint (tokens.edn: accent / warn / danger).
     pub fn borderColor(self: SaoRisk) dl.Color {
-        return switch (self) {
-            .normal => dl.Color.fromArgb(0xFF89B4FA), // :color :accent
-            .warn => dl.Color.fromArgb(0xFFF9E2AF), // :color :warn
-            .danger => dl.Color.fromArgb(0xFFF38BA8), // :color :danger
-        };
+        return dl.Color.fromArgb(core.risk_border_argb(self.toCore()));
     }
 };
 
-pub const PhysicalKey = enum {
-    escape,
-    tab_password,
-    other,
-};
+pub const PhysicalKey = core.PhysicalKey;
 
 pub const AuthMethod = enum(u8) {
     touchid_sep = 1,
     webauthn_phone = 2,
     pam_password = 3,
     mock_test = 255,
+
+    fn toCore(self: AuthMethod) core.AuthMethod {
+        return switch (self) {
+            .touchid_sep => .touchid_sep,
+            .webauthn_phone => .webauthn_phone,
+            .pam_password => .pam_password,
+            .mock_test => .mock_test,
+        };
+    }
 };
 
 pub const SaoEvent = union(enum) {
@@ -59,16 +63,28 @@ pub const SaoEvent = union(enum) {
     physical_key: PhysicalKey, // filtered: bus != BUS_VIRTUAL and not Wayland virtual input
     lock_requested,
     settle_timer_done,
+
+    fn toCore(self: SaoEvent) core.SaoEvent {
+        return switch (self) {
+            .biogate_show => .biogate_show,
+            .biogate_match_ok => |m| .{ .biogate_match_ok = m.toCore() },
+            .biogate_match_fail => |rem| .{ .biogate_match_fail = rem },
+            .biogate_cancel => .biogate_cancel,
+            .physical_key => |k| .{ .physical_key = k },
+            .lock_requested => .lock_requested,
+            .settle_timer_done => .settle_timer_done,
+        };
+    }
 };
 
 pub const PromptPayload = struct {
     req_id: u64 = 0,
     risk: SaoRisk = .normal,
-    action_buf: [48]u8 = @splat(0),
+    action_buf: [core.action_buf_max]u8 = @splat(0),
     action_len: usize = 0,
-    hash8_buf: [8]u8 = @splat(0),
+    hash8_buf: [core.hash8_buf_max]u8 = @splat(0),
     hash8_len: usize = 0,
-    summary_buf: [160]u8 = @splat(0),
+    summary_buf: [core.summary_buf_max]u8 = @splat(0),
     summary_len: usize = 0,
 
     pub fn action(self: *const PromptPayload) []const u8 {
@@ -80,47 +96,13 @@ pub const PromptPayload = struct {
     }
 };
 
-/// Pure SAO state transition function.
+/// Pure SAO state transition function (delegates to Z3-verified sao_core.malm).
 /// Guarantees:
 /// - Physical keyboard NEVER approves a biometric prompt (only Esc cancels, Tab switches to pw).
 /// - lock_requested ALWAYS preempts any active prompt.
 /// - Cold-boot lockscreen requires password once (boot_pw_cleared) before Touch ID unlocks.
 pub fn stepSao(state: SaoState, ev: SaoEvent, boot_pw_cleared: bool) SaoState {
-    return switch (state) {
-        .idle => switch (ev) {
-            .biogate_show => .prompting,
-            .lock_requested => .locked,
-            else => .idle,
-        },
-        .prompting => switch (ev) {
-            .biogate_match_ok => .settling,
-            .biogate_match_fail => |rem| if (rem == 0) .pw_fallback else .prompting,
-            .biogate_cancel => .settling,
-            .physical_key => |k| switch (k) {
-                .escape => .settling,
-                .tab_password => .pw_fallback,
-                .other => .prompting, // keyboard NEVER approves
-            },
-            .lock_requested => .locked,
-            else => .prompting,
-        },
-        .pw_fallback => switch (ev) {
-            .biogate_match_ok => .settling,
-            .biogate_cancel => .settling,
-            .physical_key => |k| if (k == .escape) .settling else .pw_fallback,
-            .lock_requested => .locked,
-            else => .pw_fallback,
-        },
-        .locked => switch (ev) {
-            .biogate_match_ok => |m| if (boot_pw_cleared or m == .pam_password) .idle else .locked,
-            else => .locked,
-        },
-        .settling => switch (ev) {
-            .settle_timer_done => .idle,
-            .lock_requested => .locked,
-            else => .settling,
-        },
-    };
+    return core.step_sao(state, ev.toCore(), boot_pw_cleared);
 }
 
 pub const SaoController = struct {
@@ -128,7 +110,7 @@ pub const SaoController = struct {
     boot_pw_cleared: bool = false,
     last_ok: bool = false,
     prompt: PromptPayload = .{},
-    trust_phrase_buf: [48]u8 = @splat(0),
+    trust_phrase_buf: [core.trust_phrase_max]u8 = @splat(0),
     trust_phrase_len: usize = 0,
     sock_fd: i32 = -1,
     rx_buf: [512]u8 = @splat(0),
@@ -136,8 +118,8 @@ pub const SaoController = struct {
     settle_until_ms: i64 = 0,
     last_connect_attempt_ms: i64 = -10_000,
 
-    pub const settle_duration_ms: i64 = 450;
-    pub const reconnect_backoff_ms: i64 = 2000;
+    pub const settle_duration_ms: i64 = core.settle_duration_ms;
+    pub const reconnect_backoff_ms: i64 = core.reconnect_backoff_ms;
 
     pub fn trustPhrase(self: *const SaoController) []const u8 {
         return self.trust_phrase_buf[0..self.trust_phrase_len];
@@ -147,7 +129,15 @@ pub const SaoController = struct {
     /// forces Apple DCP overlay plane & direct scanout OFF, blocks screencopy,
     /// drops BUS_VIRTUAL evdev devices, and drops Wayland virtual input.
     pub fn blocksUntrustedIo(self: *const SaoController) bool {
-        return self.state != .idle;
+        return core.blocks_untrusted_io(self.state);
+    }
+
+    pub fn allowsScreencopy(self: *const SaoController) bool {
+        return core.allows_screencopy(self.state);
+    }
+
+    pub fn blocksDcpOverlay(self: *const SaoController) bool {
+        return core.blocks_dcp_overlay(self.state);
     }
 
     pub fn connectSocket(self: *SaoController, path: []const u8) bool {
@@ -173,7 +163,7 @@ pub const SaoController = struct {
 
     pub fn connectIfNeeded(self: *SaoController, path: []const u8, now_ms: i64) bool {
         if (self.sock_fd >= 0) return false;
-        if (now_ms - self.last_connect_attempt_ms < reconnect_backoff_ms) return false;
+        if (!core.reconnect_allowed(self.last_connect_attempt_ms, now_ms)) return false;
         self.last_connect_attempt_ms = now_ms;
         return self.connectSocket(path);
     }
@@ -195,23 +185,20 @@ pub const SaoController = struct {
     pub fn applyEvent(self: *SaoController, ev: SaoEvent) void {
         switch (ev) {
             .biogate_show => |p| {
-                if (self.state == .idle) {
-                    self.prompt = p;
-                    self.last_ok = false;
-                }
-            },
-            .biogate_match_ok => |m| {
-                self.last_ok = true;
-                if (m == .pam_password) self.boot_pw_cleared = true;
-            },
-            .biogate_cancel => self.last_ok = false,
-            .physical_key => |k| {
-                if (k == .escape) self.last_ok = false;
+                if (self.state == .idle) self.prompt = p;
             },
             .lock_requested => self.prompt = .{},
             else => {},
         }
-        self.state = stepSao(self.state, ev, self.boot_pw_cleared);
+        var m: core.SaoMachine = .{
+            .state = self.state,
+            .boot_pw_cleared = self.boot_pw_cleared,
+            .last_ok = self.last_ok,
+        };
+        core.step_machine(&m, ev.toCore());
+        self.state = m.state;
+        self.boot_pw_cleared = m.boot_pw_cleared;
+        self.last_ok = m.last_ok;
     }
 
     pub fn handlePhysicalKey(self: *SaoController, k: PhysicalKey, now_ms: i64) bool {
@@ -227,7 +214,7 @@ pub const SaoController = struct {
     }
 
     pub fn tick(self: *SaoController, now_ms: i64) bool {
-        if (self.state == .settling and self.settle_until_ms > 0 and now_ms >= self.settle_until_ms) {
+        if (core.settle_expired(self.state, self.settle_until_ms, now_ms)) {
             self.settle_until_ms = 0;
             self.applyEvent(.settle_timer_done);
             return true;
@@ -248,7 +235,7 @@ pub const SaoController = struct {
         const verb = it.next() orelse return;
         if (std.mem.eql(u8, verb, "HELLO")) {
             const phrase = it.next() orelse return;
-            const n = @min(phrase.len, self.trust_phrase_buf.len);
+            const n = core.clamp_trust_phrase_len(phrase.len);
             @memcpy(self.trust_phrase_buf[0..n], phrase[0..n]);
             self.trust_phrase_len = n;
         } else if (std.mem.eql(u8, verb, "SHOW")) {
@@ -262,14 +249,14 @@ pub const SaoController = struct {
                 .req_id = std.fmt.parseInt(u64, id_s, 10) catch 0,
                 .risk = SaoRisk.fromSlice(risk_s),
             };
-            p.action_len = @min(act.len, p.action_buf.len);
+            p.action_len = core.clamp_action_len(act.len);
             @memcpy(p.action_buf[0..p.action_len], act[0..p.action_len]);
-            p.hash8_len = @min(h8.len, p.hash8_buf.len);
+            p.hash8_len = core.clamp_hash8_len(h8.len);
             @memcpy(p.hash8_buf[0..p.hash8_len], h8[0..p.hash8_len]);
-            p.summary_len = @min(summary_rest.len, p.summary_buf.len);
+            p.summary_len = core.clamp_summary_len(summary_rest.len);
             @memcpy(p.summary_buf[0..p.summary_len], summary_rest[0..p.summary_len]);
             if (self.trust_phrase_len == 0) {
-                const pn = @min(phrase.len, self.trust_phrase_buf.len);
+                const pn = core.clamp_trust_phrase_len(phrase.len);
                 @memcpy(self.trust_phrase_buf[0..pn], phrase[0..pn]);
                 self.trust_phrase_len = pn;
             }

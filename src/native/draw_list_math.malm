@@ -1,0 +1,189 @@
+;; Verified pure geometry (Color, Rect), blur-level sizing, and Liquid Glass
+;; live-slot LRU tracking for segel-native's DrawList & SoftRaster.
+;; Migrated from src/native/draw_list.zig with ^:total, struct :invariant,
+;; (old self) postconditions, and inductive loop :invariant/:variant proofs.
+(use "../limits.malm" :as limits :zig "../limits.zig")
+
+(defconst ^usize GLASS_SLOTS 16usize)
+(defconst ^u64 live-keep-frames 600u64)
+(defconst ^u64 u64-max 0xFFFFFFFFFFFFFFFFu64)
+
+;; Straight (non-premultiplied) RGBA in 0..1.
+(defstruct Color
+  [^f32 r
+   ^f32 g
+   ^f32 b
+   ^f32 a]
+  {:defaults {:r 0.0f32 :g 0.0f32 :b 0.0f32 :a 0.0f32}
+   :methods {:fromSgtg color-from-sgtg
+             :fromArgb color-from-argb}})
+
+;; Unpack SGTG v2 RGBA (R in low byte) scaled by `opacity`.
+(defn ^:total ^Color color-from-sgtg [^u32 rgba ^f32 opacity]
+  (Color (/ (as f32 (bit-and rgba 0xFFu32)) 255.0f32)
+         (/ (as f32 (bit-and (shr rgba 8u32) 0xFFu32)) 255.0f32)
+         (/ (as f32 (bit-and (shr rgba 16u32) 0xFFu32)) 255.0f32)
+         (* (/ (as f32 (bit-and (shr rgba 24u32) 0xFFu32)) 255.0f32) opacity)))
+
+;; Unpack 0xAARRGGBB into straight RGBA.
+(defn ^:total ^Color color-from-argb [^u32 argb]
+  (Color (/ (as f32 (bit-and (shr argb 16u32) 0xFFu32)) 255.0f32)
+         (/ (as f32 (bit-and (shr argb 8u32) 0xFFu32)) 255.0f32)
+         (/ (as f32 (bit-and argb 0xFFu32)) 255.0f32)
+         (/ (as f32 (bit-and (shr argb 24u32) 0xFFu32)) 255.0f32)))
+
+(defstruct Rect
+  [^f32 x
+   ^f32 y
+   ^f32 w
+   ^f32 h]
+  {:defaults {:x 0.0f32 :y 0.0f32 :w 0.0f32 :h 0.0f32}
+   :methods {:isEmpty rect-is-empty
+             :unite rect-unite
+             :intersect rect-intersect}})
+
+(defn ^:total ^bool rect-is-empty [^Rect r]
+  {:ensures {:exact (= % (not (and (> (. r :w) 0.0f32) (> (. r :h) 0.0f32))))}}
+  (not (and (> (. r :w) 0.0f32) (> (. r :h) 0.0f32))))
+
+;; Smallest rect holding both `a` and `b` (an empty rect adds nothing).
+(defn ^:total ^Rect rect-unite [^Rect a ^Rect b]
+  (if (rect-is-empty a)
+    b
+    (if (rect-is-empty b)
+      a
+      (let [^f32 x0 (min (. a :x) (. b :x))
+            ^f32 y0 (min (. a :y) (. b :y))
+            ^f32 x1 (max (+ (. a :x) (. a :w)) (+ (. b :x) (. b :w)))
+            ^f32 y1 (max (+ (. a :y) (. a :h)) (+ (. b :y) (. b :h)))]
+        (Rect x0 y0 (- x1 x0) (- y1 y0))))))
+
+;; Intersection of `a` and `b`, clamped to non-negative dimensions.
+(defn ^:total ^Rect rect-intersect [^Rect a ^Rect b]
+  {:ensures {:non-neg-w (>= (. % :w) 0.0f32)
+             :non-neg-h (>= (. % :h) 0.0f32)}}
+  (let [^f32 x0 (max (. a :x) (. b :x))
+        ^f32 y0 (max (. a :y) (. b :y))
+        ^f32 x1 (min (+ (. a :x) (. a :w)) (+ (. b :x) (. b :w)))
+        ^f32 y1 (min (+ (. a :y) (. a :h)) (+ (. b :y) (. b :h)))
+        ^f32 dw (- x1 x0)
+        ^f32 dh (- y1 y0)]
+    (Rect x0 y0 (if (> dw 0.0f32) dw 0.0f32) (if (> dh 0.0f32) dh 0.0f32))))
+
+(defarray I32Pair 2 i32)
+
+;; Blur chain level sizes for a W x H box: quarter, eighth, sixteenth, never under 8 px.
+(defn ^:total ^I32Pair blur-level-size [^i32 w ^i32 h ^usize level]
+  {:requires {:level-fits-u5 (<= level 29usize)}
+   :ensures {:min-8 (and (>= (aget % 0usize) 8i32) (>= (aget % 1usize) 8i32))}}
+  (let [^i32 sh (as i32 (+ level 2usize))
+        ^i32 sw (shr w sh)
+        ^i32 shh (shr h sh)]
+    (let-mut [out (uninit I32Pair)]
+      (set! (aget out 0usize) (if (> sw 8i32) sw 8i32))
+      (set! (aget out 1usize) (if (> shh 8i32) shh 8i32))
+      out)))
+
+;; Map a glass command slot byte into [0, GLASS_SLOTS).
+(defn ^:total ^usize glass-slot-index [^u8 slot]
+  {:ensures {:in-bounds (< % GLASS_SLOTS)}}
+  (rem (as usize slot) GLASS_SLOTS))
+
+;; Overflow-safe expiry check for unused live glass blurs (> live_keep_frames).
+(defn ^:total ^bool glass-slot-expired [^u64 cur-frame ^u64 used-frame]
+  {:ensures {:fresh-never-expired (if (<= cur-frame used-frame) (not %) true)}}
+  (and (> cur-frame used-frame)
+       (> (- cur-frame used-frame) live-keep-frames)))
+
+(defstruct GlassLiveMeta
+  [^bool active
+   ^u64 key
+   ^u64 used]
+  {:defaults {:active false :key 0u64 :used 0u64}})
+
+(defarray GlassLiveArr limits/glass-live-max GlassLiveMeta)
+
+;; Pure live glass-blur LRU table (mirrors SoftGlassCache metadata).
+(defstruct GlassLiveTable
+  [^GlassLiveArr slots
+   ^u64 frame]
+  {:defaults {:slots (array-repeat GlassLiveArr (GlassLiveMeta false 0u64 0u64))
+              :frame 0u64}})
+
+(defn ^:total ^void glass-advance-frame [^(&mut GlassLiveTable) tbl]
+  {:ensures {:monotone (>= (. tbl :frame) (. (old tbl) :frame))}}
+  (if (< (. tbl :frame) u64-max)
+    (set! (. tbl :frame) (+ (. tbl :frame) 1u64))
+    (. tbl :frame))
+  false)
+
+(defn ^:total ^void glass-clear-slot [^(&mut GlassLiveTable) tbl ^usize idx]
+  {:requires {:in-bounds (< idx limits/glass-live-max)}
+   :ensures {:cleared (not (. (aget (. tbl :slots) idx) :active))
+             :frame-preserved (= (. tbl :frame) (. (old tbl) :frame))}}
+  (set! (aget (. tbl :slots) idx) (GlassLiveMeta false 0u64 0u64))
+  false)
+
+(defn ^:total ^void glass-mark-used [^(&mut GlassLiveTable) tbl ^usize idx ^u64 key ^bool active]
+  {:requires {:in-bounds (< idx limits/glass-live-max)}
+   :ensures {:frame-preserved (= (. tbl :frame) (. (old tbl) :frame))
+             :slot-recorded (and (= (. (aget (. tbl :slots) idx) :active) active)
+                                 (= (. (aget (. tbl :slots) idx) :key) key)
+                                 (= (. (aget (. tbl :slots) idx) :used) (. tbl :frame)))}}
+  (set! (aget (. tbl :slots) idx) (GlassLiveMeta active key (. tbl :frame)))
+  false)
+
+;; Find an active live-blur slot matching `key`, or nil.
+(defn ^:total ^(? usize) glass-find-key [^(& GlassLiveTable) tbl ^u64 key]
+  {:ensures {:in-bounds (if-some [idx %] (< idx limits/glass-live-max) true)}}
+  (loop [^usize i 0usize]
+    {:invariant [(<= i limits/glass-live-max)]
+     :variant (- limits/glass-live-max i)}
+    (if (< i limits/glass-live-max)
+      (let [s (aget-ref (. tbl :slots) i)]
+        (if (and (. s :active) (= (. s :key) key))
+          (some i)
+          (recur (+ i 1usize))))
+      nil)))
+
+;; Pick the slot `key` should use: its existing active slot, else the first free
+;; slot, else the oldest active slot NOT used on the current frame, else nil.
+(defn ^:total ^(? usize) glass-pick-slot [^(& GlassLiveTable) tbl ^u64 key]
+  {:ensures {:in-bounds (if-some [idx %] (< idx limits/glass-live-max) true)
+             :never-evicts-current-frame
+             (if-some [idx %]
+               (let [s (aget-ref (. tbl :slots) idx)]
+                 (or (not (. s :active))
+                     (= (. s :key) key)
+                     (not= (. s :used) (. tbl :frame))))
+               true)}}
+  (let [^u64 cur-frame (. tbl :frame)]
+    (loop [^usize i 0usize
+           ^(? usize) free nil
+           ^(? usize) oldest nil
+           ^u64 oldest-used u64-max]
+      {:invariant [(<= i limits/glass-live-max)
+                   (if-some [f free]
+                     (and (< f i) (not (. (aget (. tbl :slots) f) :active)))
+                     true)
+                   (if-some [o oldest]
+                     (and (< o i)
+                          (not= (. (aget (. tbl :slots) o) :used) cur-frame))
+                     true)]
+       :variant (- limits/glass-live-max i)}
+      (if (< i limits/glass-live-max)
+        (let [s (aget-ref (. tbl :slots) i)]
+          (if (and (. s :active) (= (. s :key) key))
+            (some i)
+            (if (not (. s :active))
+              (if-some [f free]
+                (recur (+ i 1usize) free oldest oldest-used)
+                (recur (+ i 1usize) (some i) oldest oldest-used))
+              (if (not= (. s :used) cur-frame)
+                (if-some [o oldest]
+                  (if (< (. s :used) oldest-used)
+                    (recur (+ i 1usize) free (some i) (. s :used))
+                    (recur (+ i 1usize) free oldest oldest-used))
+                  (recur (+ i 1usize) free (some i) (. s :used)))
+                (recur (+ i 1usize) free oldest oldest-used)))))
+        (if-some [f free] (some f) oldest)))))
