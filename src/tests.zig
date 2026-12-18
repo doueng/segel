@@ -4845,7 +4845,9 @@ test "wl_server: registry announces every daily-driver global (syncobj only with
         "wp_cursor_shape_manager_v1",       "zwlr_data_control_manager_v1", "ext_data_control_manager_v1",
         "zwp_primary_selection_device_manager_v1", "zwp_virtual_keyboard_manager_v1", "zwlr_virtual_pointer_manager_v1",
         "ext_session_lock_manager_v1",      "ext_idle_notifier_v1",         "zwp_idle_inhibit_manager_v1",
-        "zwlr_output_power_manager_v1",     "xdg_activation_v1",
+        "zwlr_output_power_manager_v1",     "xdg_activation_v1",            "zwp_relative_pointer_manager_v1",
+        "zwp_pointer_constraints_v1",       "zwp_keyboard_shortcuts_inhibit_manager_v1", "xdg_system_bell_v1",
+        "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
     };
     var msgs: [64]WlT.Msg = undefined;
     for (0..2) |round| {
@@ -5258,14 +5260,14 @@ test "wl_server: output power reports and switches DPMS mode, rejects bad modes"
     _ = t.drain(a, &msgs);
     t.req(a, 5, 0, &.{0}); // off
     t.step();
-    try std.testing.expectEqual(@as(u32, 0), t.srv.output_power_mode);
+    try std.testing.expectEqual(@as(u32, 0), t.srv.outputPowerMode(0));
     n = t.drain(b, &msgs);
     try std.testing.expectEqual(@as(u32, 0), WlT.u32At(WlT.find(msgs[0..n], 5, 0) orelse return error.NoBroadcast, 0));
     t.req(a, 5, 0, &.{7});
     t.step();
     n = t.drain(a, &msgs);
     try std.testing.expect(WlT.find(msgs[0..n], 1, 0) != null); // invalid_mode
-    try std.testing.expectEqual(@as(u32, 0), t.srv.output_power_mode);
+    try std.testing.expectEqual(@as(u32, 0), t.srv.outputPowerMode(0));
 }
 
 test "wl_server: pointer gestures deliver swipe, pinch and hold begin/update/end" {
@@ -5312,11 +5314,14 @@ test "wl_server: xdg_activation focuses only with a token from input in the focu
     t.toplevel(launcher, 10);
     t.toplevel(app, 10);
     t.srv.focused_client = t.cis[launcher];
+    t.srv.focused_surface_id = 10;
     for ([_]usize{ launcher, app }) |k| t.bind(k, G.activation, "xdg_activation_v1", 1, 20);
 
-    // The focused launcher asks with a seat serial: done(token).
+    // The focused launcher asks with a seat serial from its focused surface
+    // (presence.activation, as wlroots): done(token).
     t.req(launcher, 20, 1, &.{21});
     t.req(launcher, 21, 0, &.{ 9, 0 }); // set_serial
+    t.req(launcher, 21, 2, &.{10}); // set_surface
     t.req(launcher, 21, 3, &.{}); // commit
     t.step();
     var n = t.drain(launcher, &msgs);
@@ -6146,4 +6151,224 @@ test "SAO blocks screencopy, Wayland virtual keyboard, and invokes sao.zig unit/
     const tn2 = t.drain(target, &tmsgs2);
     defer WlT.closeFds(tmsgs2[0..tn2]);
     try std.testing.expectEqual(@as(usize, 1), WlT.count(tmsgs2[0..tn2], 31, 3));
+}
+
+fn wlFixed(v: f64) u32 {
+    return @bitCast(@as(i32, @intFromFloat(v * 256.0)));
+}
+
+test "wl_server: lock_pointer locks and unlocks, hint waits for commit, oneshot spends, persistent relocks" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, G.pointer_constraints, "zwp_pointer_constraints_v1", 1, 20);
+    t.req(a, 20, 1, &.{ 30, 10, 0, 0, 1 }); // lock_pointer(30, surface 10, pointer, no region, oneshot)
+    t.step();
+    const si = t.srv.surfaceIdxFor(t.cis[a], 10) orelse return error.NoSurface;
+    const idx = t.srv.constraintFor(si) orelse return error.NoConstraint;
+    try std.testing.expectEqual(WlT.wl_server.ConstraintKind.lock, t.srv.constraints[idx].kind);
+    try std.testing.expect(!t.srv.constraints[idx].has_region);
+    _ = t.drain(a, &msgs);
+    t.srv.setConstraintActive(idx, true);
+    var n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 30, 0) != null); // locked
+    try std.testing.expectEqual(@as(?u16, idx), t.srv.activeConstraint());
+    // set_cursor_position_hint is double-buffered: it lands on wl_surface.commit.
+    t.req(a, 30, 1, &.{ wlFixed(5.5), wlFixed(7.25) });
+    t.step();
+    try std.testing.expect(!t.srv.constraints[idx].hint_set);
+    t.req(a, 10, 6, &.{}); // commit
+    t.step();
+    try std.testing.expect(t.srv.constraints[idx].hint_set);
+    try std.testing.expectEqual(@as(f32, 5.5), t.srv.constraints[idx].hint_x);
+    try std.testing.expectEqual(@as(f32, 7.25), t.srv.constraints[idx].hint_y);
+    // A second constraint on the surface is a protocol error.
+    t.req(a, 20, 1, &.{ 31, 10, 0, 0, 2 });
+    t.step();
+    n = t.drain(a, &msgs);
+    const err = WlT.find(msgs[0..n], 1, 0) orelse return error.NoAlreadyConstrained;
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(err, 1));
+}
+
+test "wl_server: a oneshot lock is spent once unlocked; a persistent one locks again" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, G.pointer_constraints, "zwp_pointer_constraints_v1", 1, 20);
+    t.req(a, 20, 1, &.{ 30, 10, 0, 0, 1 }); // oneshot
+    t.step();
+    const si = t.srv.surfaceIdxFor(t.cis[a], 10) orelse return error.NoSurface;
+    const idx = t.srv.constraintFor(si) orelse return error.NoConstraint;
+    t.srv.setConstraintActive(idx, true);
+    t.srv.setConstraintActive(idx, false);
+    var n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..n], 30, 0));
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..n], 30, 1)); // unlocked
+    try std.testing.expectEqual(@as(?u16, null), t.srv.constraintFor(si)); // spent
+    t.srv.setConstraintActive(idx, true);
+    n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 30, 0));
+    // destroy frees the surface for a persistent lock, which relocks.
+    t.req(a, 30, 0, &.{});
+    t.step();
+    try std.testing.expectEqual(@as(?u16, null), t.srv.constraintOn(si));
+    t.req(a, 20, 1, &.{ 31, 10, 0, 0, 2 }); // persistent
+    t.step();
+    const p = t.srv.constraintFor(si) orelse return error.NoConstraint;
+    t.srv.setConstraintActive(p, true);
+    t.srv.setConstraintActive(p, false);
+    t.srv.setConstraintActive(p, true);
+    n = t.drain(a, &msgs);
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..n], 31, 0)); // locked twice
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..n], 31, 1));
+    // The surface going away takes its constraint with it.
+    t.req(a, 12, 0, &.{}); // xdg_toplevel.destroy
+    t.req(a, 11, 0, &.{}); // xdg_surface.destroy
+    t.req(a, 10, 0, &.{}); // wl_surface.destroy
+    t.step();
+    try std.testing.expectEqual(@as(?u16, null), t.srv.activeConstraint());
+}
+
+test "wl_server: confine_pointer keeps its wl_region, set_region lands on commit, confined/unconfined" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, G.pointer_constraints, "zwp_pointer_constraints_v1", 1, 20);
+    t.req(a, 3, 1, &.{40}); // wl_compositor.create_region(40)
+    t.req(a, 40, 1, &.{ 0, 0, 100, 100 }); // add
+    t.req(a, 40, 2, &.{ 50, 0, 50, 100 }); // subtract: 0..50 x 0..100 is left
+    t.req(a, 20, 2, &.{ 32, 10, 0, 40, 2 }); // confine_pointer(32, 10, pointer, region 40, persistent)
+    t.req(a, 40, 0, &.{}); // the region may go: the constraint keeps a copy
+    t.step();
+    const si = t.srv.surfaceIdxFor(t.cis[a], 10) orelse return error.NoSurface;
+    const idx = t.srv.constraintFor(si) orelse return error.NoConstraint;
+    const pc = &t.srv.constraints[idx];
+    try std.testing.expectEqual(WlT.wl_server.ConstraintKind.confine, pc.kind);
+    try std.testing.expect(pc.has_region);
+    try std.testing.expect(pc.contains(200, 200, 10, 10));
+    try std.testing.expect(!pc.contains(200, 200, 60, 10));
+    // Motion out of the region stops at its edge (wlr_region_confine).
+    const eff = pc.effectiveRegion(200, 200);
+    const end = WlT.wl_server.regionConfine(&eff, 10, 10, 80, 10) orelse return error.Outside;
+    try std.testing.expectEqual(@as(f64, 49), end[0]);
+    try std.testing.expectEqual(@as(f64, 10), end[1]);
+    _ = t.drain(a, &msgs);
+    t.srv.setConstraintActive(idx, true);
+    t.srv.setConstraintActive(idx, false);
+    var n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 32, 0) != null); // confined
+    try std.testing.expect(WlT.find(msgs[0..n], 32, 1) != null); // unconfined
+    // set_region(41) waits for the surface's commit; set_region(null) is the whole surface.
+    t.req(a, 3, 1, &.{41});
+    t.req(a, 41, 1, &.{ 100, 100, 20, 20 });
+    t.req(a, 32, 1, &.{41});
+    t.step();
+    try std.testing.expect(pc.contains(200, 200, 10, 10));
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expect(!pc.contains(200, 200, 10, 10));
+    try std.testing.expect(pc.contains(200, 200, 110, 110));
+    t.req(a, 32, 1, &.{0});
+    t.req(a, 10, 6, &.{});
+    t.step();
+    try std.testing.expect(!pc.has_region);
+    try std.testing.expect(pc.contains(200, 200, 10, 10));
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 1, 0) == null);
+}
+
+test "wl_server: regionConfine slides along edges into a neighbouring box" {
+    const W = WlT.wl_server;
+    var r: W.Region = .{};
+    const boxes = &r.boxes;
+    // An L: a 100x20 bar and a 20x100 post under its left end.
+    r.add(.{ .x = 0, .y = 0, .w = 100, .h = 20 });
+    r.add(.{ .x = 0, .y = 20, .w = 20, .h = 80 });
+    // Straight down the post: inside all the way.
+    const down = W.regionConfine(boxes, 10, 10, 10, 90) orelse return error.Outside;
+    try std.testing.expectEqual(@as(f64, 90), down[1]);
+    // Diagonally from the bar's far end: stops on the bar's bottom edge.
+    const diag = W.regionConfine(boxes, 90, 10, 95, 60) orelse return error.Outside;
+    try std.testing.expectEqual(@as(f64, 19), diag[1]);
+    try std.testing.expect(diag[0] >= 90 and diag[0] <= 95);
+    // Outside the region: no confinement.
+    try std.testing.expect(W.regionConfine(boxes, 60, 60, 61, 61) == null);
+}
+
+test "wl_server: relative_motion carries utime hi/lo, dx, dy and unaccelerated deltas" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const G = WlT.wl_server.GlobalId;
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.bind(a, G.seat, "wl_seat", 7, 3);
+    t.req(a, 3, 0, &.{4}); // get_pointer(4)
+    t.bind(a, G.relative_pointer_manager, "zwp_relative_pointer_manager_v1", 1, 5);
+    t.req(a, 5, 1, &.{ 6, 4 }); // get_relative_pointer(6, pointer 4)
+    t.step();
+    _ = t.drain(a, &msgs);
+    t.srv.sendRelativeMotion(t.cis[a], (@as(u64, 1) << 32) | 2, 1.5, -2.0, 3.0, -4.0);
+    var n = t.drain(a, &msgs);
+    const m = WlT.find(msgs[0..n], 6, 0) orelse return error.NoRelativeMotion;
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(m, 0));
+    try std.testing.expectEqual(@as(u32, 2), WlT.u32At(m, 1));
+    try std.testing.expectEqual(wlFixed(1.5), WlT.u32At(m, 2));
+    try std.testing.expectEqual(wlFixed(-2.0), WlT.u32At(m, 3));
+    try std.testing.expectEqual(wlFixed(3.0), WlT.u32At(m, 4));
+    try std.testing.expectEqual(wlFixed(-4.0), WlT.u32At(m, 5));
+    // Destroyed: no more motion.
+    t.req(a, 6, 0, &.{});
+    t.step();
+    t.srv.sendRelativeMotion(t.cis[a], 1, 1, 1, 1, 1);
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 6, 0) == null);
+}
+
+test "wl_server: a hidden window's frame callbacks wait until it shows, unless it has a configure to draw" {
+    var t = try WlT.init();
+    defer t.deinit();
+    var msgs: [64]WlT.Msg = undefined;
+    t.srv.presence_managed = true;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.req(a, 10, 6, &.{}); // initial commit
+    t.step();
+    var n = t.drain(a, &msgs);
+    const cfg = WlT.find(msgs[0..n], 11, 0) orelse return error.NoConfigure;
+    t.req(a, 11, 4, &.{WlT.u32At(cfg, 0)}); // ack_configure
+    t.req(a, 10, 3, &.{50}); // frame(50)
+    t.req(a, 10, 6, &.{});
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 50, 0) == null); // hidden: held
+    const si = t.srv.surfaceIdxFor(t.cis[a], 10) orelse return error.NoSurface;
+    t.srv.setShown(si, true);
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 50, 0) != null); // shown: done
+    // Shown: callbacks flow at once.
+    t.req(a, 10, 3, &.{51});
+    t.req(a, 10, 6, &.{});
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 51, 0) != null);
+    // Hidden with a new size to draw: it gets them until it has acked.
+    t.srv.setShown(si, false);
+    const tl_idx = for (t.srv.toplevels, 0..) |tl, i| {
+        if (tl.used and tl.surface_idx == si) break i;
+    } else return error.NoToplevel;
+    _ = t.srv.configureToplevel(tl_idx, 300, 200);
+    t.req(a, 10, 3, &.{52});
+    t.req(a, 10, 6, &.{});
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 52, 0) != null);
 }

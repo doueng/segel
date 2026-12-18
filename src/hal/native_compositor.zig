@@ -1192,16 +1192,18 @@ pub const NativeCompositor = struct {
             }
         }
         if (n > 0 and self.session_active) self.deliverInput(evs[0..n]);
+        self.wl.flushDeferredSyncs();
 
-        if (self.wl.takeActivation()) |act| {
+        // With a policy (segel's adapter) the activation is its to decide.
+        if (self.policy == null) if (self.wl.takeActivation()) |act| {
             if (act.focus and !self.wl.session_locked) {
                 if (self.wl.focused_client) |old| self.wl.sendKeyboardLeave(old, self.wl.focused_surface_id);
                 self.wl.sendKeyboardEnter(act.client_idx, act.surface_obj_id, &.{});
             }
-        }
+        };
 
-        if (self.wl.output_power_mode != self.last_power_mode) {
-            self.last_power_mode = self.wl.output_power_mode;
+        if (self.wl.outputPowerMode(0) != self.last_power_mode) {
+            self.last_power_mode = self.wl.outputPowerMode(0);
             if (self.last_power_mode != 0) {
                 self.scene.full_damage = true;
                 self.out.dirty = true;
@@ -1347,11 +1349,11 @@ pub const NativeCompositor = struct {
         // DPMS: every step until the CRTC matches (a no-op then), after the flip
         // drain so a commit put off by a pending flip, refused, or lost to a VT
         // switch is retried as soon as it can be.
-        if (self.drm.fd >= 0 and self.session_active) _ = self.out.setPower(&self.drm, self.wl.output_power_mode != 0);
+        if (self.drm.fd >= 0 and self.session_active) _ = self.out.setPower(&self.drm, self.wl.outputPowerMode(0) != 0);
 
         // 7. Compose and present when anything changed.
         // DPMS off (zwlr_output_power_v1): compose nothing until it is back on.
-        if (self.out.mode != .none and self.session_active and self.wl.output_power_mode != 0) {
+        if (self.out.mode != .none and self.session_active and self.wl.outputPowerMode(0) != 0) {
             if (stats.sgtg2_woke) {
                 self.out.dirty = true;
                 self.sgtg2_dirty = true;

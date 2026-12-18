@@ -255,6 +255,8 @@ pub const Compositor = struct {
     staged_visual_focus: u64 = 0,
     has_staged_focus: bool = false,
     lid_closed: bool = false,
+    /// Each monitor's fitted mirror scale, while the lid shows it at 1.
+    mirror_fit_scale: [wl_server.MAX_OUTPUTS]f32 = @splat(0),
     gpu: Gpu = .{},
     roder: roder_mod.RoderClient = .{},
     ipc: ipc_mod.IpcServer = .{},
@@ -338,6 +340,8 @@ pub const Compositor = struct {
                 self.internal = true;
             },
         }
+        // As compositor.zig: off real hardware the first output stands in for the panel.
+        if (mode == .headless) self.internal = true;
         self.nc.wl.primary_label = self.output_name;
         if (self.gpu.atlas.isReady()) self.nc.out.atlas = &self.gpu.atlas;
         self.nc.wl.defer_initial_configure = true;
@@ -408,6 +412,7 @@ pub const Compositor = struct {
         if (stats.frame.rendered) self.afterFrame(stats.frame);
         self.syncWindows();
         self.syncPresence();
+        self.applyClientRequests();
 
         const now = nowMs();
         self.ipc.acceptPending(now);
@@ -1143,7 +1148,7 @@ pub const Compositor = struct {
         const t = timeMs();
         for (events) |ev| switch (ev) {
             .key => |k| self.dispatchKeyDecision(k.mods, k.evdev_code, k.pressed, false, t, k.keysym, k.codepoint),
-            .pointer_motion => |m| self.moveCursor(self.nc.cursor_x + m.dx, self.nc.cursor_y + m.dy, t),
+            .pointer_motion => |m| self.pointerMotion(m.dx, m.dy, t),
             .pointer_button => |b| self.handlePointerButton(t, b.button, b.pressed),
             .scroll => |s| {
                 if (self.ptr_client) |ci| {
@@ -1190,7 +1195,11 @@ pub const Compositor = struct {
 
     fn dispatchKeyDecision(self: *Compositor, mods: u8, keycode: u32, pressed: bool, is_repeat: bool, time_ms: u32, keysym: u32, codepoint: u32) void {
         const rmods = mods & (router_mod.Mod.shift | router_mod.Mod.ctrl | router_mod.Mod.alt | router_mod.Mod.super);
-        const decision = self.router.process(self.getFocusedClass(), rmods, keycode, pressed, is_repeat);
+        self.syncShortcutsInhibit();
+        const decision = if (self.nc.wl.shortcutsInhibited())
+            self.router.processInhibited(rmods, keycode, pressed)
+        else
+            self.router.process(self.getFocusedClass(), rmods, keycode, pressed, is_repeat);
         switch (decision) {
             .forward => self.forwardKey(mods, keycode, pressed, time_ms, keysym),
             .swallow => {},
@@ -1293,6 +1302,113 @@ pub const Compositor = struct {
             wl.sendPointerMotion(ci, time_ms, sx, sy);
         }
         if (client) |ci| wl.sendPointerFrame(ci);
+        self.syncConstraint();
+    }
+
+    // ---- pointer constraints, relative motion, inhibitors, bell, taskbars (T568) ----
+
+    /// Pointer motion by (dx, dy) logical: relative pointers get it whole, as
+    /// games and Pointer Lock want; the cursor moves only as far as an active
+    /// lock (not at all) or confinement (inside its region) lets it
+    /// (compositor.zig pointerMotion).
+    fn pointerMotion(self: *Compositor, dx_in: f32, dy_in: f32, time_ms: u32) void {
+        const wl = &self.nc.wl;
+        if (self.ptr_client) |ci| wl.sendRelativeMotion(ci, @as(u64, time_ms) * 1000, dx_in, dy_in, dx_in, dy_in);
+        var dx: f64 = dx_in;
+        var dy: f64 = dy_in;
+        if (wl.activeConstraint()) |idx| {
+            const pc = &wl.constraints[idx];
+            if (pc.kind == .lock) {
+                dx = 0;
+                dy = 0;
+            } else if (self.scene.placed(self.ptr_win)) |pw| {
+                const sx: f64 = @as(f64, self.nc.cursor_x) - @as(f64, @floatFromInt(pw.x));
+                const sy: f64 = @as(f64, self.nc.cursor_y) - @as(f64, @floatFromInt(pw.y));
+                // Surface-local as wl_pointer: the placed box is what has the pointer.
+                const region = pc.effectiveRegion(pw.w, pw.h);
+                if (wl_server.regionConfine(&region, sx, sy, sx + dx, sy + dy)) |p| {
+                    dx = p[0] - sx;
+                    dy = p[1] - sy;
+                }
+            }
+        }
+        self.moveCursor(@floatCast(@as(f64, self.nc.cursor_x) + dx), @floatCast(@as(f64, self.nc.cursor_y) + dy), time_ms);
+    }
+
+    /// Activate the constraint of the surface under the pointer (once the
+    /// pointer is inside its region) and deactivate any other. A lock with a
+    /// cursor hint leaves the cursor where the client says on release.
+    fn syncConstraint(self: *Compositor) void {
+        const wl = &self.nc.wl;
+        var want: ?u16 = null;
+        if (self.ptr_client) |ci| if (wl.surfaceIdxFor(ci, self.ptr_surface)) |si| if (wl.constraintFor(si)) |idx| {
+            const pc = &wl.constraints[idx];
+            const inside = !pc.has_region or if (self.scene.placed(self.ptr_win)) |pw|
+                wl_server.regionBoxAt(&pc.region, @intFromFloat(@floor(self.nc.cursor_x - @as(f32, @floatFromInt(pw.x)))), @intFromFloat(@floor(self.nc.cursor_y - @as(f32, @floatFromInt(pw.y))))) != null
+            else
+                false;
+            if (pc.active or inside) want = idx;
+        };
+        const old = wl.activeConstraint();
+        if (want == old) return;
+        if (old) |o| {
+            const pc = &wl.constraints[o];
+            if (pc.kind == .lock and pc.hint_set) {
+                if (self.windowOfSurface(pc.surface_idx)) |w| if (self.scene.placed(w.id)) |pw| {
+                    self.nc.cursor_x = @as(f32, @floatFromInt(pw.x)) + pc.hint_x;
+                    self.nc.cursor_y = @as(f32, @floatFromInt(pw.y)) + pc.hint_y;
+                };
+            }
+            wl.setConstraintActive(o, false);
+        }
+        if (want) |w| wl.setConstraintActive(w, true);
+    }
+
+    /// A shortcut inhibitor is active exactly while its surface has the keyboard.
+    fn syncShortcutsInhibit(self: *Compositor) void {
+        const wl = &self.nc.wl;
+        wl.syncShortcutsInhibit(wl.focused_client, wl.focused_surface_id);
+    }
+
+    /// The window of client `ci`'s surface `sid`, if it is a toplevel's.
+    fn windowOfClientSurface(self: *Compositor, ci: usize, sid: u32) ?*Window {
+        const si = self.nc.wl.surfaceIdxFor(ci, sid) orelse return null;
+        return self.windowOfSurface(si);
+    }
+
+    /// What clients asked of segel this step: xdg-activation (focus, or only
+    /// urgent), the system bell (urgent unless focused), taskbar requests;
+    /// then the taskbars, constraints and inhibitors catch up.
+    fn applyClientRequests(self: *Compositor) void {
+        const wl = &self.nc.wl;
+        if (wl.takeActivation()) |act| {
+            if (self.windowOfClientSurface(act.client_idx, act.surface_obj_id)) |w|
+                self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = if (act.focus) 1 else 0 });
+        }
+        while (wl.takeBell()) |b| {
+            const w = self.windowOfClientSurface(b.client_idx, b.surface_obj_id) orelse continue;
+            if (w.id != self.focused_win_id) self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 0 });
+        }
+        while (wl.takeFtlRequest()) |r| {
+            const w = for (&self.windows) |*w| {
+                if (w.used and w.tl_idx == r.tl_idx) break w;
+            } else continue;
+            switch (r.kind) {
+                .activate => self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 1 }),
+                .close => wl.sendToplevelClose(r.tl_idx),
+                .fullscreen => self.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = 1 }),
+                .unfullscreen => self.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = 0 }),
+            }
+        }
+        // Taskbars list mapped windows: activated as shown, on the outputs their surface entered.
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const tl = self.toplevelOf(w) orelse continue;
+            const outs: u8 = if (tl.surface_idx < wl.surfaces.len) wl.surfaces[tl.surface_idx].entered else 0;
+            wl.ftlSync(w.tl_idx, w.mapped, tl.activated, outs);
+        }
+        self.syncConstraint();
+        self.syncShortcutsInhibit();
     }
 
     fn handlePointerButton(self: *Compositor, time_ms: u32, button: u32, pressed: bool) void {
@@ -1365,9 +1481,42 @@ pub const Compositor = struct {
         return true;
     }
 
+    /// The lid turns the panel off or on and leaves monitors on (as
+    /// compositor.zig setLid): while it is shut the layout is sized for the
+    /// first monitor (primaryOutput), which shows it at its own scale, 1.
     pub fn setLid(self: *Compositor, closed: bool) void {
+        if (closed == self.lid_closed) return;
         self.lid_closed = closed;
+        for (self.nc.mirrors[1..], 1..) |m, i| {
+            if (m.share == null) continue;
+            if (closed) {
+                self.mirror_fit_scale[i] = self.nc.mirror_scale[i];
+                self.nc.mirror_scale[i] = 1.0;
+            } else if (self.mirror_fit_scale[i] > 0) {
+                self.nc.mirror_scale[i] = self.mirror_fit_scale[i];
+            }
+        }
+        self.scheduleAllOutputs();
         self.events.push(.{ .kind = .lid_toggle, .a = if (closed) 1 else 0 });
+    }
+
+    /// The first monitor that is on, by slot.
+    fn firstMonitor(self: *Compositor) ?usize {
+        for (self.nc.mirrors[1..], 1..) |m, i| {
+            if (m.share != null and self.nc.wl.outputActive(i) and self.nc.wl.outputPowerMode(i) != 0) return i;
+        }
+        return null;
+    }
+
+    fn monitorInfo(self: *const Compositor, i: usize) types.OutputInfo {
+        const m = &self.nc.mirrors[i];
+        return .{
+            .name = self.head_names[i][0..self.head_name_len[i]],
+            .enabled = self.nc.wl.outputPowerMode(i) != 0,
+            .w = @intCast(m.width),
+            .h = @intCast(m.height),
+            .scale = self.nc.mirror_scale[i],
+        };
     }
 
     /// Touchpad settings for evdev's gesture engine; the touchpads open now.
@@ -1386,7 +1535,7 @@ pub const Compositor = struct {
     fn outputInfo(self: *const Compositor) types.OutputInfo {
         return .{
             .name = self.output_name,
-            .enabled = self.nc.wl.output_power_mode != 0,
+            .enabled = self.nc.wl.outputPowerMode(0) != 0 and !(self.internal and self.lid_closed),
             .internal = self.internal,
             .primary = true,
             .w = self.nc.wl.output_w,
@@ -1402,19 +1551,15 @@ pub const Compositor = struct {
         var n: usize = 1;
         for (self.nc.mirrors[1..], 1..) |m, i| {
             if (m.share == null or !self.nc.wl.outputActive(i) or n == buf.len) continue;
-            buf[n] = .{
-                .name = self.head_names[i][0..self.head_name_len[i]],
-                .enabled = self.nc.wl.output_power_mode != 0,
-                .w = @intCast(m.width),
-                .h = @intCast(m.height),
-                .scale = self.nc.mirror_scale[i],
-            };
+            buf[n] = self.monitorInfo(i);
             n += 1;
         }
         return buf[0..n];
     }
 
+    /// The output the layout is sized for: the panel while it is on, else the first monitor.
     pub fn primaryOutput(self: *Compositor) ?types.OutputInfo {
+        if (self.internal and self.lid_closed) if (self.firstMonitor()) |i| return self.monitorInfo(i);
         return self.outputInfo();
     }
 
