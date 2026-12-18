@@ -114,23 +114,25 @@ pub const Window = struct {
 /// idle-state's view: the server tracks inhibitors itself (idleInhibited).
 pub const InhibitorSlot = struct { used: bool = false };
 
-/// No Liquid Glass blur on the DrawList renderer: :glass cards draw as their
-/// translucent fill.
-pub const NoGlass = struct {
-    pub fn invalidateAll(_: *NoGlass) void {}
+/// The DrawList renderer's Liquid Glass keeps no blur across frames (each
+/// frame blurs what it drew, native/draw_list.zig's GlassCmd): nothing to drop.
+pub const Glass = struct {
+    pub fn invalidateAll(_: *Glass) void {}
 };
 
 /// What natives reads of gpu.zig's GpuRenderer, for the DrawList renderer.
 pub const Gpu = struct {
     atlas: font.FontAtlas = .{},
     audit: audit_mod.FrameAudit = .{},
-    glass: NoGlass = .{},
+    glass: Glass = .{},
     damage_check: bool = false,
     video_plane_off: bool = false,
     last_pixel_hash: u64 = 0,
     wp_rgb: ?[]u8 = null,
     wp_w: u32 = 0,
     wp_h: u32 = 0,
+    /// The output has not been given the wallpaper decoded last.
+    wp_dirty: bool = false,
     shot_path: [256]u8 = @splat(0),
     shot_len: usize = 0,
 
@@ -160,6 +162,7 @@ pub const Gpu = struct {
         self.wp_rgb = decoded.pixels;
         self.wp_w = @intCast(decoded.width);
         self.wp_h = @intCast(decoded.height);
+        self.wp_dirty = true;
         return true;
     }
 
@@ -914,7 +917,15 @@ pub const Compositor = struct {
             wins[n] = p;
             n += 1;
         }
-        self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, self.scene.corner_radius, .{ .ctx = @ptrCast(self), .func = surfaceOf }, &self.scene.ui_tree);
+        if (self.gpu.wp_dirty) if (self.gpu.wp_rgb) |rgb| {
+            self.gpu.wp_dirty = !self.nc.out.setWallpaper(rgb, self.gpu.wp_w, self.gpu.wp_h);
+        };
+        const sc = &self.scene;
+        const look: nc_mod.OutputRenderer.GlassLook = .{
+            .windows = if (sc.glass_enabled) sc.glass else null,
+            .cards = if (sc.glass_enabled and sc.blur_enabled) sc.glass else null,
+        };
+        self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, .{ .ctx = @ptrCast(self), .func = surfaceOf }, &sc.ui_tree, look);
     }
 
     fn afterFrame(self: *Compositor) void {

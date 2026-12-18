@@ -11,6 +11,12 @@ const sgtg2 = @import("sgtg2");
 const sgtg2_core = @import("../render/sgtg2_core.zig");
 const font = @import("../render/font.zig");
 const ui = @import("../render/ui.zig");
+const geo = @import("../render/scene_malm.zig");
+
+/// Liquid Glass look (render/scene.malm), the same values gpu.zig takes.
+pub const GlassParams = geo.GlassParams;
+/// Glass panes one frame can blur (backdrops; their rims reuse the blur).
+pub const GLASS_SLOTS = 16;
 
 /// Straight (non-premultiplied) RGBA in 0..1.
 pub const Color = struct {
@@ -62,6 +68,8 @@ pub const TexSource = union(enum) {
     surface: u16,
     /// A GL texture name that already exists (an SGTG v2 GPU image).
     gl: struct { name: u32, external: bool = false },
+    /// The output's wallpaper, as the executor holds it (setWallpaper).
+    wallpaper,
 };
 
 pub const RectCmd = struct {
@@ -93,10 +101,55 @@ pub const GlyphCmd = struct {
     clip: Rect,
 };
 
+/// Liquid Glass over `rect`, as render/glass.malm draws it: what the frame
+/// shows so far around `rect` is copied and blurred with dual Kawase (down
+/// then up through `prm.levels` half-size steps), then drawn back through
+/// the edge shader (the bezel refracts and sharpens, the inside is graded and
+/// tinted). With `rim` the light catch along the edge is added instead,
+/// reading the blur its backdrop (same `slot`) made earlier in the frame.
+pub const GlassCmd = struct {
+    rect: Rect,
+    radius: f32 = 0,
+    opacity: f32 = 1,
+    /// Bezel and refraction in physical px (scaledGlass).
+    prm: GlassParams = .{},
+    slot: u8 = 0,
+    rim: bool = false,
+    clip: Rect,
+
+    /// The integer box the blur covers: `rect` grown by the refraction's
+    /// reach, within the output; null when it is too small to blur (as gpu.zig).
+    pub fn blurBox(self: GlassCmd, out_w: u32, out_h: u32) ?[4]i32 {
+        const reach = @min(self.prm.refraction, 0.45 * self.prm.bezel) + 8;
+        const x0 = @max(@floor(self.rect.x - reach), 0);
+        const y0 = @max(@floor(self.rect.y - reach), 0);
+        const x1 = @min(@ceil(self.rect.x + self.rect.w + reach), @as(f32, @floatFromInt(out_w)));
+        const y1 = @min(@ceil(self.rect.y + self.rect.h + reach), @as(f32, @floatFromInt(out_h)));
+        if (x1 - x0 < 16 or y1 - y0 < 16) return null;
+        return .{ @intFromFloat(x0), @intFromFloat(y0), @intFromFloat(x1 - x0), @intFromFloat(y1 - y0) };
+    }
+};
+
+/// `prm` (logical px) at `scale`: bezel and refraction in physical px.
+pub fn scaledGlass(prm: GlassParams, scale: f32) GlassParams {
+    var p = prm;
+    p.bezel = @max(1, prm.bezel * scale);
+    p.refraction = prm.refraction * scale;
+    return p;
+}
+
+/// The blur chain's level sizes for a W x H box: a quarter, an eighth and a
+/// sixteenth, never under 8 px (render/glass.malm's chain-ensure).
+pub fn blurLevelSize(w: i32, h: i32, level: usize) [2]i32 {
+    const sh: u5 = @intCast(level + 2);
+    return .{ @max(8, w >> sh), @max(8, h >> sh) };
+}
+
 pub const Cmd = union(enum) {
     rect: RectCmd,
     texture: TexCmd,
     glyph: GlyphCmd,
+    glass: GlassCmd,
 };
 
 /// Finds an SGTG v2 image's GL texture (sgtg2_pool.findImageTex), or nothing.
@@ -126,6 +179,8 @@ pub const DrawList = struct {
     len: usize = 0,
     /// Commands that did not fit in `cmds` (the frame drew without them).
     dropped: usize = 0,
+    /// Glass backdrops so far this frame (their blur slots).
+    glass_n: u8 = 0,
 
     pub fn init(buf: []Cmd, width: u32, height: u32, clear: Color) DrawList {
         return .{ .width = width, .height = height, .clear = clear, .cmds = buf };
@@ -137,6 +192,7 @@ pub const DrawList = struct {
         self.clear = clear;
         self.len = 0;
         self.dropped = 0;
+        self.glass_n = 0;
     }
 
     pub fn items(self: *const DrawList) []const Cmd {
@@ -174,6 +230,32 @@ pub const DrawList = struct {
     pub fn addGlyph(self: *DrawList, cmd: GlyphCmd) void {
         if (cmd.color.a <= 0) return;
         self.push(.{ .glyph = cmd });
+    }
+
+    /// Glass under `rect` (physical px, `prm` already scaled): its index in
+    /// the list for addGlassRim, or null when none is drawn.
+    pub fn addGlass(self: *DrawList, rect: Rect, radius: f32, opacity: f32, prm: GlassParams, clip: Rect) ?usize {
+        if (opacity <= 0.001) return null;
+        if (self.glass_n >= GLASS_SLOTS) {
+            self.dropped += 1;
+            return null;
+        }
+        const cmd: GlassCmd = .{ .rect = rect, .radius = radius, .opacity = opacity, .prm = prm, .slot = self.glass_n, .clip = clip };
+        if (cmd.blurBox(self.width, self.height) == null) return null;
+        const before = self.len;
+        self.push(.{ .glass = cmd });
+        if (self.len == before) return null;
+        self.glass_n += 1;
+        return before;
+    }
+
+    /// The light catch of the glass at `idx` (addGlass), over what was drawn since.
+    pub fn addGlassRim(self: *DrawList, idx: ?usize) void {
+        const i = idx orelse return;
+        var g = self.cmds[i].glass;
+        if (g.prm.highlight <= 0) return;
+        g.rim = true;
+        self.push(.{ .glass = g });
     }
 
     /// A mapped Wayland surface's last committed buffer, scaled into `win`.
@@ -340,14 +422,16 @@ pub const DrawList = struct {
 
     /// segel's own UI (tab bars, launcher, notifications, which-key, hints),
     /// a flexbox tree solved in logical px, drawn at `scale` over the windows:
-    /// each card a rounded rect with its border (its drop shadow and :blur
-    /// glass are the GLES renderer's in gpu.zig, not here), then each text run
-    /// on one baseline, clipped to its box. `atlas` null leaves the text out.
-    pub fn addUiTree(self: *DrawList, tree: *const ui.UiTree, scale: f32, atlas: ?*font.FontAtlas) void {
+    /// each card a rounded rect with its border (its drop shadow is gpu.zig's
+    /// only), on Liquid Glass when it asks for :blur and `glass` (the scene's
+    /// look) is given, then each text run on one baseline, clipped to its box.
+    /// `atlas` null leaves the text out.
+    pub fn addUiTree(self: *DrawList, tree: *const ui.UiTree, scale: f32, atlas: ?*font.FontAtlas, glass: ?GlassParams) void {
         const out = self.output();
         for (tree.quads[0..tree.quads_len]) |q| {
             if (q.opacity <= 0.001) continue;
             const r: Rect = .{ .x = q.x * scale, .y = q.y * scale, .w = q.w * scale, .h = q.h * scale };
+            const pane = if (glass) |base| (if (q.blur) self.addGlass(r, q.radius * scale, q.opacity, scaledGlass(q.glass.apply(base), scale), out) else null) else null;
             self.addRect(.{
                 .rect = r,
                 .radius = q.radius * scale,
@@ -356,6 +440,7 @@ pub const DrawList = struct {
                 .border = .{ .r = q.border.r, .g = q.border.g, .b = q.border.b, .a = q.border.a * q.opacity },
                 .clip = out,
             });
+            self.addGlassRim(pane);
         }
         const a = atlas orelse return;
         for (tree.runs[0..tree.runs_len]) |run| {
@@ -481,6 +566,235 @@ fn blend(dst: *u32, r: f32, g: f32, b: f32, a: f32) void {
     dst.* = (to8(a * 255 + da * inv) << 24) | (to8(r * 255 + dr * inv) << 16) | (to8(g * 255 + dg * inv) << 8) | to8(b * 255 + db * inv);
 }
 
+// ---- SoftRaster Liquid Glass: render/glass.malm's shaders on the CPU ----
+
+/// A premultiplied RGBA float image, as the GL blur chain's RGBA8 textures.
+const FImg = struct {
+    w: usize = 0,
+    h: usize = 0,
+    px: [][4]f32 = &.{},
+
+    fn init(w: usize, h: usize) ?FImg {
+        const px = std.heap.page_allocator.alloc([4]f32, w * h) catch return null;
+        return .{ .w = w, .h = h, .px = px };
+    }
+
+    fn deinit(self: *FImg) void {
+        if (self.px.len > 0) std.heap.page_allocator.free(self.px);
+        self.* = .{};
+    }
+
+    fn at(self: *const FImg, x: isize, y: isize) [4]f32 {
+        const cx: usize = @intCast(std.math.clamp(x, 0, @as(isize, @intCast(self.w)) - 1));
+        const cy: usize = @intCast(std.math.clamp(y, 0, @as(isize, @intCast(self.h)) - 1));
+        return self.px[cy * self.w + cx];
+    }
+
+    /// texture2D with GL_LINEAR and GL_CLAMP_TO_EDGE at (u, v).
+    fn sample(self: *const FImg, u: f32, v: f32) [4]f32 {
+        const fx = u * @as(f32, @floatFromInt(self.w)) - 0.5;
+        const fy = v * @as(f32, @floatFromInt(self.h)) - 0.5;
+        const x0 = @floor(fx);
+        const y0 = @floor(fy);
+        const tx = fx - x0;
+        const ty = fy - y0;
+        const ix: isize = @intFromFloat(std.math.clamp(x0, -2, @as(f32, @floatFromInt(self.w)) + 1));
+        const iy: isize = @intFromFloat(std.math.clamp(y0, -2, @as(f32, @floatFromInt(self.h)) + 1));
+        const a = self.at(ix, iy);
+        const b = self.at(ix + 1, iy);
+        const c = self.at(ix, iy + 1);
+        const d = self.at(ix + 1, iy + 1);
+        var o: [4]f32 = undefined;
+        for (0..4) |k| o[k] = (a[k] * (1 - tx) + b[k] * tx) * (1 - ty) + (c[k] * (1 - tx) + d[k] * tx) * ty;
+        return o;
+    }
+
+    /// What an RGBA8 render target keeps of each pixel.
+    fn quantize(self: *FImg) void {
+        for (self.px) |*p| {
+            for (p) |*c| c.* = @round(std.math.clamp(c.*, 0, 1) * 255) / 255;
+        }
+    }
+};
+
+fn add4(a: [4]f32, b: [4]f32, k: f32) [4]f32 {
+    return .{ a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k, a[3] + b[3] * k };
+}
+
+/// glass.malm's down_frag into `dst` (half-pixel offsets of the destination).
+fn kawaseDown(src: *const FImg, dst: *FImg) void {
+    const ox = 0.5 / @as(f32, @floatFromInt(dst.w));
+    const oy = 0.5 / @as(f32, @floatFromInt(dst.h));
+    for (0..dst.h) |y| for (0..dst.w) |x| {
+        const u = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(dst.w));
+        const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(dst.h));
+        var s = add4(.{ 0, 0, 0, 0 }, src.sample(u, v), 4);
+        s = add4(s, src.sample(u - ox, v - oy), 1);
+        s = add4(s, src.sample(u + ox, v + oy), 1);
+        s = add4(s, src.sample(u + ox, v - oy), 1);
+        s = add4(s, src.sample(u - ox, v + oy), 1);
+        dst.px[y * dst.w + x] = .{ s[0] * 0.125, s[1] * 0.125, s[2] * 0.125, s[3] * 0.125 };
+    };
+    dst.quantize();
+}
+
+/// glass.malm's up_frag into `dst` (half-pixel offsets of the source).
+fn kawaseUp(src: *const FImg, dst: *FImg) void {
+    const ox = 0.5 / @as(f32, @floatFromInt(src.w));
+    const oy = 0.5 / @as(f32, @floatFromInt(src.h));
+    for (0..dst.h) |y| for (0..dst.w) |x| {
+        const u = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(dst.w));
+        const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(dst.h));
+        var s = add4(.{ 0, 0, 0, 0 }, src.sample(u - 2 * ox, v), 1);
+        s = add4(s, src.sample(u - ox, v + oy), 2);
+        s = add4(s, src.sample(u, v + 2 * oy), 1);
+        s = add4(s, src.sample(u + ox, v + oy), 2);
+        s = add4(s, src.sample(u + 2 * ox, v), 1);
+        s = add4(s, src.sample(u + ox, v - oy), 2);
+        s = add4(s, src.sample(u, v - 2 * oy), 1);
+        s = add4(s, src.sample(u - ox, v - oy), 2);
+        dst.px[y * dst.w + x] = .{ s[0] / 12, s[1] / 12, s[2] / 12, s[3] / 12 };
+    };
+    dst.quantize();
+}
+
+/// One glass pane's backdrop: the copied box (the sharp source) and its blur.
+const SoftGlass = struct {
+    box: [4]i32 = .{ 0, 0, 0, 0 },
+    src: FImg = .{},
+    blur: FImg = .{},
+
+    fn deinit(self: *SoftGlass) void {
+        self.src.deinit();
+        self.blur.deinit();
+    }
+
+    /// Copy `box` of `t` and blur it through `levels` (1..3) Kawase steps.
+    fn build(t: *const SoftTarget, box: [4]i32, levels: u8) ?SoftGlass {
+        const bw: usize = @intCast(box[2]);
+        const bh: usize = @intCast(box[3]);
+        var g: SoftGlass = .{ .box = box, .src = FImg.init(bw, bh) orelse return null };
+        for (0..bh) |y| for (0..bw) |x| {
+            const p = t.at(@intCast(box[0] + @as(i32, @intCast(x))), @intCast(box[1] + @as(i32, @intCast(y))));
+            g.src.px[y * bw + x] = .{
+                @as(f32, @floatFromInt((p >> 16) & 0xFF)) / 255,
+                @as(f32, @floatFromInt((p >> 8) & 0xFF)) / 255,
+                @as(f32, @floatFromInt(p & 0xFF)) / 255,
+                @as(f32, @floatFromInt(p >> 24)) / 255,
+            };
+        };
+        const n: usize = std.math.clamp(levels, 1, 3);
+        var lv: [3]FImg = @splat(.{});
+        defer for (lv[1..]) |*l| l.deinit();
+        for (0..n) |i| {
+            const sz = blurLevelSize(box[2], box[3], i);
+            lv[i] = FImg.init(@intCast(sz[0]), @intCast(sz[1])) orelse {
+                for (lv[0..i]) |*l| l.deinit();
+                g.deinit();
+                return null;
+            };
+            kawaseDown(if (i == 0) &g.src else &lv[i - 1], &lv[i]);
+        }
+        var i = n - 1;
+        while (i > 0) : (i -= 1) kawaseUp(&lv[i], &lv[i - 1]);
+        g.blur = lv[0];
+        lv[0] = .{};
+        return g;
+    }
+
+    fn sampleAt(img: *const FImg, box: [4]i32, x: f32, y: f32) [4]f32 {
+        return img.sample((x - @as(f32, @floatFromInt(box[0]))) / @as(f32, @floatFromInt(box[2])), (y - @as(f32, @floatFromInt(box[1]))) / @as(f32, @floatFromInt(box[3])));
+    }
+};
+
+/// glass.malm's grade: more saturation, the tint, bright parts dimmed and
+/// dark parts lifted so text on glass reads.
+pub fn gradeGlass(col: [3]f32, tint: [4]f32) [3]f32 {
+    const lum = col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722;
+    const dim = 1 - 0.25 * smoothstep(0.55, 0.95, lum);
+    const lift = 0.06 * (1 - smoothstep(0.1, 0.45, lum));
+    var o: [3]f32 = undefined;
+    for (0..3) |k| {
+        const c1 = lum + (col[k] - lum) * 1.35;
+        const c2 = c1 + (tint[k] - c1) * tint[3];
+        o[k] = c2 * dim + lift;
+    }
+    return o;
+}
+
+/// glass.malm's edge_frag at every pixel of `gc` (mode 0: backdrop, 1: rim).
+fn shadeGlass(gc: GlassCmd, g: *const SoftGlass, t: *const SoftTarget) void {
+    const b = pixelBounds(gc.rect.intersect(gc.clip), t) orelse return;
+    const hx = gc.rect.w * 0.5;
+    const hy = gc.rect.h * 0.5;
+    const r = @min(gc.radius, @min(hx, hy));
+    const bz = @max(gc.prm.bezel, 0.001);
+    const sharp_k = gc.prm.sharp;
+    const light = gc.prm.light;
+    for (b[1]..b[3]) |y| for (b[0]..b[2]) |x| {
+        const fx = @as(f32, @floatFromInt(x)) + 0.5;
+        const fy = @as(f32, @floatFromInt(y)) + 0.5;
+        const px = fx - gc.rect.x - hx;
+        const py = fy - gc.rect.y - hy;
+        const d = sdRoundBox(px, py, hx, hy, r);
+        const aa = 1 - smoothstep(-0.5, 0.5, d);
+        if (aa <= 0.001) continue;
+        const e = 1 - std.math.clamp(-d / bz, 0, 1);
+        const qx = @abs(px) - hx + r;
+        const qy = @abs(py) - hy + r;
+        const sx = std.math.sign(px);
+        const sy = std.math.sign(py);
+        var n: [2]f32 = undefined;
+        if (qx > 0 and qy > 0) {
+            const l = @sqrt(qx * qx + qy * qy);
+            n = .{ qx / l * sx, qy / l * sy };
+        } else n = if (qx > qy) .{ sx, 0 } else .{ 0, sy };
+        const dst = &t.pixels[y * t.stride_px + x];
+        if (gc.rim) {
+            const lit = @max(-(n[0] * light[0] + n[1] * light[1]), 0);
+            const back = @max(n[0] * light[0] + n[1] * light[1], 0);
+            const lcx = -std.math.sign(light[0]) * hx;
+            const lcy = -std.math.sign(light[1]) * hy;
+            const fall = 8 * bz;
+            const catchl = lit * lit * (0.2 + 0.8 * @exp(-std.math.hypot(px - lcx, py - lcy) / fall)) +
+                0.3 * back * back * @exp(-std.math.hypot(px + lcx, py + lcy) / fall);
+            const line = (1 - smoothstep(0, 1, -d)) + 0.3 * (1 - smoothstep(0, 3, -d));
+            const e2 = e * e;
+            const hl = gc.prm.highlight * catchl * (0.6 * line + 0.12 * e2 * e2);
+            const bd = SoftGlass.sampleAt(&g.blur, g.box, fx, fy);
+            const mx = @max(@max(bd[0], bd[1]), @max(bd[2], 0.001));
+            const k = hl * aa * gc.opacity;
+            addPx(dst, .{ (1 + (bd[0] / mx - 1) * 0.35) * k, (1 + (bd[1] / mx - 1) * 0.35) * k, (1 + (bd[2] / mx - 1) * 0.35) * k });
+            continue;
+        }
+        const rf = @min(gc.prm.refraction, 0.45 * bz);
+        const spx = fx - n[0] * e * e * rf;
+        const spy = fy - n[1] * e * e * rf;
+        const bs = SoftGlass.sampleAt(&g.blur, g.box, spx, spy);
+        var col: [3]f32 = .{ bs[0], bs[1], bs[2] };
+        if (sharp_k > 0) {
+            const sc = SoftGlass.sampleAt(&g.src, g.box, spx, spy);
+            const m = sharp_k * e * e * e;
+            for (0..3) |k| col[k] += (sc[k] - col[k]) * m;
+        }
+        const gr = gradeGlass(col, gc.prm.tint);
+        const k = aa * gc.opacity;
+        blend(dst, std.math.clamp(gr[0], 0, 1) * k, std.math.clamp(gr[1], 0, 1) * k, std.math.clamp(gr[2], 0, 1) * k, k);
+    };
+}
+
+/// Additive blending (glBlendFunc(GL_ONE, GL_ONE)) of RGB onto one pixel.
+fn addPx(dst: *u32, rgb: [3]f32) void {
+    const d = dst.*;
+    var o: u32 = d & 0xFF000000;
+    inline for (.{ 16, 8, 0 }, 0..) |sh, k| {
+        const c: f32 = @floatFromInt((d >> sh) & 0xFF);
+        const v: u32 = @intFromFloat(std.math.clamp(@round(c + std.math.clamp(rgb[k], 0, 1) * 255), 0, 255));
+        o |= v << sh;
+    }
+    dst.* = o;
+}
+
 /// Integer pixel bounds [x0, x1) x [y0, y1) of `r` within the target.
 fn pixelBounds(r: Rect, t: *const SoftTarget) ?[4]u32 {
     const full: Rect = .{ .w = @floatFromInt(t.width), .h = @floatFromInt(t.height) };
@@ -505,6 +819,8 @@ pub fn rasterize(list: *const DrawList, target: *const SoftTarget, textures: Sof
         break :blk p;
     };
     for (0..target.height) |y| @memset(target.pixels[y * target.stride_px ..][0..target.width], clear_px);
+    var panes: [GLASS_SLOTS]?SoftGlass = @splat(null);
+    defer for (&panes) |*p| if (p.*) |*g| g.deinit();
 
     for (list.items()) |cmd| {
         switch (cmd) {
@@ -595,6 +911,21 @@ pub fn rasterize(list: *const DrawList, target: *const SoftTarget, textures: Sof
                         blend(dst, gc.color.r * cov, gc.color.g * cov, gc.color.b * cov, cov);
                     }
                 };
+                stats.cmds += 1;
+            },
+            .glass => |gc| {
+                const slot = &panes[gc.slot % GLASS_SLOTS];
+                if (!gc.rim) {
+                    if (slot.*) |*old| old.deinit();
+                    slot.* = null;
+                    const box = gc.blurBox(target.width, target.height) orelse continue;
+                    slot.* = SoftGlass.build(target, box, gc.prm.levels);
+                }
+                const g = if (slot.*) |*s| s else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                shadeGlass(gc, g, target);
                 stats.cmds += 1;
             },
         }

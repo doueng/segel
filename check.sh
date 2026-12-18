@@ -228,7 +228,8 @@ guix_recipe_build
 
 echo "== 2c. C-lib-free segel (-Dbackend=native_full): soft and GPU builds link no wlroots,"
 echo "   wayland-server, libinput, xkbcommon, pixman or libdrm; a tagged client maps, tiles, focuses,"
-echo "   answers segel ctl, renders its pixels and closes (test/native_full_e2e.clj)"
+echo "   answers segel ctl, renders its pixels and closes (test/native_full_e2e.clj); segel-native's"
+echo "   render smoke draws Liquid Glass alike on SoftRaster and GLES"
 NF_DIR=$(mktemp -d /tmp/segel-native-full-XXXXXX)
 run_in_env sh -c '
   set -e
@@ -250,6 +251,11 @@ run_in_env sh -c '
       SEGEL_BIN="$out/segel" NATIVE_FULL_SHOT="$1/frame-$gpu.ppm" \
       "$out/segel" --headless-eval "(load-file \"test/native_full_e2e.clj\")"
   done
+  # Render smoke with Liquid Glass: the Kawase blur flattens stripes under the pane,
+  # the rim lights its top-left, and the GLES pixels match SoftRaster drawing the same list.
+  zig build build-native -p "$1/native" -Dnative_gpu=true
+  "$1/native/segel-native" --headless-soft
+  "$1/native/segel-native" --headless-egl
 ' sh "$NF_DIR"
 
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"

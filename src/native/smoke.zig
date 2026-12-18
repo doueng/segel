@@ -114,6 +114,96 @@ fn drain(fd: i32, buffer_id: u32) usize {
     return releases;
 }
 
+/// What the Liquid Glass scene (runGlass) measured.
+pub const GlassResult = struct {
+    /// Green spread across one 8 px stripe period: outside the pane, and
+    /// inside it (past the bezel), where the Kawase blur must flatten it.
+    contrast_out: u32,
+    contrast_in: u32,
+    /// Brightness mid-pane: the blurred half-white stripes read mid-grey
+    /// (an empty or unblurred backdrop reads near black or white).
+    mid_in: u32,
+    /// Rim light: brightness just inside the top edge near the top-left
+    /// corner, and just inside the bottom edge near the bottom-right one.
+    rim_tl: u32,
+    rim_br: u32,
+    /// Largest and mean per-channel difference from SoftRaster's pixels of
+    /// the same draw list (zero when the output is SoftRaster itself).
+    max_diff: u32,
+    mean_diff: f32,
+
+    pub fn ok(self: GlassResult) bool {
+        return self.contrast_out >= 200 and self.contrast_in * 8 <= self.contrast_out and
+            self.mid_in >= 60 and self.mid_in <= 190 and
+            self.rim_tl > self.rim_br + 40 and self.mean_diff <= 2.0 and self.max_diff <= 40;
+    }
+};
+
+fn luma(p: u32) u32 {
+    return (((p >> 16) & 0xFF) * 2 + ((p >> 8) & 0xFF) * 7 + (p & 0xFF)) / 10;
+}
+
+/// Liquid Glass on `out` (soft or gpu): black and white 4 px stripes over the
+/// whole output, a rounded glass pane (default look) over the middle half
+/// with a translucent card and the rim over it; read back into `pixels` and
+/// compared with SoftRaster drawing the same list into `oracle`.
+pub fn runGlass(out: *native_comp.OutputRenderer, pixels: []u32, oracle: []u32) !GlassResult {
+    const dl = @import("draw_list.zig");
+    const W = out.width;
+    const H = out.height;
+    if (out.mode == .none or W < MIN_W or H < MIN_H) return error.NoRenderer;
+    const n = @as(usize, W) * H;
+    if (pixels.len < n or oracle.len < n) return error.BufferTooSmall;
+    const full: dl.Rect = .{ .w = @floatFromInt(W), .h = @floatFromInt(H) };
+    out.list.reset(W, H, .{ .a = 1 });
+    var x: u32 = 0;
+    while (x < W) : (x += 8) out.list.addRect(.{ .rect = .{ .x = @floatFromInt(x), .w = 4, .h = full.h }, .fill = .{ .r = 1, .g = 1, .b = 1, .a = 1 }, .clip = full });
+    const pane: dl.Rect = .{ .x = @floatFromInt(W / 4), .y = @floatFromInt(H / 4), .w = @floatFromInt(W / 2), .h = @floatFromInt(H / 2) };
+    const g = out.list.addGlass(pane, 12, 1, dl.scaledGlass(.{}, 1), full) orelse return error.NoGlass;
+    out.list.addRect(.{ .rect = pane, .radius = 12, .fill = .{ .r = 0.1, .g = 0.1, .b = 0.15, .a = 0.2 }, .clip = full });
+    out.list.addGlassRim(g);
+    const frame = out.render(null);
+    if (!frame.rendered) return error.RenderFailed;
+    if (!out.readback(pixels)) return error.ReadbackFailed;
+    const t: dl.SoftTarget = .{ .pixels = oracle[0..n], .width = W, .height = H, .stride_px = W };
+    _ = dl.rasterize(&out.list, &t, .{}, null);
+
+    const spread = struct {
+        fn f(p: []const u32, w: u32, x0: u32, y: u32) u32 {
+            var lo: u32 = 255;
+            var hi: u32 = 0;
+            for (x0..x0 + 8) |xx| {
+                const v = (p[@as(usize, y) * w + xx] >> 8) & 0xFF;
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            }
+            return hi - lo;
+        }
+    }.f;
+    var max_diff: u32 = 0;
+    var sum: u64 = 0;
+    for (pixels[0..n], oracle[0..n]) |a, b| {
+        inline for (.{ 0, 8, 16 }) |sh| {
+            const d: u32 = @intCast(@abs(@as(i32, @intCast((a >> sh) & 0xFF)) - @as(i32, @intCast((b >> sh) & 0xFF))));
+            max_diff = @max(max_diff, d);
+            sum += d;
+        }
+    }
+    const px0: u32 = W / 4;
+    const py0: u32 = H / 4;
+    const px1: u32 = px0 + W / 2;
+    const py1: u32 = py0 + H / 2;
+    return .{
+        .contrast_out = spread(pixels, W, 0, H / 2),
+        .contrast_in = spread(pixels, W, W / 2 - 4, H / 2),
+        .mid_in = luma(pixels[@as(usize, H / 2) * W + W / 2]),
+        .rim_tl = luma(pixels[@as(usize, py0) * W + px0 + 16]),
+        .rim_br = luma(pixels[@as(usize, py1 - 1) * W + px1 - 17]),
+        .max_diff = max_diff,
+        .mean_diff = @floatCast(@as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(n * 3))),
+    };
+}
+
 /// Run the scene on `comp` (initHeadless'd with a render mode) and read the
 /// output back into `pixels` (at least output_w * output_h).
 pub fn run(comp: *native_comp.NativeCompositor, pixels: []u32) !Result {

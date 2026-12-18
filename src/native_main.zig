@@ -124,6 +124,18 @@ fn runRenderSmoke(mode: native_comp.RenderMode, width: u32, height: u32, dump_pa
         writeStdout("segel-native render smoke: FAIL (pixels do not match the scene)\n");
         return error.SmokeFailed;
     }
+    const oracle = try gpa.alloc(u32, @as(usize, width) * height);
+    defer gpa.free(oracle);
+    const g = try smoke.runGlass(&comp.out, pixels, oracle);
+    writeStdout(std.fmt.bufPrint(&b, "segel-native glass smoke: contrast_out={d} contrast_in={d} mid_in={d} rim_tl={d} rim_br={d} vs_soft max={d} mean={d:.2}\n", .{ g.contrast_out, g.contrast_in, g.mid_in, g.rim_tl, g.rim_br, g.max_diff, g.mean_diff }) catch "\n");
+    if (dump_path) |path| {
+        var gp: [512]u8 = undefined;
+        try writePpm(std.fmt.bufPrint(&gp, "{s}.glass.ppm", .{path}) catch path, pixels, width, height);
+    }
+    if (!g.ok()) {
+        writeStdout("segel-native glass smoke: FAIL (no blur, no rim, or far from SoftRaster)\n");
+        return error.SmokeFailed;
+    }
     writeStdout("segel-native render smoke: OK\n");
 }
 

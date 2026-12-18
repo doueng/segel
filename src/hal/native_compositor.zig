@@ -147,6 +147,9 @@ pub const OutputRenderer = struct {
     // soft
     soft_fb: []u32 = &.{},
     soft_surfaces: [wl_server.MAX_SURFACES]SoftSurface = @splat(.{}),
+    /// The wallpaper's pixels (soft) or its size (gpu: the texture is egl's).
+    wallpaper: SoftSurface = .{},
+    has_wallpaper: bool = false,
 
     // gpu
     gpu: egl.Gpu = .{},
@@ -191,6 +194,8 @@ pub const OutputRenderer = struct {
 
     pub fn deinit(self: *OutputRenderer, drm: ?*const drm_dcp.DrmDevice) void {
         for (&self.soft_surfaces) |*s| self.dropSoft(s);
+        self.dropSoft(&self.wallpaper);
+        self.has_wallpaper = false;
         if (self.soft_fb.len > 0) gpa.free(self.soft_fb);
         self.soft_fb = &.{};
         for (&self.out_fences) |*f| closeFd(f);
@@ -285,8 +290,39 @@ pub const OutputRenderer = struct {
                 break :blk .{ .pixels = s.pixels, .width = s.width, .height = s.height, .stride_px = s.width, .has_alpha = s.has_alpha };
             },
             .gl => null,
+            .wallpaper => if (self.wallpaper.pixels.len == 0) null else .{ .pixels = self.wallpaper.pixels, .width = self.wallpaper.width, .height = self.wallpaper.height, .stride_px = self.wallpaper.width, .has_alpha = false },
         };
     }
+
+    /// Show `rgb` (packed rows of a `width` x `height` image) under every
+    /// window, covering the output as wlroots' renderer does (scene.coverRect).
+    pub fn setWallpaper(self: *OutputRenderer, rgb: []const u8, width: u32, height: u32) bool {
+        const n = @as(usize, width) * height;
+        if (n == 0 or rgb.len < n * 3) return false;
+        self.dropSoft(&self.wallpaper);
+        self.has_wallpaper = false;
+        switch (self.mode) {
+            .none => return false,
+            .soft => {
+                const px = gpa.alloc(u32, n) catch return false;
+                for (px, 0..) |*p, i| p.* = 0xFF000000 | (@as(u32, rgb[i * 3]) << 16) | (@as(u32, rgb[i * 3 + 1]) << 8) | rgb[i * 3 + 2];
+                self.wallpaper.pixels = px;
+            },
+            .gpu => if (!self.gpu_ready or !self.gpu.setWallpaper(rgb, width, height)) return false,
+        }
+        self.wallpaper.width = width;
+        self.wallpaper.height = height;
+        self.has_wallpaper = true;
+        self.dirty = true;
+        return true;
+    }
+
+    /// Liquid Glass for composeWith: the scene's look (render/scene.malm),
+    /// under :glass windows and under UI cards that ask for :blur.
+    pub const GlassLook = struct {
+        windows: ?dl.GlassParams = null,
+        cards: ?dl.GlassParams = null,
+    };
 
     /// What a locked session shows where the lock surface has no buffer.
     pub const lock_clear: dl.Color = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
@@ -296,7 +332,7 @@ pub const OutputRenderer = struct {
     /// While the session is locked (ext-session-lock) it shows only the lock
     /// surface over the whole output, or black, so no window's pixels leak.
     pub fn compose(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: i32) void {
-        self.composeWith(wl, pool, wins, @floatFromInt(@max(scale, 1)), 0, .{}, null);
+        self.composeWith(wl, pool, wins, @floatFromInt(@max(scale, 1)), 0, .{}, null, .{});
     }
 
     /// Which wl_server surface slot shows window `win_id` (null: none yet).
@@ -316,8 +352,9 @@ pub const OutputRenderer = struct {
     /// compose at a fractional `scale` (logical to physical px) with windows'
     /// corners rounded to `radius` logical px, finding each window's surface
     /// with `surface_of`, then `ui_tree` (segel's tab bars, launcher,
-    /// notifications, hints) over the windows.
-    pub fn composeWith(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: f32, radius: f32, surface_of: SurfaceOf, ui_tree: ?*const ui.UiTree) void {
+    /// notifications, hints) over the windows; the wallpaper under them all
+    /// and Liquid Glass under what `glass` says.
+    pub fn composeWith(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: f32, radius: f32, surface_of: SurfaceOf, ui_tree: ?*const ui.UiTree, glass: GlassLook) void {
         self.locked = wl.session_locked;
         if (self.locked) {
             self.list.reset(self.width, self.height, lock_clear);
@@ -328,6 +365,11 @@ pub const OutputRenderer = struct {
         self.list.reset(self.width, self.height, self.clear);
         const s: f32 = if (scale > 0) scale else 1;
         const images: dl.ImageLookup = if (self.gpu_ready) .{ .ctx = @ptrCast(pool), .find = imageLookup } else .{};
+        if (self.has_wallpaper) {
+            const out = self.list.output();
+            const c = scene_mod.coverRect(@intCast(self.wallpaper.width), @intCast(self.wallpaper.height), out.w, out.h);
+            self.list.addTexture(.{ .src = .wallpaper, .rect = .{ .x = c.x, .y = c.y, .w = c.w, .h = c.h }, .has_alpha = false, .clip = out });
+        }
         for (wins) |w| {
             const rect: dl.Rect = .{
                 .x = @as(f32, @floatFromInt(w.x)) * s,
@@ -335,15 +377,19 @@ pub const OutputRenderer = struct {
                 .w = @as(f32, @floatFromInt(w.w)) * s,
                 .h = @as(f32, @floatFromInt(w.h)) * s,
             };
+            const r = if (w.fullscreen) 0 else radius * s;
+            // scene.glassy: glass on, the window asks for it, not fullscreen.
+            const pane = if (glass.windows) |base| (if (w.glass and !w.fullscreen) self.list.addGlass(rect, r, w.opacity, dl.scaledGlass(w.glass_over.apply(base), s), self.list.output()) else null) else null;
+            defer self.list.addGlassRim(pane);
             if (pool.snapshotFor(w.win_id)) |snap| {
                 self.list.addSgtg2(.{ .surface_id = snap.surface_id, .hdr = &snap.slab.hdr, .meta = snap.res.meta, .slot = snap.res.slot }, rect, 1.0, self.atlas, images);
                 continue;
             }
             const sidx = surface_of.get(wl, w.win_id) orelse continue;
             if (sidx >= wl.surfaces.len or !wl.surfaces[sidx].used) continue;
-            self.list.addSurface(sidx, rect, true, if (w.fullscreen) 0 else radius * s);
+            self.list.addSurface(sidx, rect, true, r);
         }
-        if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas);
+        if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas, glass.cards);
     }
 
     /// Execute the draw list. On DRM (`drm` with a selected pipe) draw into a
