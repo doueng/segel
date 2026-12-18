@@ -735,6 +735,8 @@ pub const GpuRenderer = struct {
     /// A frame went out without drawing into the swapchain (direct scanout,
     /// the fallback renderer): repaint everything next time.
     ring_stale: bool = true,
+    /// The Pixman fallback's "no GPU" banner (fallbackBanner), made once.
+    fallback_banner: ?*c.wlr_texture = null,
     cursor_marks: [cursor_slots]CursorMark = @splat(.{}),
     cursor_n: usize = 0,
     /// The video on the display's overlay plane (T477).
@@ -805,6 +807,8 @@ pub const GpuRenderer = struct {
         self.sgtg2.deinit();
         self.termgrid.deinit();
         self.atlas.deinit();
+        if (self.fallback_banner) |t| c.wlr_texture_destroy(t);
+        self.fallback_banner = null;
         if (self.wp_rgb) |buf| {
             std.heap.page_allocator.free(buf);
             self.wp_rgb = null;
@@ -3480,6 +3484,35 @@ pub const GpuRenderer = struct {
             });
         }
 
+        // Terminal (SGTG v2, termgrid) and UI text draw only through GLES, so
+        // without it a terminal looks empty: say why, at the bottom (T581).
+        if (self.fallbackBanner(output.renderer, @intFromFloat(@max(12.0, @round(14.0 * scale))))) |t| {
+            const bw = @min(t.*.width, @as(u32, @intCast(@max(0, phys_w))));
+            c.wlr_render_pass_add_rect(pass, &c.wlr_render_rect_options{
+                .box = .{ .x = 0, .y = phys_h - @as(i32, @intCast(t.*.height)), .width = phys_w, .height = @intCast(t.*.height) },
+                .color = .{ .r = 0.6, .g = 0.08, .b = 0.08, .a = 1.0 },
+                .clip = null,
+                .blend_mode = c.WLR_RENDER_BLEND_MODE_NONE,
+            });
+            c.wlr_render_pass_add_texture(pass, &c.wlr_render_texture_options{
+                .texture = t,
+                .src_box = .{ .x = 0, .y = 0, .width = @floatFromInt(bw), .height = @floatFromInt(t.*.height) },
+                .dst_box = .{ .x = 0, .y = phys_h - @as(i32, @intCast(t.*.height)), .width = @intCast(bw), .height = @intCast(t.*.height) },
+                .alpha = null,
+                .clip = null,
+                .transform = c.WL_OUTPUT_TRANSFORM_NORMAL,
+                .filter_mode = c.WLR_SCALE_FILTER_NEAREST,
+                .blend_mode = c.WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+                .transfer_function = c.WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+                .primaries = null,
+                .color_encoding = c.WLR_COLOR_ENCODING_NONE,
+                .color_range = c.WLR_COLOR_RANGE_NONE,
+                .luminance_multiplier = null,
+                .wait_timeline = null,
+                .wait_point = 0,
+            });
+        }
+
         c.wlr_output_add_software_cursors_to_render_pass(output, pass, null);
         if (self.audit.enabled) {
             const lw: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(phys_w)) / @max(scale, 0.25)));
@@ -3492,4 +3525,56 @@ pub const GpuRenderer = struct {
         markTextured(output, scene, scale, lookup);
         return commitConsumed(output, state, scene);
     }
+
+    const fallback_banner_text = "No GPU renderer (EGL and Vulkan failed): terminal text is not drawn. See ~/.local/state/segel/segel.log";
+
+    /// White FALLBACK_BANNER_TEXT at PX on a transparent strip, rasterized on
+    /// the CPU from the font atlas into a texture of RENDERER, made once.
+    fn fallbackBanner(self: *GpuRenderer, renderer: ?*c.wlr_renderer, px: u16) ?*c.wlr_texture {
+        if (self.fallback_banner) |t| return t;
+        const r = renderer orelse return null;
+        if (!self.atlas.isReady()) return null;
+        const pad: i32 = @divTrunc(px, 2);
+        const h: i32 = @as(i32, px) + 2 * pad;
+        const baseline: i32 = pad + @divTrunc(@as(i32, px) * 4, 5);
+        var it = self.atlas.layout(fallback_banner_text, px, true);
+        var w: i32 = 2 * pad;
+        while (it.next()) |p| w = 2 * pad + @as(i32, @intFromFloat(@ceil(p.pen_x + p.g.advance_x)));
+        const stride: usize = @as(usize, @intCast(w)) * 4;
+        const buf = std.heap.page_allocator.alloc(u8, stride * @as(usize, @intCast(h))) catch return null;
+        defer std.heap.page_allocator.free(buf);
+        @memset(buf, 0);
+        // Copy each glyph out of the alpha atlas as soon as it is laid out:
+        // a full atlas starts over, so earlier glyphs' cells may be reused.
+        const aw: i32 = @intCast(self.atlas.alpha.width);
+        const ah: i32 = @intCast(self.atlas.alpha.height);
+        it = self.atlas.layout(fallback_banner_text, px, true);
+        while (it.next()) |p| {
+            const g = p.g;
+            if (g.color or g.w <= 0 or g.h <= 0) continue;
+            const pixels = self.atlas.alpha.pixels orelse return null;
+            const sx: i32 = @intFromFloat(@round(g.u0 * @as(f32, @floatFromInt(aw))));
+            const sy: i32 = @intFromFloat(@round(g.v0 * @as(f32, @floatFromInt(ah))));
+            const gx: i32 = pad + @as(i32, @intFromFloat(@round(p.pen_x))) + g.bearing_x;
+            const gy: i32 = baseline - g.bearing_y;
+            var y: i32 = 0;
+            while (y < g.h) : (y += 1) {
+                var x: i32 = 0;
+                while (x < g.w) : (x += 1) {
+                    const dx = gx + x;
+                    const dy = gy + y;
+                    if (dx < 0 or dy < 0 or dx >= w or dy >= h or sx + x >= aw or sy + y >= ah) continue;
+                    const a = pixels[@intCast((sy + y) * aw + sx + x)];
+                    // ARGB8888, little-endian B G R A, premultiplied white.
+                    const o: usize = @as(usize, @intCast(dy)) * stride + @as(usize, @intCast(dx)) * 4;
+                    @memset(buf[o .. o + 4], a);
+                }
+            }
+        }
+        self.fallback_banner = c.wlr_texture_from_pixels(r, drm_format_argb8888, @intCast(stride), @intCast(w), @intCast(h), buf.ptr);
+        return self.fallback_banner;
+    }
 };
+
+/// DRM_FORMAT_ARGB8888, fourcc 'AR24'.
+const drm_format_argb8888: u32 = @as(u32, 'A') | @as(u32, 'R') << 8 | @as(u32, '2') << 16 | @as(u32, '4') << 24;
