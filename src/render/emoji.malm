@@ -6,21 +6,21 @@
 (defconst ^u32 vs16 0xFE0Fu32)
 (defconst ^u32 keycap 0x20E3u32)
 
-(defn ^bool isContinuation [^u32 cp]
-  {:ensures [(if (= cp zwj) % true)
-             (if (= cp vs15) % true)
-             (if (= cp vs16) % true)
-             (if (= cp keycap) % true)]}
+(defn ^:total ^bool isContinuation [^u32 cp]
+  {:ensures {:zwj (if (= cp zwj) % true)
+             :vs15 (if (= cp vs15) % true)
+             :vs16 (if (= cp vs16) % true)
+             :keycap (if (= cp keycap) % true)}}
   (or (or (or (= cp zwj) (= cp vs16))
           (or (= cp vs15) (= cp keycap)))
       (or (and (>= cp 0x1F3FBu32) (<= cp 0x1F3FFu32))
           (and (>= cp 0xE0020u32) (<= cp 0xE007Fu32)))))
 
 ;; Pure emoji start decision (Z3-verified: continuations and VS15-forced text never start emoji).
-(defn ^bool startsEmojiCore [^u32 cp ^u32 next ^bool emoji-has ^bool primary-has]
-  {:ensures [(if (isContinuation cp) (not %) true)
-             (if (= next vs15) (not %) true)
-             (if (not emoji-has) (not %) true)]}
+(defn ^:total ^bool startsEmojiCore [^u32 cp ^u32 next ^bool emoji-has ^bool primary-has]
+  {:ensures {:no-cont (if (isContinuation cp) (not %) true)
+             :no-vs15 (if (= next vs15) (not %) true)
+             :needs-font (if (not emoji-has) (not %) true)}}
   (if (or (or (isContinuation cp) (= next vs15)) (not emoji-has))
     false
     (or (or (>= cp 0x1F000u32) (= next vs16)) (not primary-has))))

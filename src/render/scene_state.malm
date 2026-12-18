@@ -171,16 +171,22 @@
   (and (not (. self :full-damage))
        (and (> (. (. self :damage) :w) 0i32) (> (. (. self :damage) :h) 0i32))))
 
-(defn- ^bool placed-in-slice [^(slice PlacedWindow) wins ^usize n ^u64 win-id]
+(defn- ^:total ^bool placed-in-slice [^(slice PlacedWindow) wins ^usize n ^u64 win-id]
+  {:requires {:n-in-wins (<= n (len wins))}}
   (loop [^usize i 0usize]
+    {:invariant [(<= i n)]
+     :variant (- n i)}
     (if (< i n)
       (if (= (. (aget wins i) :win-id) win-id)
         true
         (recur (+ i 1usize)))
       false)))
 
-(defn- ^bool placed-in-arr [^(& PlacedWinArr) arr ^usize n ^u64 win-id]
+(defn- ^:total ^bool placed-in-arr [^(& PlacedWinArr) arr ^usize n ^u64 win-id]
+  {:requires {:n-in-arr (<= n limits/layout-rects-max)}}
   (loop [^usize i 0usize]
+    {:invariant [(<= i n)]
+     :variant (- n i)}
     (if (< i n)
       (if (= (. (aget arr i) :win-id) win-id)
         true

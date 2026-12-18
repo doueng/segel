@@ -10,25 +10,45 @@
   {:defaults {:x 0 :y 0 :w 0 :h 0}
    :methods {:empty box-empty :intersect box-intersect :contains box-contains :around box-around}})
 
-(defn ^bool box-empty [^Box b]
+(defn ^:total ^:opaque ^bool box-empty [^Box b]
+  {:ensures {:def (= % (or (<= (. b :w) 0) (<= (. b :h) 0)))}}
   (or (<= (. b :w) 0) (<= (. b :h) 0)))
 
-(defn ^Box box-intersect [^Box a ^Box b]
+(defn ^:total ^:opaque ^Box box-intersect [^Box a ^Box b]
+  {:ensures {:non-neg (and (>= (. % :w) 0) (>= (. % :h) 0))
+             :empty-when-a-empty (if (or (<= (. a :w) 0) (<= (. a :h) 0)) (or (= (. % :w) 0) (= (. % :h) 0)) true)
+             :empty-when-b-empty (if (or (<= (. b :w) 0) (<= (. b :h) 0)) (or (= (. % :w) 0) (= (. % :h) 0)) true)
+             :within-a-x (if (and (> (. % :w) 0) (> (. % :h) 0))
+                           (and (>= (. % :x) (. a :x))
+                                (<= (+ (as i64 (. % :x)) (as i64 (. % :w)))
+                                    (+ (as i64 (. a :x)) (as i64 (. a :w)))))
+                           true)
+             :within-a-y (if (and (> (. % :w) 0) (> (. % :h) 0))
+                           (and (>= (. % :y) (. a :y))
+                                (<= (+ (as i64 (. % :y)) (as i64 (. % :h)))
+                                    (+ (as i64 (. a :y)) (as i64 (. a :h)))))
+                           true)}}
   (let [x0 (max (. a :x) (. b :x))
         y0 (max (. a :y) (. b :y))
-        x1 (min (+ (. a :x) (. a :w)) (+ (. b :x) (. b :w)))
-        y1 (min (+ (. a :y) (. a :h)) (+ (. b :y) (. b :h)))]
-    (Box x0 y0 (max 0 (- x1 x0)) (max 0 (- y1 y0)))))
+        ax1 (+ (as i64 (. a :x)) (as i64 (. a :w)))
+        bx1 (+ (as i64 (. b :x)) (as i64 (. b :w)))
+        ay1 (+ (as i64 (. a :y)) (as i64 (. a :h)))
+        by1 (+ (as i64 (. b :y)) (as i64 (. b :h)))
+        x1 (min ax1 bx1)
+        y1 (min ay1 by1)
+        dx (max 0i64 (- x1 (as i64 x0)))
+        dy (max 0i64 (- y1 (as i64 y0)))]
+    (Box x0 y0 (as i32 (min dx 2147483647i64)) (as i32 (min dy 2147483647i64)))))
 
 ;; True when a covers b; an empty b is covered by anything.
-(defn ^bool box-contains [^Box a ^Box b]
+(defn ^:total ^bool box-contains [^Box a ^Box b]
   (or (box-empty b)
       (and (and (<= (. a :x) (. b :x)) (<= (. a :y) (. b :y)))
-           (and (>= (+ (. a :x) (. a :w)) (+ (. b :x) (. b :w)))
-                (>= (+ (. a :y) (. a :h)) (+ (. b :y) (. b :h)))))))
+           (and (>= (+ (as i64 (. a :x)) (as i64 (. a :w))) (+ (as i64 (. b :x)) (as i64 (. b :w))))
+                (>= (+ (as i64 (. a :y)) (as i64 (. a :h))) (+ (as i64 (. b :y)) (as i64 (. b :h))))))))
 
 ;; The whole pixels a float rect touches.
-(defn ^Box box-around [^f32 x ^f32 y ^f32 w ^f32 h]
+(defn ^:total ^Box box-around [^f32 x ^f32 y ^f32 w ^f32 h]
   (let [x0 (as i32 (floor x))
         y0 (as i32 (floor y))
         x1 (as i32 (ceil (+ x w)))
@@ -43,10 +63,12 @@
 (defarray BoxSlots 32 Box)
 
 (defstruct Boxes [^BoxSlots items ^u64 len]
-  {:defaults {:items (uninit BoxSlots) :len 0}
+  {:invariant [(<= len 32u64)]
+   :defaults {:items (uninit BoxSlots) :len 0}
    :methods {:of boxes-of :subtract boxes-subtract :area boxes-area}})
 
-(defn ^Boxes boxes-of [^Box b]
+(defn ^:total ^Boxes boxes-of [^Box b]
+  {:ensures {:bounded (<= (. % :len) 1u64)}}
   (let-mut [r (Boxes (uninit BoxSlots) 0)]
     (if (box-empty b)
       r
@@ -72,31 +94,50 @@
 ;; Remove CUT: each box it meets splits into the bands above and below it
 ;; and the pieces left and right of it, pushed in that order. When one does
 ;; not fit, nothing changes (block :full leaves self as it was).
-(defn ^void boxes-subtract [^(&mut Boxes) self ^Box cut]
+(defn ^:total ^void boxes-subtract [^(&mut Boxes) self ^Box cut]
+  {:ensures {:bounded (<= (. self :len) 32u64)}}
   (if (box-empty cut)
     false
     (let-mut [out (Boxes (uninit BoxSlots) 0)]
       (block :full
         (loop [^u64 k 0]
+          {:invariant [(<= k (. self :len)) (<= (. out :len) 32u64)]
+           :variant (- (. self :len) k)}
           (if (< k (. self :len))
             (let [a (aget (. self :items) k)
                   i (box-intersect a cut)]
               (if (box-empty i)
                 (push-fit! out a)
-                (let [top (Box (. a :x) (. a :y) (. a :w) (- (. i :y) (. a :y)))
-                      bot (Box (. a :x) (+ (. i :y) (. i :h)) (. a :w) (- (+ (. a :y) (. a :h)) (+ (. i :y) (. i :h))))
-                      lft (Box (. a :x) (. i :y) (- (. i :x) (. a :x)) (. i :h))
-                      rgt (Box (+ (. i :x) (. i :w)) (. i :y) (- (+ (. a :x) (. a :w)) (+ (. i :x) (. i :w))) (. i :h))]
-                  (push-some! out top)
-                  (push-some! out bot)
-                  (push-some! out lft)
-                  (push-some! out rgt)))
+                (let [ax (as i64 (. a :x)) ay (as i64 (. a :y))
+                      aw (as i64 (. a :w)) ah (as i64 (. a :h))
+                      ix (as i64 (. i :x)) iy (as i64 (. i :y))
+                      iw (as i64 (. i :w)) ih (as i64 (. i :h))
+                      top-h (- iy ay)
+                      bot-y (+ iy ih)
+                      bot-h (- (+ ay ah) bot-y)
+                      lft-w (- ix ax)
+                      rgt-x (+ ix iw)
+                      rgt-w (- (+ ax aw) rgt-x)]
+                  (if (and (> top-h 0i64) (<= top-h 2147483647i64))
+                    (push-some! out (Box (. a :x) (. a :y) (. a :w) (as i32 top-h)))
+                    0)
+                  (if (and (> bot-h 0i64) (<= bot-h 2147483647i64) (<= bot-y 2147483647i64))
+                    (push-some! out (Box (. a :x) (as i32 bot-y) (. a :w) (as i32 bot-h)))
+                    0)
+                  (if (and (> lft-w 0i64) (<= lft-w 2147483647i64))
+                    (push-some! out (Box (. a :x) (. i :y) (as i32 lft-w) (. i :h)))
+                    0)
+                  (if (and (> rgt-w 0i64) (<= rgt-w 2147483647i64) (<= rgt-x 2147483647i64))
+                    (push-some! out (Box (as i32 rgt-x) (. i :y) (as i32 rgt-w) (. i :h)))
+                    0)))
               (recur (+ k 1)))
             (do (set! self out) true)))))))
 
-(defn ^i64 boxes-area [^Boxes bs]
+(defn ^:total ^i64 boxes-area [^Boxes bs]
   (loop [^u64 k 0 ^i64 n 0]
+    {:invariant [(<= k (. bs :len))]
+     :variant (- (. bs :len) k)}
     (if (< k (. bs :len))
       (let [b (aget (. bs :items) k)]
-        (recur (+ k 1) (+ n (* (as i64 (. b :w)) (as i64 (. b :h))))))
+        (recur (+ k 1) (+% n (* (as i64 (. b :w)) (as i64 (. b :h))))))
       n)))

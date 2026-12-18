@@ -4,9 +4,9 @@
 (defconst ^usize max-font-bytes (* 64usize 1024usize 1024usize))
 (defconst ^i32 max-glyph-dim 512i32)
 
-(defn ^bool slice-in-bounds [^usize file-len ^usize offset ^usize length]
-  {:requires [(<= file-len max-font-bytes)]
-   :ensures [(= % (and (<= offset file-len) (<= length (- file-len offset))))]}
+(defn ^:total ^bool slice-in-bounds [^usize file-len ^usize offset ^usize length]
+  {:requires {:file-limit (<= file-len max-font-bytes)}
+   :ensures {:exact (= % (and (<= offset file-len) (<= length (- file-len offset))))}}
   (and (<= offset file-len) (<= length (- file-len offset))))
 
 (defstruct GlyphBox
@@ -22,7 +22,7 @@
                (<= h max-glyph-dim)]
    :defaults {:x0 0i32 :y0 0i32 :x1 0i32 :y1 0i32 :w 0i32 :h 0i32}})
 
-(defn ^GlyphBox clamp-glyph-box [^i32 x0 ^i32 y0 ^i32 x1 ^i32 y1]
+(defn ^:total ^GlyphBox clamp-glyph-box [^i32 x0 ^i32 y0 ^i32 x1 ^i32 y1]
   {:requires [(>= x0 -100000i32) (<= x0 100000i32)
               (>= y0 -100000i32) (<= y0 100000i32)
               (>= x1 -100000i32) (<= x1 100000i32)
@@ -36,7 +36,7 @@
       (GlyphBox x0 y0 (+ x0 w) (+ y0 h) w h))))
 
 ;; Evaluate 1D quadratic Bezier B(t) = (1-t)^2*p0 + 2(1-t)t*p1 + t^2*p2
-(defn ^f32 quad-bezier-1d [^f32 p0 ^f32 p1 ^f32 p2 ^f32 t]
+(defn ^:total ^f32 quad-bezier-1d [^f32 p0 ^f32 p1 ^f32 p2 ^f32 t]
   (let [^f32 mt (- 1.0f32 t)]
     (+ (* (* mt mt) p0)
        (+ (* (* (* 2.0f32 mt) t) p1)
@@ -44,7 +44,7 @@
 
 ;; Convert signed winding coverage in [-inf, +inf] to clamped 8-bit alpha [0..255].
 ;; NaN safely maps to 0 without trapping on float->int cast (Z3-verified in QF_FP).
-(defn ^u8 coverage-to-alpha [^f32 cov]
+(defn ^:total ^u8 coverage-to-alpha [^f32 cov]
   (let [^f32 a (if (< cov 0.0f32) (- cov) cov)]
     (if (>= a 1.0f32)
       255u8
@@ -54,7 +54,7 @@
         0u8))))
 
 ;; Compute box-filter scale factor from a fixed bitmap strike ppem to target px.
-(defn ^f32 strike-scale [^u16 target-px ^u16 strike-ppem]
+(defn ^:total ^f32 strike-scale [^u16 target-px ^u16 strike-ppem]
   (if (= strike-ppem 0u16)
     1.0f32
     (/ (as f32 target-px) (as f32 strike-ppem))))

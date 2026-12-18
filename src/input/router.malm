@@ -46,7 +46,7 @@
 (defconst ^u32 keys-tracked 768)
 
 ;; The modifier bit a modifier key holds, 0 for any other key.
-(defn ^u8 mod-bit-for-keycode [^u32 keycode]
+(defn ^:total ^u8 mod-bit-for-keycode [^u32 keycode]
   (if (any (= keycode key-lshift) (= keycode key-rshift))
     mod-shift
     (if (any (= keycode key-lctrl) (= keycode key-rctrl))
@@ -55,7 +55,7 @@
         mod-alt
         (if (any (= keycode key-lmeta) (= keycode key-rmeta)) mod-super 0)))))
 
-(defn ^bool is-modifier-keycode [^u32 keycode]
+(defn ^:total ^bool is-modifier-keycode [^u32 keycode]
   (not= (mod-bit-for-keycode keycode) 0))
 
 (defenum BindingKind u8 [:press :hold])
@@ -123,7 +123,10 @@
                    ^Holds holds
                    ^(? u16) active-leader ^bool overlay-grab ^bool session-locked
                    ^KeySet consumed ^KeySet forwarded]
-  {:defaults {:bindings (array-repeat Bindings (Binding 0 0 0 :press false false)) :bindings-len 0
+  {:invariant [(<= bindings-len 512usize)
+               (<= leader-nodes-len 256usize)
+               (<= app-routes-len 64usize)]
+   :defaults {:bindings (array-repeat Bindings (Binding 0 0 0 :press false false)) :bindings-len 0
               :leader-nodes (array-repeat LeaderNodes (LeaderNode 0 0 0 0 true :root 0)) :leader-nodes-len 0
               :app-routes (array-repeat AppRoutes (AppRoute (array-repeat ClassBuf 0) 0 0 0 :pass 0 0 0 0))
               :app-routes-len 0
@@ -135,20 +138,31 @@
              :drainActiveHold drain-active-hold :drainHoldRelease check-hold-release
              :processInhibited process-inhibited :process process}})
 
-(defn ^void clear-bindings [^(&mut Router) r]
+(defn ^:total ^void clear-bindings [^(&mut Router) r]
+  {:ensures {:cleared (and (= (. r :bindings-len) 0usize)
+                           (= (. r :leader-nodes-len) 0usize)
+                           (= (. r :app-routes-len) 0usize)
+                           (= (. r :active-leader) nil))
+             :holds-preserved (= (. r :holds) (. (old r) :holds))}}
   (set! (. r :bindings-len) 0)
   (set! (. r :leader-nodes-len) 0)
   (set! (. r :app-routes-len) 0)
   (set! (. r :active-leader) nil))
 
-(defn ^(! void RouterError) add-binding [^(&mut Router) r ^Binding b]
+(defn ^:total ^(! void RouterError) add-binding [^(&mut Router) r ^Binding b]
+  {:ensures {:len-step (match %
+                         :ok (= (. r :bindings-len) (+ (. (old r) :bindings-len) 1usize))
+                         [:err _] (= (. r :bindings-len) (. (old r) :bindings-len)))}}
   (if (>= (. r :bindings-len) (len (. r :bindings)))
     (err :BindingsFull)
     (do (set! (aget (. r :bindings) (. r :bindings-len)) b)
         (set! (. r :bindings-len) (+ (. r :bindings-len) 1))
         (ok))))
 
-(defn ^(! void RouterError) add-leader-node [^(&mut Router) r ^LeaderNode node]
+(defn ^:total ^(! void RouterError) add-leader-node [^(&mut Router) r ^LeaderNode node]
+  {:ensures {:len-step (match %
+                         :ok (= (. r :leader-nodes-len) (+ (. (old r) :leader-nodes-len) 1usize))
+                         [:err _] (= (. r :leader-nodes-len) (. (old r) :leader-nodes-len)))}}
   (if (>= (. r :leader-nodes-len) (len (. r :leader-nodes)))
     (err :LeaderNodesFull)
     (do (set! (aget (. r :leader-nodes) (. r :leader-nodes-len)) node)
@@ -156,15 +170,17 @@
         (ok))))
 
 ;; A class name longer than ClassBuf keeps its first 64 bytes.
-(defn ^(! void RouterError) add-app-route [^(&mut Router) r ^(slice u8) class-name ^u8 mods ^u32 keycode
-                                          ^AppRouteKind kind ^u8 out-mods ^u32 out-keycode
-                                          ^u16 leader-root ^u32 action-id]
+(defn ^:total ^(! void RouterError) add-app-route [^(&mut Router) r ^(slice u8) class-name ^u8 mods ^u32 keycode
+                                                   ^AppRouteKind kind ^u8 out-mods ^u32 out-keycode
+                                                   ^u16 leader-root ^u32 action-id]
   (if (>= (. r :app-routes-len) (len (. r :app-routes)))
     (err :AppRoutesFull)
     (let [n (min (len class-name) 64)]
       (let-mut [route (AppRoute (array-repeat ClassBuf 0) (as u8 n) mods keycode kind
                                 out-mods out-keycode leader-root action-id)]
-        (loop [^usize i 0] {:bound (- n i)}
+        (loop [^usize i 0]
+          {:invariant [(<= i n)]
+           :variant (- n i)}
           (if (< i n)
             (do (set! (aget (. route :class-buf) i) (aget class-name i))
                 (recur (+ i 1)))
@@ -173,16 +189,21 @@
         (set! (. r :app-routes-len) (+ (. r :app-routes-len) 1))
         (ok)))))
 
-(defn ^usize active-hold-count [^Router r]
-  (loop [^usize i 0 ^usize n 0] {:bound (- (len (. r :holds)) i)}
+(defn ^:total ^usize active-hold-count [^Router r]
+  {:ensures {:at-most-8 (<= % 8usize)}}
+  (loop [^usize i 0 ^usize n 0]
+    {:invariant [(<= i 8usize) (<= n i)]
+     :variant (- 8usize i)}
     (if (< i (len (. r :holds)))
       (recur (+ i 1) (if (. (aget (. r :holds) i) :active) (+ n 1) n))
       n)))
 
 ;; Ends the first active hold and gives its binding id, nil when none is
 ;; left: on a VT switch the compositor drains them all.
-(defn ^(? u32) drain-active-hold [^(&mut Router) r]
-  (loop [^usize i 0] {:bound (- (len (. r :holds)) i)}
+(defn ^:total ^(? u32) drain-active-hold [^(&mut Router) r]
+  (loop [^usize i 0]
+    {:invariant [(<= i 8usize)]
+     :variant (- 8usize i)}
     (if (< i (len (. r :holds)))
       (if (. (aget (. r :holds) i) :active)
         (do (set! (. (aget (. r :holds) i) :active) false)

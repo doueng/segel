@@ -90,22 +90,22 @@
               :tap-fingers 0u8}})
 
 ;; True iff contact ellipse geometry or DWT edge-zone identifies a palm.
-(defn ^bool is-palm [^f32 x-mm ^f32 width-mm ^f32 major-mm ^f32 minor-mm ^i64 now-ms ^i64 last-key-ms ^bool dwt]
-  {:requires [(>= now-ms 0i64) (>= last-key-ms 0i64)]}
+(defn ^:total ^bool is-palm [^f32 x-mm ^f32 width-mm ^f32 major-mm ^f32 minor-mm ^i64 now-ms ^i64 last-key-ms ^bool dwt]
+  {:requires {:nonneg-times (and (>= now-ms 0i64) (>= last-key-ms 0i64))}}
   (let [^bool big-ellipse (or (> major-mm palm-major-mm) (> (* major-mm minor-mm) palm-area-mm2))
         ^bool in-edge (or (< x-mm edge-zone-mm) (> x-mm (- width-mm edge-zone-mm)))
         ^bool typing (and dwt (and (>= now-ms last-key-ms) (< (- now-ms last-key-ms) dwt-window-ms)))]
     (or big-ellipse (and typing in-edge))))
 
 ;; Force Touch deep-press detector with hysteresis to prevent chatter.
-(defn ^bool next-force-deep [^bool was-deep ^i32 max-pressure]
+(defn ^:total ^:opaque ^bool next-force-deep [^bool was-deep ^i32 max-pressure]
   (if was-deep
     (> max-pressure (- force-deep-thresh force-hysteresis))
     (>= max-pressure force-deep-thresh)))
 
 ;; Smooth M1 macOS-style adaptive pointer acceleration (mm -> logical px).
 ;; speed-mm-s is instantaneous finger speed in mm/s.
-(defn ^f32 accel-gain [^f32 speed-mm-s ^f32 user-speed]
+(defn ^:total ^:opaque ^f32 accel-gain [^f32 speed-mm-s ^f32 user-speed]
   (let [^f32 base (+ 1.0f32 (* user-speed 0.6f32))
         ^f32 clamped-base (if (< base 0.25f32) 0.25f32 (if (> base 2.5f32) 2.5f32 base))
         ^f32 v (if (< speed-mm-s 0.0f32) 0.0f32 (if (> speed-mm-s 1200.0f32) 1200.0f32 speed-mm-s))
@@ -118,7 +118,8 @@
     (* (* curve clamped-base) 5.5f32)))
 
 ;; Recompute active non-palm finger count and centroid/span on SYN_REPORT.
-(defn ^FrameDelta commit-frame [^(&mut TouchpadState) st ^i64 now-ms ^f32 dt-s ^f32 user-speed ^bool dwt ^bool natural-scroll]
+(defn ^:total ^FrameDelta commit-frame [^(&mut TouchpadState) st ^i64 now-ms ^f32 dt-s ^f32 user-speed ^bool dwt ^bool natural-scroll]
+  {:requires {:nonneg-times (and (>= now-ms 0i64) (>= (. st :tap-start-ms) 0i64))}}
   (let-mut [^usize n-valid 0usize
             ^usize n-active 0usize
             ^f32 sum-x 0.0f32
@@ -128,7 +129,7 @@
             ^f32 f0y 0.0f32
             ^f32 f1x 0.0f32
             ^f32 f1y 0.0f32]
-    (for-range [i 0usize max-slots] {:max 10}
+    (for-range [i 0usize max-slots] {:max 10 :invariant [(<= i max-slots) (<= n-active i) (<= n-valid n-active)]}
       (let [c (aget-ref (. st :slots) i)]
         (if (. c :active)
           (do (set! n-active (+ n-active 1usize))

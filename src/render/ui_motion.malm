@@ -20,19 +20,19 @@
 
 ;; A at k = 0, B at k = 1; past 1 (the spring's overshoot) the size never
 ;; goes below nothing.
-(defn ^Rect rect-lerp [^Rect a ^Rect b ^f32 k]
+(defn ^:total ^Rect rect-lerp [^Rect a ^Rect b ^f32 k]
   (Rect (+ (. a :x) (* (- (. b :x) (. a :x)) k))
         (+ (. a :y) (* (- (. b :y) (. a :y)) k))
         (max 0.0f32 (+ (. a :w) (* (- (. b :w) (. a :w)) k)))
         (max 0.0f32 (+ (. a :h) (* (- (. b :h) (. a :h)) k)))))
 
 ;; Within a twentieth of a pixel on every side: no motion worth drawing.
-(defn ^bool rect-same [^Rect a ^Rect b]
+(defn ^:total ^bool rect-same [^Rect a ^Rect b]
   (and (and (< (abs (- (. a :x) (. b :x))) 0.05f32) (< (abs (- (. a :y) (. b :y))) 0.05f32))
        (and (< (abs (- (. a :w) (. b :w))) 0.05f32) (< (abs (- (. a :h) (. b :h))) 0.05f32))))
 
 ;; The smallest rect around both; an empty one adds nothing.
-(defn ^Rect rect-join [^Rect a ^Rect b]
+(defn ^:total ^Rect rect-join [^Rect a ^Rect b]
   (if (or (<= (. a :w) 0.0f32) (<= (. a :h) 0.0f32))
     b
     (if (or (<= (. b :w) 0.0f32) (<= (. b :h) 0.0f32))
@@ -44,19 +44,19 @@
               (- (max (+ (. a :y) (. a :h)) (+ (. b :y) (. b :h))) y0))))))
 
 ;; A small round pill at R's centre, what a new pill grows from.
-(defn ^Rect rect-seed [^Rect r]
+(defn ^:total ^Rect rect-seed [^Rect r]
   (let [d (* (. r :h) 0.5f32)]
     (Rect (+ (. r :x) (/ (- (. r :w) d) 2.0f32))
           (+ (. r :y) (/ (- (. r :h) d) 2.0f32))
           d d)))
 
 ;; Nothing, at R's centre: where a closed pill shrinks to.
-(defn ^Rect rect-dot [^Rect r]
+(defn ^:total ^Rect rect-dot [^Rect r]
   (Rect (+ (. r :x) (/ (. r :w) 2.0f32)) (+ (. r :y) (/ (. r :h) 2.0f32)) 0.0f32 0.0f32))
 
 ;; A damped spring from 0 to 1 over t in [0, 1]: past 1 by about 5 % near
 ;; t = 0.42, then settled (within 0.2 %) by t = 1.
-(defn ^:verify-pbt ^f32 spring [^f32 t]
+(defn ^:total ^:verify-pbt ^f32 spring [^f32 t]
   (if (<= t 0.0f32)
     0.0f32
     (if (>= t 1.0f32)
@@ -72,7 +72,7 @@
 
 ;; How far along a pill of KIND is at time t in [0, 1]: a closed one eases
 ;; out (1 - (1 - t)^3), the others spring.
-(defn ^f32 ease [^Kind kind ^f32 t]
+(defn ^:total ^f32 ease [^Kind kind ^f32 t]
   (match kind
     :exit (let [u (- 1.0f32 t)] (- 1.0f32 (* (* u u) u)))
     :move (spring t)
@@ -112,6 +112,7 @@
                      ^usize base-quads ^usize shift
                      ^SeenArr seen ^usize seen-len]
   {:extern true
+   :invariant [(<= len max-entries) (<= seen-len max-groups)]
    :defaults {:ms 0u32 :entries (uninit EntryArr) :len 0usize
               :base-quads 0usize :shift 0usize
               :seen (uninit SeenArr) :seen-len 0usize}
@@ -129,7 +130,7 @@
              :ease ease
              :active motion-active}})
 
-(defn- ^bool motion-active [^(& UiMotion) self]
+(defn- ^:total ^bool motion-active [^(& UiMotion) self]
   (> (. self :len) 0usize))
 
 (defn- ^void motion-capture [^(&mut UiMotion) self ^(& ui/UiTree) tree]
@@ -153,8 +154,10 @@
         (recur (+ gi 1usize)))
       false)))
 
-(defn- ^(? usize) find-seen-idx [^(& UiMotion) self ^u32 id]
-  (loop [^usize i 0usize] {:bound (- (. self :seen-len) i)}
+(defn- ^:total ^(? usize) find-seen-idx [^(& UiMotion) self ^u32 id]
+  (loop [^usize i 0usize]
+    {:invariant [(<= i (. self :seen-len))]
+     :variant (- (. self :seen-len) i)}
     (if (< i (. self :seen-len))
       (if (= (. (aget (. self :seen) i) :id) id)
         (some i)
@@ -169,10 +172,10 @@
         (recur (+ i 1usize)))
       false)))
 
-(defn- ^f32 clamp01-m [^f32 x]
+(defn- ^:total ^f32 clamp01-m [^f32 x]
   (max 0.0f32 (min x 1.0f32)))
 
-(defn- ^ui/Quad place-quad [^ui/Quad q ^Rect frame ^Rect r ^f32 opacity]
+(defn- ^:total ^ui/Quad place-quad [^ui/Quad q ^Rect frame ^Rect r ^f32 opacity]
   (let [sx (if (> (. frame :w) 0.0f32) (/ (. r :w) (. frame :w)) 0.0f32)
         sy (if (> (. frame :h) 0.0f32) (/ (. r :h) (. frame :h)) 0.0f32)
         ow (* (. q :w) sx)
@@ -186,7 +189,7 @@
              (. q :shadow-sigma) (. q :blur) (. q :glass)
              (. q :anim-id) (* (. q :opacity) op))))
 
-(defn- ^ui/TextRun place-run [^ui/TextRun run ^Rect frame ^Rect r ^f32 alpha]
+(defn- ^:total ^ui/TextRun place-run [^ui/TextRun run ^Rect frame ^Rect r ^f32 alpha]
   (let [sx (if (> (. frame :w) 0.0f32) (/ (. r :w) (. frame :w)) 0.0f32)
         sy (if (> (. frame :h) 0.0f32) (/ (. r :h) (. frame :h)) 0.0f32)
         cx (+ (. r :x) (* (- (+ (. run :x) (/ (. run :w) 2.0f32)) (. frame :x)) sx))

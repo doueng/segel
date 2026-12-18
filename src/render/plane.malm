@@ -10,8 +10,8 @@
 (defconst ^u32 fourcc_p010 0x30313050u32)
 
 ;; YCbCr formats the Apple DCP planes convert in hardware.
-(defn ^bool isVideoFormat [^u32 fourcc]
-  {:ensures [(= % (or (= fourcc fourcc_nv12) (= fourcc fourcc_p010)))]}
+(defn ^:total ^bool isVideoFormat [^u32 fourcc]
+  {:ensures {:nv12-or-p010 (= % (or (= fourcc fourcc_nv12) (= fourcc fourcc_p010)))}}
   (or (= fourcc fourcc_nv12) (= fourcc fourcc_p010)))
 
 ;; wp_color_representation_surface_v1 values (0 = unset).
@@ -20,9 +20,9 @@
 
 ;; True when a surface's declared colour representation matches BT.709 limited
 ;; (or unset, which means BT.709 limited for HD video).
-(defn ^bool planeColourMatches [^u32 coefficients ^u32 range]
-  {:ensures [(= % (and (or (= coefficients 0u32) (= coefficients coeffs_bt709))
-                       (or (= range 0u32) (= range range_limited))))]}
+(defn ^:total ^bool planeColourMatches [^u32 coefficients ^u32 range]
+  {:ensures {:bt709-limited (= % (and (or (= coefficients 0u32) (= coefficients coeffs_bt709))
+                                      (or (= range 0u32) (= range range_limited))))}}
   (and (or (= coefficients 0u32) (= coefficients coeffs_bt709))
        (or (= range 0u32) (= range range_limited))))
 
@@ -32,15 +32,17 @@
 
 ;; DST (physical px) with its buffer source SRC cut to the output OUT:
 ;; the plane cannot start off-screen. Nil when nothing is left on screen.
-(defn ^(? Cropped) cropToOutput [^clip/Box dst ^FBox src ^clip/Box out]
+(defn ^:total ^(? Cropped) cropToOutput [^clip/Box dst ^FBox src ^clip/Box out]
   (let [vis (clip/box-intersect dst out)]
     (if (or (clip/box-empty vis) (or (<= (. dst :w) 0i32) (<= (. dst :h) 0i32)))
       nil
       (let [kx (/ (. src :w) (as f64 (. dst :w)))
-            ky (/ (. src :h) (as f64 (. dst :h)))]
+            ky (/ (. src :h) (as f64 (. dst :h)))
+            dx (- (as i64 (. vis :x)) (as i64 (. dst :x)))
+            dy (- (as i64 (. vis :y)) (as i64 (. dst :y)))]
         (some (Cropped vis
-                       (FBox (+ (. src :x) (* (as f64 (- (. vis :x) (. dst :x))) kx))
-                             (+ (. src :y) (* (as f64 (- (. vis :y) (. dst :y))) ky))
+                       (FBox (+ (. src :x) (* (as f64 dx) kx))
+                             (+ (. src :y) (* (as f64 dy) ky))
                              (* (as f64 (. vis :w)) kx)
                              (* (as f64 (. vis :h)) ky))))))))
 
@@ -50,10 +52,13 @@
 (defarray AboveBoxes ABOVE_MAX clip/Box)
 
 (defstruct Above [^AboveBoxes boxes ^usize len ^bool overflow]
-  {:defaults {:boxes (uninit AboveBoxes) :len 0usize :overflow false}
+  {:invariant [(<= len ABOVE_MAX)]
+   :defaults {:boxes (uninit AboveBoxes) :len 0usize :overflow false}
    :methods {:add above-add :addCorners above-add-corners :meets above-meets}})
 
-(defn- ^void above-add [^(&mut Above) self ^clip/Box b]
+(defn- ^:total ^:opaque ^void above-add [^(&mut Above) self ^clip/Box b]
+  {:ensures {:len-mono (>= (. self :len) (. (old self) :len))
+             :overflow-mono (or (not (. (old self) :overflow)) (. self :overflow))}}
   (if (clip/box-empty b)
     false
     (if (= (. self :len) ABOVE_MAX)
@@ -64,20 +69,27 @@
 
 ;; R's four rounded corners of RADIUS physical px: the window's corner
 ;; mask cuts them, which the plane cannot.
-(defn- ^void above-add-corners [^(&mut Above) self ^clip/Box r ^f32 radius]
-  (if (<= radius 0.0f32)
+(defn- ^:total ^void above-add-corners [^(&mut Above) self ^clip/Box r ^f32 radius]
+  (if (or (not (> radius 0.0f32)) (clip/box-empty r))
     false
-    (let [s (min (as i32 (ceil radius)) (quot (min (. r :w) (. r :h)) 2i32))]
-      (above-add self (clip/Box (. r :x) (. r :y) s s))
-      (above-add self (clip/Box (- (+ (. r :x) (. r :w)) s) (. r :y) s s))
-      (above-add self (clip/Box (. r :x) (- (+ (. r :y) (. r :h)) s) s s))
-      (above-add self (clip/Box (- (+ (. r :x) (. r :w)) s) (- (+ (. r :y) (. r :h)) s) s s))
-      false)))
+    (let [half (quot (min (. r :w) (. r :h)) 2i32)
+          s (if (>= radius 1000000.0f32) half (min (as i32 (ceil radius)) half))
+          rx2 (- (+ (as i64 (. r :x)) (as i64 (. r :w))) (as i64 s))
+          ry2 (- (+ (as i64 (. r :y)) (as i64 (. r :h))) (as i64 s))]
+      (if (and (> s 0i32) (<= rx2 2147483647i64) (<= ry2 2147483647i64))
+        (do (above-add self (clip/Box (. r :x) (. r :y) s s))
+            (above-add self (clip/Box (as i32 rx2) (. r :y) s s))
+            (above-add self (clip/Box (. r :x) (as i32 ry2) s s))
+            (above-add self (clip/Box (as i32 rx2) (as i32 ry2) s s))
+            false)
+        false))))
 
-(defn- ^bool above-meets [^(& Above) self ^clip/Box r]
+(defn- ^:total ^bool above-meets [^(& Above) self ^clip/Box r]
   (if (. self :overflow)
     true
-    (loop [^usize i 0usize] {:bound (- (. self :len) i)}
+    (loop [^usize i 0usize]
+      {:invariant [(<= i (. self :len))]
+       :variant (- (. self :len) i)}
       (if (< i (. self :len))
         (if (not (clip/box-empty (clip/box-intersect (aget (. self :boxes) i) r)))
           true
@@ -85,26 +97,30 @@
         false))))
 
 ;; Pure integer inset helper (Z3-verified: never negative dimensions, always inside r).
-(defn ^clip/Box insetBox [^clip/Box r ^i32 px]
+(defn ^:total ^clip/Box insetBox [^clip/Box r ^i32 px]
   {:requires [(>= (. r :w) 0i32) (>= (. r :h) 0i32) (>= px 0i32)
               (<= (. r :x) 1000000i32) (>= (. r :x) -1000000i32)
               (<= (. r :y) 1000000i32) (>= (. r :y) -1000000i32)
               (<= (. r :w) 1000000i32) (<= (. r :h) 1000000i32)]
-   :ensures [(>= (. % :w) 0i32) (>= (. % :h) 0i32)
-             (>= (. % :x) (. r :x)) (>= (. % :y) (. r :y))
-             (<= (+ (. % :x) (. % :w)) (+ (. r :x) (. r :w)))
-             (<= (+ (. % :y) (. % :h)) (+ (. r :y) (. r :h)))]}
+   :ensures {:non-neg (and (>= (. % :w) 0i32) (>= (. % :h) 0i32))
+             :inside-origin (and (>= (. % :x) (. r :x)) (>= (. % :y) (. r :y)))
+             :inside-far (and (<= (+ (. % :x) (. % :w)) (+ (. r :x) (. r :w)))
+                              (<= (+ (. % :y) (. % :h)) (+ (. r :y) (. r :h))))}}
   (let [b (min px (quot (min (. r :w) (. r :h)) 2i32))]
     (clip/Box (+ (. r :x) b) (+ (. r :y) b) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b)))))
 
 ;; R inside its glass rim: 4 logical px inward feather.
-(defn ^clip/Box insideRim [^clip/Box r ^f32 scale]
+(defn ^:total ^clip/Box insideRim [^clip/Box r ^f32 scale]
   (if (or (clip/box-empty r) (not (> scale 0.0f32)))
     r
     (let [half (quot (min (. r :w) (. r :h)) 2i32)
           px (if (>= scale 1000000.0f32) half (as i32 (ceil (* 4.0f32 scale))))
-          b (max 0i32 (min px half))]
-      (clip/Box (+ (. r :x) b) (+ (. r :y) b) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b))))))
+          b (max 0i32 (min px half))
+          nx (+ (as i64 (. r :x)) (as i64 b))
+          ny (+ (as i64 (. r :y)) (as i64 b))]
+      (if (and (<= nx 2147483647i64) (<= ny 2147483647i64))
+        (clip/Box (as i32 nx) (as i32 ny) (- (. r :w) (* 2i32 b)) (- (. r :h) (* 2i32 b)))
+        r))))
 
 ;; Config cache key for atomic test-only commits (Wyhash over buffer geometry + fourcc + modifier).
 (defn ^u64 configKey [^i32 buf_w ^i32 buf_h ^u32 fourcc ^u64 modifier ^clip/Box dst]

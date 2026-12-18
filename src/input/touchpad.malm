@@ -27,7 +27,8 @@
 
 ;; The button libinput sends for a FINGERS-finger tap under this config, or
 ;; nil when such a tap does not click.
-(defn ^(? u32) tap-button [^Config self ^u32 fingers]
+(defn ^:total ^(? u32) tap-button [^Config self ^u32 fingers]
+  {:ensures {:disabled-nil (if (not (. self :tap)) (= % nil) true)}}
   (if (not (. self :tap))
     nil
     (if (= fingers 1)

@@ -180,7 +180,12 @@ fn m_change_none_4(self_27: Change) bool {
     return (((self_27).enter == rt(u8, 0)) and ((self_27).leave == rt(u8, 0)));
 }
 fn m_change_5(entered_29: u8, want_30: u8) Change {
-    return Change{ .enter = (want_30 & (entered_29 ^ rt(u8, 255))), .leave = (entered_29 & (want_30 ^ rt(u8, 255))) };
+    const ret_31: Change = blk1: { break :blk1 Change{ .enter = (want_30 & (entered_29 ^ rt(u8, 255))), .leave = (entered_29 & (want_30 ^ rt(u8, 255))) }; };
+    if (comptime safe_mode) {
+        if (!((((ret_31).enter & (ret_31).leave) == rt(u8, 0)))) @panic("postcondition failed");
+        if (!((((entered_29 | (ret_31).enter) & ((ret_31).leave ^ rt(u8, 255))) == want_30))) @panic("postcondition failed");
+    }
+    return ret_31;
 }
 fn m_activation_6(t_32: Token) Activation {
     if (((t_32).seat and (t_32).from_focused)) { return Activation.focus; } else { return Activation.urgent; }

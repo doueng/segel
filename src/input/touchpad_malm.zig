@@ -155,6 +155,10 @@ pub const Config = struct {
     pub const tapButton = m_tap_button_1;
 };
 fn m_tap_button_1(self_2: Config, fingers_3: u32) ?u32 {
-    if (!(self_2).tap) { return @as(?u32, null); } else { if ((fingers_3 == rt(u32, 1))) { return @as(?u32, rt(u32, 272)); } else { if ((fingers_3 == rt(u32, 2))) { return @as(?u32, (switch ((self_2).tap_button_map) { .lrm => rt(u32, 273), .lmr => rt(u32, 274) })); } else { if ((fingers_3 == rt(u32, 3))) { return @as(?u32, (switch ((self_2).tap_button_map) { .lrm => rt(u32, 274), .lmr => rt(u32, 273) })); } else { return @as(?u32, null); } } } }
+    const ret_4: ?u32 = blk1: { if (!(self_2).tap) { break :blk1 @as(?u32, null); } else { if ((fingers_3 == rt(u32, 1))) { break :blk1 @as(?u32, rt(u32, 272)); } else { if ((fingers_3 == rt(u32, 2))) { break :blk1 @as(?u32, (switch ((self_2).tap_button_map) { .lrm => rt(u32, 273), .lmr => rt(u32, 274) })); } else { if ((fingers_3 == rt(u32, 3))) { break :blk1 @as(?u32, (switch ((self_2).tap_button_map) { .lrm => rt(u32, 274), .lmr => rt(u32, 273) })); } else { break :blk1 @as(?u32, null); } } } } };
+    if (comptime safe_mode) {
+        if (!((if (!(self_2).tap) std.meta.eql(ret_4, @as(?u32, null)) else rt(bool, true)))) @panic("postcondition failed");
+    }
+    return ret_4;
 }
 pub const tap_button = m_tap_button_1;

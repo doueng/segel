@@ -296,14 +296,40 @@ pub fn build(b: *std.Build) void {
     // needs no malm. zig build malm regenerates them, with malm on PATH or
     // -Dmalm=path/to/malm; check.sh gate 1a fails when one is stale.
     const malm_bin = b.option([]const u8, "malm", "the malm command (default: malm on PATH)") orelse "malm";
+    const proved_elide = b.option(bool, "proved-elide", "elide ReleaseSafe runtime checks inside unconditionally Z3-proved Malm functions") orelse false;
     const malm_step = b.step("malm", "Regenerate the Zig modules of segel's Malm sources");
     for (malm_modules) |m| {
-        const gen = b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1] });
+        const gen = if (proved_elide)
+            b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1], "--proved-elide" })
+        else
+            b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1] });
         gen.setCwd(b.path("."));
         gen.has_side_effects = true;
         malm_step.dependOn(&gen.step);
     }
+
+    const malm_verify_step = b.step("malm-verify", "Run Z3 formal verification + verdict manifests across segel's verified Malm modules");
+    for (verified_malm_modules) |src| {
+        const v = b.addSystemCommand(&.{ malm_bin, "verify", src, "-I", "src", "--manifest" });
+        v.setCwd(b.path("."));
+        v.has_side_effects = true;
+        malm_verify_step.dependOn(&v.step);
+    }
 }
+
+/// Core pure/verified Malm modules gated by `zig build malm-verify` (0 counterexamples).
+pub const verified_malm_modules = [_][]const u8{
+    "src/input/touchpad.malm",
+    "src/input/keymap.malm",
+    "src/hal/presence.malm",
+    "src/hal/roder.malm",
+    "src/render/emoji.malm",
+    "src/render/ttf_math.malm",
+    "src/render/ui_motion.malm",
+    "src/render/plane.malm",
+    "src/bridge/dbus_wire.malm",
+    "src/native/wl_wire.malm",
+};
 
 /// Each Malm source and the Zig module malm emit-module makes of it.
 pub const malm_modules = [_][2][]const u8{

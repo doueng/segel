@@ -26,7 +26,7 @@
   {:methods {:overlaps overlaps}})
 
 ;; Positive-area overlap, the far edges in i64 so no sum overflows.
-(defn ^bool overlaps [^Box a ^Box b]
+(defn ^:total ^bool overlaps [^Box a ^Box b]
   (if (or (or (<= (. a :w) 0) (<= (. a :h) 0)) (or (<= (. b :w) 0) (<= (. b :h) 0)))
     false
     (let [ax2 (+ (as i64 (. a :x)) (as i64 (. a :w)))
@@ -37,13 +37,13 @@
            (and (< (as i64 (. a :y)) by2) (< (as i64 (. b :y)) ay2))))))
 
 ;; The mask of slot SLOT alone.
-(defn ^u8 bit [^usize slot]
-  {:requires [(< slot 8)]}
+(defn ^:total ^u8 bit [^usize slot]
+  {:requires {:slot-in-mask (< slot 8)}}
   (shl 1u8 (as u8 slot)))
 
 ;; The outputs a surface shown at BOX is on (nil BOX: not shown). OUTPUTS
 ;; holds each slot's layout box, or nil for an unused or disabled slot.
-(defn ^u8 outputs-of [^(? Box) box ^(slice (? Box)) outputs]
+(defn ^:total ^u8 outputs-of [^(? Box) box ^(slice (? Box)) outputs]
   (if-some [b box]
     (let [n (min (len outputs) 8usize)]
       (loop [^usize i 0 ^u8 m 0] {:bound (- n i)}
@@ -58,10 +58,12 @@
 (defstruct Change [^u8 enter ^u8 leave]
   {:methods {:none change-none}})
 
-(defn- ^bool change-none [^Change self]
+(defn- ^:total ^bool change-none [^Change self]
   (and (= (. self :enter) 0) (= (. self :leave) 0)))
 
-(defn ^Change change [^u8 entered ^u8 want]
+(defn ^:total ^Change change [^u8 entered ^u8 want]
+  {:ensures {:disjoint (= (bit-and (. % :enter) (. % :leave)) 0u8)
+             :reaches-want (= (bit-and (bit-or entered (. % :enter)) (bit-xor (. % :leave) 255u8)) want)}}
   (Change (bit-and want (bit-xor entered 255)) (bit-and entered (bit-xor want 255))))
 
 ;; An xdg-activation-v1 token as segel judges it when a window asks to be
@@ -77,7 +79,7 @@
 
 (defenum Activation [:focus :urgent])
 
-(defn ^Activation activation [^Token t]
+(defn ^:total ^Activation activation [^Token t]
   (if (and (. t :seat) (. t :from-focused)) :focus :urgent))
 
 ;; One idle inhibitor's surface as segel sees it. mapped: the surface (or the
@@ -87,13 +89,13 @@
 (defstruct Inhibitor [^bool mapped ^bool shown ^bool lock-surface]
   {:defaults {:lock-surface false}})
 
-(defn ^bool inhibitor-active [^Inhibitor i ^bool locked]
+(defn ^:total ^bool inhibitor-active [^Inhibitor i ^bool locked]
   (if (not (. i :mapped))
     false
     (if locked (. i :lock-surface) (. i :shown))))
 
 ;; Idle is inhibited while any inhibitor is active.
-(defn ^bool idle-inhibited [^(slice Inhibitor) inhibitors ^bool locked]
+(defn ^:total ^bool idle-inhibited [^(slice Inhibitor) inhibitors ^bool locked]
   (loop [^usize i 0] {:bound (- (len inhibitors) i)}
     (if (< i (len inhibitors))
       (if (inhibitor-active (aget inhibitors i) locked) true (recur (+ i 1)))

@@ -20,7 +20,7 @@
               :msg-bytes 0usize}})
 
 ;; Decode the 8-byte Wayland wire header (obj_id, (size << 16) | opcode).
-(defn ^WlHeader parse-header [^u32 obj-id ^u32 size-opcode ^usize avail]
+(defn ^:total ^WlHeader parse-header [^u32 obj-id ^u32 size-opcode ^usize avail]
   (let [^u16 opcode (as u16 (bit-and size-opcode 0xFFFFu32))
         ^usize sz (as usize (quot size-opcode 65536u32))]
     (if (or (= obj-id 0u32)
@@ -31,23 +31,23 @@
       (WlHeader true (>= avail sz) obj-id opcode sz))))
 
 ;; Pack Wayland size|opcode word for outgoing events.
-(defn ^u32 pack-size-opcode [^usize msg-bytes ^u16 opcode]
-  {:requires [(>= msg-bytes wl-hdr-bytes)
-              (<= msg-bytes wl-max-msg-bytes)
-              (= (rem msg-bytes 4usize) 0usize)]}
+(defn ^:total ^u32 pack-size-opcode [^usize msg-bytes ^u16 opcode]
+  {:requires {:min-hdr (>= msg-bytes wl-hdr-bytes)
+              :max-msg (<= msg-bytes wl-max-msg-bytes)
+              :word-aligned (= (rem msg-bytes 4usize) 0usize)}}
   (bit-or (* (as u32 msg-bytes) 65536u32) (as u32 opcode)))
 
 ;; 4-byte padded payload size for a Wayland string/array of length `raw-len`.
-(defn ^usize wl-padded-len [^usize raw-len]
-  {:requires [(<= raw-len wl-max-msg-bytes)]
-   :ensures [(>= % raw-len) (<= % (+ raw-len 3usize)) (= (rem % 4usize) 0usize)]}
+(defn ^:total ^:opaque ^usize wl-padded-len [^usize raw-len]
+  {:requires {:bounded (<= raw-len wl-max-msg-bytes)}
+   :ensures {:ge (>= % raw-len) :pad-max (<= % (+ raw-len 3usize)) :aligned (= (rem % 4usize) 0usize)}}
   (let [^usize r (rem raw-len 4usize)]
     (if (= r 0usize) raw-len (+ raw-len (- 4usize r)))))
 
 ;; Safe string/array advance inside a Wayland message body.
-(defn ^usize next-after-array [^usize pos ^usize msg-end ^u32 byte-len]
-  {:requires [(<= pos msg-end) (<= msg-end wl-max-msg-bytes)]
-   :ensures [(or (= % 0usize) (and (>= % pos) (<= % msg-end)))]}
+(defn ^:total ^usize next-after-array [^usize pos ^usize msg-end ^u32 byte-len]
+  {:requires {:pos-valid (<= pos msg-end) :end-valid (<= msg-end wl-max-msg-bytes)}
+   :ensures {:advances-or-zero (or (= % 0usize) (and (>= % pos) (<= % msg-end)))}}
   (let [^usize bl (as usize byte-len)]
     (if (> bl wl-max-msg-bytes)
       0usize
@@ -56,8 +56,8 @@
           0usize
           (+ pos padded))))))
 
-(defn ^bool is-client-id [^u32 id]
+(defn ^:total ^bool is-client-id [^u32 id]
   (and (> id 0u32) (< id wl-server-id-min)))
 
-(defn ^bool is-server-id [^u32 id]
+(defn ^:total ^bool is-server-id [^u32 id]
   (>= id wl-server-id-min))

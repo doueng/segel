@@ -34,7 +34,11 @@
 ;; Because left & right modifiers are tracked independently as booleans,
 ;; releasing one shift while holding the other never drops Shift, and
 ;; releasing both is guaranteed to clear Shift (zero stuck-modifier drift).
-(defn ^u8 mod-update [^(&mut ModState) st ^u32 evdev-code ^bool pressed]
+(defn ^:total ^u8 mod-update [^(&mut ModState) st ^u32 evdev-code ^bool pressed]
+  {:ensures {:lshift-exact (if (= evdev-code 42u32) (= (. st :lshift) pressed) (= (. st :lshift) (. (old st) :lshift)))
+             :rshift-exact (if (= evdev-code 54u32) (= (. st :rshift) pressed) (= (. st :rshift) (. (old st) :rshift)))
+             :layout-preserved (= (. st :layout) (. (old st) :layout))
+             :mask-matches (= % (mod-mask st))}}
   (if (= evdev-code 42u32) (set! (. st :lshift) pressed)
     (if (= evdev-code 54u32) (set! (. st :rshift) pressed)
       (if (= evdev-code 29u32) (set! (. st :lctrl) pressed)
@@ -48,7 +52,7 @@
                     false)))))))))
   (mod-mask st))
 
-(defn ^u8 mod-mask [^(& ModState) st]
+(defn ^:total ^u8 mod-mask [^(& ModState) st]
   (let [^u8 s (if (or (. st :lshift) (. st :rshift)) km-mod-shift 0u8)
         ^u8 c (if (or (. st :lctrl) (. st :rctrl)) km-mod-ctrl 0u8)
         ^u8 a (if (. st :lalt) km-mod-alt 0u8)
@@ -57,22 +61,22 @@
         ^u8 l (if (. st :caps-lock) km-mod-caps 0u8)]
     (bit-or s (bit-or c (bit-or a (bit-or g (bit-or m l)))))))
 
-(defn ^bool is-shift [^u8 mods] (not= (bit-and mods km-mod-shift) 0u8))
-(defn ^bool is-caps [^u8 mods] (not= (bit-and mods km-mod-caps) 0u8))
-(defn ^bool is-altgr [^u8 mods] (not= (bit-and mods km-mod-altgr) 0u8))
+(defn ^:total ^bool is-shift [^u8 mods] (not= (bit-and mods km-mod-shift) 0u8))
+(defn ^:total ^bool is-caps [^u8 mods] (not= (bit-and mods km-mod-caps) 0u8))
+(defn ^:total ^bool is-altgr [^u8 mods] (not= (bit-and mods km-mod-altgr) 0u8))
 
-(defn- ^KeyTranslation letter [^u32 lower ^u8 mods]
-  {:requires [(>= lower 32u32)]}
+(defn- ^:total ^KeyTranslation letter [^u32 lower ^u8 mods]
+  {:requires {:ascii-lower (>= lower 32u32)}}
   (let [^bool upper (not= (is-shift mods) (is-caps mods))
         ^u32 ch (if upper (- lower 32u32) lower)]
     (KeyTranslation ch ch)))
 
-(defn- ^KeyTranslation pair [^u32 lo ^u32 hi ^u8 mods]
+(defn- ^:total ^KeyTranslation pair [^u32 lo ^u32 hi ^u8 mods]
   (let [^u32 ch (if (is-shift mods) hi lo)]
     (KeyTranslation ch ch)))
 
 ;; Translate Linux evdev keycode + ModState -> (XKB keysym, Unicode scalar).
-(defn ^KeyTranslation translate-key [^(& ModState) st ^u32 code]
+(defn ^:total ^KeyTranslation translate-key [^(& ModState) st ^u32 code]
   (let [^u8 mods (mod-mask st)
         ^bool se (= (. st :layout) :se)]
     ;; Special / non-printing keys (standard XKB keysyms 0xFFxx)
@@ -111,7 +115,7 @@
                                                               (if (= code 13u32) (if se (pair 0xB4u32 0x60u32 mods) (pair 0x3Du32 0x2Bu32 mods))
                                                                 (translate-alpha-punct code mods se)))))))))))))))))))))))))))))))))
 
-(defn- ^KeyTranslation translate-alpha-punct [^u32 code ^u8 mods ^bool se]
+(defn- ^:total ^KeyTranslation translate-alpha-punct [^u32 code ^u8 mods ^bool se]
   ;; Row 1: Q W E R T Y U I O P [ ]
   (if (= code 16u32) (letter 0x71u32 mods)
     (if (= code 17u32) (letter 0x77u32 mods)

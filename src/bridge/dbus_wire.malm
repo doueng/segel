@@ -19,15 +19,15 @@
 (defconst ^u8 dbus-hdr-sender 7u8)
 (defconst ^u8 dbus-hdr-signature 8u8)
 
-(defn ^usize align4 [^usize n]
-  {:requires [(<= n dbus-max-msg-bytes)]
-   :ensures [(>= % n) (<= % (+ n 3usize)) (= (rem % 4usize) 0usize)]}
+(defn ^:total ^:opaque ^usize align4 [^usize n]
+  {:requires {:bounded (<= n dbus-max-msg-bytes)}
+   :ensures {:ge (>= % n) :pad-max (<= % (+ n 3usize)) :aligned (= (rem % 4usize) 0usize)}}
   (let [^usize r (rem n 4usize)]
     (if (= r 0usize) n (+ n (- 4usize r)))))
 
-(defn ^usize align8 [^usize n]
-  {:requires [(<= n dbus-max-msg-bytes)]
-   :ensures [(>= % n) (<= % (+ n 7usize)) (= (rem % 8usize) 0usize)]}
+(defn ^:total ^:opaque ^usize align8 [^usize n]
+  {:requires {:bounded (<= n dbus-max-msg-bytes)}
+   :ensures {:ge (>= % n) :pad-max (<= % (+ n 7usize)) :aligned (= (rem % 8usize) 0usize)}}
   (let [^usize r (rem n 8usize)]
     (if (= r 0usize) n (+ n (- 8usize r)))))
 
@@ -48,7 +48,7 @@
 
 ;; Given the fixed 16-byte prefix's fields_len and body_len plus currently
 ;; buffered byte count `avail`, compute exact verified message boundaries.
-(defn ^FrameBounds frame-bounds [^u8 endian ^u8 ver ^u32 fields-len ^u32 body-len ^usize avail]
+(defn ^:total ^FrameBounds frame-bounds [^u8 endian ^u8 ver ^u32 fields-len ^u32 body-len ^usize avail]
   (if (or (not= endian dbus-endian-le) (not= ver dbus-proto-ver))
     (FrameBounds false false 0usize 0usize 0usize)
     (let [^usize fl (as usize fields-len)
@@ -64,9 +64,9 @@
 
 ;; Safe cursor advance for a length-prefixed D-Bus string (u32 len + bytes + NUL).
 ;; Returns 0 when out of bounds, else the offset immediately after the NUL byte.
-(defn ^usize next-after-string [^usize pos ^usize limit ^u32 str-len]
-  {:requires [(<= pos limit) (<= limit dbus-max-msg-bytes)]
-   :ensures [(or (= % 0usize) (and (> % pos) (<= % limit)))]}
+(defn ^:total ^usize next-after-string [^usize pos ^usize limit ^u32 str-len]
+  {:requires {:pos-valid (<= pos limit) :limit-valid (<= limit dbus-max-msg-bytes)}
+   :ensures {:advances-or-zero (or (= % 0usize) (and (> % pos) (<= % limit)))}}
   (let [^usize sl (as usize str-len)]
     (if (or (> sl dbus-max-msg-bytes) (< (- limit pos) (+ sl 1usize)))
       0usize
