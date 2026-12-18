@@ -57,6 +57,15 @@ pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const ABS_MT_PRESSURE: u16 = 0x3A;
 
 pub const SW_LID: u16 = 0x00;
+pub const BUS_VIRTUAL: u16 = 0x06;
+pub const EVIOCGID: u32 = 0x8008_4502; // _IOR('E', 0x02, struct input_id)
+
+pub const InputId = extern struct {
+    bustype: u16 = 0,
+    vendor: u16 = 0,
+    product: u16 = 0,
+    version: u16 = 0,
+};
 
 pub const DeviceKind = enum(u8) {
     unknown,
@@ -108,6 +117,8 @@ fn isMultiFinger(g: gesture.GestureKind) bool {
 pub const EvdevDevice = struct {
     fd: i32 = -1,
     kind: DeviceKind = .unknown,
+    bus_type: u16 = 0,
+    is_virtual: bool = false,
     name_buf: [128]u8 = @splat(0),
     name_len: usize = 0,
 
@@ -131,6 +142,11 @@ pub const EvdevDevice = struct {
     /// Classify a newly opened `/dev/input/eventN` fd via EVIOCGBIT/EVIOCGABS ioctls.
     pub fn initFromFd(fd: i32) EvdevDevice {
         var dev: EvdevDevice = .{ .fd = fd };
+        var id: InputId = .{};
+        if (@as(isize, @bitCast(linux.ioctl(fd, EVIOCGID, @intFromPtr(&id)))) >= 0) {
+            dev.bus_type = id.bustype;
+            dev.is_virtual = (id.bustype == BUS_VIRTUAL);
+        }
         // EVIOCGNAME(128) = _IOC(_IOC_READ, 'E', 0x06, 128) = 0x80804506
         const EVIOCGNAME_128: u32 = 0x8080_4506;
         const nrc = linux.ioctl(fd, EVIOCGNAME_128, @intFromPtr(&dev.name_buf));
@@ -373,6 +389,8 @@ pub const EvdevManager = struct {
     pub const HotplugHook = *const fn (ctx: ?*anyopaque, slot_idx: usize, kind: DeviceKind, path: []const u8) void;
 
     epoll_fd: i32 = -1,
+    /// When true (SAO or lockscreen active), drain and drop all BUS_VIRTUAL (uinput/roder) events.
+    drop_virtual: bool = false,
     slots: [MAX_DEVICES]Slot = @splat(.{}),
     on_add_ctx: ?*anyopaque = null,
     on_add: ?HotplugHook = null,
@@ -498,6 +516,7 @@ pub const EvdevManager = struct {
             if (idx >= MAX_DEVICES or !self.slots[idx].used) continue;
             if ((ev.events & linux.EPOLL.IN) != 0) {
                 const count = self.slots[idx].dev.readEvents(&raw_buf);
+                if (self.drop_virtual and self.slots[idx].dev.is_virtual) continue;
                 for (raw_buf[0..count]) |ie| {
                     if (total >= out.len) break;
                     total += self.slots[idx].dev.processEvent(ie, tp_cfg, user_speed, natural_scroll, out[total..]);

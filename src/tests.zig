@@ -6082,3 +6082,68 @@ test "wl_server: linux-drm-syncobj over the kernel's timeline syncobjs: advertis
     t.step();
     try std.testing.expectEqual(@as(?u64, 11), dev.syncobjQuery(rl));
 }
+
+test "SAO blocks screencopy, Wayland virtual keyboard, and invokes sao.zig unit/pixel tests" {
+    const sao = @import("native/sao.zig");
+    _ = sao;
+
+    const linux = std.os.linux;
+    const G = WlT.wl_server.GlobalId;
+    var t = try WlT.init();
+    defer t.deinit();
+
+    const target = try t.connect();
+    const a = try t.connect();
+    t.toplevel(target, 10);
+    t.bind(target, G.seat, "wl_seat", 9, 30);
+    t.req(target, 30, 1, &.{31}); // get_keyboard
+    t.step();
+    var drain_buf: [64]WlT.Msg = undefined;
+    WlT.closeFds(drain_buf[0..t.drain(target, &drain_buf)]);
+    t.srv.sendKeyboardEnter(t.cis[target], 10, &.{});
+    t.step();
+    WlT.closeFds(drain_buf[0..t.drain(target, &drain_buf)]);
+
+    t.bind(a, G.screencopy_manager, "zwlr_screencopy_manager_v1", 3, 20);
+    t.bind(a, G.virtual_keyboard_manager, "zwp_virtual_keyboard_manager_v1", 1, 21);
+    t.req(a, 21, 0, &.{ 0, 22 }); // create_virtual_keyboard(seat=0, id=22)
+    const km = "xkb_keymap { virtual }";
+    const mfd: i32 = @intCast(linux.memfd_create("vk-sao", 0));
+    defer _ = linux.close(mfd);
+    _ = linux.write(mfd, km.ptr, km.len);
+    var kw: WlT.W = .{};
+    kw.putU32(1);
+    kw.putU32(km.len);
+    t.sendFd(a, kw.finish(22, 0), mfd);
+    t.step();
+    WlT.closeFds(drain_buf[0..t.drain(a, &drain_buf)]);
+
+    // Activate SAO on the Wayland server.
+    t.srv.sao_active = true;
+
+    // 1. Screencopy capture_output(frame=30, overlay_cursor=0, output=0) MUST fail (opcode 4) immediately!
+    t.req(a, 20, 0, &.{ 30, 0, 0 });
+    t.step();
+    var msgs: [32]WlT.Msg = undefined;
+    const n = t.drain(a, &msgs);
+    defer WlT.closeFds(msgs[0..n]);
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..n], 30, 4)); // failed
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 30, 0)); // no buffer offered
+
+    // 2. Virtual keyboard key(time=1, key=28 [Enter], state=1) MUST be dropped while SAO is active!
+    t.req(a, 22, 1, &.{ 1, 28, 1 });
+    t.step();
+    var tmsgs: [32]WlT.Msg = undefined;
+    const tn1 = t.drain(target, &tmsgs);
+    defer WlT.closeFds(tmsgs[0..tn1]);
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(tmsgs[0..tn1], 31, 3)); // zero wl_keyboard.key
+
+    // 3. Returning to idle restores virtual keyboard delivery.
+    t.srv.sao_active = false;
+    t.req(a, 22, 1, &.{ 2, 28, 1 });
+    t.step();
+    var tmsgs2: [32]WlT.Msg = undefined;
+    const tn2 = t.drain(target, &tmsgs2);
+    defer WlT.closeFds(tmsgs2[0..tn2]);
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(tmsgs2[0..tn2], 31, 3));
+}

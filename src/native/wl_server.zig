@@ -968,6 +968,8 @@ pub const NativeWaylandServer = struct {
     cursor_shape_client: ?u16 = null,
     /// ext-session-lock-v1: locked stays true if the locker dies (fail closed).
     session_locked: bool = false,
+    /// True whenever biogate SAO is active: blocks screencopy and Wayland virtual input.
+    sao_active: bool = false,
     lock_client: ?u16 = null,
     lock_obj_id: u32 = 0,
     lock_surfaces: [MAX_LOCK_SURFACES]LockSurface = @splat(.{}),
@@ -2043,6 +2045,7 @@ pub const NativeWaylandServer = struct {
     }
 
     fn pushVirtualInput(self: *NativeWaylandServer, ev: VirtualInput) void {
+        if (self.sao_active or self.session_locked) return;
         if (self.virtual_input_count >= MAX_VIRTUAL_INPUT) return;
         self.virtual_input[(self.virtual_input_head + self.virtual_input_count) % MAX_VIRTUAL_INPUT] = ev;
         self.virtual_input_count += 1;
@@ -3260,6 +3263,14 @@ pub const NativeWaylandServer = struct {
                         rw = readI32(body, &pos) orelse return;
                         rh = readI32(body, &pos) orelse return;
                     }
+                    if (self.sao_active or self.session_locked) {
+                        // Refuse screencopy while SAO or lockscreen is active (opcode 4 = failed).
+                        if (cl.addObj(fid, .screencopy_frame, 3, 0)) {
+                            var fw: WlWriter = .{};
+                            cl.queueTx(fw.finish(fid, 4));
+                        }
+                        return;
+                    }
                     for (&self.screencopy_frames, 0..) |*sf, sfi| {
                         if (!sf.used) {
                             sf.* = .{
@@ -3561,11 +3572,13 @@ pub const NativeWaylandServer = struct {
                         const key = readU32(body, &pos) orelse return;
                         const state = readU32(body, &pos) orelse return;
                         if (vk.keymap_fd < 0) return postError(cl, obj_id, 0, "no keymap");
+                        if (self.sao_active or self.session_locked) return;
                         const target = self.focused_client orelse return;
                         self.ensureKeymap(target, @intCast(slot_idx));
                         self.emitKeyboardKey(target, time_ms, key, state != 0);
                     },
                     2 => { // modifiers(depressed, latched, locked, group)
+                        if (self.sao_active or self.session_locked) return;
                         const d = readU32(body, &pos) orelse return;
                         const la = readU32(body, &pos) orelse return;
                         const lo = readU32(body, &pos) orelse return;

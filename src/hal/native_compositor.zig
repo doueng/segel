@@ -28,6 +28,7 @@ const egl = @import("../native/egl_gles.zig");
 const dl = @import("../native/draw_list.zig");
 const font = @import("../render/font.zig");
 const ui = @import("../render/ui.zig");
+const sao_mod = @import("../native/sao.zig");
 
 pub const Config = struct {
     output_w: i32 = 2560,
@@ -179,6 +180,9 @@ pub const OutputRenderer = struct {
     /// The last compose was of a locked session: nothing but the lock
     /// surface reaches the screen, not even a video on the overlay plane.
     locked: bool = false,
+    /// True whenever biogate SAO is active: disables Apple DCP hardware overlay
+    /// plane and direct scanout so no video subsurface can occlude SAO in hardware.
+    sao_active: bool = false,
     /// A mirror (hotplugged) output: it draws with this renderer's surfaces,
     /// wallpaper, atlas and GPU context into its own framebuffer or target.
     share: ?*OutputRenderer = null,
@@ -475,6 +479,15 @@ pub const OutputRenderer = struct {
         if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas, glass.cards);
     }
 
+    /// Render the Secure Attention Overlay in the final top-most compositor pass
+    /// and suppress Apple DCP hardware overlay plane + direct scanout while active.
+    pub fn composeSao(self: *OutputRenderer, ctrl: *const sao_mod.SaoController, scale: f32) void {
+        self.sao_active = ctrl.blocksUntrustedIo();
+        if (self.sao_active) {
+            ctrl.renderIntoDrawList(&self.list, scale);
+        }
+    }
+
     /// Execute the draw list. On DRM (`drm` with a selected pipe) draw into a
     /// free scanout buffer and queue it with an atomic commit.
     pub fn render(self: *OutputRenderer, drm: ?*const drm_dcp.DrmDevice) FrameReport {
@@ -603,7 +616,7 @@ pub const OutputRenderer = struct {
         defer closeFd(&in_fence);
         if (in_fence < 0) self.gpu.finish();
         var out_fence: i32 = -1;
-        const frame: drm_dcp.FrameCommit = .{ .primary_fb_id = self.fb_ids[slot], .plan = if (self.locked) .{} else self.plan, .in_fence_fd = in_fence, .out_fence = &out_fence };
+        const frame: drm_dcp.FrameCommit = .{ .primary_fb_id = self.fb_ids[slot], .plan = if (self.locked or self.sao_active) .{} else self.plan, .in_fence_fd = in_fence, .out_fence = &out_fence };
         var batch: drm_dcp.AtomicBatch = .{};
         const built = if (self.state.needs_modeset)
             drm_dcp.buildModeset(&batch, pipe, self.mode_blob, frame)
@@ -816,6 +829,7 @@ pub const NativeCompositor = struct {
     placed: [wl_server.MAX_TOPLEVELS]scene_mod.PlacedWindow = undefined,
     placed_count: usize = 0,
     out: OutputRenderer = .{},
+    sao: sao_mod.SaoController = .{},
     /// Hotplugged headless outputs by wl_server output slot (0, the primary,
     /// is `out`): each mirrors the primary's layout at `mirror_scale`.
     mirrors: [wl_server.MAX_OUTPUTS]OutputRenderer = @splat(.{}),
@@ -825,6 +839,13 @@ pub const NativeCompositor = struct {
     sgtg2_dirty: bool = false,
     /// drmSyncobjOps' context (points into this struct: the compositor stays put once initialised).
     syncobj: DrmSyncobj = .{ .drm = undefined },
+
+    fn syncSaoGuards(self: *NativeCompositor) void {
+        const active = self.sao.blocksUntrustedIo();
+        self.wl.sao_active = active;
+        self.evdev_mgr.drop_virtual = active;
+        self.out.sao_active = active;
+    }
 
     fn epollAdd(self: *const NativeCompositor, fd: i32) void {
         if (self.epoll_fd < 0 or fd < 0) return;
