@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) void {
     const with_image = b.option(bool, "image", "append pre-booted core image (default true)") orelse true;
     const cdeps = b.option([]const u8, "cdeps", "prebuilt libsnabbc.a (snabb's zig build cdeps)");
     const tracy = b.option(bool, "tracy", "Tracy zones (virke's trace module)") orelse false;
+    const sim = b.option(bool, "sim", "Deterministic simulation hooks via virke.sim (default false)") orelse false;
     // -Dnative_gpu links segel-native against exactly libEGL, libGLESv2 and
     // libgbm (Mesa) for src/native/egl_gles.zig; without it the native binary
     // and both test suites stay libc-free and GPU calls fail with
@@ -54,8 +55,9 @@ pub fn build(b: *std.Build) void {
     // turns on the Tracy zone and frame mark of each output's render
     // (virke's trace module). docs/zig-perf-tooling.html in ~/guix.
     const prof = @import("virke").profileOption(b);
-    const virke = b.dependency("virke", .{ .target = target, .optimize = optimize, .tracy = tracy });
-    const virke_sgtg2 = b.dependency("virke_sgtg2", .{ .target = target, .optimize = optimize });
+    const virke = b.dependency("virke", .{ .target = target, .optimize = optimize, .tracy = tracy, .sim = sim });
+    const virke_sgtg2 = b.dependency("virke_sgtg2", .{ .target = target, .optimize = optimize, .sim = sim });
+    const virke_sim = b.dependency("virke", .{ .target = target, .optimize = optimize, .tracy = false, .sim = true });
     const sys = virke.module("sys");
     const native_sys = virke_sgtg2.module("sys");
     const trace = virke.module("trace");
@@ -249,6 +251,26 @@ pub fn build(b: *std.Build) void {
     const run_native_tests = b.addRunArtifact(native_tests);
     const native_test_step = b.step("native-test", "Pure Zig+Malm unit and E2E tests with link_libc = false (zero C libraries)");
     native_test_step.dependOn(&run_native_tests.step);
+
+    // Stage 2 DST harness: single-process deterministic simulation of segel's
+    // SceneTransaction barriers, synthetic Wayland clients, pointer confinement,
+    // presence, roder.malm focus socket, and ipc.zig OutBuf over virke.sim.
+    const sim_tmod = b.createModule(.{
+        .root_source_file = b.path("src/sim_harness.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    sim_tmod.addImport("sys", virke_sim.module("sys"));
+    sim_tmod.addImport("sim", virke_sim.module("sim"));
+    sim_tmod.addImport("alloc", virke_sim.module("alloc"));
+    sim_tmod.addImport("trace", virke_sim.module("trace"));
+    sim_tmod.addImport("sgtg2", virke_sim.module("sgtg2"));
+    const sim_tests = b.addTest(.{ .root_module = sim_tmod });
+    const run_sim_tests = b.addRunArtifact(sim_tests);
+    const sim_test_step = b.step("sim-test", "Stage 2 deterministic simulation tests (10k seeds, mutants, double-run hash)");
+    sim_test_step.dependOn(&run_sim_tests.step);
+    test_step.dependOn(&run_sim_tests.step);
 
     // The benchmarks (bench/main.zig) on the scene's frame path as segel
     // ships it: zig build bench, perf, check-allocations and profile

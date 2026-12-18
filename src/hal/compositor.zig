@@ -520,7 +520,7 @@ pub const Compositor = struct {
         // keeps wlroots' plain atomic interface.
         _ = c.setenv("WLR_DRM_FORCE_LIBLIFTOFF", "1", 0);
         const backend = switch (mode) {
-            .headless => c.wlr_headless_backend_create(loop),
+            .headless, .sim => c.wlr_headless_backend_create(loop),
             .nested => c.wlr_wl_backend_create(loop, null),
             .auto => c.wlr_backend_autocreate(loop, &self.session),
         } orelse return error.BackendFailed;
@@ -718,6 +718,7 @@ pub const Compositor = struct {
         // rather than inheriting an outer Hyprland/Sway session (or none at all).
         const mode_str: [*c]const u8 = switch (mode) {
             .headless => "headless",
+            .sim => "sim",
             .nested => "nested",
             .auto => if (had_outer_wayland) "nested" else "session",
         };
@@ -731,8 +732,8 @@ pub const Compositor = struct {
         _ = c.unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
         _ = c.unsetenv("SWAYSOCK");
 
-        // Start D-Bus notification daemon unless headless test disables it (SEGEL_DBUS=1 enables in headless).
-        self.dbus_wanted = !self.greeter and (mode != .headless or sys.getenv("SEGEL_DBUS") != null);
+        // Start D-Bus notification daemon unless headless/sim test disables it (SEGEL_DBUS=1 enables in headless).
+        self.dbus_wanted = !self.greeter and ((mode != .headless and mode != .sim) or sys.getenv("SEGEL_DBUS") != null);
 
         self.cursor_last_move_ms = nowMs();
         self.running = true;

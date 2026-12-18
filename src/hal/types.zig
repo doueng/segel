@@ -12,6 +12,9 @@ pub const BackendMode = enum {
     auto,
     nested,
     headless,
+    /// Single-process deterministic simulation mode (Stage 2 of virke.sim).
+    /// Zero GPU, DRM, or real Wayland display server; driven by SimCompositor.
+    sim,
 };
 
 pub const EventKind = @import("../bridge/codecs_malm.zig").EventKind;

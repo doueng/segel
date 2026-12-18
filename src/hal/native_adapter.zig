@@ -325,7 +325,7 @@ pub const Compositor = struct {
             .text = false,
         };
         switch (mode) {
-            .headless => self.nc.initHeadless(cfg) catch |err| {
+            .headless, .sim => self.nc.initHeadless(cfg) catch |err| {
                 if (cfg.render != .gpu) return err;
                 // No render node here: draw with SoftRaster instead.
                 std.debug.print("segel: GPU composition unavailable ({s}); using SoftRaster\n", .{@errorName(err)});
@@ -361,14 +361,18 @@ pub const Compositor = struct {
 
         var zname: [65]u8 = @splat(0);
         @memcpy(zname[0..self.socket_name_len], self.socketName());
-        _ = setenv("SEGEL_MODE", if (mode == .headless) "headless" else "session", 1);
+        _ = setenv("SEGEL_MODE", switch (mode) {
+            .headless => "headless",
+            .sim => "sim",
+            else => "session",
+        }, 1);
         _ = setenv("WAYLAND_DISPLAY", @ptrCast(&zname), 1);
         if (self.ipc.path_len > 0) _ = setenv("SEGEL_SOCKET", @ptrCast(&self.ipc.path_buf[0]), 1);
         _ = setenv("XDG_CURRENT_DESKTOP", "segel", 1);
         _ = setenv("XDG_SESSION_TYPE", "wayland", 1);
         _ = unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
         _ = unsetenv("SWAYSOCK");
-        self.dbus_wanted = !self.greeter and (mode != .headless or sys.getenv("SEGEL_DBUS") != null);
+        self.dbus_wanted = !self.greeter and ((mode != .headless and mode != .sim) or sys.getenv("SEGEL_DBUS") != null);
         self.cursor_last_move_ms = nowMs();
         self.running = true;
     }
