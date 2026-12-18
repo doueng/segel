@@ -30,6 +30,7 @@ const touchpad_mod = @import("../input/touchpad.zig");
 const evdev = @import("../input/evdev.zig");
 const keymap = @import("../input/keymap_malm.zig");
 const nc_mod = @import("native_compositor.zig");
+const dl = @import("../native/draw_list.zig");
 const wl_server = @import("../native/wl_server.zig");
 const sgtg2 = @import("sgtg2");
 const native_options = @import("native_options");
@@ -239,7 +240,13 @@ pub const Compositor = struct {
     touchpad: touchpad_mod.Config = .{},
     /// A resize glide or UI spring wants the next frame too.
     animating: bool = false,
+    /// A resize glide moved windows this frame: repaint everything.
+    gliding: bool = false,
     frame_start_us: i64 = 0,
+    /// Each wl_server surface's commit count when a frame last took it in.
+    surf_commit_seen: [wl_server.MAX_SURFACES]u64 = @splat(0),
+    /// The last frame showed the lock screen (a change repaints everything).
+    was_locked: bool = false,
 
     router: router_mod.Router = .{},
     scene: scene_mod.Scene = .{},
@@ -398,7 +405,7 @@ pub const Compositor = struct {
         self.flushClients();
         self.ipcWatch();
         const stats = self.nc.stepOnce(wait);
-        if (stats.frame.rendered) self.afterFrame();
+        if (stats.frame.rendered) self.afterFrame(stats.frame);
         self.syncWindows();
         self.syncPresence();
 
@@ -644,10 +651,8 @@ pub const Compositor = struct {
                 self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
                 self.layoutFlipped();
             }
-            if (self.scene.placed(w.id) != null) {
-                self.scene.perf.client_commits += 1;
-                self.scheduleAllOutputs();
-            }
+            // planFrame repaints what the commit damaged; count it here.
+            if (self.scene.placed(w.id) != null) self.scene.perf.client_commits += 1;
         }
     }
 
@@ -932,6 +937,7 @@ pub const Compositor = struct {
         const gliding = self.scene.tickMotion(now);
         const springing = self.scene.tickUi(now, self.scale);
         self.animating = gliding or springing;
+        self.gliding = gliding;
         var wins: [limits.layout_rects_max]scene_mod.PlacedWindow = undefined;
         var n: usize = 0;
         for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
@@ -956,9 +962,11 @@ pub const Compositor = struct {
         const look: nc_mod.OutputRenderer.GlassLook = .{
             .windows = if (sc.glass_enabled) sc.glass else null,
             .cards = if (sc.glass_enabled and sc.blur_enabled) sc.glass else null,
+            .ui_shift = sc.ui_motion.shift,
         };
         const surface_of: nc_mod.OutputRenderer.SurfaceOf = .{ .ctx = @ptrCast(self), .func = surfaceOf };
         self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
+        self.planFrame();
         // Every other output mirrors the layout at the scale that fits it.
         for (self.nc.mirrors[1..], 1..) |*m, i| {
             if (m.share == null or !self.nc.wl.outputActive(i)) continue;
@@ -966,9 +974,140 @@ pub const Compositor = struct {
         }
     }
 
-    fn afterFrame(self: *Compositor) void {
+    /// Damage-limited redraws (gpu.zig's planGlass and repaintClip): add
+    /// what clients committed since the last frame to the scene's damage,
+    /// decide which live glass blurs must be rebuilt (none kept for their
+    /// box, or something under it changed; a rebuild repaints the whole box,
+    /// the blur reads it) and give the primary output what to repaint.
+    fn planFrame(self: *Compositor) void {
+        const out = &self.nc.out;
+        const sc = &self.scene;
+        out.cache_glass = true;
+        out.damage_check = self.gpu.damage_check;
+        self.damageCommits();
+        if (self.nc.sgtg2_dirty) {
+            self.nc.sgtg2_dirty = false;
+            sc.markFullDamage();
+        }
+        if (self.gliding or out.locked or out.locked != self.was_locked) sc.markFullDamage();
+        self.was_locked = out.locked;
+        const items = out.list.cmds[0..out.list.len];
+        var lives: usize = 0;
+        for (items) |*cmd| switch (cmd.*) {
+            .glass => |*gc| {
+                if (gc.rim or gc.bg or gc.key == 0) continue;
+                const box = gc.blurBox(out.width, out.height) orelse continue;
+                const r: scene_mod.Rect = .{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] };
+                gc.rebuild = !self.glassKept(gc.key, box) or sc.backdropChanged(r, gc.key);
+                if (gc.rebuild) {
+                    sc.addTopDamage(r);
+                    sc.addDamage(physRect(gc.rect, 0));
+                }
+                lives += 1;
+            },
+            else => {},
+        };
+        // More live panes than kept blurs: rebuild them all, or one could
+        // lose its blur to another's between planning and drawing.
+        if (lives > dl.GLASS_LIVE_MAX) for (items) |*cmd| switch (cmd.*) {
+            .glass => |*gc| if (!gc.rim and !gc.bg and gc.key != 0 and !gc.rebuild) {
+                gc.rebuild = true;
+                if (gc.blurBox(out.width, out.height)) |box| sc.addTopDamage(.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
+                sc.addDamage(physRect(gc.rect, 0));
+            },
+            else => {},
+        };
+        // Rims read the blur their backdrop (same slot) decided on.
+        var rebuilt: [dl.GLASS_SLOTS]bool = @splat(true);
+        for (items) |*cmd| switch (cmd.*) {
+            .glass => |*gc| {
+                if (gc.rim) gc.rebuild = rebuilt[gc.slot % dl.GLASS_SLOTS] else rebuilt[gc.slot % dl.GLASS_SLOTS] = gc.rebuild;
+            },
+            else => {},
+        };
+        out.damage = if (sc.full_damage) null else .{
+            .x = @floatFromInt(sc.damage.x),
+            .y = @floatFromInt(sc.damage.y),
+            .w = @floatFromInt(@max(sc.damage.w, 0)),
+            .h = @floatFromInt(@max(sc.damage.h, 0)),
+        };
+    }
+
+    /// The live blur for `key` over exactly `box` is kept on the primary output.
+    fn glassKept(self: *Compositor, key: u64, box: [4]i32) bool {
+        const out = &self.nc.out;
+        return switch (out.mode) {
+            .soft => out.soft_glass.has(key, box),
+            .gpu => out.gpu_ready and out.gpu.glassCached(key, box),
+            .none => false,
+        };
+    }
+
+    /// The integer physical-px box around `r`, grown by `pad`.
+    fn physRect(r: dl.Rect, pad: i32) scene_mod.Rect {
+        const x0: i32 = @intFromFloat(@floor(r.x));
+        const y0: i32 = @intFromFloat(@floor(r.y));
+        const x1: i32 = @intFromFloat(@ceil(r.x + r.w));
+        const y1: i32 = @intFromFloat(@ceil(r.y + r.h));
+        return .{ .x = x0 - pad, .y = y0 - pad, .w = x1 - x0 + 2 * pad, .h = y1 - y0 + 2 * pad };
+    }
+
+    /// What surfaces committed since the last frame, as damage: a placed
+    /// window's whole slot (its own damage when it is glass, so its blur
+    /// keeps), nothing for a window not shown, and the whole output for any
+    /// other surface (layer shells, popups, the lock screen, cursors).
+    fn damageCommits(self: *Compositor) void {
+        const wl = &self.nc.wl;
+        for (&wl.surfaces, 0..) |*s, i| {
+            if (!s.used) {
+                self.surf_commit_seen[i] = 0;
+                continue;
+            }
+            if (s.commit_count == self.surf_commit_seen[i]) continue;
+            self.surf_commit_seen[i] = s.commit_count;
+            const w = self.windowOfSurface(@intCast(i)) orelse {
+                self.scene.markFullDamage();
+                continue;
+            };
+            const pw = self.scene.placed(w.id) orelse continue;
+            const s_: f32 = self.scale;
+            const slot = physRect(.{ .x = @as(f32, @floatFromInt(pw.x)) * s_, .y = @as(f32, @floatFromInt(pw.y)) * s_, .w = @as(f32, @floatFromInt(pw.w)) * s_, .h = @as(f32, @floatFromInt(pw.h)) * s_ }, 2);
+            if (pw.glass) self.scene.addOwnDamage(w.id, slot) else self.scene.addDamage(slot);
+        }
+    }
+
+    fn windowOfSurface(self: *Compositor, sidx: u16) ?*Window {
+        for (&self.windows) |*w| {
+            if (!w.used) continue;
+            const tl = self.toplevelOf(w) orelse continue;
+            if (tl.surface_idx == sidx) return w;
+        }
+        return null;
+    }
+
+    fn afterFrame(self: *Compositor, rep: nc_mod.FrameReport) void {
         const dt: i64 = nowUs() - self.frame_start_us;
         self.scene.perf.recordFrame(@intCast(std.math.clamp(dt, 0, std.math.maxInt(u32))), false);
+        const p = &self.scene.perf;
+        if (rep.partial) p.partial_damage_frames += 1 else p.full_damage_frames += 1;
+        p.repaint_px += rep.repaint_px;
+        if (rep.bg_built) p.glass_bg_builds += 1;
+        for (self.nc.out.list.items()) |cmd| switch (cmd) {
+            .glass => |gc| if (!gc.rim and !gc.bg and gc.key != 0) {
+                const card = gc.key & dl.card_key != 0;
+                if (gc.rebuild) {
+                    if (card) p.blur_passes_run += 1 else p.glass_live_builds += 1;
+                } else if (card) p.blur_passes_skipped += 1 else p.glass_live_reused += 1;
+            },
+            else => {},
+        };
+        if (rep.checked) {
+            p.damage_checked += 1;
+            if (rep.mismatch_px > 0) {
+                p.damage_mismatch_frames += 1;
+                p.damage_mismatch_px_max = @max(p.damage_mismatch_px_max, rep.mismatch_px);
+            }
+        }
         self.scene.clearDamage();
         if (self.gpu.shot_len > 0 or self.gpu.audit.enabled) self.gpu.capture(&self.nc.out);
     }
@@ -984,7 +1123,7 @@ pub const Compositor = struct {
         for (self.nc.mirrors[1..], 1..) |*m, i| {
             if (m.share != null and self.nc.wl.outputActive(i)) _ = m.render(null);
         }
-        self.afterFrame();
+        self.afterFrame(report);
         if (self.nc.drm.fd < 0) _ = self.nc.wl.presentFeedback(@intCast(nowUs() * 1000), 0, self.nc.frame_count, 0);
         return true;
     }

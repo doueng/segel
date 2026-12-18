@@ -2496,7 +2496,8 @@ pub const NativeWaylandServer = struct {
                     sendRegistryGlobal(cl, reg_id, GlobalId.xdg_decoration_manager, "zxdg_decoration_manager_v1", 1);
                     sendRegistryGlobal(cl, reg_id, GlobalId.layer_shell, "zwlr_layer_shell_v1", 4);
                     sendRegistryGlobal(cl, reg_id, GlobalId.data_device_manager, "wl_data_device_manager", 3);
-                    sendRegistryGlobal(cl, reg_id, GlobalId.linux_dmabuf, "zwp_linux_dmabuf_v1", 4);
+                    // v3: format/modifier events; v4 replaces them with feedback, which needs a format-table fd and a main device.
+                    sendRegistryGlobal(cl, reg_id, GlobalId.linux_dmabuf, "zwp_linux_dmabuf_v1", 3);
                     sendRegistryGlobal(cl, reg_id, GlobalId.screencopy_manager, "zwlr_screencopy_manager_v1", 3);
                     sendRegistryGlobal(cl, reg_id, GlobalId.toplevel_tag_manager, "xdg_toplevel_tag_manager_v1", 1);
                     if (self.syncobj_ops.import_timeline != null)
@@ -2551,7 +2552,7 @@ pub const NativeWaylandServer = struct {
                         GlobalId.layer_shell => _ = cl.addObj(new_id, .layer_shell, ver, 0),
                         GlobalId.data_device_manager => _ = cl.addObj(new_id, .data_device_manager, ver, 0),
                         GlobalId.linux_dmabuf => {
-                            _ = cl.addObj(new_id, .linux_dmabuf, ver, 0);
+                            _ = cl.addObj(new_id, .linux_dmabuf, @min(ver, 3), 0);
                             // Advertise XRGB8888, ARGB8888, NV12 with linear modifier
                             const fmts = [_]u32{ 0x34325258, 0x34325241, 0x3231564E };
                             for (fmts) |fmt| {
@@ -2562,7 +2563,7 @@ pub const NativeWaylandServer = struct {
                                 modw.putU32(fmt);
                                 modw.putU32(0); // modifier_hi (linear = 0)
                                 modw.putU32(0); // modifier_lo
-                                cl.queueTx(modw.finish(new_id, 3)); // modifier
+                                cl.queueTx(modw.finish(new_id, 1)); // modifier
                             }
                         },
                         GlobalId.screencopy_manager => _ = cl.addObj(new_id, .screencopy_manager, ver, 0),

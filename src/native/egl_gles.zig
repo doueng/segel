@@ -314,6 +314,8 @@ pub const DrawStats = struct {
     cmds: usize = 0,
     draw_calls: usize = 0,
     skipped: usize = 0,
+    /// The wallpaper's blur was (re)built this frame.
+    bg_built: bool = false,
 };
 
 pub const InitOptions = struct {
@@ -360,6 +362,13 @@ const NoGpu = struct {
     pub fn draw(_: *NoGpu, _: *const dl.DrawList, _: *const Target, _: ?*font.FontAtlas) DrawStats {
         return .{};
     }
+    pub fn drawCached(_: *NoGpu, _: *const dl.DrawList, _: *const Target, _: ?*font.FontAtlas, _: bool) DrawStats {
+        return .{};
+    }
+    pub fn glassCached(_: *const NoGpu, _: u64, _: [4]i32) bool {
+        return false;
+    }
+    pub fn invalidateGlass(_: *NoGpu) void {}
     pub fn readPixels(_: *NoGpu, _: *const Target, _: []u32) bool {
         return false;
     }
@@ -598,6 +607,11 @@ const GlassPane = struct {
     valid: bool = false,
 };
 
+/// A live blur kept across frames for one glass key (glass.malm's Live).
+const LivePane = struct { key: u64 = 0, pane: GlassPane = .{}, used: u64 = 0 };
+/// Frames an unused live blur is kept (glass.malm's live-keep-frames).
+const live_keep_frames: u64 = 600;
+
 const SurfTex = struct {
     tex: u32 = 0,
     image: ?*anyopaque = null,
@@ -628,6 +642,23 @@ const RealGpu = struct {
     p_down: Prog = .{},
     p_up: Prog = .{},
     panes: [dl.GLASS_SLOTS]GlassPane = @splat(.{}),
+    /// The pane each slot's backdrop drew from this frame (its rim reads it).
+    slot_pane: [dl.GLASS_SLOTS]?*GlassPane = @splat(null),
+    /// Blurs kept across frames: the wallpaper's (tiled windows read it,
+    /// valid while `bg_levels` and its size hold) and live ones by key.
+    bg: GlassPane = .{},
+    bg_levels: u8 = 0,
+    /// A draw without the cache builds the wallpaper's blur here, once.
+    bg_scratch: GlassPane = .{},
+    bg_scratch_levels: u8 = 0,
+    live: [dl.GLASS_LIVE_MAX]LivePane = @splat(.{}),
+    glass_frame: u64 = 0,
+    /// This draw keeps and reuses blurs (drawCached); off rebuilds them all.
+    use_cache: bool = false,
+    bg_built: bool = false,
+    /// This draw's wallpaper placement and clear (the bg blur draws them alone).
+    wallpaper_cmd: ?dl.TexCmd = null,
+    clear_col: dl.Color = .{},
     wp_tex: u32 = 0,
     surfaces: [MAX_SURFACES]SurfTex = @splat(.{}),
     glyph_verts: [GLYPH_BATCH * 6 * 8]f32 = undefined,
@@ -705,6 +736,7 @@ const RealGpu = struct {
         if (self.ctx != null) {
             for (0..MAX_SURFACES) |i| self.dropSurface(@intCast(i));
             for (&self.panes) |*pn| freePane(pn);
+            self.invalidateGlass();
             if (self.wp_tex != 0) GlApi.glDeleteTextures(1, &self.wp_tex);
             self.wp_tex = 0;
             for ([_]*Prog{ &self.p_rect, &self.p_tex, &self.p_ext, &self.p_glyph, &self.p_edge, &self.p_down, &self.p_up }) |p| {
@@ -926,6 +958,26 @@ const RealGpu = struct {
     /// Execute `list` into `target`: rects through ui_sdf, textures through
     /// window_2d / window_ext, glyphs batched through term_glyph (render/shaders.malm).
     pub fn draw(self: *RealGpu, list: *const dl.DrawList, target: *const Target, atlas: ?*font.FontAtlas) DrawStats {
+        return self.drawCached(list, target, atlas, false);
+    }
+
+    /// draw, keeping glass blurs across frames when `cache`: a `bg` command
+    /// reads the wallpaper's blur, a keyed one that need not `rebuild` reuses
+    /// its live blur. A `list.damage` repaints only that region.
+    pub fn drawCached(self: *RealGpu, list: *const dl.DrawList, target: *const Target, atlas: ?*font.FontAtlas, cache: bool) DrawStats {
+        self.use_cache = cache;
+        self.bg_built = false;
+        self.slot_pane = @splat(null);
+        self.bg_scratch.valid = false;
+        if (cache) self.beginGlassFrame();
+        self.wallpaper_cmd = list.wallpaper;
+        self.clear_col = list.clear;
+        var stats = self.drawList(list, target, atlas);
+        stats.bg_built = self.bg_built;
+        return stats;
+    }
+
+    fn drawList(self: *RealGpu, list: *const dl.DrawList, target: *const Target, atlas: ?*font.FontAtlas) DrawStats {
         const G = GlApi;
         var stats: DrawStats = .{};
         if (atlas) |a| a.syncGpu(GlApi);
@@ -935,7 +987,12 @@ const RealGpu = struct {
         G.glDisable(G.GL_SCISSOR_TEST);
         const cl = list.clear;
         G.glClearColor(cl.r * cl.a, cl.g * cl.a, cl.b * cl.a, cl.a);
-        G.glClear(G.GL_COLOR_BUFFER_BIT);
+        if (list.damage) |d| {
+            if (scissor(d, list.output())) {
+                G.glEnable(G.GL_SCISSOR_TEST);
+                G.glClear(G.GL_COLOR_BUFFER_BIT);
+            }
+        } else G.glClear(G.GL_COLOR_BUFFER_BIT);
         G.glEnable(G.GL_BLEND);
         G.glBlendFunc(G.GL_ONE, G.GL_ONE_MINUS_SRC_ALPHA);
         G.glEnable(G.GL_SCISSOR_TEST);
@@ -1128,44 +1185,165 @@ const RealGpu = struct {
         G.glDrawArrays(G.GL_TRIANGLE_STRIP, 0, 4);
     }
 
-    /// render/glass.malm's glass-build-live and drawBackdrop / drawRim for one
-    /// GlassCmd, into the framebuffer `draw` has bound.
+    /// Blur `box` of the bound framebuffer into `pn` (glass.malm's
+    /// glass-build-live): copy it, then Kawase down and up `levels` steps.
+    fn buildPane(self: *RealGpu, pn: *GlassPane, box: [4]i32, levels: u8, out: dl.Rect) bool {
+        const G = GlApi;
+        pn.valid = false;
+        var target_fbo: i32 = 0;
+        G.glGetIntegerv(G.GL_FRAMEBUFFER_BINDING, &target_fbo);
+        if (!ensurePane(pn, box[2], box[3])) return false;
+        G.glBindFramebuffer(G.GL_FRAMEBUFFER, @intCast(target_fbo));
+        G.glActiveTexture(G.GL_TEXTURE0);
+        G.glBindTexture(G.GL_TEXTURE_2D, pn.src);
+        G.glCopyTexSubImage2D(G.GL_TEXTURE_2D, 0, 0, 0, box[0], box[1], box[2], box[3]);
+        self.runChain(pn, levels);
+        G.glBindFramebuffer(G.GL_FRAMEBUFFER, @intCast(target_fbo));
+        G.glViewport(0, 0, @intFromFloat(out.w), @intFromFloat(out.h));
+        pn.box = box;
+        pn.valid = true;
+        return true;
+    }
+
+    /// The Kawase chain over `pn.src`; leaves blending and scissoring on.
+    fn runChain(self: *RealGpu, pn: *GlassPane, levels: u8) void {
+        const G = GlApi;
+        G.glDisable(G.GL_SCISSOR_TEST);
+        G.glDisable(G.GL_BLEND);
+        bindQuad();
+        const n: usize = std.math.clamp(levels, 1, 3);
+        for (0..n) |i| {
+            const d = pn.lv[i];
+            const s = if (i == 0) pn.src else pn.lv[i - 1].tex;
+            kawasePass(&self.p_down, d.fb, d.w, d.h, s, 0.5 / @as(f32, @floatFromInt(d.w)), 0.5 / @as(f32, @floatFromInt(d.h)));
+        }
+        var i = n - 1;
+        while (i > 0) : (i -= 1) {
+            const d = pn.lv[i - 1];
+            const s = pn.lv[i];
+            kawasePass(&self.p_up, d.fb, d.w, d.h, s.tex, 0.5 / @as(f32, @floatFromInt(s.w)), 0.5 / @as(f32, @floatFromInt(s.h)));
+        }
+        G.glEnable(G.GL_BLEND);
+        G.glEnable(G.GL_SCISSOR_TEST);
+    }
+
+    /// The wallpaper's blur over the whole output (gpu.zig's
+    /// prepareBackground): the wallpaper alone over the clear colour, drawn
+    /// into the pane's source, then blurred. Kept while the levels, the
+    /// output size and the wallpaper hold; a draw without the cache builds
+    /// it into a scratch pane instead.
+    fn backgroundPane(self: *RealGpu, levels: u8, proj: [4]f32, out: dl.Rect) ?*GlassPane {
+        const G = GlApi;
+        const w: i32 = @intFromFloat(out.w);
+        const h: i32 = @intFromFloat(out.h);
+        const pn = if (self.use_cache) &self.bg else &self.bg_scratch;
+        const lv = if (self.use_cache) &self.bg_levels else &self.bg_scratch_levels;
+        if (pn.valid and lv.* == levels and pn.src_w == w and pn.src_h == h) return pn;
+        pn.valid = false;
+        var target_fbo: i32 = 0;
+        G.glGetIntegerv(G.GL_FRAMEBUFFER_BINDING, &target_fbo);
+        defer {
+            G.glBindFramebuffer(G.GL_FRAMEBUFFER, @intCast(target_fbo));
+            G.glViewport(0, 0, w, h);
+        }
+        if (!ensurePane(pn, w, h)) return null;
+        var fb: u32 = 0;
+        G.glGenFramebuffers(1, &fb);
+        defer G.glDeleteFramebuffers(1, &fb);
+        G.glBindFramebuffer(G.GL_FRAMEBUFFER, fb);
+        G.glFramebufferTexture2D(G.GL_FRAMEBUFFER, G.GL_COLOR_ATTACHMENT0, G.GL_TEXTURE_2D, pn.src, 0);
+        if (G.glCheckFramebufferStatus(G.GL_FRAMEBUFFER) != G.GL_FRAMEBUFFER_COMPLETE) return null;
+        G.glViewport(0, 0, w, h);
+        G.glDisable(G.GL_SCISSOR_TEST);
+        const cl = self.clear_col;
+        G.glClearColor(cl.r * cl.a, cl.g * cl.a, cl.b * cl.a, cl.a);
+        G.glClear(G.GL_COLOR_BUFFER_BIT);
+        G.glEnable(G.GL_SCISSOR_TEST);
+        if (self.wallpaper_cmd) |wp| {
+            var c = wp;
+            c.clip = out;
+            _ = self.drawOne(.{ .texture = c }, proj, out);
+        }
+        self.runChain(pn, levels);
+        pn.box = .{ 0, 0, w, h };
+        pn.valid = true;
+        lv.* = levels;
+        if (self.use_cache) self.bg_built = true;
+        return pn;
+    }
+
+    /// The kept live blur of `key` over exactly `box` (the adapter's plan).
+    pub fn glassCached(self: *const RealGpu, key: u64, box: [4]i32) bool {
+        for (&self.live) |*l| {
+            if (l.key == key and l.pane.valid) return std.mem.eql(i32, &l.pane.box, &box);
+        }
+        return false;
+    }
+
+    /// Drop every kept blur (the wallpaper changed, or the GPU goes).
+    pub fn invalidateGlass(self: *RealGpu) void {
+        freePane(&self.bg);
+        freePane(&self.bg_scratch);
+        for (&self.live) |*l| {
+            freePane(&l.pane);
+            l.* = .{};
+        }
+    }
+
+    fn beginGlassFrame(self: *RealGpu) void {
+        self.glass_frame += 1;
+        for (&self.live) |*l| {
+            if (l.pane.src != 0 and self.glass_frame - l.used > live_keep_frames) {
+                freePane(&l.pane);
+                l.* = .{};
+            }
+        }
+    }
+
+    /// Where `key` keeps its live blur: its own entry, a free one, or the one
+    /// unused longest (never one used this frame).
+    fn liveFor(self: *RealGpu, key: u64) ?*LivePane {
+        var free: ?*LivePane = null;
+        var oldest: ?*LivePane = null;
+        for (&self.live) |*l| {
+            if (l.pane.valid and l.key == key) return l;
+            if (!l.pane.valid) {
+                if (free == null) free = l;
+            } else if (l.used != self.glass_frame and (oldest == null or l.used < oldest.?.used)) oldest = l;
+        }
+        return free orelse oldest;
+    }
+
+    /// render/glass.malm's drawBackdrop / drawRim for one GlassCmd, into the
+    /// framebuffer `draw` has bound, building its blur first when the
+    /// backdrop asks (or reading the wallpaper's, or the kept one).
     fn drawGlass(self: *RealGpu, gc: dl.GlassCmd, proj: [4]f32, out: dl.Rect) bool {
         const G = GlApi;
         if (self.p_edge.id == 0 or self.p_down.id == 0 or self.p_up.id == 0) return false;
-        const pn = &self.panes[gc.slot % dl.GLASS_SLOTS];
+        const si = gc.slot % dl.GLASS_SLOTS;
         if (!gc.rim) {
-            pn.valid = false;
-            const box = gc.blurBox(@intFromFloat(out.w), @intFromFloat(out.h)) orelse return false;
-            var target_fbo: i32 = 0;
-            G.glGetIntegerv(G.GL_FRAMEBUFFER_BINDING, &target_fbo);
-            if (!ensurePane(pn, box[2], box[3])) return false;
-            G.glBindFramebuffer(G.GL_FRAMEBUFFER, @intCast(target_fbo));
-            G.glActiveTexture(G.GL_TEXTURE0);
-            G.glBindTexture(G.GL_TEXTURE_2D, pn.src);
-            G.glCopyTexSubImage2D(G.GL_TEXTURE_2D, 0, 0, 0, box[0], box[1], box[2], box[3]);
-            G.glDisable(G.GL_SCISSOR_TEST);
-            G.glDisable(G.GL_BLEND);
-            bindQuad();
-            const n: usize = std.math.clamp(gc.prm.levels, 1, 3);
-            for (0..n) |i| {
-                const d = pn.lv[i];
-                const s = if (i == 0) pn.src else pn.lv[i - 1].tex;
-                kawasePass(&self.p_down, d.fb, d.w, d.h, s, 0.5 / @as(f32, @floatFromInt(d.w)), 0.5 / @as(f32, @floatFromInt(d.h)));
+            self.slot_pane[si] = null;
+            if (gc.bg) {
+                self.slot_pane[si] = self.backgroundPane(gc.prm.levels, proj, out);
+            } else {
+                const box = gc.blurBox(@intFromFloat(out.w), @intFromFloat(out.h)) orelse return false;
+                const kept = if (self.use_cache and gc.key != 0) self.liveFor(gc.key) else null;
+                if (kept) |l| {
+                    const reuse = !gc.rebuild and l.pane.valid and l.key == gc.key and std.mem.eql(i32, &l.pane.box, &box);
+                    if (!reuse) {
+                        l.key = gc.key;
+                        if (!self.buildPane(&l.pane, box, gc.prm.levels, out)) return false;
+                    }
+                    l.used = self.glass_frame;
+                    self.slot_pane[si] = &l.pane;
+                } else {
+                    const pn = &self.panes[si];
+                    if (!self.buildPane(pn, box, gc.prm.levels, out)) return false;
+                    self.slot_pane[si] = pn;
+                }
             }
-            var i = n - 1;
-            while (i > 0) : (i -= 1) {
-                const d = pn.lv[i - 1];
-                const s = pn.lv[i];
-                kawasePass(&self.p_up, d.fb, d.w, d.h, s.tex, 0.5 / @as(f32, @floatFromInt(s.w)), 0.5 / @as(f32, @floatFromInt(s.h)));
-            }
-            G.glBindFramebuffer(G.GL_FRAMEBUFFER, @intCast(target_fbo));
-            G.glViewport(0, 0, @intFromFloat(out.w), @intFromFloat(out.h));
-            G.glEnable(G.GL_BLEND);
-            G.glEnable(G.GL_SCISSOR_TEST);
-            pn.box = box;
-            pn.valid = true;
         }
+        const pn = self.slot_pane[si] orelse return false;
         if (!pn.valid) return false;
         if (!scissor(gc.clip, out)) return false;
         const p = &self.p_edge;
@@ -1213,6 +1391,7 @@ const RealGpu = struct {
         }
         if (self.wp_tex != 0) GlApi.glDeleteTextures(1, &self.wp_tex);
         self.wp_tex = uploadRgbaTex(width, height, rgba.ptr);
+        self.invalidateGlass();
         return self.wp_tex != 0;
     }
 

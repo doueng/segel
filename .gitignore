@@ -2,7 +2,8 @@
 zig-out/
 build/
 rel/
-deps/
+# deps/ in the main checkout; a symlink to it in a jj workspace
+/deps
 results/
 local.env
 *.img

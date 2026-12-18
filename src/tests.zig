@@ -4531,6 +4531,71 @@ test "native render: DrawList clipping, capacity and SoftRaster coverage" {
     try std.testing.expectEqual(@as(usize, 1), dl.rasterize(&list, &t, .{}, null).skipped);
 }
 
+test "native render: SoftRaster damage-limited frame with a kept glass blur equals a full redraw; a stale blur does not" {
+    const dl = @import("native/draw_list.zig");
+    const W = 160;
+    const H = 120;
+    const Scene = struct {
+        /// Stripes, a glass pane (key 7) and a window's text on it. `under`
+        /// colours one stripe beneath the pane; `ink` the text.
+        fn build(list: *dl.DrawList, under: dl.Color, ink: dl.Color, rebuild: bool) void {
+            list.reset(W, H, .{ .r = 0.1, .g = 0.1, .b = 0.2, .a = 1 });
+            const o = list.output();
+            for (0..8) |i| {
+                const f: f32 = @floatFromInt(i);
+                list.addRect(.{ .rect = .{ .x = f * 20, .y = 0, .w = 10, .h = H }, .fill = .{ .r = f / 8, .g = 1 - f / 8, .b = 0.5, .a = 1 }, .clip = o });
+            }
+            list.addRect(.{ .rect = .{ .x = 36, .y = 30, .w = 6, .h = 60 }, .fill = under, .clip = o });
+            const gi = list.addGlassKeyed(.{ .x = 30, .y = 20, .w = 100, .h = 80 }, 12, 1, .{}, o, 7, false).?;
+            list.cmds[gi].glass.rebuild = rebuild;
+            std.debug.assert(gi == 9);
+            list.addRect(.{ .rect = .{ .x = 60, .y = 50, .w = 30, .h = 10 }, .fill = ink, .clip = o });
+        }
+    };
+    var buf: [32]dl.Cmd = undefined;
+    var list = dl.DrawList.init(&buf, W, H, .{});
+    var fb: [W * H]u32 = undefined;
+    var ref: [W * H]u32 = undefined;
+    const t: dl.SoftTarget = .{ .pixels = &fb, .width = W, .height = H, .stride_px = W };
+    const rt: dl.SoftTarget = .{ .pixels = &ref, .width = W, .height = H, .stride_px = W };
+    var cache: dl.SoftGlassCache = .{};
+    defer cache.deinit();
+    const white: dl.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 };
+    const blue: dl.Color = .{ .b = 1, .a = 1 };
+    const red: dl.Color = .{ .r = 1, .a = 1 };
+    // The text and the glass around it.
+    const typed: dl.Rect = .{ .x = 52, .y = 42, .w = 46, .h = 26 };
+
+    // Frame 1: a full redraw keeps the pane's blur.
+    Scene.build(&list, white, blue, true);
+    _ = dl.rasterizeCached(&list, &t, .{}, null, &cache);
+    const box = list.cmds[9].glass.blurBox(W, H).?;
+    try std.testing.expect(cache.has(7, box));
+
+    // Frame 2: only the text changed. Reusing the blur and repainting just
+    // the text gives exactly the full redraw that rebuilds the blur.
+    Scene.build(&list, white, red, true);
+    _ = dl.rasterizeCached(&list, &rt, .{}, null, null);
+    Scene.build(&list, white, red, false);
+    list.limitTo(typed);
+    _ = dl.rasterizeCached(&list, &t, .{}, null, &cache);
+    try std.testing.expectEqualSlices(u32, &ref, &fb);
+
+    // The oracle can fail: a stripe under the pane, outside the damage,
+    // changed but the stale blur is reused, so inside the damage the partial
+    // frame differs from the full redraw (whose fresh blur spreads it there).
+    Scene.build(&list, blue, red, true);
+    _ = dl.rasterizeCached(&list, &rt, .{}, null, null);
+    Scene.build(&list, blue, red, false);
+    list.limitTo(typed);
+    _ = dl.rasterizeCached(&list, &t, .{}, null, &cache);
+    var differ: usize = 0;
+    for (42..68) |y| for (52..98) |x| {
+        if (ref[y * W + x] != fb[y * W + x]) differ += 1;
+    };
+    try std.testing.expect(differ > 0);
+}
+
 test "native render: SHM client + SGTG v2 frame composed by NativeCompositor (SoftRaster)" {
     const native_comp = @import("hal/native_compositor.zig");
     const smoke = @import("native/smoke.zig");
@@ -4892,6 +4957,30 @@ test "wl_server: hotplugged wl_output globals come and go; surfaces enter and le
     try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 13, 1));
     try std.testing.expect(WlT.u32At(WlT.find(msgs[0..n], 2, 0).?, 0) != name);
     try std.testing.expect(t.srv.removeOutput(slot2));
+}
+
+test "wl_server: zwp_linux_dmabuf_v1 is v3 and only sends its format(0) and modifier(1) events" {
+    // A wrong event opcode makes libwayland drop the connection: GTK (ghostty) failed to open the display.
+    var t = try WlT.init();
+    defer t.deinit();
+    const k = try t.connect();
+    var msgs: [64]WlT.Msg = undefined;
+    t.req(k, 1, 1, &.{3}); // a second wl_registry lists the globals again
+    t.step();
+    var n = t.drain(k, &msgs);
+    var announced: ?u32 = null;
+    for (msgs[0..n]) |*m| if (m.obj == 3 and m.op == 0 and std.mem.eql(u8, WlT.str(m, 4), "zwp_linux_dmabuf_v1")) {
+        const l = std.mem.readInt(u32, m.body[4..8], .little);
+        const at = 8 + ((l + 3) & ~@as(usize, 3));
+        announced = std.mem.readInt(u32, m.body[at..][0..4], .little);
+    };
+    try std.testing.expectEqual(@as(?u32, 3), announced);
+    t.bind(k, WlT.wl_server.GlobalId.linux_dmabuf, "zwp_linux_dmabuf_v1", 3, 10);
+    t.step();
+    n = t.drain(k, &msgs);
+    try std.testing.expectEqual(@as(usize, 3), WlT.count(msgs[0..n], 10, 0));
+    try std.testing.expectEqual(@as(usize, 3), WlT.count(msgs[0..n], 10, 1));
+    for (msgs[0..n]) |m| if (m.obj == 10) try std.testing.expect(m.op <= 1);
 }
 
 test "wl_server: xdg_toplevel_tag sets kaj's pane tag and description on the toplevel" {

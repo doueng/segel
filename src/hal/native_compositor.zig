@@ -120,6 +120,16 @@ const SoftSurface = struct {
 
 pub const FrameReport = struct {
     rendered: bool = false,
+    /// Drawn only where `OutputRenderer.damage` said (else the whole output).
+    partial: bool = false,
+    /// Pixels repainted (the damage, or the output).
+    repaint_px: u64 = 0,
+    /// The wallpaper's glass blur was built this frame.
+    bg_built: bool = false,
+    /// The damage check compared this frame with a full redraw; how many
+    /// pixels differed.
+    checked: bool = false,
+    mismatch_px: u64 = 0,
     cmds: usize = 0,
     dropped: usize = 0,
     skipped: usize = 0,
@@ -172,6 +182,23 @@ pub const OutputRenderer = struct {
     /// A mirror (hotplugged) output: it draws with this renderer's surfaces,
     /// wallpaper, atlas and GPU context into its own framebuffer or target.
     share: ?*OutputRenderer = null,
+
+    /// Damage-limited redraws (the adapter's plan): repaint only this
+    /// physical-px region next render; null repaints the whole output.
+    damage: ?dl.Rect = null,
+    /// Keep glass blurs across frames (the wallpaper's and live ones by
+    /// key); mirrors and the standalone compositor rebuild them each frame.
+    cache_glass: bool = false,
+    soft_glass: dl.SoftGlassCache = .{},
+    /// Compare each damage-limited frame with a full redraw that rebuilds
+    /// every blur (set-damage-check!); headless targets only.
+    damage_check: bool = false,
+    check_fb: []u32 = &.{},
+    check_px: []u32 = &.{},
+    check_target: egl.Target = .{},
+    /// What each scanout buffer missed since it was last drawn into.
+    slot_damage: [drm_dcp.ScanoutState.SLOTS]dl.Rect = @splat(.{}),
+    slot_full: [drm_dcp.ScanoutState.SLOTS]bool = @splat(true),
 
     const gpa = std.heap.page_allocator;
 
@@ -236,6 +263,12 @@ pub const OutputRenderer = struct {
         for (&self.soft_surfaces) |*s| self.dropSoft(s);
         self.dropSoft(&self.wallpaper);
         self.has_wallpaper = false;
+        self.soft_glass.deinit();
+        if (self.check_fb.len > 0) gpa.free(self.check_fb);
+        if (self.check_px.len > 0) gpa.free(self.check_px);
+        self.check_fb = &.{};
+        self.check_px = &.{};
+        if (self.check_target.fbo != 0 and self.gpu_ready) self.gpu.destroyTarget(&self.check_target);
         if (self.soft_fb.len > 0) gpa.free(self.soft_fb);
         self.soft_fb = &.{};
         for (&self.out_fences) |*f| closeFd(f);
@@ -354,6 +387,7 @@ pub const OutputRenderer = struct {
         self.wallpaper.width = width;
         self.wallpaper.height = height;
         self.has_wallpaper = true;
+        self.soft_glass.invalidateAll();
         self.dirty = true;
         return true;
     }
@@ -363,6 +397,8 @@ pub const OutputRenderer = struct {
     pub const GlassLook = struct {
         windows: ?dl.GlassParams = null,
         cards: ?dl.GlassParams = null,
+        /// segel's UiMotion shift (card glass keys).
+        ui_shift: usize = 0,
     };
 
     /// What a locked session shows where the lock surface has no buffer.
@@ -411,7 +447,9 @@ pub const OutputRenderer = struct {
         if (r0.has_wallpaper) {
             const out = self.list.output();
             const c = scene_mod.coverRect(@intCast(r0.wallpaper.width), @intCast(r0.wallpaper.height), out.w, out.h);
-            self.list.addTexture(.{ .src = .wallpaper, .rect = .{ .x = c.x, .y = c.y, .w = c.w, .h = c.h }, .has_alpha = false, .clip = out });
+            const wp: dl.TexCmd = .{ .src = .wallpaper, .rect = .{ .x = c.x, .y = c.y, .w = c.w, .h = c.h }, .has_alpha = false, .clip = out };
+            self.list.wallpaper = wp;
+            self.list.addTexture(wp);
         }
         for (wins) |w| {
             const rect: dl.Rect = .{
@@ -422,7 +460,8 @@ pub const OutputRenderer = struct {
             };
             const r = if (w.fullscreen) 0 else radius * s;
             // scene.glassy: glass on, the window asks for it, not fullscreen.
-            const pane = if (glass.windows) |base| (if (w.glass and !w.fullscreen) self.list.addGlass(rect, r, w.opacity, dl.scaledGlass(w.glass_over.apply(base), s), self.list.output()) else null) else null;
+            // Tiled windows only have the wallpaper behind them (gpu.zig).
+            const pane = if (glass.windows) |base| (if (w.glass and !w.fullscreen) self.list.addGlassKeyed(rect, r, w.opacity, dl.scaledGlass(w.glass_over.apply(base), s), self.list.output(), w.win_id, !w.floating) else null) else null;
             defer self.list.addGlassRim(pane);
             if (pool.snapshotFor(w.win_id)) |snap| {
                 self.list.addSgtg2(.{ .surface_id = snap.surface_id, .hdr = &snap.slab.hdr, .meta = snap.res.meta, .slot = snap.res.slot }, rect, 1.0, self.atlas, images);
@@ -432,6 +471,7 @@ pub const OutputRenderer = struct {
             if (sidx >= wl.surfaces.len or !wl.surfaces[sidx].used) continue;
             self.list.addSurface(sidx, rect, true, r);
         }
+        self.list.ui_shift = glass.ui_shift;
         if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas, glass.cards);
     }
 
@@ -443,23 +483,86 @@ pub const OutputRenderer = struct {
             .none => return rep,
             .soft => {
                 const t: dl.SoftTarget = .{ .pixels = self.soft_fb, .width = self.width, .height = self.height, .stride_px = self.width };
-                const st = dl.rasterize(&self.list, &t, .{ .ctx = @ptrCast(self), .lookup = softLookup }, self.atlas);
+                const tex: dl.SoftTextures = .{ .ctx = @ptrCast(self.res()), .lookup = softLookup };
+                const check = self.damage_check and self.damage != null and self.ensureCheckBuffers();
+                if (check) {
+                    const ref: dl.SoftTarget = .{ .pixels = self.check_fb, .width = self.width, .height = self.height, .stride_px = self.width };
+                    _ = dl.rasterizeCached(&self.list, &ref, tex, self.atlas, null);
+                }
+                self.limitList(self.damage, &rep);
+                const st = dl.rasterizeCached(&self.list, &t, tex, self.atlas, if (self.cache_glass) &self.soft_glass else null);
                 rep.skipped = st.skipped;
+                rep.bg_built = st.bg_built;
                 rep.rendered = true;
+                if (check) rep.mismatch_px = countDiff(self.soft_fb, self.check_fb);
+                rep.checked = check;
             },
             .gpu => {
                 const g = self.res();
                 if (!g.gpu_ready) return rep;
                 if (drm != null and self.pipe != null) return self.renderScanout(drm.?, rep);
-                const st = g.gpu.draw(&self.list, &self.offscreen, self.atlas);
+                const check = self.damage_check and self.damage != null and self.ensureCheckBuffers();
+                if (check) {
+                    _ = g.gpu.drawCached(&self.list, &self.check_target, self.atlas, false);
+                    _ = g.gpu.readPixels(&self.check_target, self.check_fb);
+                }
+                self.limitList(self.damage, &rep);
+                const st = g.gpu.drawCached(&self.list, &self.offscreen, self.atlas, self.cache_glass);
                 g.gpu.finish();
                 rep.skipped = st.skipped;
+                rep.bg_built = st.bg_built;
                 rep.rendered = true;
+                if (check) {
+                    rep.checked = g.gpu.readPixels(&self.offscreen, self.check_px);
+                    if (rep.checked) rep.mismatch_px = countDiff(self.check_px, self.check_fb);
+                }
             },
         }
+        self.damage = null;
         self.frames += 1;
         self.dirty = false;
         return rep;
+    }
+
+    /// Clip this frame's list to `damage` (null: the whole output) and count
+    /// what it repaints.
+    fn limitList(self: *OutputRenderer, damage: ?dl.Rect, rep: *FrameReport) void {
+        if (damage) |d| {
+            self.list.limitTo(d);
+            const c = self.list.damage.?;
+            rep.partial = true;
+            rep.repaint_px = @as(u64, @intFromFloat(@ceil(c.w))) * @as(u64, @intFromFloat(@ceil(c.h)));
+        } else rep.repaint_px = @as(u64, self.width) * self.height;
+    }
+
+    /// The damage check's buffers: the reference frame and a readback.
+    fn ensureCheckBuffers(self: *OutputRenderer) bool {
+        const n = @as(usize, self.width) * self.height;
+        if (self.check_fb.len != n) {
+            if (self.check_fb.len > 0) gpa.free(self.check_fb);
+            self.check_fb = gpa.alloc(u32, n) catch {
+                self.check_fb = &.{};
+                return false;
+            };
+        }
+        if (self.mode != .gpu) return true;
+        if (self.check_px.len != n) {
+            if (self.check_px.len > 0) gpa.free(self.check_px);
+            self.check_px = gpa.alloc(u32, n) catch {
+                self.check_px = &.{};
+                return false;
+            };
+        }
+        const g = self.res();
+        if (self.check_target.fbo != 0 and (self.check_target.width != self.width or self.check_target.height != self.height)) g.gpu.destroyTarget(&self.check_target);
+        if (self.check_target.fbo == 0) self.check_target = g.gpu.createOffscreenTarget(self.width, self.height) catch return false;
+        return true;
+    }
+
+    fn countDiff(a: []const u32, b: []const u32) u64 {
+        var n: u64 = 0;
+        for (a, b) |x, y| n += @intFromBool((x ^ y) & 0x00FFFFFF != 0);
+        return n;
     }
 
     /// Allocate GBM scanout buffers as DRM framebuffers for `pipe`'s mode.
@@ -468,6 +571,7 @@ pub const OutputRenderer = struct {
         self.pipe = pipe;
         self.mode_blob = drm.createModeBlob(&pipe.mode) orelse return error.ModeBlobFailed;
         self.state = .{ .slot_count = 2 };
+        self.slot_full = @splat(true);
         for (0..self.state.slot_count) |i| {
             self.scanout[i] = try self.gpu.allocScanout(pipe.width(), pipe.height(), egl.DRM_FORMAT_XRGB8888);
             const d = &self.scanout[i].desc;
@@ -483,8 +587,17 @@ pub const OutputRenderer = struct {
         // The buffer may still be on screen until its out-fence signals.
         if (!drm_dcp.fenceSignaled(self.out_fences[slot])) return rep;
         closeFd(&self.out_fences[slot]);
-        const st = self.gpu.draw(&self.list, &self.scanout[slot].target, self.atlas);
+        // This buffer last showed some frames ago: repaint what changed since.
+        for (&self.slot_damage, &self.slot_full) |*sd, *sf| {
+            if (self.damage) |d| sd.* = sd.unite(d) else sf.* = true;
+        }
+        self.damage = null;
+        self.limitList(if (self.slot_full[slot]) null else self.slot_damage[slot], &rep);
+        self.slot_full[slot] = false;
+        self.slot_damage[slot] = .{};
+        const st = self.gpu.drawCached(&self.list, &self.scanout[slot].target, self.atlas, self.cache_glass);
         rep.skipped = st.skipped;
+        rep.bg_built = st.bg_built;
         rep.rendered = true;
         var in_fence = self.gpu.createFenceFd();
         defer closeFd(&in_fence);
@@ -707,6 +820,9 @@ pub const NativeCompositor = struct {
     /// is `out`): each mirrors the primary's layout at `mirror_scale`.
     mirrors: [wl_server.MAX_OUTPUTS]OutputRenderer = @splat(.{}),
     mirror_scale: [wl_server.MAX_OUTPUTS]f32 = @splat(1.0),
+    /// An SGTG v2 slab woke the loop: the adapter repaints the output (it
+    /// cannot tell which window's grid moved).
+    sgtg2_dirty: bool = false,
     /// drmSyncobjOps' context (points into this struct: the compositor stays put once initialised).
     syncobj: DrmSyncobj = .{ .drm = undefined },
 
@@ -1215,7 +1331,10 @@ pub const NativeCompositor = struct {
         // 7. Compose and present when anything changed.
         // DPMS off (zwlr_output_power_v1): compose nothing until it is back on.
         if (self.out.mode != .none and self.session_active and self.wl.output_power_mode != 0) {
-            if (stats.sgtg2_woke) self.out.dirty = true;
+            if (stats.sgtg2_woke) {
+                self.out.dirty = true;
+                self.sgtg2_dirty = true;
+            }
             if (self.out.dirty) {
                 self.sgtg2.uploadPendingImages();
                 if (self.policy) |p| p.compose(p.ctx) else self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);

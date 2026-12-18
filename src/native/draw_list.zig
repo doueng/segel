@@ -17,6 +17,13 @@ const geo = @import("../render/scene_malm.zig");
 pub const GlassParams = geo.GlassParams;
 /// Glass panes one frame can blur (backdrops; their rims reuse the blur).
 pub const GLASS_SLOTS = 16;
+/// Live blurs kept across frames (limits.glass_live_max, as gpu.zig).
+pub const GLASS_LIVE_MAX = 8;
+/// Glass keys of segel's cards: stable by anim_id, else by unshifted quad
+/// index (gpu.zig's uiCardKey).
+pub const card_key: u64 = 1 << 63;
+/// Frames an unused live blur is kept (glass.malm's live-keep-frames).
+const live_keep_frames: u64 = 600;
 
 /// Straight (non-premultiplied) RGBA in 0..1.
 pub const Color = struct {
@@ -50,6 +57,15 @@ pub const Rect = struct {
 
     pub fn isEmpty(r: Rect) bool {
         return !(r.w > 0 and r.h > 0);
+    }
+
+    /// The smallest rect holding both (an empty one adds nothing).
+    pub fn unite(a: Rect, b: Rect) Rect {
+        if (a.isEmpty()) return b;
+        if (b.isEmpty()) return a;
+        const x0 = @min(a.x, b.x);
+        const y0 = @min(a.y, b.y);
+        return .{ .x = x0, .y = y0, .w = @max(a.x + a.w, b.x + b.w) - x0, .h = @max(a.y + a.h, b.y + b.h) - y0 };
     }
 
     pub fn intersect(a: Rect, b: Rect) Rect {
@@ -116,6 +132,16 @@ pub const GlassCmd = struct {
     slot: u8 = 0,
     rim: bool = false,
     clip: Rect,
+    /// The live blur cache's key (a window id, or `card_key` for segel's
+    /// cards); 0 keeps nothing across frames.
+    key: u64 = 0,
+    /// Read the wallpaper's blur over the whole output (built once) instead
+    /// of blurring what the frame shows so far: tiled windows, which only
+    /// have the wallpaper behind them (gpu.zig's bgSource).
+    bg: bool = false,
+    /// Build the blur this frame; false reuses the cache's for `key` (the
+    /// adapter plans this from the scene's backdrop damage).
+    rebuild: bool = true,
 
     /// The integer box the blur covers: `rect` grown by the refraction's
     /// reach, within the output; null when it is too small to blur (as gpu.zig).
@@ -181,6 +207,12 @@ pub const DrawList = struct {
     dropped: usize = 0,
     /// Glass backdrops so far this frame (their blur slots).
     glass_n: u8 = 0,
+    /// The region this frame repaints (limitTo); null repaints everything.
+    damage: ?Rect = null,
+    /// segel's UiMotion shift, so card glass keys stay put (addUiTree).
+    ui_shift: usize = 0,
+    /// How the wallpaper covers the output (bg glass blurs it alone).
+    wallpaper: ?TexCmd = null,
 
     pub fn init(buf: []Cmd, width: u32, height: u32, clear: Color) DrawList {
         return .{ .width = width, .height = height, .clear = clear, .cmds = buf };
@@ -193,6 +225,18 @@ pub const DrawList = struct {
         self.len = 0;
         self.dropped = 0;
         self.glass_n = 0;
+        self.damage = null;
+        self.wallpaper = null;
+    }
+
+    /// Repaint only `damage` (physical px): every command is clipped to it
+    /// and the clear covers only it; the rest keeps what the target showed.
+    pub fn limitTo(self: *DrawList, damage: Rect) void {
+        const d = damage.intersect(self.output());
+        self.damage = d;
+        for (self.cmds[0..self.len]) |*cmd| switch (cmd.*) {
+            inline else => |*c| c.clip = c.clip.intersect(d),
+        };
     }
 
     pub fn items(self: *const DrawList) []const Cmd {
@@ -235,12 +279,18 @@ pub const DrawList = struct {
     /// Glass under `rect` (physical px, `prm` already scaled): its index in
     /// the list for addGlassRim, or null when none is drawn.
     pub fn addGlass(self: *DrawList, rect: Rect, radius: f32, opacity: f32, prm: GlassParams, clip: Rect) ?usize {
+        return self.addGlassKeyed(rect, radius, opacity, prm, clip, 0, false);
+    }
+
+    /// addGlass with the live cache's `key` (0: none) and `bg` (blur the
+    /// wallpaper, not the frame).
+    pub fn addGlassKeyed(self: *DrawList, rect: Rect, radius: f32, opacity: f32, prm: GlassParams, clip: Rect, key: u64, bg: bool) ?usize {
         if (opacity <= 0.001) return null;
         if (self.glass_n >= GLASS_SLOTS) {
             self.dropped += 1;
             return null;
         }
-        const cmd: GlassCmd = .{ .rect = rect, .radius = radius, .opacity = opacity, .prm = prm, .slot = self.glass_n, .clip = clip };
+        const cmd: GlassCmd = .{ .rect = rect, .radius = radius, .opacity = opacity, .prm = prm, .slot = self.glass_n, .clip = clip, .key = key, .bg = bg };
         if (cmd.blurBox(self.width, self.height) == null) return null;
         const before = self.len;
         self.push(.{ .glass = cmd });
@@ -428,10 +478,11 @@ pub const DrawList = struct {
     /// `atlas` null leaves the text out.
     pub fn addUiTree(self: *DrawList, tree: *const ui.UiTree, scale: f32, atlas: ?*font.FontAtlas, glass: ?GlassParams) void {
         const out = self.output();
-        for (tree.quads[0..tree.quads_len]) |q| {
+        for (tree.quads[0..tree.quads_len], 0..) |q, i| {
             if (q.opacity <= 0.001) continue;
             const r: Rect = .{ .x = q.x * scale, .y = q.y * scale, .w = q.w * scale, .h = q.h * scale };
-            const pane = if (glass) |base| (if (q.blur) self.addGlass(r, q.radius * scale, q.opacity, scaledGlass(q.glass.apply(base), scale), out) else null) else null;
+            const key: u64 = if (q.anim_id != 0) card_key | (1 << 62) | @as(u64, q.anim_id) else card_key | @as(u64, if (i >= self.ui_shift) i - self.ui_shift else i);
+            const pane = if (glass) |base| (if (q.blur) self.addGlassKeyed(r, q.radius * scale, q.opacity, scaledGlass(q.glass.apply(base), scale), out, key, false) else null) else null;
             self.addRect(.{
                 .rect = r,
                 .radius = q.radius * scale,
@@ -534,6 +585,8 @@ pub const SoftTarget = struct {
 pub const SoftStats = struct {
     cmds: usize = 0,
     skipped: usize = 0,
+    /// The wallpaper's blur was (re)built this frame.
+    bg_built: bool = false,
 };
 
 fn sdRoundBox(px: f32, py: f32, hx: f32, hy: f32, r: f32) f32 {
@@ -702,6 +755,23 @@ const SoftGlass = struct {
         return g;
     }
 
+    /// The blur of the wallpaper alone over the whole `w` x `h` output, as
+    /// `list` places it (its `wallpaper` command over its clear colour).
+    fn buildBackground(list: *const DrawList, textures: SoftTextures, w: u32, h: u32, levels: u8) ?SoftGlass {
+        const px = std.heap.page_allocator.alloc(u32, @as(usize, w) * h) catch return null;
+        defer std.heap.page_allocator.free(px);
+        var one: [1]Cmd = undefined;
+        var wl = DrawList.init(&one, w, h, list.clear);
+        if (list.wallpaper) |wp| {
+            var c = wp;
+            c.clip = wl.output();
+            wl.addTexture(c);
+        }
+        const t: SoftTarget = .{ .pixels = px, .width = w, .height = h, .stride_px = w };
+        _ = rasterizeCached(&wl, &t, textures, null, null);
+        return build(&t, .{ 0, 0, @intCast(w), @intCast(h) }, levels);
+    }
+
     fn sampleAt(img: *const FImg, box: [4]i32, x: f32, y: f32) [4]f32 {
         return img.sample((x - @as(f32, @floatFromInt(box[0]))) / @as(f32, @floatFromInt(box[2])), (y - @as(f32, @floatFromInt(box[1]))) / @as(f32, @floatFromInt(box[3])));
     }
@@ -783,6 +853,69 @@ fn shadeGlass(gc: GlassCmd, g: *const SoftGlass, t: *const SoftTarget) void {
     };
 }
 
+/// SoftRaster's glass blurs kept across frames (render/glass.malm's Glass):
+/// the wallpaper's, which tiled windows read, and up to GLASS_LIVE_MAX live
+/// ones by key, which the adapter reuses while nothing under them changed.
+pub const SoftGlassCache = struct {
+    bg: ?SoftGlass = null,
+    bg_levels: u8 = 0,
+    bg_size: [2]u32 = .{ 0, 0 },
+    live: [GLASS_LIVE_MAX]Live = @splat(.{}),
+    frame: u64 = 0,
+
+    const Live = struct { key: u64 = 0, g: ?SoftGlass = null, used: u64 = 0 };
+
+    pub fn deinit(self: *SoftGlassCache) void {
+        self.invalidateAll();
+    }
+
+    /// The wallpaper or the output changed: build its blur again.
+    pub fn invalidateBackground(self: *SoftGlassCache) void {
+        if (self.bg) |*g| g.deinit();
+        self.bg = null;
+    }
+
+    pub fn invalidateAll(self: *SoftGlassCache) void {
+        self.invalidateBackground();
+        for (&self.live) |*l| {
+            if (l.g) |*g| g.deinit();
+            l.* = .{};
+        }
+    }
+
+    /// A live blur for `key` over exactly `box` is kept.
+    pub fn has(self: *const SoftGlassCache, key: u64, box: [4]i32) bool {
+        for (&self.live) |*l| {
+            if (l.key == key) if (l.g) |g| return std.mem.eql(i32, &g.box, &box);
+        }
+        return false;
+    }
+
+    fn beginFrame(self: *SoftGlassCache) void {
+        self.frame += 1;
+        for (&self.live) |*l| {
+            if (l.g != null and self.frame - l.used > live_keep_frames) {
+                l.g.?.deinit();
+                l.* = .{};
+            }
+        }
+    }
+
+    /// The entry `key` keeps its blur in: its own, a free one, or the one
+    /// unused longest (never one used this frame).
+    fn entryFor(self: *SoftGlassCache, key: u64) ?*Live {
+        var free: ?*Live = null;
+        var oldest: ?*Live = null;
+        for (&self.live) |*l| {
+            if (l.g != null and l.key == key) return l;
+            if (l.g == null) {
+                if (free == null) free = l;
+            } else if (l.used != self.frame and (oldest == null or l.used < oldest.?.used)) oldest = l;
+        }
+        return free orelse oldest;
+    }
+};
+
 /// Additive blending (glBlendFunc(GL_ONE, GL_ONE)) of RGB onto one pixel.
 fn addPx(dst: *u32, rgb: [3]f32) void {
     const d = dst.*;
@@ -793,6 +926,23 @@ fn addPx(dst: *u32, rgb: [3]f32) void {
         o |= v << sh;
     }
     dst.* = o;
+}
+
+/// The wallpaper's blur for `list`: the cache's, built when missing or
+/// stale, else one for this frame alone in `local`.
+fn backgroundBlur(list: *const DrawList, textures: SoftTextures, target: *const SoftTarget, cache: ?*SoftGlassCache, local: *?SoftGlass, levels: u8, stats: *SoftStats) ?*const SoftGlass {
+    if (cache) |c| {
+        if (c.bg == null or c.bg_levels != levels or c.bg_size[0] != target.width or c.bg_size[1] != target.height) {
+            c.invalidateBackground();
+            c.bg = SoftGlass.buildBackground(list, textures, target.width, target.height, levels);
+            c.bg_levels = levels;
+            c.bg_size = .{ target.width, target.height };
+            stats.bg_built = c.bg != null;
+        }
+        return if (c.bg) |*g| g else null;
+    }
+    if (local.* == null) local.* = SoftGlass.buildBackground(list, textures, target.width, target.height, levels);
+    return if (local.*) |*g| g else null;
 }
 
 /// Integer pixel bounds [x0, x1) x [y0, y1) of `r` within the target.
@@ -811,6 +961,14 @@ fn pixelBounds(r: Rect, t: *const SoftTarget) ?[4]u32 {
 /// Draw `list` into `target` on the CPU: the same SDF coverage as the
 /// GLES shaders (render/shaders.malm), nearest-texel sampling.
 pub fn rasterize(list: *const DrawList, target: *const SoftTarget, textures: SoftTextures, atlas: ?*const font.FontAtlas) SoftStats {
+    return rasterizeCached(list, target, textures, atlas, null);
+}
+
+/// rasterize, keeping glass blurs in `cache` across frames: a command with
+/// `bg` reads the wallpaper's blur, one with a `key` and not `rebuild`
+/// reuses its live blur. Without a cache every blur is built (the reference
+/// a damage check compares with). A `list.damage` repaints only that region.
+pub fn rasterizeCached(list: *const DrawList, target: *const SoftTarget, textures: SoftTextures, atlas: ?*const font.FontAtlas, cache: ?*SoftGlassCache) SoftStats {
     var stats: SoftStats = .{};
     const cl = list.clear;
     const clear_px: u32 = blk: {
@@ -818,9 +976,19 @@ pub fn rasterize(list: *const DrawList, target: *const SoftTarget, textures: Sof
         blend(&p, cl.r * cl.a, cl.g * cl.a, cl.b * cl.a, cl.a);
         break :blk p;
     };
-    for (0..target.height) |y| @memset(target.pixels[y * target.stride_px ..][0..target.width], clear_px);
-    var panes: [GLASS_SLOTS]?SoftGlass = @splat(null);
-    defer for (&panes) |*p| if (p.*) |*g| g.deinit();
+    if (list.damage) |d| {
+        if (pixelBounds(d, target)) |b| {
+            for (b[1]..b[3]) |y| @memset(target.pixels[y * target.stride_px ..][b[0]..b[2]], clear_px);
+        }
+    } else for (0..target.height) |y| @memset(target.pixels[y * target.stride_px ..][0..target.width], clear_px);
+    // The blur each slot's backdrop made (its rim reads it too), and those
+    // built for this frame alone.
+    var panes: [GLASS_SLOTS]?*const SoftGlass = @splat(null);
+    var owned: [GLASS_SLOTS]?SoftGlass = @splat(null);
+    defer for (&owned) |*p| if (p.*) |*g| g.deinit();
+    var local_bg: ?SoftGlass = null;
+    defer if (local_bg) |*g| g.deinit();
+    if (cache) |c| c.beginFrame();
 
     for (list.items()) |cmd| {
         switch (cmd) {
@@ -914,14 +1082,30 @@ pub fn rasterize(list: *const DrawList, target: *const SoftTarget, textures: Sof
                 stats.cmds += 1;
             },
             .glass => |gc| {
-                const slot = &panes[gc.slot % GLASS_SLOTS];
+                const si = gc.slot % GLASS_SLOTS;
                 if (!gc.rim) {
-                    if (slot.*) |*old| old.deinit();
-                    slot.* = null;
-                    const box = gc.blurBox(target.width, target.height) orelse continue;
-                    slot.* = SoftGlass.build(target, box, gc.prm.levels);
+                    panes[si] = null;
+                    if (owned[si]) |*old| old.deinit();
+                    owned[si] = null;
+                    if (gc.bg) {
+                        panes[si] = backgroundBlur(list, textures, target, cache, &local_bg, gc.prm.levels, &stats);
+                    } else if (gc.blurBox(target.width, target.height)) |box| {
+                        const kept = if (gc.key != 0) if (cache) |c| c.entryFor(gc.key) else null else null;
+                        if (kept) |l| {
+                            const reuse = !gc.rebuild and l.g != null and l.key == gc.key and std.mem.eql(i32, &l.g.?.box, &box);
+                            if (!reuse) {
+                                if (l.g) |*old| old.deinit();
+                                l.* = .{ .key = gc.key, .g = SoftGlass.build(target, box, gc.prm.levels) };
+                            }
+                            l.used = cache.?.frame;
+                            if (l.g) |*g| panes[si] = g;
+                        } else {
+                            owned[si] = SoftGlass.build(target, box, gc.prm.levels);
+                            if (owned[si]) |*g| panes[si] = g;
+                        }
+                    }
                 }
-                const g = if (slot.*) |*s| s else {
+                const g = panes[si] orelse {
                     stats.skipped += 1;
                     continue;
                 };
