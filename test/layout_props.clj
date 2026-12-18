@@ -221,8 +221,10 @@
                  (for [i (range 1 40) j (range 1 25)]
                    [(+ (:x inner) (quot (* i (:w inner)) 40)) (+ (:y inner) (quot (* j (:h inner)) 25))])))
       (conj [:hole tiled])
-      ;; Fullscreen covers the output alone.
-      (and fs (some #{fs} shown-ids) (not= [{:x 0 :y 0 :w vw :h vh}] (map #(select-keys % [:x :y :w :h]) shown)))
+      ;; Fullscreen covers the output, bottom-most, with only floats above it (T588).
+      (and fs (some #{fs} shown-ids)
+           (or (not= {:id fs :x 0 :y 0 :w vw :h vh} (select-keys (first shown) [:id :x :y :w :h]))
+               (not-every? :floating (rest shown))))
       (conj [:fullscreen-not-alone shown]))))
 
 (def layout-of #(mapv (fn [w] (select-keys w [:id :x :y :w :h :floating :fullscreen])) (:windows (state/solve-active %))))
@@ -291,9 +293,13 @@
    :float-twice
    (law (fn [st] (let [f (:focused st)]
                    (or (nil? f) (= (layout-of st) (layout-of (-> st (state/toggle-float f) (state/toggle-float f))))))))
+   ;; A float focused above another window's fullscreen (T588) takes the fullscreen over
+   ;; on its first toggle, so the law holds where the focused window owns it or none does.
    :fullscreen-twice
-   (law (fn [st] (let [f (:focused st)]
-                   (or (nil? f) (= (layout-of st) (layout-of (-> st (state/toggle-fullscreen f) (state/toggle-fullscreen f))))))))
+   (law (fn [st] (let [f (:focused st)
+                       fs (get-in st [:ws-fullscreen (:active-ws st)])]
+                   (or (nil? f) (and fs (not= fs f))
+                       (= (layout-of st) (layout-of (-> st (state/toggle-fullscreen f) (state/toggle-fullscreen f))))))))
    ;; Idempotent: asking for what already holds changes nothing.
    :set-fullscreen-idempotent
    (law (fn [st] (let [f (:focused st)]

@@ -372,12 +372,14 @@
       (let [st (cond
                  await? st
                  (and (= ws (:active-ws st)) (not (:no-focus rule)))
-                 ;; A window opened over a fullscreen one would take the keys
+                 ;; A tiled window opened over a fullscreen one would take the keys
                  ;; unseen: the fullscreen ends, as when focusing a window under it.
-                 (-> st
-                     (assoc :focused id)
-                     (note-focus ws id)
-                     (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
+                 ;; A float shows above the fullscreen, which stays (Cmd+I's popup
+                 ;; over the YouTube workspace, T588).
+                 (cond-> (-> st
+                             (assoc :focused id)
+                             (note-focus ws id))
+                   (not floating?) (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
                  (and (= ws (:active-ws st)) (nil? (:focused st)))
                  (-> st (assoc :focused id) (note-focus ws id))
                  :else st)]

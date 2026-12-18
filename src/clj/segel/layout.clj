@@ -186,16 +186,39 @@
   "Solve an entire workspace given:
     - tree: declarative layout tree for tiled windows (or nil)
     - floats: seq of {:id :w :h :x :y :center :border-w :border-color}
-    - fullscreen-id: optional window ID occupying the entire output (direct scanout!)
+    - fullscreen-id: optional window ID occupying the entire output (direct scanout
+      while no float shows above it; floats stay on top, T588)
     - [vw vh]: logical output dimensions (1600x1000 on M1 Air)
     - opts: gaps & corner radius"
   [tree floats fullscreen-id [vw vh] opts]
-  (let [opts (merge default-opts opts)]
+  (let [opts (merge default-opts opts)
+        max-fw (max 1 (if (> vw 20) (- vw 20) vw))
+        max-fh (max 1 (if (> vh 20) (- vh 20) vh))
+        float-rects
+        (fn [floats]
+          (mapv (fn [{:keys [id x y w h center border-w border-color]}]
+                  (let [fw (max 1 (min (snap-coord (or w 800)) max-fw))
+                        fh (max 1 (min (snap-coord (or h 500)) max-fh))
+                        fx (if (or center (nil? x)) (max 0 (quot (- vw fw) 2)) x)
+                        fy (if (or center (nil? y)) (max 0 (quot (- vh fh) 2)) y)]
+                    {:id id
+                     :x (snap-coord fx)
+                     :y (snap-coord fy)
+                     :w (max 1 (snap-coord fw))
+                     :h (max 1 (snap-coord fh))
+                     :radius (:radius opts 11)
+                     :border-w (or border-w 0)
+                     :border-color border-color
+                     :opacity 1.0
+                     :floating true
+                     :fullscreen false}))
+                floats))]
     (if fullscreen-id
-      {:windows [{:id fullscreen-id
-                  :x 0 :y 0 :w (max 1 (snap-coord vw)) :h (max 1 (snap-coord vh))
-                  :radius 0 :border-w 0 :opacity 1.0
-                  :floating false :fullscreen true}]
+      {:windows (into [{:id fullscreen-id
+                        :x 0 :y 0 :w (max 1 (snap-coord vw)) :h (max 1 (snap-coord vh))
+                        :radius 0 :border-w 0 :opacity 1.0
+                        :floating false :fullscreen true}]
+                      (float-rects (remove #(= fullscreen-id (:id %)) floats)))
        :tab-bars []}
       (let [out (:gaps-out opts 9)
             inner {:x out :y out :w (- vw (* 2 out)) :h (- vh (* 2 out))}
@@ -209,28 +232,8 @@
                                       :x 0 :y 0 :w (max 1 (snap-coord vw)) :h (max 1 (snap-coord vh))
                                       :radius 0 :border-w 0)]
                      :tab-bars []}
-                    tiled)
-            max-fw (max 1 (if (> vw 20) (- vw 20) vw))
-            max-fh (max 1 (if (> vh 20) (- vh 20) vh))
-            float-rects
-            (mapv (fn [{:keys [id x y w h center border-w border-color]}]
-                    (let [fw (max 1 (min (snap-coord (or w 800)) max-fw))
-                          fh (max 1 (min (snap-coord (or h 500)) max-fh))
-                          fx (if (or center (nil? x)) (max 0 (quot (- vw fw) 2)) x)
-                          fy (if (or center (nil? y)) (max 0 (quot (- vh fh) 2)) y)]
-                      {:id id
-                       :x (snap-coord fx)
-                       :y (snap-coord fy)
-                       :w (max 1 (snap-coord fw))
-                       :h (max 1 (snap-coord fh))
-                       :radius (:radius opts 11)
-                       :border-w (or border-w 0)
-                       :border-color border-color
-                       :opacity 1.0
-                       :floating true
-                       :fullscreen false}))
-                  floats)]
-        {:windows (into (:windows tiled) float-rects)
+                    tiled)]
+        {:windows (into (:windows tiled) (float-rects floats))
          :tab-bars (:tab-bars tiled)}))))
 
 (defn neighbor-in-direction

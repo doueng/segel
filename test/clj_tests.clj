@@ -492,6 +492,20 @@
       (let [st (-> st (state/set-fullscreen 1 true) (state/map-window {:id 3 :class "foot"}))]
         (is (= 3 (:focused st)))
         (is (shows? st 3))))
+    (testing "A float opened over a fullscreen one shows above it with the focus, and the fullscreen stays (T588)"
+      (let [fs (-> st
+                   (state/set-rule {:name "pop" :class #"^pop$" :float true :w 760 :h 300 :center true})
+                   (state/set-fullscreen 1 true))
+            st (state/map-window fs {:id 3 :class "pop"})
+            [under over] (:windows (state/solve-active st))]
+        (is (= 1 (get-in st [:ws-fullscreen 1])))
+        (is (= 3 (:focused st)))
+        (is (= [1 true] [(:id under) (:fullscreen under)]) "the fullscreen window is below")
+        (is (= [3 true] [(:id over) (:floating over)]) "the float is drawn on top")
+        (is (= 1 (get-in (state/focus-window st 3) [:ws-fullscreen 1])) "focusing the shown float keeps it")
+        (let [closed (state/unmap-window st 3)]
+          (is (= 1 (get-in closed [:ws-fullscreen 1])) "closing the float leaves the fullscreen")
+          (is (= 1 (:focused closed)) "and gives the focus back to it"))))
     (testing "A window that goes fullscreen takes the focus"
       (let [st (state/toggle-fullscreen st 1)]
         (is (= 1 (:focused st)))))
