@@ -490,6 +490,15 @@ pub const Sgtg2Pool = struct {
         return false;
     }
 
+    /// Mark a surface dirty so the compositor repaints on the next vblank
+    /// (e.g., if a mid-draw seqlock mismatch occurred on a translucent pane).
+    pub fn requestRepaint(self: *Sgtg2Pool, surface_idx: usize) void {
+        if (surface_idx >= self.surfaces.len) return;
+        if (!self.surfaces[surface_idx].used) return;
+        self.surfaces[surface_idx].needs_repaint = true;
+        self.any_wake = true;
+    }
+
     pub fn hasNeedsRepaint(self: *const Sgtg2Pool, win_id: u64) bool {
         for (self.surfaces) |s| {
             if (s.used and s.win_id == win_id and s.needs_repaint) return true;
@@ -530,7 +539,7 @@ pub const Sgtg2Pool = struct {
         return &self.images[idx];
     }
 
-    /// Push a structured input event into the window's SPSC InputRing (if attached).
+    /// Push a structured input event into the window's MPSC InputRing (if attached).
     pub fn forwardInput(self: *Sgtg2Pool, win_id: u64, ev: sgtg2.InputEvent) bool {
         for (self.surfaces) |s| {
             if (s.used and s.win_id == win_id) {

@@ -2708,8 +2708,42 @@ pub const GpuRenderer = struct {
         opacity: f32,
         snap: sgtg2_pool.V2Snapshot,
     ) void {
+        var cur_snap = snap;
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            if (self.drawTermGridV2Once(proj, px, py, pwidth, pheight, pradius, pborder, border_col, opacity, cur_snap)) {
+                return;
+            }
+            self.audit.sgtg_invalid_frames += 1;
+            const opaque_overwrite = ((cur_snap.res.meta.flags & sgtg2.FLAG_OPAQUE) != 0) and opacity >= 0.999;
+            if (opaque_overwrite and attempt == 0) {
+                if (sgtg2.beginRead(cur_snap.slab)) |fresh| {
+                    cur_snap.res = fresh;
+                    continue;
+                }
+            }
+            // Translucent surface or second consecutive tear: schedule immediate repaint on next vblank.
+            self.sgtg2.requestRepaint(cur_snap.surface_idx);
+            return;
+        }
+    }
+
+    fn drawTermGridV2Once(
+        self: *GpuRenderer,
+        proj: [4]f32,
+        px: f32,
+        py: f32,
+        pwidth: f32,
+        pheight: f32,
+        pradius: f32,
+        pborder: f32,
+        border_col: ui.Color,
+        opacity: f32,
+        snap: sgtg2_pool.V2Snapshot,
+    ) bool {
         const hdr = snap.slab.hdr;
         const meta = snap.res.meta;
+        const metrics = meta.resolveMetrics(&hdr);
         const slot = snap.res.slot;
 
         const bg4 = sgtg2_core.unpackRgba(meta.bg_rgba);
@@ -2722,8 +2756,8 @@ pub const GpuRenderer = struct {
         const scroll_y = meta.scroll_y_px;
         const ox = px + @as(f32, @floatFromInt(meta.pad_x)) - scroll_x;
         const oy = py + @as(f32, @floatFromInt(meta.pad_y)) - scroll_y;
-        const cw: f32 = @floatFromInt(@max(hdr.cell_w, 1));
-        const ch: f32 = @floatFromInt(@max(hdr.cell_h, 1));
+        const cw: f32 = @floatFromInt(@max(metrics.cell_w, 1));
+        const ch: f32 = @floatFromInt(@max(metrics.cell_h, 1));
         const cols: usize = meta.cols;
         const rows: usize = meta.rows;
         const cell_limit = @min(@as(usize, meta.cell_count), sgtg2.MAX_CELLS);
@@ -2886,17 +2920,17 @@ pub const GpuRenderer = struct {
                     var fc = sgtg2_core.unpackRgba(cell.fg_rgba);
                     fc[3] *= opacity;
                     if (ul != 0) {
-                        const uy = ry0 + @as(f32, @floatFromInt(hdr.ul_pos));
-                        const ut = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1.0);
+                        const uy = ry0 + @as(f32, @floatFromInt(metrics.ul_pos));
+                        const ut = @max(@as(f32, @floatFromInt(metrics.ul_th)), 1.0);
                         pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, rx0, uy, rx1, uy + ut, fc);
                     }
                     if (st) {
-                        const sy = ry0 + @as(f32, @floatFromInt(hdr.st_pos));
-                        const sth = @max(@as(f32, @floatFromInt(hdr.st_th)), 1.0);
+                        const sy = ry0 + @as(f32, @floatFromInt(metrics.st_pos));
+                        const sth = @max(@as(f32, @floatFromInt(metrics.st_th)), 1.0);
                         pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, rx0, sy, rx1, sy + sth, fc);
                     }
                     if (ov) {
-                        const ot = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1.0);
+                        const ot = @max(@as(f32, @floatFromInt(metrics.ul_th)), 1.0);
                         pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, rx0, ry0, rx1, ry0 + ot, fc);
                     }
                 }
@@ -2911,7 +2945,7 @@ pub const GpuRenderer = struct {
                 var cc = sgtg2_core.unpackRgba(meta.cursor_rgba);
                 cc[3] *= opacity;
                 const focused = (meta.flags & sgtg2.FLAG_FOCUSED) != 0;
-                const th = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1.0);
+                const th = @max(@as(f32, @floatFromInt(metrics.ul_th)), 1.0);
                 if (focused and meta.cursor_style == sgtg2.CURSOR_BLOCK) {
                     pushRect(&self.p_term_bg, proj, px, py, pwidth, pheight, pradius, &verts, &nq, cx0, cy0, cx1, cy1, cc);
                 } else if (meta.cursor_style == sgtg2.CURSOR_BAR) {
@@ -2936,7 +2970,7 @@ pub const GpuRenderer = struct {
         const span_count = @min(@as(usize, meta.span_count), sgtg2.MAX_SPANS);
         if (self.p_term_glyph.prog != 0) {
             var has_color = false;
-            const font_px: u16 = @max(hdr.base_font_px, 6);
+            const font_px: u16 = @max(metrics.base_font_px, 6);
 
             // Pre-rasterize cell glyphs
             for (slot.cells[0..cell_limit]) |cell| {
@@ -2965,7 +2999,7 @@ pub const GpuRenderer = struct {
             const GL_BATCH_QUADS = 256;
             var gverts: [GL_BATCH_QUADS * 6 * 8]f32 = undefined;
             const pass_count: usize = if (has_color and self.atlas.gl_tex_color != 0) 2 else 1;
-            const asc_f: f32 = @floatFromInt(hdr.asc);
+            const asc_f: f32 = @floatFromInt(metrics.asc);
 
             const flushGl = struct {
                 fn run(prog: *const QuadProg, prj: [4]f32, clx: f32, cly: f32, clw: f32, clh: f32, rad: f32, tex_: c.GLuint, is_col: bool, v: []const f32, count: usize) void {
@@ -3110,13 +3144,12 @@ pub const GpuRenderer = struct {
         // 6. above_text GPU images & layer >= 1 sticky headers/overlays
         drawImagesLayer(self, proj, px, py, scroll_x, scroll_y, opacity, snap.surface_id, slot.images[0..img_count], 2);
 
-        // Post-read seqlock validation (audit counter only; never panics compositor)
-        if (!sgtg2.validateSeq(snap.slab, snap.res.slot_idx, snap.res.seq)) {
-            self.audit.sgtg_invalid_frames += 1;
-        }
+        // Post-read seqlock validation (caller retries once on opaque surfaces or requests repaint)
+        const seq_ok = sgtg2.validateSeq(snap.slab, snap.res.slot_idx, snap.res.seq);
 
         c.glDisableVertexAttribArray(2);
         self.bindQuadVbo();
+        return seq_ok;
     }
 
     fn activeGhostArea(self: *const GpuRenderer) i64 {
