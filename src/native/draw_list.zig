@@ -367,17 +367,20 @@ pub const DrawList = struct {
     /// backgrounds and decorations, cursor, below-text images, cell glyphs,
     /// text spans, above-text images. `atlas` null leaves the text out.
     pub fn addSgtg2(self: *DrawList, frame: Sgtg2Frame, win: Rect, opacity: f32, atlas: ?*font.FontAtlas, images: ImageLookup) void {
-        const hdr = frame.hdr;
         const meta = frame.meta;
         const slot = frame.slot;
+        // Cell and font metrics are per frame (FrameMeta, inside the seqlock);
+        // the slab header keeps only the producer's initial defaults, so read
+        // them as gpu.zig's drawSgtg2 does, falling back to it for legacy producers.
+        const mt = meta.resolveMetrics(frame.hdr);
         self.addRect(.{ .rect = win, .fill = Color.fromSgtg(meta.bg_rgba, opacity), .clip = win });
 
         const scroll_x = meta.scroll_x_px;
         const scroll_y = meta.scroll_y_px;
         const ox = win.x + @as(f32, @floatFromInt(meta.pad_x)) - scroll_x;
         const oy = win.y + @as(f32, @floatFromInt(meta.pad_y)) - scroll_y;
-        const cw: f32 = @floatFromInt(@max(hdr.cell_w, 1));
-        const ch: f32 = @floatFromInt(@max(hdr.cell_h, 1));
+        const cw: f32 = @floatFromInt(@max(mt.cell_w, 1));
+        const ch: f32 = @floatFromInt(@max(mt.cell_h, 1));
         const cols: usize = meta.cols;
         const rows: usize = meta.rows;
         const cell_limit = @min(@as(usize, meta.cell_count), sgtg2.MAX_CELLS);
@@ -449,9 +452,9 @@ pub const DrawList = struct {
                 const span_w: f32 = if ((cell.attrs & sgtg2.ATTR_WIDE) != 0) 2 * cw else cw;
                 const rx0 = ox + @as(f32, @floatFromInt(x)) * cw;
                 const fc = Color.fromSgtg(cell.fg_rgba, opacity);
-                const th = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1);
-                if (ul != 0) self.addRect(.{ .rect = .{ .x = rx0, .y = ry0 + @as(f32, @floatFromInt(hdr.ul_pos)), .w = span_w, .h = th }, .fill = fc, .clip = win });
-                if (st) self.addRect(.{ .rect = .{ .x = rx0, .y = ry0 + @as(f32, @floatFromInt(hdr.st_pos)), .w = span_w, .h = @max(@as(f32, @floatFromInt(hdr.st_th)), 1) }, .fill = fc, .clip = win });
+                const th = @max(@as(f32, @floatFromInt(mt.ul_th)), 1);
+                if (ul != 0) self.addRect(.{ .rect = .{ .x = rx0, .y = ry0 + @as(f32, @floatFromInt(mt.ul_pos)), .w = span_w, .h = th }, .fill = fc, .clip = win });
+                if (st) self.addRect(.{ .rect = .{ .x = rx0, .y = ry0 + @as(f32, @floatFromInt(mt.st_pos)), .w = span_w, .h = @max(@as(f32, @floatFromInt(mt.st_th)), 1) }, .fill = fc, .clip = win });
                 if (ov) self.addRect(.{ .rect = .{ .x = rx0, .y = ry0, .w = span_w, .h = th }, .fill = fc, .clip = win });
             }
         }
@@ -462,7 +465,7 @@ pub const DrawList = struct {
             const cwid = meta.cursor_w_px;
             const chei = meta.cursor_h_px;
             const cc = Color.fromSgtg(meta.cursor_rgba, opacity);
-            const th = @max(@as(f32, @floatFromInt(hdr.ul_th)), 1);
+            const th = @max(@as(f32, @floatFromInt(mt.ul_th)), 1);
             const focused = (meta.flags & sgtg2.FLAG_FOCUSED) != 0;
             if (focused and meta.cursor_style == sgtg2.CURSOR_BLOCK) {
                 self.addRect(.{ .rect = .{ .x = cx0, .y = cy0, .w = cwid, .h = chei }, .fill = cc, .clip = win });
@@ -478,8 +481,8 @@ pub const DrawList = struct {
         self.addSgtg2Images(frame.surface_id, imgs, 1, win, scroll_x, scroll_y, opacity, images);
 
         if (atlas) |a| {
-            const font_px: u16 = @max(hdr.base_font_px, 6);
-            const asc: f32 = @floatFromInt(hdr.asc);
+            const font_px: u16 = @max(mt.base_font_px, 6);
+            const asc: f32 = @floatFromInt(mt.asc);
             for (0..rows) |y| {
                 const row_off = y * cols;
                 if (row_off + cols > cell_limit) break;

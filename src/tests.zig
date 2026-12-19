@@ -7240,3 +7240,110 @@ test "macOS Phase 4: 3-finger drag + 300ms clutch continuation & release, extern
     const fast_ratio = out[0].pointer_motion.dx / 40.0;
     try std.testing.expect(fast_ratio > slow_ratio * 2.0);
 }
+
+test "native SGTG v2 cells use the frame's metrics, not the slab header's initial defaults (T601)" {
+    // Promise: segel-native lays a kaj pane's grid out with the cell size the
+    // producer publishes for *this* frame (FrameMeta, seqlock-protected), as
+    // gpu.zig's drawSgtg2 does; the slab header only holds the producer's
+    // initial defaults (kaj leaves it at 2x: font 25, cell 15x34). Reading the
+    // header drew a 1.6x Kaj 1.25x too large and pushed the pane past its window.
+    // Swarm: random per-frame metrics (and a legacy producer that sets none, so
+    // the header holds the truth), random stale header, grid size and padding.
+    // Oracle: every custom-background cell is one rect at pad + index * cell,
+    // one cell big, each underline sits at that frame's ul_pos with its ul_th,
+    // and the grid fits the window sized for those metrics.
+    const dl = @import("native/draw_list.zig");
+    const sgtg2 = @import("sgtg2");
+    const cfg = TestCfg.init("sgtg2-frame-metrics", "SEGEL_SGTG2_METRICS_SEED", 0x7601, "SEGEL_SGTG2_METRICS_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const slab = try std.heap.page_allocator.create(sgtg2.Sgtg2Slab);
+    defer std.heap.page_allocator.destroy(slab);
+    var cmds: [2048]dl.Cmd = undefined;
+    const col_a: u32 = 0xFF2040C0;
+    const col_b: u32 = 0xFFC04020;
+    var reach = struct { legacy: usize = 0, header_bigger: usize = 0, header_smaller: usize = 0 }{};
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        slab.* = .{};
+        var w = sgtg2.SlabWriter.init(slab, 7);
+        const rand_metrics = struct {
+            fn f(r: std.Random) sgtg2.FrameMetrics {
+                const font = r.intRangeAtMost(u16, 8, 40);
+                const cw = r.intRangeAtMost(u16, 4, 30);
+                const chh = r.intRangeAtMost(u16, 8, 48);
+                return .{ .scale_num = r.intRangeAtMost(u16, 60, 600), .scale_den = 120, .base_font_px = font, .cell_w = cw, .cell_h = chh, .asc = chh * 3 / 4, .ul_pos = chh - r.intRangeAtMost(u16, 1, 4), .ul_th = r.intRangeAtMost(u16, 1, 3), .st_pos = chh / 2, .st_th = 1 };
+            }
+        }.f;
+        const stale = rand_metrics(rnd);
+        slab.hdr.cell_w = stale.cell_w;
+        slab.hdr.cell_h = stale.cell_h;
+        slab.hdr.base_font_px = stale.base_font_px;
+        slab.hdr.asc = stale.asc;
+        slab.hdr.ul_pos = stale.ul_pos;
+        slab.hdr.ul_th = stale.ul_th;
+        const legacy = rnd.uintLessThan(u8, 5) == 0;
+        const want = if (legacy) stale else rand_metrics(rnd);
+        if (legacy) reach.legacy += 1 else {
+            w.setMetrics(want);
+            if (stale.cell_w > want.cell_w or stale.cell_h > want.cell_h) reach.header_bigger += 1;
+            if (stale.cell_w < want.cell_w or stale.cell_h < want.cell_h) reach.header_smaller += 1;
+        }
+        const cols = rnd.intRangeAtMost(u16, 1, 40);
+        const rows = rnd.intRangeAtMost(u16, 1, 12);
+        const pad_x = rnd.uintAtMost(u16, 24);
+        const pad_y = rnd.uintAtMost(u16, 24);
+        const slot = w.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY;
+        slot.meta.cols = cols;
+        slot.meta.rows = rows;
+        slot.meta.pad_x = pad_x;
+        slot.meta.pad_y = pad_y;
+        slot.meta.cell_count = @as(u32, cols) * rows;
+        for (0..rows) |y| for (0..cols) |x| {
+            slot.cells[y * cols + x] = .{ .cp = 'x', .fg_rgba = 0xFFFFFFFF, .bg_rgba = if ((x + y) % 2 == 0) col_a else col_b, .attrs = sgtg2.ATTR_BG_CUSTOM | (@as(u32, 1) << sgtg2.ATTR_UNDERLINE_SHIFT) };
+        };
+        _ = w.commitFrame();
+        const res = sgtg2.beginRead(slab) orelse return error.SlabUnreadable;
+
+        // The window kaj sized for this frame's metrics: padding on both sides.
+        const cwf: f32 = @floatFromInt(want.cell_w);
+        const chf: f32 = @floatFromInt(want.cell_h);
+        const win: dl.Rect = .{ .x = 5, .y = 3, .w = @as(f32, @floatFromInt(2 * @as(u32, pad_x))) + cwf * @as(f32, @floatFromInt(cols)), .h = @as(f32, @floatFromInt(2 * @as(u32, pad_y))) + chf * @as(f32, @floatFromInt(rows)) };
+        var list = dl.DrawList.init(&cmds, 4096, 4096, .{});
+        list.addSgtg2(.{ .surface_id = 7, .hdr = &slab.hdr, .meta = res.meta, .slot = res.slot }, win, 1.0, null, .{});
+
+        const ca = dl.Color.fromSgtg(col_a, 1.0);
+        const cb = dl.Color.fromSgtg(col_b, 1.0);
+        const white = dl.Color.fromSgtg(0xFFFFFFFF, 1.0);
+        var i: usize = 0;
+        var u: usize = 0;
+        for (list.items()) |cmd| {
+            const rc = switch (cmd) {
+                .rect => |r| r,
+                else => continue,
+            };
+            if (std.meta.eql(rc.fill, white)) {
+                const uy = u / cols;
+                try std.testing.expect(uy < rows);
+                try std.testing.expectEqual(win.y + @as(f32, @floatFromInt(pad_y)) + chf * @as(f32, @floatFromInt(uy)) + @as(f32, @floatFromInt(want.ul_pos)), rc.rect.y);
+                try std.testing.expectEqual(@as(f32, @floatFromInt(@max(want.ul_th, 1))), rc.rect.h);
+                u += 1;
+                continue;
+            }
+            if (!std.meta.eql(rc.fill, ca) and !std.meta.eql(rc.fill, cb)) continue;
+            const x = i % cols;
+            const y = i / cols;
+            try std.testing.expect(y < rows);
+            try std.testing.expectEqual(win.x + @as(f32, @floatFromInt(pad_x)) + cwf * @as(f32, @floatFromInt(x)), rc.rect.x);
+            try std.testing.expectEqual(win.y + @as(f32, @floatFromInt(pad_y)) + chf * @as(f32, @floatFromInt(y)), rc.rect.y);
+            try std.testing.expectEqual(cwf, rc.rect.w);
+            try std.testing.expectEqual(chf, rc.rect.h);
+            try std.testing.expect(rc.rect.x + rc.rect.w <= win.x + win.w and rc.rect.y + rc.rect.h <= win.y + win.h);
+            i += 1;
+        }
+        try std.testing.expectEqual(@as(usize, cols) * rows, i);
+        try std.testing.expectEqual(@as(usize, cols) * rows, u);
+    }
+    try std.testing.expect(reach.legacy > 0 and reach.header_bigger > 0 and reach.header_smaller > 0);
+}
