@@ -7430,3 +7430,299 @@ test "regression: Apple SPI Trackpad ABS_MT_TOUCH_MAJOR calibration and DWT cent
     };
     try std.testing.expect(breakout_dx > 5.0);
 }
+
+test "pbt: touchpad scroll onset, decaying signed rail, finger transitions, atomic 2f DWT, and trace replay" {
+    // Promise: across randomized Apple SPI Trackpad trajectories, (1) slow 2f scroll onset
+    // never spikes from slop accumulation, (2) zero-mean lateral tremor never unlocks the
+    // vertical axis rail while deliberate signed drift (>7mm) does, (3) finger-count drops
+    // never teleport pointer/scroll, (4) 2f scrolling right after typing breaks out of DWT
+    // atomically with zero 1f pointer jump, and (5) flight-recorder dump/replay anonymizes
+    // keycodes and reproduces identical scroll deltas.
+    const evdev = @import("input/evdev.zig");
+    const cfg = TestCfg.init("touchpad-scroll-pbt", "SEGEL_TOUCHPAD_SEED", 0x5C011, "SEGEL_TOUCHPAD_CASES", 200);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+
+    const makeSpiDev = struct {
+        fn init() evdev.EvdevDevice {
+            const spi_res = evdev.touchSizeResPerMm(.{ .minimum = 0, .maximum = 5000, .resolution = 0 }, 95.0);
+            var d: evdev.EvdevDevice = .{
+                .kind = .touchpad,
+                .cal_x = .{ .min = -5600, .max = 5705, .res_per_mm = 95.0 },
+                .cal_y = .{ .min = -7400, .max = 200, .res_per_mm = 95.0 },
+                .cal_major_res = spi_res,
+                .cal_minor_res = spi_res,
+            };
+            d.tp.width_mm = d.cal_x.spanMm();
+            d.tp.height_mm = d.cal_y.spanMm();
+            return d;
+        }
+    }.init;
+
+    const pushMt = struct {
+        fn frame(
+            mgr: *evdev.EvdevManager,
+            slot_idx: usize,
+            tp_cfg: touchpad.Config,
+            natural: bool,
+            t_ms: i64,
+            f0: ?[2]i32,
+            f1: ?[2]i32,
+            out: []evdev.EmittedEvent,
+        ) usize {
+            var raw: [16]evdev.InputEvent = undefined;
+            var k: usize = 0;
+            const sec = @divTrunc(t_ms, 1000);
+            const usec = @mod(t_ms, 1000) * 1000;
+            const add = struct {
+                fn a(buf: *[16]evdev.InputEvent, idx: *usize, s: i64, u: i64, ty: u16, co: u16, va: i32) void {
+                    buf[idx.*] = .{ .tv_sec = s, .tv_usec = u, .type = ty, .code = co, .value = va };
+                    idx.* += 1;
+                }
+            }.a;
+            add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_SLOT, 0);
+            if (f0) |p| {
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, 10);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_POSITION_X, p[0]);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_POSITION_Y, p[1]);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TOUCH_MAJOR, 950);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TOUCH_MINOR, 820);
+            } else {
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, -1);
+            }
+            add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_SLOT, 1);
+            if (f1) |p| {
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, 11);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_POSITION_X, p[0]);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_POSITION_Y, p[1]);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TOUCH_MAJOR, 950);
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TOUCH_MINOR, 820);
+            } else {
+                add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, -1);
+            }
+            add(&raw, &k, sec, usec, evdev.EV_SYN, evdev.SYN_REPORT, 0);
+            return mgr.feedDeviceEvents(slot_idx, raw[0..k], tp_cfg, 0.55, natural, out);
+        }
+    }.frame;
+
+    var reach = struct {
+        slow_tremor: usize = 0,
+        natural_false: usize = 0,
+        rail_breakout: usize = 0,
+        finger_drop: usize = 0,
+        dwt_2f: usize = 0,
+        trace_roundtrip: usize = 0,
+    }{};
+
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const mode = case % 5;
+        const natural = rnd.boolean();
+        if (!natural) reach.natural_false += 1;
+        const scroll_speed: f32 = 0.5 + rnd.float(f32) * 1.5;
+        const tp_cfg: touchpad.Config = .{
+            .dwt = true,
+            .dwt_ms = 180,
+            .natural_scroll = natural,
+            .scroll_speed = scroll_speed,
+            .scroll_axis_lock = true,
+        };
+
+        var mgr: evdev.EvdevManager = .{};
+        defer mgr.deinit();
+        const tp_slot = mgr.addVirtualDevice(makeSpiDev(), "virtual:tp").?;
+        const kb_slot = mgr.addVirtualDevice(.{ .kind = .keyboard }, "virtual:kb").?;
+        var out: [32]evdev.EmittedEvent = undefined;
+
+        switch (mode) {
+            0 => {
+                // Slow gradual 2f vertical scroll with alternating lateral tremor (> 10mm unsigned)
+                reach.slow_tremor += 1;
+                const dir: i32 = if (rnd.boolean()) 1 else -1;
+                const step_y: i32 = dir * rnd.intRangeAtMost(i32, 12, 26); // 0.13..0.27 mm/frame
+                const wobble: i32 = rnd.intRangeAtMost(i32, 18, 45); // +/-0.19..0.47 mm tremor
+                const n_frames: usize = rnd.intRangeAtMost(usize, 45, 85);
+                var y: i32 = -3600;
+                _ = pushMt(&mgr, tp_slot, tp_cfg, natural, 1000, .{ -800, y }, .{ 800, y }, &out);
+                var first_dy: ?f32 = null;
+                var scroll_cnt: usize = 0;
+                for (1..n_frames + 1) |i| {
+                    y += step_y;
+                    const wx: i32 = if (i % 2 == 0) wobble else -wobble;
+                    const n = pushMt(&mgr, tp_slot, tp_cfg, natural, 1000 + @as(i64, @intCast(i * 8)), .{ -800 + wx, y }, .{ 800 + wx, y }, &out);
+                    for (out[0..n]) |ev| switch (ev) {
+                        .scroll => |s| {
+                            if (first_dy == null) first_dy = s.dy;
+                            scroll_cnt += 1;
+                            // Zero-mean tremor must never break vertical axis rail.
+                            try std.testing.expectEqual(@as(f32, 0.0), s.dx);
+                            // Exact sign invariant under natural_scroll & finger direction.
+                            const expected_pos = (dir > 0) != natural;
+                            if (expected_pos) try std.testing.expect(s.dy > 0.0) else try std.testing.expect(s.dy < 0.0);
+                        },
+                        else => {},
+                    };
+                }
+                try std.testing.expect(scroll_cnt >= 20);
+                // Smooth onset: first scroll frame delta must not spike from slop accumulation.
+                try std.testing.expect(@abs(first_dy.?) <= 12.0 * scroll_speed);
+                // Lift emits scroll_stop(vertical=true).
+                const n_lift = pushMt(&mgr, tp_slot, tp_cfg, natural, 1000 + @as(i64, @intCast((n_frames + 1) * 8)), null, null, &out);
+                var saw_stop = false;
+                for (out[0..n_lift]) |ev| switch (ev) {
+                    .scroll_stop => |st| if (st.vertical) {
+                        saw_stop = true;
+                    },
+                    else => {},
+                };
+                try std.testing.expect(saw_stop);
+            },
+            1 => {
+                // Vertical lock then deliberate signed horizontal drift (> 8mm) breaks rail
+                reach.rail_breakout += 1;
+                const hdir: i32 = if (rnd.boolean()) 1 else -1;
+                _ = pushMt(&mgr, tp_slot, tp_cfg, natural, 2000, .{ -800, -3600 }, .{ 800, -3600 }, &out);
+                _ = pushMt(&mgr, tp_slot, tp_cfg, natural, 2016, .{ -800, -3300 }, .{ 800, -3300 }, &out);
+                var saw_h = false;
+                var x: i32 = 0;
+                for (1..12) |i| {
+                    x += hdir * 100; // ~1.05mm/frame -> > 11mm total
+                    const n = pushMt(&mgr, tp_slot, tp_cfg, natural, 2016 + @as(i64, @intCast(i * 16)), .{ -800 + x, -3280 }, .{ 800 + x, -3280 }, &out);
+                    for (out[0..n]) |ev| switch (ev) {
+                        .scroll => |s| if (s.dx != 0.0) {
+                            saw_h = true;
+                        },
+                        else => {},
+                    };
+                }
+                try std.testing.expect(saw_h);
+            },
+            2 => {
+                // Finger-count drop (2 -> 1) mid-scroll never teleports pointer or emits reverse scroll
+                reach.finger_drop += 1;
+                _ = pushMt(&mgr, tp_slot, tp_cfg, natural, 3000, .{ -900, -3600 }, .{ 900, -3600 }, &out);
+                _ = pushMt(&mgr, tp_slot, tp_cfg, natural, 3016, .{ -900, -3300 }, .{ 900, -3300 }, &out);
+                // Lift finger 1 while finger 0 stays near (-900, -3300): centroid shifts by ~9.5mm!
+                const n_drop = pushMt(&mgr, tp_slot, tp_cfg, natural, 3032, .{ -900, -3300 }, null, &out);
+                for (out[0..n_drop]) |ev| switch (ev) {
+                    .pointer_motion, .scroll => return error.TeleportOnFingerDrop,
+                    else => {},
+                };
+                // Small 1f drift inside post_gesture_ms (120ms) stays suppressed
+                const jitter = rnd.intRangeAtMost(i32, 10, 120);
+                const n_post = pushMt(&mgr, tp_slot, tp_cfg, natural, 3060, .{ -900 + jitter, -3300 }, null, &out);
+                for (out[0..n_post]) |ev| switch (ev) {
+                    .pointer_motion => return error.PostScrollPointerLeak,
+                    else => {},
+                };
+            },
+            3 => {
+                // Typing + immediate 2f scroll inside DWT with staggered finger speeds:
+                // zero output during DWT, then atomic 2f breakout with zero 1f pointer jump!
+                reach.dwt_2f += 1;
+                const key_code: u16 = rnd.intRangeAtMost(u16, 16, 50);
+                const k_evs = [_]evdev.InputEvent{
+                    .{ .tv_sec = 4, .tv_usec = 0, .type = evdev.EV_KEY, .code = if (evdev.isModifierKey(key_code)) 30 else key_code, .value = 1 },
+                    .{ .tv_sec = 4, .tv_usec = 20000, .type = evdev.EV_KEY, .code = if (evdev.isModifierKey(key_code)) 30 else key_code, .value = 0 },
+                };
+                _ = mgr.feedDeviceEvents(kb_slot, &k_evs, tp_cfg, 0.55, natural, &out);
+                // Land 2 fingers 60ms after typing
+                _ = pushMt(&mgr, tp_slot, tp_cfg, natural, 4060, .{ -800, -4000 }, .{ 800, -4000 }, &out);
+                // Nudge during DWT (t=4120ms < 4180ms): must emit zero motion/scroll
+                const n_in = pushMt(&mgr, tp_slot, tp_cfg, natural, 4120, .{ -800, -3880 }, .{ 800, -3910 }, &out);
+                for (out[0..n_in]) |ev| switch (ev) {
+                    .pointer_motion, .scroll => return error.DwtLeakedMotion,
+                    else => {},
+                };
+                // Glide past DWT expiry (t=4220..4300ms) with finger 0 moving slightly faster than finger 1
+                var saw_scroll = false;
+                var y0: i32 = -3880;
+                var y1: i32 = -3910;
+                for (0..8) |i| {
+                    y0 += 95;
+                    y1 += 75;
+                    const n = pushMt(&mgr, tp_slot, tp_cfg, natural, 4220 + @as(i64, @intCast(i * 12)), .{ -800, y0 }, .{ 800, y1 }, &out);
+                    for (out[0..n]) |ev| switch (ev) {
+                        .pointer_motion => return error.DwtSplitIntoOneFingerJump,
+                        .scroll => saw_scroll = true,
+                        else => {},
+                    };
+                }
+                try std.testing.expect(saw_scroll);
+            },
+            4 => {
+                // Flight-recorder dump/load/replay reproduces bit-exact scroll totals & anonymizes keys
+                reach.trace_roundtrip += 1;
+                const secret_key: u16 = 25; // KEY_P (must be anonymized to 30)
+                const k_evs = [_]evdev.InputEvent{
+                    .{ .tv_sec = 0, .tv_usec = 100000, .type = evdev.EV_KEY, .code = secret_key, .value = 1 },
+                    .{ .tv_sec = 0, .tv_usec = 120000, .type = evdev.EV_KEY, .code = secret_key, .value = 0 },
+                    .{ .tv_sec = 0, .tv_usec = 130000, .type = evdev.EV_KEY, .code = 56, .value = 1 }, // KEY_LEFTALT -> 42
+                    .{ .tv_sec = 0, .tv_usec = 140000, .type = evdev.EV_KEY, .code = 56, .value = 0 },
+                };
+                _ = mgr.feedDeviceEvents(kb_slot, &k_evs, tp_cfg, 0.55, natural, &out);
+
+                var sum_dy_orig: f32 = 0;
+                var stops_orig: usize = 0;
+                _ = pushMt(&mgr, tp_slot, tp_cfg, natural, 1000, .{ -800, -3600 }, .{ 800, -3600 }, &out);
+                for (1..12) |i| {
+                    const n = pushMt(&mgr, tp_slot, tp_cfg, natural, 1000 + @as(i64, @intCast(i * 10)), .{ -800, -3600 + @as(i32, @intCast(i * 40)) }, .{ 800, -3600 + @as(i32, @intCast(i * 40)) }, &out);
+                    for (out[0..n]) |ev| switch (ev) {
+                        .scroll => |s| sum_dy_orig += s.dy,
+                        .scroll_stop => stops_orig += 1,
+                        else => {},
+                    };
+                }
+                const nl = pushMt(&mgr, tp_slot, tp_cfg, natural, 1200, null, null, &out);
+                for (out[0..nl]) |ev| if (ev == .scroll_stop) {
+                    stops_orig += 1;
+                };
+
+                var pbuf: [128]u8 = undefined;
+                const path = std.fmt.bufPrint(&pbuf, "/tmp/segel-pbt-trace-{d}.evtrace", .{case}) catch unreachable;
+                var zpath: [129]u8 = @splat(0);
+                @memcpy(zpath[0..path.len], path);
+                defer _ = std.os.linux.unlink(@ptrCast(&zpath));
+
+                const written = try mgr.dumpTrace(path);
+                try std.testing.expect(written > 20);
+                var hdr: evdev.TraceHeader = .{};
+                var recs: [1024]evdev.TraceRecord = undefined;
+                const loaded = try evdev.EvdevManager.loadTraceFile(path, &hdr, &recs);
+                try std.testing.expectEqual(written, loaded);
+
+                var mgr2: evdev.EvdevManager = .{};
+                defer mgr2.deinit();
+                var d2 = makeSpiDev();
+                d2.cal_x = .{ .min = hdr.cal_x_min, .max = hdr.cal_x_max, .res_per_mm = hdr.cal_x_res };
+                d2.cal_y = .{ .min = hdr.cal_y_min, .max = hdr.cal_y_max, .res_per_mm = hdr.cal_y_res };
+                d2.cal_major_res = hdr.cal_major_res;
+                d2.cal_minor_res = hdr.cal_minor_res;
+                const tp2 = mgr2.addVirtualDevice(d2, "virtual:tp").?;
+                const kb2 = mgr2.addVirtualDevice(.{ .kind = .keyboard }, "virtual:kb").?;
+
+                var sum_dy_rep: f32 = 0;
+                var stops_rep: usize = 0;
+                for (recs[0..loaded]) |rec| {
+                    if (rec.dev_kind == @intFromEnum(evdev.DeviceKind.keyboard)) {
+                        try std.testing.expect(rec.code == 30 or rec.code == 42);
+                        const ie = [1]evdev.InputEvent{rec.toInputEvent()};
+                        _ = mgr2.feedDeviceEvents(kb2, &ie, tp_cfg, 0.55, natural, &out);
+                    } else if (rec.dev_kind == @intFromEnum(evdev.DeviceKind.touchpad)) {
+                        const ie = [1]evdev.InputEvent{rec.toInputEvent()};
+                        const n = mgr2.feedDeviceEvents(tp2, &ie, tp_cfg, 0.55, natural, &out);
+                        for (out[0..n]) |ev| switch (ev) {
+                            .scroll => |s| sum_dy_rep += s.dy,
+                            .scroll_stop => stops_rep += 1,
+                            else => {},
+                        };
+                    }
+                }
+                try std.testing.expectEqual(stops_orig, stops_rep);
+                try std.testing.expectApproxEqAbs(sum_dy_orig, sum_dy_rep, 0.001);
+            },
+            else => unreachable,
+        }
+    }
+    try std.testing.expect(reach.slow_tremor > 0 and reach.natural_false > 0 and reach.rail_breakout > 0 and reach.finger_drop > 0 and reach.dwt_2f > 0 and reach.trace_roundtrip > 0);
+}

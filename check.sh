@@ -228,8 +228,9 @@ guix_recipe_build
 
 echo "== 2c. C-lib-free segel (-Dbackend=native_full): soft and GPU builds link no wlroots,"
 echo "   wayland-server, libinput, xkbcommon, pixman or libdrm; a tagged client maps, tiles, focuses,"
-echo "   answers segel ctl, renders its pixels and the pointer, and closes (test/native_full_e2e.clj); segel-native's"
-echo "   render smoke draws Liquid Glass alike on SoftRaster and GLES"
+echo "   answers segel ctl, renders its pixels and the pointer, and closes (test/native_full_e2e.clj);"
+echo "   raw evdev scroll/DWT/cursor-visibility/trace-replay + damage-check pass (test/scroll_cursor_e2e.clj);"
+echo "   segel-native's render smoke draws Liquid Glass alike on SoftRaster and GLES"
 NF_DIR=$(mktemp -d /tmp/segel-native-full-XXXXXX)
 run_in_env sh -c '
   set -e
@@ -239,7 +240,11 @@ run_in_env sh -c '
   gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
   gen $WP/staging/xdg-activation/xdg-activation-v1.xml xdg-activation-v1
   gen $WP/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml xdg-toplevel-tag-v1
+  gen "$WP/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml" pointer-gestures-unstable-v1
+  gen "$WP/staging/cursor-shape/cursor-shape-v1.xml" cursor-shape-v1
+  gen "$WP/unstable/tablet/tablet-unstable-v2.xml" tablet-unstable-v2
   zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c build/xdg-toplevel-tag-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/scene_client
+  zig cc -O2 -Ibuild test/pointer_probe.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c build/cursor-shape-v1-client-protocol.c build/tablet-unstable-v2-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pointer_probe
   for gpu in false true; do
     out="$1/gpu-$gpu"
     zig build -p "$out" -Dbackend=native_full -Dnative_gpu=$gpu --release=safe
@@ -250,6 +255,9 @@ run_in_env sh -c '
     env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$1/rt-$gpu" XDG_STATE_HOME="$1/state-$gpu" SEGEL_SCENE_CLIENT=build/scene_client \
       SEGEL_BIN="$out/segel" NATIVE_FULL_SHOT="$1/frame-$gpu.ppm" \
       "$out/segel" --headless-eval "(load-file \"test/native_full_e2e.clj\")"
+    env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$1/rt-$gpu" XDG_STATE_HOME="$1/state-$gpu" SEGEL_POINTER_PROBE=build/pointer_probe \
+      SEGEL_BIN="$out/segel" \
+      "$out/segel" --headless-eval "(load-file \"test/scroll_cursor_e2e.clj\")"
   done
   # Render smoke with Liquid Glass: the Kawase blur flattens stripes under the pane,
   # the rim lights its top-left, and the GLES pixels match SoftRaster drawing the same list.
@@ -257,6 +265,13 @@ run_in_env sh -c '
   "$1/native/segel-native" --headless-soft
   "$1/native/segel-native" --headless-egl
 ' sh "$NF_DIR"
+
+echo "== 2d. Real Chrome scroll + cursor-visibility E2E (native_full + evdev injection, Google Chrome flatpak)"
+set +e
+run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/chrome_scroll_e2e.bb
+chrome_scroll_rc=$?
+set -e
+if [ "$chrome_scroll_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_scroll_rc" -ne 0 ]; then exit "$chrome_scroll_rc"; fi
 
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
 run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'

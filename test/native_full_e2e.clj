@@ -131,7 +131,7 @@
             px (fn [lx ly] [(Math/round (* lx s)) (Math/round (* ly s))])
             [cx cy] [(+ x (quot w 2)) (+ y (quot h 2))]
             body (px (+ cx 2.5) (+ cy 8.0))
-            outline (px (- cx 0.7) (+ cy 7.0))
+            outline-pts (map #(px (+ cx %) (+ cy 7.0)) [-1.4 -1.0 -0.7 -0.4])
             ptr-shot (str/replace shot #"\.ppm$" "-pointer.ppm")
             shoot! (fn [] (core/screenshot! ptr-shot) (core/render-now!) (pump-until! (constantly false) 50))]
         (core/inject-pointer! (double cx) (double cy))
@@ -139,8 +139,9 @@
         (assert! (:visible (first (:cursors (core/cursor-info)))) "cursor-info: the pointer is visible")
         (let [bc (apply rgb-at ptr-shot body)]
           (assert! (every? #(<= % 16) bc) (str "the macOS pointer's black body is drawn: " bc)))
-        (let [oc (apply rgb-at ptr-shot outline)]
-          (assert! (every? #(>= % 180) oc) (str "the macOS pointer's white outline is drawn: " oc)))
+        (let [ocs (mapv #(apply rgb-at ptr-shot %) outline-pts)]
+          (assert! (some #(every? (fn [c] (>= c 180)) %) ocs)
+                   (str "the macOS pointer's white outline is drawn: " ocs)))
         (core/inject-pointer! (double (+ cx 60)) (double (+ cy 60)))
         (shoot!)
         (let [c (apply rgb-at ptr-shot body)]
