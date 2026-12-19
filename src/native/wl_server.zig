@@ -1154,6 +1154,10 @@ pub const NativeWaylandServer = struct {
     /// wp_cursor_shape_device_v1.set_shape: the shape the pointer's client asked for.
     cursor_shape: u32 = 1, // default
     cursor_shape_client: ?u16 = null,
+    /// The client whose last wl_pointer.set_cursor had no surface: it hides
+    /// the pointer while it has pointer focus (mpv, games, typing in a
+    /// terminal); cleared by its next set_cursor or set_shape, or on enter.
+    cursor_none_client: ?u16 = null,
     /// ext-session-lock-v1: locked stays true if the locker dies (fail closed).
     session_locked: bool = false,
     /// True whenever biogate SAO is active: blocks screencopy and Wayland virtual input.
@@ -1718,10 +1722,18 @@ pub const NativeWaylandServer = struct {
         self.emitKeyboardModifiers(ci, depressed, latched, locked, group);
     }
 
+    /// Client `ci` hid the pointer (wl_pointer.set_cursor with no surface).
+    pub fn cursorHiddenBy(self: *const NativeWaylandServer, ci: ?usize) bool {
+        const c = ci orelse return false;
+        return self.cursor_none_client != null and self.cursor_none_client.? == c;
+    }
+
     pub fn sendPointerEnter(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32, sx: f32, sy: f32) void {
         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
         const cl = &self.clients[ci];
         const ptr_id = cl.findFirstObjOfKind(.pointer) orelse return;
+        // A client sets its cursor anew on every enter (wl_pointer.enter).
+        if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
         var w: WlWriter = .{};
         w.putU32(self.nextSerial());
         w.putU32(surface_obj_id);
@@ -2253,6 +2265,7 @@ pub const NativeWaylandServer = struct {
             if (!t.committed) t.* = .{} else t.obj_id = 0;
         };
         if (self.cursor_shape_client == ci16) self.cursor_shape_client = null;
+        if (self.cursor_none_client == ci16) self.cursor_none_client = null;
         if (self.pending_activation) |pa| if (pa.client_idx == ci16) {
             self.pending_activation = null;
         };
@@ -3305,8 +3318,14 @@ pub const NativeWaylandServer = struct {
             .keyboard => {
                 if (opcode == 0) destroyObj(cl, obj_id); // release
             },
-            .pointer => {
-                if (opcode == 1) destroyObj(cl, obj_id); // release
+            .pointer => switch (opcode) {
+                0 => { // set_cursor(serial, surface, hotspot_x, hotspot_y)
+                    _ = readU32(body, &pos) orelse return; // serial
+                    const surf = readU32(body, &pos) orelse return;
+                    if (surf == 0) self.cursor_none_client = @intCast(ci) else if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
+                },
+                1 => destroyObj(cl, obj_id), // release
+                else => {},
             },
             .output => {
                 if (opcode == 0) destroyObj(cl, obj_id); // release
@@ -3781,6 +3800,7 @@ pub const NativeWaylandServer = struct {
                     if (shape < 1 or shape > 34) return postError(cl, obj_id, 1, "invalid shape");
                     self.cursor_shape = shape;
                     self.cursor_shape_client = @intCast(ci);
+                    if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
                 },
                 else => {},
             },

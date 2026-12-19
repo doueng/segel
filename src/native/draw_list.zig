@@ -123,6 +123,38 @@ pub fn blurLevelSize(w: i32, h: i32, level: usize) [2]i32 {
     return math.blur_level_size(w, h, level);
 }
 
+/// The pointer's bitmap (addArrowCursor): X outline, . fill, space clear;
+/// the tip is the top-left cell.
+pub const arrow_rows = [_][]const u8{
+    "X",
+    "XX",
+    "X.X",
+    "X..X",
+    "X...X",
+    "X....X",
+    "X.....X",
+    "X......X",
+    "X.......X",
+    "X........X",
+    "X.........X",
+    "X......XXXXX",
+    "X...X..X",
+    "X..XX..X",
+    "X.X  X..X",
+    "XX   X..X",
+    "X     X..X",
+    "      X..X",
+    "       XX",
+};
+pub const arrow_w: f32 = 12;
+pub const arrow_h: f32 = arrow_rows.len;
+
+/// Physical px per arrow cell at `scale`: whole pixels, so the arrow stays
+/// crisp (about 15 x 24 logical px at 1.6).
+pub fn arrowUnit(scale: f32) f32 {
+    return @max(1, @round(scale * 1.25));
+}
+
 pub const Cmd = union(enum) {
     rect: RectCmd,
     texture: TexCmd,
@@ -263,6 +295,29 @@ pub const DrawList = struct {
     /// A mapped Wayland surface's last committed buffer, scaled into `win`.
     pub fn addSurface(self: *DrawList, surface_idx: u16, win: Rect, has_alpha: bool, radius: f32) void {
         self.addTexture(.{ .src = .{ .surface = surface_idx }, .rect = win, .has_alpha = has_alpha, .radius = radius, .clip = win });
+    }
+
+    /// segel's pointer at (x, y) physical px, its tip there: the arrow,
+    /// `unit` physical px per bitmap cell, as rect runs (no texture, so both
+    /// executors draw it), black outline and white fill.
+    pub fn addArrowCursor(self: *DrawList, x: f32, y: f32, unit: f32) void {
+        const outline: Color = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
+        const fill: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 };
+        const clip = self.output();
+        for (arrow_rows, 0..) |row, r| {
+            var c: usize = 0;
+            while (c < row.len) {
+                const ch = row[c];
+                var e = c + 1;
+                while (e < row.len and row[e] == ch) e += 1;
+                if (ch != ' ') self.addRect(.{
+                    .rect = .{ .x = x + @as(f32, @floatFromInt(c)) * unit, .y = y + @as(f32, @floatFromInt(r)) * unit, .w = @as(f32, @floatFromInt(e - c)) * unit, .h = unit },
+                    .fill = if (ch == 'X') outline else fill,
+                    .clip = clip,
+                });
+                c = e;
+            }
+        }
     }
 
     /// One SGTG v2 frame inside `win` (physical px), in gpu.zig's drawSgtg2

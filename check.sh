@@ -228,7 +228,7 @@ guix_recipe_build
 
 echo "== 2c. C-lib-free segel (-Dbackend=native_full): soft and GPU builds link no wlroots,"
 echo "   wayland-server, libinput, xkbcommon, pixman or libdrm; a tagged client maps, tiles, focuses,"
-echo "   answers segel ctl, renders its pixels and closes (test/native_full_e2e.clj); segel-native's"
+echo "   answers segel ctl, renders its pixels and the pointer, and closes (test/native_full_e2e.clj); segel-native's"
 echo "   render smoke draws Liquid Glass alike on SoftRaster and GLES"
 NF_DIR=$(mktemp -d /tmp/segel-native-full-XXXXXX)
 run_in_env sh -c '

@@ -51,6 +51,14 @@
 
 (defn by-title [t] (some #(when (= t (:title %)) %) (vm/windows)))
 
+(defn rgb-at
+  "The [r g b] of physical pixel (X, Y) in the PPM at PATH."
+  [path x y]
+  (let [bs (fs/read-all-bytes path)
+        [hdr w] (re-find #"^P6\s+(\d+)\s+\d+\s+255\s" (String. bs 0 32 "ISO-8859-1"))
+        i (+ (count hdr) (* 3 (+ x (* y (parse-long w)))))]
+    (mapv #(bit-and (aget bs (+ i %)) 0xff) [0 1 2])))
+
 (println "native_full e2e: WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path))
 (assert! (not (str/blank? (core/socket-name))) "Wayland socket is listening")
 (assert! (not (str/blank? (core/ipc-path))) "IPC socket is listening")
@@ -90,6 +98,27 @@
         (assert! (not= h0 (core/last-pixel-hash)) "the launcher overlay (UI tree) changes the frame")
         (vm/close-overlays!)
         (pump-until! (constantly false) 50))
+      ;; T593: segel draws the pointer (no cursor plane, no client cursor):
+      ;; its black tip and white body over pane-a, gone where it left.
+      (let [{:keys [x y w h]} (get (into {} (for [w (:windows (state/solve-active @vm/wm))] [(:id w) w])) wa)
+            [_ _ s] (core/output-size)
+            u (max 1 (Math/round (* s 1.25)))
+            px (fn [lx ly] [(Math/round (* lx s)) (Math/round (* ly s))])
+            [cx cy] [(+ x (quot w 2)) (+ y (quot h 2))]
+            [tx ty] (px cx cy)
+            tip [(+ tx (quot u 2)) (+ ty (quot u 2))]
+            body [(+ tx (* 2 u) (quot u 2)) (+ ty (* 5 u) (quot u 2))]
+            ptr-shot (str/replace shot #"\.ppm$" "-pointer.ppm")
+            shoot! (fn [] (core/screenshot! ptr-shot) (core/render-now!) (pump-until! (constantly false) 50))]
+        (core/inject-pointer! (double cx) (double cy))
+        (shoot!)
+        (assert! (:visible (first (:cursors (core/cursor-info)))) "cursor-info: the pointer is visible")
+        (assert! (= [0 0 0] (apply rgb-at ptr-shot tip)) (str "the pointer's tip is drawn at the cursor: " (apply rgb-at ptr-shot tip)))
+        (assert! (= [255 255 255] (apply rgb-at ptr-shot body)) (str "the pointer's body is drawn: " (apply rgb-at ptr-shot body)))
+        (core/inject-pointer! (double (+ cx 60)) (double (+ cy 60)))
+        (shoot!)
+        (let [c (apply rgb-at ptr-shot body)]
+          (assert! (every? true? (map #(<= (Math/abs (- %1 %2)) 24) c [0x89 0xb4 0xfa])) (str "the pointer's old place shows pane-a again (partial redraw): " c))))
       (vm/close-focused!)
       (assert! (pump-until! #(nil? (by-title "pane-b")) 3000) "close-focused! closes pane-b; unmap comes back through step!")
       (assert! (= 1 (count (vm/windows))) "one window left"))

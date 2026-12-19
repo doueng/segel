@@ -5619,6 +5619,35 @@ test "wl_server: cursor shape sets the pointer's shape and rejects unknown shape
     try std.testing.expectEqual(@as(u32, 9), t.srv.cursor_shape);
 }
 
+test "wl_server: wl_pointer.set_cursor with no surface hides the pointer for its client until it sets one (T593)" {
+    var t = try WlT.init();
+    defer t.deinit();
+    const a = try t.connect();
+    const b = try t.connect();
+    t.bind(a, WlT.wl_server.GlobalId.compositor, "wl_compositor", 6, 3);
+    t.req(a, 3, 0, &.{10}); // create_surface(10)
+    t.bind(a, WlT.wl_server.GlobalId.seat, "wl_seat", 7, 15);
+    t.req(a, 15, 0, &.{16}); // get_pointer(16)
+    t.bind(b, WlT.wl_server.GlobalId.seat, "wl_seat", 7, 15);
+    t.req(b, 15, 0, &.{16});
+    t.step();
+    const ca: usize = t.cis[a];
+    const cb: usize = t.cis[b];
+    try std.testing.expect(!t.srv.cursorHiddenBy(ca));
+    t.req(a, 16, 0, &.{ 1, 0, 0, 0 }); // set_cursor(serial, null, 0, 0)
+    t.step();
+    try std.testing.expect(t.srv.cursorHiddenBy(ca));
+    try std.testing.expect(!t.srv.cursorHiddenBy(cb)); // only while a's surface has the pointer
+    try std.testing.expect(!t.srv.cursorHiddenBy(null));
+    t.req(a, 16, 0, &.{ 2, 10, 4, 4 }); // set_cursor(serial, surface 10, 4, 4)
+    t.step();
+    try std.testing.expect(!t.srv.cursorHiddenBy(ca));
+    t.req(a, 16, 0, &.{ 3, 0, 0, 0 });
+    t.step();
+    try std.testing.expect(t.srv.cursorHiddenBy(ca));
+    t.srv.sendPointerEnter(ca, 10, 1, 1); // a client sets its cursor anew on enter
+    try std.testing.expect(!t.srv.cursorHiddenBy(ca));
+}
 
 // ---------------------------------------------------------------------------
 // T561: session-lock isolation, CRTC DPMS, touchpad gestures, DRM syncobj

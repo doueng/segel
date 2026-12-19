@@ -217,13 +217,17 @@ pub const Compositor = struct {
     head_name_len: [limits.outputs_max]usize = @splat(0),
     next_headless: u32 = 2,
     /// lock-software-cursors!: NativeCompositor has no cursor plane, so
-    /// every output's cursor is a software one; the lock is reported.
+    /// every output's cursor is a software one (the arrow onCompose draws
+    /// last); the lock is reported.
     sw_cursors_locked: bool = false,
 
     next_win_id: u64 = 1,
     focused_win_id: u64 = 0,
     cursor_last_move_ms: i64 = 0,
     cursor_hidden: bool = false,
+    /// The pointer's box (physical px) in the last composed frame, null when
+    /// none was drawn: where the next frame repaints when it moves or hides.
+    cursor_drawn: ?scene_mod.Rect = null,
     dbus_wanted: bool = false,
     windows: [limits.windows_max]Window = @splat(.{}),
     inhibitors: [limits.idle_inhibitors_max]InhibitorSlot = @splat(.{}),
@@ -435,10 +439,10 @@ pub const Compositor = struct {
             self.layoutFlipped();
         }
         self.idle_inhibited = self.nc.wl.idleInhibited();
-        if (!self.cursor_hidden and now - self.cursor_last_move_ms >= limits.cursor_hide_ms) {
-            self.cursor_hidden = true;
-            self.scheduleAllOutputs();
-        }
+        if (!self.cursor_hidden and now - self.cursor_last_move_ms >= limits.cursor_hide_ms) self.cursor_hidden = true;
+        // The pointer moved, hid or showed (idle, or its client's set_cursor):
+        // a frame repaints its old and new box (onCompose).
+        if (!rectEql(self.cursorBox(self.scale), self.cursor_drawn)) self.scheduleDamaged();
         if (!self.nc.running) self.running = false;
     }
 
@@ -979,12 +983,21 @@ pub const Compositor = struct {
         };
         const surface_of: nc_mod.OutputRenderer.SurfaceOf = .{ .ctx = @ptrCast(self), .func = surfaceOf };
         self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
+        const cursor = self.cursorBox(self.scale);
+        if (cursor) |b| self.nc.out.list.addArrowCursor(@floatFromInt(b.x), @floatFromInt(b.y), dl.arrowUnit(self.scale));
         self.nc.out.composeSao(&self.nc.sao, self.scale, look.cards);
+        if (!rectEql(cursor, self.cursor_drawn)) {
+            // Above every glass pane: repaint, but no backdrop changed (as gpu.zig's cursor marks).
+            if (self.cursor_drawn) |old| sc.addTopDamage(old);
+            if (cursor) |b| sc.addTopDamage(b);
+            self.cursor_drawn = cursor;
+        }
         self.planFrame();
         // Every other output mirrors the layout at the scale that fits it.
         for (self.nc.mirrors[1..], 1..) |*m, i| {
             if (m.share == null or !self.nc.wl.outputActive(i)) continue;
             m.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.nc.mirror_scale[i], sc.corner_radius, surface_of, &sc.ui_tree, look);
+            if (self.cursorBox(self.nc.mirror_scale[i])) |b| m.list.addArrowCursor(@floatFromInt(b.x), @floatFromInt(b.y), dl.arrowUnit(self.nc.mirror_scale[i]));
             m.composeSao(&self.nc.sao, self.nc.mirror_scale[i], look.cards);
         }
     }
@@ -1058,6 +1071,21 @@ pub const Compositor = struct {
             .gpu => out.gpu_ready and out.gpu.glassCached(key, box),
             .none => false,
         };
+    }
+
+    /// The pointer's box in physical px at `scale` (its tip at the cursor),
+    /// or null when it is hidden: idle, or its client asked for no cursor.
+    fn cursorBox(self: *const Compositor, scale: f32) ?scene_mod.Rect {
+        if (self.cursor_hidden or self.nc.wl.cursorHiddenBy(self.ptr_client)) return null;
+        const u = dl.arrowUnit(scale);
+        const x: i32 = @intFromFloat(@round(self.nc.cursor_x * scale));
+        const y: i32 = @intFromFloat(@round(self.nc.cursor_y * scale));
+        return .{ .x = x, .y = y, .w = @intFromFloat(dl.arrow_w * u), .h = @intFromFloat(dl.arrow_h * u) };
+    }
+
+    fn rectEql(a: ?scene_mod.Rect, b: ?scene_mod.Rect) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return std.meta.eql(a.?, b.?);
     }
 
     /// The integer physical-px box around `r`, grown by `pad`.
@@ -1289,10 +1317,7 @@ pub const Compositor = struct {
 
     fn showCursor(self: *Compositor) void {
         self.cursor_last_move_ms = nowMs();
-        if (self.cursor_hidden) {
-            self.cursor_hidden = false;
-            self.scheduleAllOutputs();
-        }
+        self.cursor_hidden = false;
     }
 
     /// Move the cursor to (X, Y) logical and give the pointer to what is under it.
@@ -1301,6 +1326,7 @@ pub const Compositor = struct {
         self.nc.cursor_x = std.math.clamp(x, 0, @as(f32, @floatFromInt(self.logicalW())));
         self.nc.cursor_y = std.math.clamp(y, 0, @as(f32, @floatFromInt(self.logicalH())));
         self.updatePointerFocus(time_ms);
+        if (!rectEql(self.cursorBox(self.scale), self.cursor_drawn)) self.scheduleDamaged();
     }
 
     fn updatePointerFocus(self: *Compositor, time_ms: u32) void {
@@ -1601,13 +1627,17 @@ pub const Compositor = struct {
         return .{ self.nc.cursor_x, self.nc.cursor_y };
     }
 
-    /// The cursor is the client's or none; segel draws no cursor plane.
+    /// Every output's cursor is segel's software arrow (no cursor plane),
+    /// visible unless idle or hidden by the client under it.
     pub fn cursorInfos(self: *Compositor, buf: []types.CursorInfo) []types.CursorInfo {
         if (buf.len == 0) return buf[0..0];
         var rbuf: [limits.outputs_max]*nc_mod.OutputRenderer = undefined;
         const outs = self.nc.renderers(&rbuf);
         const n = @min(outs.len, buf.len);
-        for (buf[0..n]) |*ci| ci.* = .{ .enabled = true, .visible = !self.cursor_hidden, .hw = false, .x = self.nc.cursor_x, .y = self.nc.cursor_y };
+        const box = self.cursorBox(self.scale);
+        const w: i32 = if (box) |b| b.w else 0;
+        const h: i32 = if (box) |b| b.h else 0;
+        for (buf[0..n]) |*ci| ci.* = .{ .enabled = true, .visible = box != null, .hw = false, .w = w, .h = h, .x = self.nc.cursor_x, .y = self.nc.cursor_y };
         return buf[0..n];
     }
 
