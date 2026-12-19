@@ -6962,3 +6962,114 @@ test "macOS touchpad Phase 1: clickfinger, thumb exclusion, cross-device DWT, cu
     const rdir = WlT.find(msgs[0..m], 16, 10).?;
     try std.testing.expectEqual(@as(u32, 1), WlT.u32At(rdir, 1)); // inverted (natural)
 }
+
+test "macOS cursor Phase 2: Retina SDF atlas polarity/shadow, all 34 shapes, SoftRaster draw, and wl_pointer.set_cursor surface" {
+    const dl = @import("native/draw_list.zig");
+    const ca = dl.cursor_atlas;
+
+    // 1. Atlas builds and all 34 wp_cursor_shape_v1 shapes map cleanly inside atlas bounds.
+    const px = ca.sharedPixels();
+    try std.testing.expectEqual(@as(usize, ca.ATLAS_W * ca.ATLAS_H), px.len);
+    for (1..35) |s| {
+        const sp = ca.specForShape(@intCast(s));
+        try std.testing.expect(sp.glyph < ca.COLS * ca.ROWS);
+        const uv = ca.glyphUv(sp.glyph);
+        try std.testing.expect(uv[0] >= 0 and uv[2] <= 1 and uv[2] > uv[0]);
+        try std.testing.expect(uv[1] >= 0 and uv[3] <= 1 and uv[3] > uv[1]);
+    }
+
+    // 2. macOS polarity check on default arrow (glyph 0, cell 0,0 -> 64x64 for 24x24 pt):
+    //    - Interior body around (6.5, 11.0) pt must be opaque black (R=G=B=0, A=255)
+    //    - Left white outline around (3.3, 10.0) pt must be bright white (R,G,B > 200)
+    //    - Drop shadow slightly below tail around (12.0, 21.8) pt must have translucent shadow (0 < A < 150)
+    const samplePt = struct {
+        fn at(buf: []const u32, glyph: u8, lx: f32, ly: f32) u32 {
+            const cx0: u32 = (@as(u32, glyph) % ca.COLS) * ca.CELL_PX;
+            const cy0: u32 = (@as(u32, glyph) / ca.COLS) * ca.CELL_PX;
+            const px_x: u32 = @intFromFloat(@floor(lx / ca.LOGICAL_CANVAS * @as(f32, @floatFromInt(ca.CELL_PX))));
+            const px_y: u32 = @intFromFloat(@floor(ly / ca.LOGICAL_CANVAS * @as(f32, @floatFromInt(ca.CELL_PX))));
+            return buf[(cy0 + px_y) * ca.ATLAS_W + (cx0 + px_x)];
+        }
+    }.at;
+
+    const body = samplePt(px, 0, 6.5, 11.0);
+    try std.testing.expectEqual(@as(u32, 0xFF000000), body); // solid black core
+
+    const outline = samplePt(px, 0, 3.3, 10.0);
+    const out_a = (outline >> 24) & 0xFF;
+    const out_r = (outline >> 16) & 0xFF;
+    try std.testing.expect(out_a >= 200 and out_r >= 200); // crisp white outline
+
+    const shadow = samplePt(px, 0, 12.0, 21.6);
+    const sh_a = (shadow >> 24) & 0xFF;
+    const sh_r = (shadow >> 16) & 0xFF;
+    try std.testing.expect(sh_a > 5 and sh_a < 160 and sh_r == 0); // soft dark shadow
+
+    // 3. Gloved pointing hand (glyph 3) has bright white palm core at (12.0, 14.5)
+    const hand_core = samplePt(px, 3, 12.0, 14.5);
+    try std.testing.expect(((hand_core >> 24) & 0xFF) == 255 and ((hand_core >> 16) & 0xFF) >= 240);
+
+    // 4. Copy cursor (glyph 11) badge at (17.5, 17.5) contains green badge tint around offset
+    const copy_green = samplePt(px, 11, 19.0, 16.0);
+    try std.testing.expect(((copy_green >> 8) & 0xFF) > ((copy_green >> 16) & 0xFF));
+
+    // 5. SoftRaster renders default (1) and text I-beam (9) via TexSource.cursor_atlas with distinct pixels
+    var cmds: [16]dl.Cmd = undefined;
+    var fb1: [64 * 64]u32 = undefined;
+    var fb2: [64 * 64]u32 = undefined;
+    const lookup = struct {
+        fn get(_: ?*anyopaque, src: dl.TexSource) ?dl.SoftImage {
+            return switch (src) {
+                .cursor_atlas => .{ .pixels = ca.sharedPixels(), .width = ca.ATLAS_W, .height = ca.ATLAS_H, .stride_px = ca.ATLAS_W, .has_alpha = true },
+                else => null,
+            };
+        }
+    }.get;
+    const soft_tex: dl.SoftTextures = .{ .lookup = lookup };
+    var list = dl.DrawList.init(&cmds, 64, 64, .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1.0 });
+    list.addCursorShape(1, 20.0, 20.0, 20.0, 1.6);
+    const st1 = dl.rasterize(&list, &.{ .pixels = &fb1, .width = 64, .height = 64, .stride_px = 64 }, soft_tex, null);
+    try std.testing.expectEqual(@as(usize, 1), st1.cmds);
+    try std.testing.expectEqual(@as(usize, 0), st1.skipped);
+
+    list.reset(64, 64, .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1.0 });
+    list.addCursorShape(9, 20.0, 20.0, 20.0, 1.6);
+    const st2 = dl.rasterize(&list, &.{ .pixels = &fb2, .width = 64, .height = 64, .stride_px = 64 }, soft_tex, null);
+    try std.testing.expectEqual(@as(usize, 1), st2.cmds);
+    try std.testing.expect(!std.mem.eql(u32, &fb1, &fb2));
+
+    // 6. wl_server activeCursor tracks wp_cursor_shape_v1, wl_pointer.set_cursor surface+hotspot, and hidden
+    var t = try WlT.init();
+    defer t.deinit();
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, WlT.wl_server.GlobalId.seat, "wl_seat", 9, 15);
+    t.req(a, 15, 0, &.{16}); // get_pointer
+    t.bind(a, WlT.wl_server.GlobalId.cursor_shape_manager, "wp_cursor_shape_manager_v1", 1, 20);
+    t.req(a, 20, 1, &.{ 21, 16 }); // get_pointer
+    t.req(a, 21, 1, &.{ 1, 9 }); // set_shape(serial=1, text=9)
+    t.step();
+    const ci = t.cis[a];
+    try std.testing.expectEqual(@as(u32, 9), t.srv.activeCursor(ci).shape);
+
+    // Client attaches a custom cursor surface (obj 30) with hotspot (5, 7)
+    t.req(a, 3, 0, &.{30}); // wl_compositor.create_surface(30)
+    t.req(a, 16, 0, &.{ 2, 30, 5, 7 }); // wl_pointer.set_cursor(serial=2, surf=30, hx=5, hy=7)
+    t.step();
+    // Simulate a committed 32x32 buffer at buffer_scale=2 -> 16x16 logical px on cursor surface slot
+    const sidx = t.srv.cursor_surface_idx.?;
+    t.srv.surfaces[sidx].buf_w = 32;
+    t.srv.surfaces[sidx].buf_h = 32;
+    t.srv.surfaces[sidx].current.buffer_scale = 2;
+    const ac_surf = t.srv.activeCursor(ci).surface;
+    try std.testing.expectEqual(sidx, ac_surf.surface_idx);
+    try std.testing.expectEqual(@as(i32, 5), ac_surf.hotspot_x);
+    try std.testing.expectEqual(@as(i32, 7), ac_surf.hotspot_y);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), ac_surf.logical_w, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), ac_surf.logical_h, 0.01);
+
+    // Setting null surface hides cursor
+    t.req(a, 16, 0, &.{ 3, 0, 0, 0 });
+    t.step();
+    try std.testing.expect(t.srv.activeCursor(ci) == .hidden);
+}

@@ -375,6 +375,11 @@ pub const OutputRenderer = struct {
             .gl => null,
             .wallpaper => if (self.wallpaper.pixels.len == 0) null else .{ .pixels = self.wallpaper.pixels, .width = self.wallpaper.width, .height = self.wallpaper.height, .stride_px = self.wallpaper.width, .has_alpha = false },
             .cursor => if (self.cursor.pixels.len == 0) null else .{ .pixels = self.cursor.pixels, .width = self.cursor.width, .height = self.cursor.height, .stride_px = self.cursor.width, .has_alpha = true },
+            .cursor_atlas => blk: {
+                const px = dl.cursor_atlas.sharedPixels();
+                if (px.len == 0) break :blk null;
+                break :blk .{ .pixels = px, .width = dl.cursor_atlas.ATLAS_W, .height = dl.cursor_atlas.ATLAS_H, .stride_px = dl.cursor_atlas.ATLAS_W, .has_alpha = true };
+            },
         };
     }
 

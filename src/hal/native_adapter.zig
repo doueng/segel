@@ -226,12 +226,16 @@ pub const Compositor = struct {
     focused_win_id: u64 = 0,
     cursor_last_move_ms: i64 = 0,
     cursor_hidden: bool = false,
+    cursor_size_pt: f32 = 20.0,
     /// The pointer's box (physical px) in the last composed frame, null when
     /// none was drawn: where the next frame repaints when it moves or hides.
     cursor_drawn: ?scene_mod.Rect = null,
     /// The XCursor theme's `default` pointer at XCURSOR_SIZE x scale (its
     /// pixels are the renderer's `.cursor` texture); null draws the arrow.
     cursor_image: ?struct { w: u32, h: u32, xhot: u32, yhot: u32 } = null,
+    /// Hash of the drawn cursor's visual identity (shape or surface+commit) so
+    /// changing shapes in place still triggers a top-damage repaint.
+    cursor_drawn_sig: u64 = 0,
     dbus_wanted: bool = false,
     windows: [limits.windows_max]Window = @splat(.{}),
     inhibitors: [limits.idle_inhibitors_max]InhibitorSlot = @splat(.{}),
@@ -460,9 +464,9 @@ pub const Compositor = struct {
         }
         self.idle_inhibited = self.nc.wl.idleInhibited();
         if (!self.cursor_hidden and now - self.cursor_last_move_ms >= limits.cursor_hide_ms) self.cursor_hidden = true;
-        // The pointer moved, hid or showed (idle, or its client's set_cursor):
+        // The pointer moved, changed shape/surface, hid or showed:
         // a frame repaints its old and new box (onCompose).
-        if (!rectEql(self.cursorBox(self.scale), self.cursor_drawn)) self.scheduleDamaged();
+        if (!rectEql(self.cursorBox(self.scale), self.cursor_drawn) or self.cursorSig() != self.cursor_drawn_sig) self.scheduleDamaged();
         if (!self.nc.running) self.running = false;
     }
 
@@ -1012,20 +1016,22 @@ pub const Compositor = struct {
         const surface_of: nc_mod.OutputRenderer.SurfaceOf = .{ .ctx = @ptrCast(self), .func = surfaceOf };
         self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
         const cursor = self.cursorBox(self.scale);
-        if (cursor) |b| self.addPointer(&self.nc.out.list, b, self.scale);
+        const cursor_sig = self.cursorSig();
+        self.composeCursor(&self.nc.out.list, self.scale);
         self.nc.out.composeSao(&self.nc.sao, self.scale, look.cards);
-        if (!rectEql(cursor, self.cursor_drawn)) {
+        if (!rectEql(cursor, self.cursor_drawn) or cursor_sig != self.cursor_drawn_sig) {
             // Above every glass pane: repaint, but no backdrop changed (as gpu.zig's cursor marks).
             if (self.cursor_drawn) |old| sc.addTopDamage(old);
             if (cursor) |b| sc.addTopDamage(b);
             self.cursor_drawn = cursor;
+            self.cursor_drawn_sig = cursor_sig;
         }
         self.planFrame();
         // Every other output mirrors the layout at the scale that fits it.
         for (self.nc.mirrors[1..], 1..) |*m, i| {
             if (m.share == null or !self.nc.wl.outputActive(i)) continue;
             m.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.nc.mirror_scale[i], sc.corner_radius, surface_of, &sc.ui_tree, look);
-            if (self.cursorBox(self.nc.mirror_scale[i])) |b| self.addPointer(&m.list, b, self.nc.mirror_scale[i]);
+            self.composeCursor(&m.list, self.nc.mirror_scale[i]);
             m.composeSao(&self.nc.sao, self.nc.mirror_scale[i], look.cards);
         }
     }
@@ -1111,24 +1117,49 @@ pub const Compositor = struct {
         self.cursor_image = .{ .w = img.width, .h = img.height, .xhot = img.xhot, .yhot = img.yhot };
     }
 
-    /// The pointer's box in physical px at `scale` (its hotspot at the
-    /// cursor), or null when it is hidden: idle, or its client asked for no
-    /// cursor. The theme's image is drawn 1:1 on the primary output.
-    fn cursorBox(self: *const Compositor, scale: f32) ?scene_mod.Rect {
-        if (self.cursor_hidden or self.nc.wl.cursorHiddenBy(self.ptr_client)) return null;
-        const x: i32 = @intFromFloat(@round(self.nc.cursor_x * scale));
-        const y: i32 = @intFromFloat(@round(self.nc.cursor_y * scale));
-        if (self.cursor_image) |ci| {
-            const k = scale / self.scale;
-            const px = struct {
-                fn of(v: u32, f: f32) i32 {
-                    return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * f));
-                }
-            }.of;
-            return .{ .x = x - px(ci.xhot, k), .y = y - px(ci.yhot, k), .w = @max(1, px(ci.w, k)), .h = @max(1, px(ci.h, k)) };
+    /// Identity signature of the active cursor visual (changes on shape switch or cursor surface commit).
+    fn cursorSig(self: *const Compositor) u64 {
+        if (self.cursor_hidden) return 0;
+        return switch (self.nc.wl.activeCursor(self.ptr_client)) {
+            .hidden => 0,
+            .shape => |s| 1 + (@as(u64, s) << 1),
+            .surface => |cs| (1 << 63) | (@as(u64, cs.surface_idx) << 40) ^ cs.commit_count ^ (@as(u64, @as(u32, @bitCast(cs.hotspot_x))) << 16) ^ @as(u32, @bitCast(cs.hotspot_y)),
+        };
+    }
+
+    /// Emit the active macOS cursor shape or client cursor surface into `list`.
+    fn composeCursor(self: *const Compositor, list: *dl.DrawList, scale: f32) void {
+        if (self.cursor_hidden) return;
+        switch (self.nc.wl.activeCursor(self.ptr_client)) {
+            .hidden => {},
+            .shape => |s| list.addCursorShape(s, self.nc.cursor_x, self.nc.cursor_y, self.cursor_size_pt, scale),
+            .surface => |cs| {
+                const x = @round((self.nc.cursor_x - @as(f32, @floatFromInt(cs.hotspot_x))) * scale);
+                const y = @round((self.nc.cursor_y - @as(f32, @floatFromInt(cs.hotspot_y))) * scale);
+                const w = @max(1.0, @round(cs.logical_w * scale));
+                const h = @max(1.0, @round(cs.logical_h * scale));
+                list.addCursorSurface(cs.surface_idx, .{ .x = x, .y = y, .w = w, .h = h });
+            },
         }
-        const u = dl.arrowUnit(@floatFromInt(xcursor.targetPx(xcursor.envSize(), scale)));
-        return .{ .x = x, .y = y, .w = @intFromFloat(dl.arrow_w * u), .h = @intFromFloat(dl.arrow_h * u) };
+    }
+
+    /// The pointer's box in physical px at `scale` (its hotspot aligned to the cursor),
+    /// or null when it is hidden: typing/idle, or its client asked for no cursor.
+    fn cursorBox(self: *const Compositor, scale: f32) ?scene_mod.Rect {
+        if (self.cursor_hidden) return null;
+        return switch (self.nc.wl.activeCursor(self.ptr_client)) {
+            .hidden => null,
+            .shape => |s| blk: {
+                const r = dl.cursor_atlas.shapeRect(s, self.nc.cursor_x, self.nc.cursor_y, self.cursor_size_pt, scale);
+                break :blk .{ .x = @intFromFloat(r[0]), .y = @intFromFloat(r[1]), .w = @intFromFloat(r[2]), .h = @intFromFloat(r[3]) };
+            },
+            .surface => |cs| .{
+                .x = @intFromFloat(@round((self.nc.cursor_x - @as(f32, @floatFromInt(cs.hotspot_x))) * scale)),
+                .y = @intFromFloat(@round((self.nc.cursor_y - @as(f32, @floatFromInt(cs.hotspot_y))) * scale)),
+                .w = @intFromFloat(@max(1.0, @round(cs.logical_w * scale))),
+                .h = @intFromFloat(@max(1.0, @round(cs.logical_h * scale))),
+            },
+        };
     }
 
     /// The pointer into `list` over `box` (cursorBox at `scale`).
@@ -1167,6 +1198,12 @@ pub const Compositor = struct {
             if (s.commit_count == self.surf_commit_seen[i]) continue;
             self.surf_commit_seen[i] = s.commit_count;
             const w = self.windowOfSurface(@intCast(i)) orelse {
+                // Cursor surface commits only damage the cursor box above glass panes.
+                if (wl.cursor_surface_idx != null and wl.cursor_surface_idx.? == @as(u16, @intCast(i))) {
+                    if (self.cursor_drawn) |old| self.scene.addTopDamage(old);
+                    if (self.cursorBox(self.scale)) |cur| self.scene.addTopDamage(cur);
+                    continue;
+                }
                 self.scene.markFullDamage();
                 continue;
             };

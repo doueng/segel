@@ -14,6 +14,7 @@ const ui = @import("../render/ui.zig");
 const geo = @import("../render/scene_malm.zig");
 const limits = @import("../limits.zig");
 const math = @import("draw_list_math_malm.zig");
+pub const cursor_atlas = @import("cursor_atlas.zig");
 
 /// Liquid Glass look (render/scene.malm), the same values gpu.zig takes.
 pub const GlassParams = geo.GlassParams;
@@ -42,6 +43,8 @@ pub const TexSource = union(enum) {
     /// The pointer's image (premultiplied ARGB), as the executor holds it
     /// (OutputRenderer.setCursorImage): the XCursor theme's `default`.
     cursor,
+    /// Built-in high-DPI macOS cursor atlas (cursor_atlas.zig, 384x256 ARGB8888).
+    cursor_atlas,
 };
 
 pub const RectCmd = struct {
@@ -309,6 +312,31 @@ pub const DrawList = struct {
     /// A mapped Wayland surface's last committed buffer, scaled into `win`.
     pub fn addSurface(self: *DrawList, surface_idx: u16, win: Rect, has_alpha: bool, radius: f32) void {
         self.addTexture(.{ .src = .{ .surface = surface_idx }, .rect = win, .has_alpha = has_alpha, .radius = radius, .clip = win });
+    }
+
+    /// Built-in macOS Retina cursor shape (`wp_cursor_shape_v1` 1..34) centered on
+    /// its hotspot at logical `(cx, cy)`, logical size `size_pt`, at `scale`.
+    pub fn addCursorShape(self: *DrawList, shape: u32, cx: f32, cy: f32, size_pt: f32, scale: f32) void {
+        const sp = cursor_atlas.specForShape(shape);
+        const r = cursor_atlas.shapeRect(shape, cx, cy, size_pt, scale);
+        self.addTexture(.{
+            .src = .cursor_atlas,
+            .rect = .{ .x = r[0], .y = r[1], .w = r[2], .h = r[3] },
+            .uv = cursor_atlas.glyphUv(sp.glyph),
+            .has_alpha = true,
+            .clip = self.output(),
+        });
+    }
+
+    /// Client-supplied cursor surface (`wl_pointer.set_cursor`), already positioned
+    /// in physical pixels with its hotspot aligned to the pointer.
+    pub fn addCursorSurface(self: *DrawList, surface_idx: u16, rect: Rect) void {
+        self.addTexture(.{
+            .src = .{ .surface = surface_idx },
+            .rect = rect,
+            .has_alpha = true,
+            .clip = self.output(),
+        });
     }
 
     /// segel's pointer at (x, y) physical px, its tip there: the arrow,

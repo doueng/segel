@@ -665,6 +665,8 @@ const RealGpu = struct {
     wp_tex: u32 = 0,
     /// The pointer's image (setCursorImage), the `.cursor` texture source.
     cursor_tex: u32 = 0,
+    /// Built-in macOS SDF cursor atlas (ensureCursorAtlas), the `.cursor_atlas` texture source.
+    cursor_atlas_tex: u32 = 0,
     surfaces: [MAX_SURFACES]SurfTex = @splat(.{}),
     glyph_verts: [GLYPH_BATCH * 6 * 8]f32 = undefined,
     scratch: ?[]u8 = null,
@@ -743,6 +745,8 @@ const RealGpu = struct {
             for (&self.panes) |*pn| freePane(pn);
             self.invalidateGlass();
             if (self.wp_tex != 0) GlApi.glDeleteTextures(1, &self.wp_tex);
+            if (self.cursor_tex != 0) GlApi.glDeleteTextures(1, &self.cursor_tex);
+            if (self.cursor_atlas_tex != 0) GlApi.glDeleteTextures(1, &self.cursor_atlas_tex);
             self.wp_tex = 0;
             if (self.cursor_tex != 0) GlApi.glDeleteTextures(1, &self.cursor_tex);
             self.cursor_tex = 0;
@@ -1104,6 +1108,10 @@ const RealGpu = struct {
                     },
                     .wallpaper => name = self.wp_tex,
                     .cursor => name = self.cursor_tex,
+                    .cursor_atlas => {
+                        self.ensureCursorAtlas();
+                        name = self.cursor_atlas_tex;
+                    },
                 }
                 if (name == 0) return false;
                 const p = if (external) &self.p_ext else &self.p_tex;
@@ -1421,6 +1429,20 @@ const RealGpu = struct {
         return self.cursor_tex != 0;
     }
 
+    fn ensureCursorAtlas(self: *RealGpu) void {
+        if (self.cursor_atlas_tex != 0) return;
+        const px = dl.cursor_atlas.sharedPixels();
+        if (px.len == 0) return;
+        const rgba = std.heap.page_allocator.alloc(u8, px.len * 4) catch return;
+        defer std.heap.page_allocator.free(rgba);
+        for (px, 0..) |w, i| {
+            rgba[i * 4] = @truncate((w >> 16) & 0xFF);
+            rgba[i * 4 + 1] = @truncate((w >> 8) & 0xFF);
+            rgba[i * 4 + 2] = @truncate(w & 0xFF);
+            rgba[i * 4 + 3] = @truncate((w >> 24) & 0xFF);
+        }
+        self.cursor_atlas_tex = uploadRgbaTex(dl.cursor_atlas.ATLAS_W, dl.cursor_atlas.ATLAS_H, rgba.ptr);
+    }
     fn pushGlyph(self: *RealGpu, i: usize, gc: dl.GlyphCmd) void {
         const x0 = gc.rect.x;
         const y0 = gc.rect.y;

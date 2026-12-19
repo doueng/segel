@@ -268,6 +268,7 @@ pub const SurfaceState = struct {
     viewport_dst_h: i32 = -1,
     window_geom: clip.Box = .{},
     has_window_geom: bool = false,
+    buffer_scale: i32 = 1,
 };
 
 pub const Surface = struct {
@@ -276,6 +277,8 @@ pub const Surface = struct {
     obj_id: u32 = 0,
     pending: SurfaceState = .{},
     current: SurfaceState = .{},
+    buf_w: i32 = 0,
+    buf_h: i32 = 0,
     commit_count: u64 = 0,
     /// The surface has committed and been entered on every output its
     /// client bound (outputs mirror one layout: each shows every surface).
@@ -1154,6 +1157,12 @@ pub const NativeWaylandServer = struct {
     /// wp_cursor_shape_device_v1.set_shape: the shape the pointer's client asked for.
     cursor_shape: u32 = 1, // default
     cursor_shape_client: ?u16 = null,
+    /// Client-supplied cursor surface from wl_pointer.set_cursor(serial, surface, hx, hy).
+    cursor_mode: CursorMode = .shape,
+    cursor_surface_idx: ?u16 = null,
+    cursor_surface_client: ?u16 = null,
+    cursor_hotspot_x: i32 = 0,
+    cursor_hotspot_y: i32 = 0,
     /// The client whose last wl_pointer.set_cursor had no surface: it hides
     /// the pointer while it has pointer focus (mpv, games, typing in a
     /// terminal); cleared by its next set_cursor or set_shape, or on enter.
@@ -1361,12 +1370,23 @@ pub const NativeWaylandServer = struct {
 
     /// Hand the commit hook what `buffer_obj_id` shows on surface `surface_idx`.
     fn reportCommit(self: *NativeWaylandServer, cl: *Client, surface_idx: u16, buffer_obj_id: u32) void {
-        if (self.commit_hook.func == null) return;
-        if (buffer_obj_id == 0) return self.commit_hook.call(surface_idx, .none);
+        if (buffer_obj_id == 0) {
+            if (surface_idx < self.surfaces.len) {
+                self.surfaces[surface_idx].buf_w = 0;
+                self.surfaces[surface_idx].buf_h = 0;
+            }
+            if (self.commit_hook.func != null) self.commit_hook.call(surface_idx, .none);
+            return;
+        }
         const ent = cl.findObj(buffer_obj_id) orelse return;
         if (ent.kind != .buffer or ent.slot_idx >= self.buffers.len) return;
         const b = &self.buffers[ent.slot_idx];
         if (!b.used) return;
+        if (surface_idx < self.surfaces.len) {
+            self.surfaces[surface_idx].buf_w = b.width;
+            self.surfaces[surface_idx].buf_h = b.height;
+        }
+        if (self.commit_hook.func == null) return;
         switch (b.kind) {
             .dmabuf => self.commit_hook.call(surface_idx, .{ .dmabuf = b }),
             .shm => {
@@ -1722,10 +1742,62 @@ pub const NativeWaylandServer = struct {
         self.emitKeyboardModifiers(ci, depressed, latched, locked, group);
     }
 
+    /// Active cursor visual mode for the pointer's client.
+    pub const CursorMode = enum(u8) { shape, surface, hidden };
+
+    /// Resolved cursor representation for compositing.
+    pub const ActiveCursor = union(enum) {
+        hidden,
+        shape: u32,
+        surface: struct {
+            surface_idx: u16,
+            hotspot_x: i32,
+            hotspot_y: i32,
+            logical_w: f32,
+            logical_h: f32,
+            commit_count: u64,
+        },
+    };
+
     /// Client `ci` hid the pointer (wl_pointer.set_cursor with no surface).
     pub fn cursorHiddenBy(self: *const NativeWaylandServer, ci: ?usize) bool {
         const c = ci orelse return false;
         return self.cursor_none_client != null and self.cursor_none_client.? == c;
+    }
+
+    /// Resolve how the cursor should be drawn while client `ci` has pointer focus.
+    pub fn activeCursor(self: *const NativeWaylandServer, ci: ?usize) ActiveCursor {
+        const c = ci orelse return .{ .shape = 1 };
+        if (self.cursorHiddenBy(c)) return .hidden;
+        if (self.cursor_mode == .surface and self.cursor_surface_client != null and self.cursor_surface_client.? == c) {
+            if (self.cursor_surface_idx) |sidx| {
+                if (sidx < self.surfaces.len and self.surfaces[sidx].used) {
+                    const s = &self.surfaces[sidx];
+                    if (s.buf_w > 0 and s.buf_h > 0) {
+                        const lw: f32 = if (s.current.viewport_dst_w > 0)
+                            @floatFromInt(s.current.viewport_dst_w)
+                        else
+                            @as(f32, @floatFromInt(s.buf_w)) / @as(f32, @floatFromInt(@max(s.current.buffer_scale, 1)));
+                        const lh: f32 = if (s.current.viewport_dst_h > 0)
+                            @floatFromInt(s.current.viewport_dst_h)
+                        else
+                            @as(f32, @floatFromInt(s.buf_h)) / @as(f32, @floatFromInt(@max(s.current.buffer_scale, 1)));
+                        return .{ .surface = .{
+                            .surface_idx = sidx,
+                            .hotspot_x = self.cursor_hotspot_x,
+                            .hotspot_y = self.cursor_hotspot_y,
+                            .logical_w = lw,
+                            .logical_h = lh,
+                            .commit_count = s.commit_count,
+                        } };
+                    }
+                }
+            }
+        }
+        if (self.cursor_shape_client != null and self.cursor_shape_client.? == c) {
+            return .{ .shape = self.cursor_shape };
+        }
+        return .{ .shape = 1 };
     }
 
     pub fn sendPointerEnter(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32, sx: f32, sy: f32) void {
@@ -1734,6 +1806,15 @@ pub const NativeWaylandServer = struct {
         const ptr_id = cl.findFirstObjOfKind(.pointer) orelse return;
         // A client sets its cursor anew on every enter (wl_pointer.enter).
         if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
+        if (self.cursor_surface_client == null or self.cursor_surface_client.? != ci) {
+            self.cursor_mode = .shape;
+            self.cursor_surface_idx = null;
+            self.cursor_surface_client = null;
+        }
+        if (self.cursor_shape_client == null or self.cursor_shape_client.? != ci) {
+            self.cursor_shape = 1;
+            self.cursor_shape_client = null;
+        }
         var w: WlWriter = .{};
         w.putU32(self.nextSerial());
         w.putU32(surface_obj_id);
@@ -2389,6 +2470,11 @@ pub const NativeWaylandServer = struct {
             if (!t.committed) t.* = .{} else t.obj_id = 0;
         };
         if (self.cursor_shape_client == ci16) self.cursor_shape_client = null;
+        if (self.cursor_surface_client == ci16) {
+            self.cursor_surface_client = null;
+            self.cursor_surface_idx = null;
+            self.cursor_mode = .shape;
+        }
         if (self.cursor_none_client == ci16) self.cursor_none_client = null;
         if (self.pending_activation) |pa| if (pa.client_idx == ci16) {
             self.pending_activation = null;
@@ -3233,6 +3319,9 @@ pub const NativeWaylandServer = struct {
                         .reject, .hold => {},
                         .apply => |rel| self.applyCommit(ci, slot_idx, takePending(surf), rel),
                     },
+                    8 => { // set_buffer_scale(scale)
+                        surf.pending.buffer_scale = @max(readI32(body, &pos) orelse 1, 1);
+                    },
                     else => {},
                 }
             },
@@ -3446,7 +3535,27 @@ pub const NativeWaylandServer = struct {
                 0 => { // set_cursor(serial, surface, hotspot_x, hotspot_y)
                     _ = readU32(body, &pos) orelse return; // serial
                     const surf = readU32(body, &pos) orelse return;
-                    if (surf == 0) self.cursor_none_client = @intCast(ci) else if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
+                    const hx = readI32(body, &pos) orelse 0;
+                    const hy = readI32(body, &pos) orelse 0;
+                    if (surf == 0) {
+                        self.cursor_none_client = @intCast(ci);
+                        self.cursor_mode = .hidden;
+                        if (self.cursor_surface_client != null and self.cursor_surface_client.? == ci) {
+                            self.cursor_surface_idx = null;
+                            self.cursor_surface_client = null;
+                        }
+                    } else {
+                        if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
+                        if (cl.findObj(surf)) |so| {
+                            if (so.kind == .surface and so.slot_idx < self.surfaces.len) {
+                                self.cursor_mode = .surface;
+                                self.cursor_surface_idx = so.slot_idx;
+                                self.cursor_surface_client = @intCast(ci);
+                                self.cursor_hotspot_x = hx;
+                                self.cursor_hotspot_y = hy;
+                            }
+                        }
+                    }
                 },
                 1 => destroyObj(cl, obj_id), // release
                 else => {},
@@ -3924,6 +4033,11 @@ pub const NativeWaylandServer = struct {
                     if (shape < 1 or shape > 34) return postError(cl, obj_id, 1, "invalid shape");
                     self.cursor_shape = shape;
                     self.cursor_shape_client = @intCast(ci);
+                    self.cursor_mode = .shape;
+                    if (self.cursor_surface_client != null and self.cursor_surface_client.? == ci) {
+                        self.cursor_surface_idx = null;
+                        self.cursor_surface_client = null;
+                    }
                     if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
                 },
                 else => {},
