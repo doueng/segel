@@ -16,3 +16,4 @@ pub const BTN_MIDDLE = m.BTN_MIDDLE;
 pub const TapButtonMap = m.TapButtonMap;
 pub const DragLock = m.DragLock;
 pub const Config = m.Config;
+pub const CursorConfig = m.CursorConfig;

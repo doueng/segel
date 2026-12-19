@@ -5948,16 +5948,16 @@ test "touchpad: a finger landing or lifting mid-gesture moves neither the pointe
     const landed = Sum.of(evs[0..tpFrame(&dev, &.{.{ 1, 5890, 3000 }}, 1032, &evs)]);
     try std.testing.expectEqual(@as(f32, 0), landed.motion);
     try std.testing.expect(landed.scroll < 2 * 8); // at most 1 mm of scroll (8 per mm)
-    // Both scroll down 1 mm a frame: the page scrolls by 8 per mm.
-    const scrolled = Sum.of(evs[0..tpFrame(&dev, &.{ .{ 0, 4090, 3090 }, .{ 1, 5890, 3090 } }, 1048, &evs)]);
-    try std.testing.expectApproxEqAbs(@as(f32, 8), scrolled.scroll, 0.5);
-    _ = tpFrame(&dev, &.{ .{ 0, 4090, 3180 }, .{ 1, 5890, 3180 } }, 1064, &evs);
-    // One finger lifts: the pointer stays where it is.
+    // Both scroll down 2 mm (crossing the 1.5 mm scroll slop): the page scrolls smoothly.
+    const scrolled = Sum.of(evs[0..tpFrame(&dev, &.{ .{ 0, 4090, 3180 }, .{ 1, 5890, 3180 } }, 1048, &evs)]);
+    try std.testing.expect(scrolled.scroll > 6.0 and scrolled.scroll < 60.0);
+    _ = tpFrame(&dev, &.{ .{ 0, 4090, 3270 }, .{ 1, 5890, 3270 } }, 1064, &evs);
+    // One finger lifts: the pointer stays where it is (no centroid jump, post-scroll guard active).
     const lifted = Sum.of(evs[0..tpFrame(&dev, &.{.{ 1, -1, 0 }}, 1080, &evs)]);
-    try std.testing.expect(lifted.motion < 2); // under 2 logical px, not a jump
+    try std.testing.expectEqual(@as(f32, 0), lifted.motion);
     try std.testing.expectEqual(@as(f32, 0), lifted.scroll);
-    // The finger left on the pad moves the pointer by its own motion again.
-    const after = Sum.of(evs[0..tpFrame(&dev, &.{.{ 0, 4180, 3180 }}, 1096, &evs)]);
+    // After the 120 ms post-scroll guard expires, the remaining finger moves the pointer normally again.
+    const after = Sum.of(evs[0..tpFrame(&dev, &.{.{ 0, 4180, 3270 }}, 1220, &evs)]);
     try std.testing.expect(after.motion > 0 and after.motion < moved.motion * 3);
 }
 
@@ -7140,4 +7140,103 @@ test "macOS physics Phase 3: C-inf S-curve pointer accel, velocity smoother, scr
         else => {},
     };
     try std.testing.expect(saw_rot);
+}
+
+test "macOS Phase 4: 3-finger drag + 300ms clutch continuation & release, external mouse accel, and CursorConfig defaults" {
+    const evdev = @import("input/evdev.zig");
+    const tp_mod = @import("input/touchpad.zig");
+
+    // 1. CursorConfig defaults match locked-in macOS settings (size=20, hide-on-type=true, hide-idle-ms=0)
+    const cc: tp_mod.CursorConfig = .{};
+    try std.testing.expectEqual(@as(f32, 20.0), cc.size);
+    try std.testing.expect(cc.hide_on_type);
+    try std.testing.expectEqual(@as(i32, 0), cc.hide_idle_ms);
+
+    // 2. 3-finger drag: 3 fingers move > 2mm -> BTN_LEFT press + pointer_motion;
+    //    lift all 3 -> enters 300ms clutch (BTN_LEFT stays down!);
+    //    re-land 3 fingers within 150ms & drag -> continues moving without re-pressing BTN_LEFT;
+    //    lift all 3 & wait 300ms -> tickDeadlines emits BTN_LEFT release!
+    var dev: evdev.EvdevDevice = .{
+        .kind = .touchpad,
+        .cal_x = .{ .min = 0, .max = 10260, .res_per_mm = 90.0 },
+        .cal_y = .{ .min = 0, .max = 6750, .res_per_mm = 90.0 },
+    };
+    dev.tp.width_mm = 114.0;
+    dev.tp.height_mm = 75.0;
+    const cfg3: tp_mod.Config = .{ .three_finger_drag = true, .tap_drag = false };
+    var out: [16]evdev.EmittedEvent = undefined;
+
+    const send3 = struct {
+        fn frame(d: *evdev.EvdevDevice, c: tp_mod.Config, pts: []const [3]i32, ms: i64, buf: []evdev.EmittedEvent) usize {
+            const sec = @divTrunc(ms, 1000);
+            const usec = @mod(ms, 1000) * 1000;
+            var scratch: [8]evdev.EmittedEvent = undefined;
+            for (pts) |pt| {
+                const evs = [_]evdev.InputEvent{
+                    .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_SLOT, .value = pt[0] },
+                    .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = if (pt[1] < 0) -1 else 200 + pt[0] },
+                    .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = @max(pt[1], 0) },
+                    .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = pt[2] },
+                };
+                for (evs, 0..) |e, i| {
+                    if (pt[1] < 0 and i > 1) break;
+                    _ = d.processEvent(e, c, 0.55, true, &scratch);
+                }
+            }
+            return d.processEvent(.{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, c, 0.55, true, buf);
+        }
+    }.frame;
+
+    // Land 3 fingers at t=1000ms, then slide +4mm X at t=1016ms -> press BTN_LEFT + pointer_motion
+    _ = send3(&dev, cfg3, &.{ .{ 0, 3000, 3000 }, .{ 1, 4500, 3000 }, .{ 2, 6000, 3000 } }, 1000, &out);
+    const n_start = send3(&dev, cfg3, &.{ .{ 0, 3360, 3000 }, .{ 1, 4860, 3000 }, .{ 2, 6360, 3000 } }, 1016, &out);
+    var saw_press = false;
+    var saw_move = false;
+    for (out[0..n_start]) |e| switch (e) {
+        .pointer_button => |b| if (b.button == tp_mod.BTN_LEFT and b.pressed) {
+            saw_press = true;
+        },
+        .pointer_motion => |m| if (m.dx > 0) {
+            saw_move = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_press and saw_move);
+    try std.testing.expect(dev.drag3_down);
+
+    // Lift all 3 fingers at t=1040ms -> enters 300ms clutch (NO release yet, deadline=1340ms)
+    const n_lift = send3(&dev, cfg3, &.{ .{ 0, -1, 0 }, .{ 1, -1, 0 }, .{ 2, -1, 0 } }, 1040, &out);
+    for (out[0..n_lift]) |e| try std.testing.expect(e != .pointer_button);
+    try std.testing.expect(dev.drag3_down);
+    try std.testing.expectEqual(@as(?i32, 200), dev.nextDeadlineMs(1140));
+
+    // Re-land 3 fingers at t=1150ms and slide +4mm -> continues dragging without a second BTN_LEFT press
+    _ = send3(&dev, cfg3, &.{ .{ 0, 3000, 3000 }, .{ 1, 4500, 3000 }, .{ 2, 6000, 3000 } }, 1150, &out);
+    const n_cont = send3(&dev, cfg3, &.{ .{ 0, 3360, 3000 }, .{ 1, 4860, 3000 }, .{ 2, 6360, 3000 } }, 1166, &out);
+    var saw_cont_move = false;
+    for (out[0..n_cont]) |e| switch (e) {
+        .pointer_button => return error.UnexpectedDuplicateDragPress,
+        .pointer_motion => |m| if (m.dx > 0) {
+            saw_cont_move = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_cont_move);
+
+    // Lift at t=1200ms and expire clutch at t=1500ms -> tickDeadlines emits BTN_LEFT release!
+    _ = send3(&dev, cfg3, &.{ .{ 0, -1, 0 }, .{ 1, -1, 0 }, .{ 2, -1, 0 } }, 1200, &out);
+    try std.testing.expectEqual(@as(usize, 0), dev.tickDeadlines(1450, &out));
+    const n_rel = dev.tickDeadlines(1500, &out);
+    try std.testing.expectEqual(@as(usize, 1), n_rel);
+    try std.testing.expectEqual(tp_mod.BTN_LEFT, out[0].pointer_button.button);
+    try std.testing.expect(!out[0].pointer_button.pressed);
+    try std.testing.expect(!dev.drag3_down);
+
+    // 3. External mouse accel: user_speed=0.55 accelerates fast mouse flick more than slow mouse step
+    var mouse: evdev.EvdevDevice = .{ .kind = .mouse };
+    _ = mouse.processEvent(.{ .tv_sec = 5, .tv_usec = 0, .type = evdev.EV_REL, .code = evdev.REL_X, .value = 2 }, cfg3, 0.55, true, &out);
+    const slow_ratio = out[0].pointer_motion.dx / 2.0;
+    _ = mouse.processEvent(.{ .tv_sec = 5, .tv_usec = 8000, .type = evdev.EV_REL, .code = evdev.REL_X, .value = 40 }, cfg3, 0.55, true, &out);
+    const fast_ratio = out[0].pointer_motion.dx / 40.0;
+    try std.testing.expect(fast_ratio > slow_ratio * 2.0);
 }

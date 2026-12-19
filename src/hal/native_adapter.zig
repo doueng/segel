@@ -227,6 +227,9 @@ pub const Compositor = struct {
     cursor_last_move_ms: i64 = 0,
     cursor_hidden: bool = false,
     cursor_size_pt: f32 = 20.0,
+    cursor_hide_on_type: bool = true,
+    cursor_hide_idle_ms: i64 = 0,
+    cursor_reveal_dist: f32 = 0.0,
     /// The pointer's box (physical px) in the last composed frame, null when
     /// none was drawn: where the next frame repaints when it moves or hides.
     cursor_drawn: ?scene_mod.Rect = null,
@@ -463,7 +466,7 @@ pub const Compositor = struct {
             self.layoutFlipped();
         }
         self.idle_inhibited = self.nc.wl.idleInhibited();
-        if (!self.cursor_hidden and now - self.cursor_last_move_ms >= limits.cursor_hide_ms) self.cursor_hidden = true;
+        if (!self.cursor_hidden and self.cursor_hide_idle_ms > 0 and now - self.cursor_last_move_ms >= self.cursor_hide_idle_ms) self.cursor_hidden = true;
         // The pointer moved, changed shape/surface, hid or showed:
         // a frame repaints its old and new box (onCompose).
         if (!rectEql(self.cursorBox(self.scale), self.cursor_drawn) or self.cursorSig() != self.cursor_drawn_sig) self.scheduleDamaged();
@@ -1306,7 +1309,14 @@ pub const Compositor = struct {
         self.nc.wl.notifyActivity(nowMs());
         const t = timeMs();
         for (events) |ev| switch (ev) {
-            .key => |k| self.dispatchKeyDecision(k.mods, k.evdev_code, k.pressed, false, t, k.keysym, k.codepoint),
+            .key => |k| {
+                if (self.cursor_hide_on_type and k.pressed and !evdev.isModifierKey(k.evdev_code)) {
+                    self.cursor_hidden = true;
+                    self.cursor_reveal_dist = 0.0;
+                    if (self.cursor_drawn != null) self.scheduleDamaged();
+                }
+                self.dispatchKeyDecision(k.mods, k.evdev_code, k.pressed, false, t, k.keysym, k.codepoint);
+            },
             .pointer_motion => |m| self.pointerMotion(m.dx, m.dy, t),
             .pointer_button => |b| self.handlePointerButton(t, b.button, b.pressed),
             .scroll => |s| {
@@ -1488,11 +1498,19 @@ pub const Compositor = struct {
     fn showCursor(self: *Compositor) void {
         self.cursor_last_move_ms = nowMs();
         self.cursor_hidden = false;
+        self.cursor_reveal_dist = 0.0;
     }
 
     /// Move the cursor to (X, Y) logical and give the pointer to what is under it.
     fn moveCursor(self: *Compositor, x: f32, y: f32, time_ms: u32) void {
-        self.showCursor();
+        const dx = x - self.nc.cursor_x;
+        const dy = y - self.nc.cursor_y;
+        if (self.cursor_hidden) {
+            self.cursor_reveal_dist += @sqrt(dx * dx + dy * dy);
+            if (self.cursor_reveal_dist >= 2.0) self.showCursor();
+        } else {
+            self.cursor_last_move_ms = nowMs();
+        }
         self.nc.cursor_x = std.math.clamp(x, 0, @as(f32, @floatFromInt(self.logicalW())));
         self.nc.cursor_y = std.math.clamp(y, 0, @as(f32, @floatFromInt(self.logicalH())));
         self.updatePointerFocus(time_ms);
@@ -1775,11 +1793,21 @@ pub const Compositor = struct {
     pub fn setTouchpad(self: *Compositor, t: touchpad_mod.Config) u32 {
         self.touchpad = t;
         self.nc.tp_cfg = t;
+        self.nc.user_speed = t.pointer_speed;
+        self.nc.natural_scroll = t.natural_scroll;
         var n: u32 = 0;
         for (self.nc.evdev_mgr.slots) |s| {
             if (s.used and s.dev.kind == .touchpad) n += 1;
         }
         return n;
+    }
+
+    /// Cursor aesthetics and hiding settings (set-cursor!).
+    pub fn setCursor(self: *Compositor, c: touchpad_mod.CursorConfig) void {
+        self.cursor_size_pt = std.math.clamp(c.size, 12.0, 48.0);
+        self.cursor_hide_on_type = c.hide_on_type;
+        self.cursor_hide_idle_ms = @max(@as(i64, c.hide_idle_ms), 0);
+        self.scheduleDamaged();
     }
 
     // ---- views (hal/types.zig) ----

@@ -1,7 +1,7 @@
-;; Touchpad settings segel gives libinput, in Malm (T505). build.zig compiles
-;; this with malm emit-module into touchpad_malm.zig, which input/touchpad.zig
-;; re-exports; input/touchpad_ref.zig keeps the hand-written Zig this
-;; replaced, the oracle of tests.zig's differential test.
+;; Touchpad and cursor settings segel uses (set from init.clj with
+;; set-touchpad! and set-cursor!), in Malm (T505). build.zig compiles this with
+;; malm emit-module into touchpad_malm.zig, which input/touchpad.zig re-exports;
+;; input/touchpad_ref.zig keeps the hand-written Zig oracle for tests.zig.
 ;;
 ;; Tap to click follows libinput's button map: with :lrm (the default) one
 ;; finger taps a left click, two a right click and three a middle click; :lmr
@@ -18,14 +18,53 @@
 ;; (timeout) or until the next tap (sticky).
 (defenum DragLock [:off :timeout :sticky])
 
-;; tap: tap to click. tap-button-map: which button a two- and a three-finger
-;; tap send. tap-drag: tap, then touch and move, to drag. dwt: disable the
-;; touchpad while typing.
-(defstruct Config [^bool tap ^TapButtonMap tap-button-map ^bool tap-drag ^DragLock drag-lock ^bool dwt]
-  {:defaults {:tap true :tap-button-map :lrm :tap-drag true :drag-lock :off :dwt true}
+;; Touchpad & pointer settings (macOS-compatible).
+;; tap: tap to click. tap-button-map: button mapping for 2f/3f taps & clickfinger.
+;; tap-drag: tap then drag. drag-lock: tap-drag release policy. dwt: disable while typing.
+;; three-finger-drag: macOS 3-finger drag (with 300ms clutch; swipes move to 4 fingers).
+;; natural-scroll: macOS content-follows-fingers scroll direction.
+;; pointer-speed: macOS tracking speed slider (0.0..1.0, default 0.55).
+;; scroll-speed: scroll sensitivity multiplier (0.2..4.0, default 1.0).
+;; scroll-axis-lock: dominant-axis vertical/horizontal scroll rail.
+;; dwt-ms: full-pad disable-while-typing window in ms (default 250).
+(defstruct Config
+  [^bool tap
+   ^TapButtonMap tap-button-map
+   ^bool tap-drag
+   ^DragLock drag-lock
+   ^bool dwt
+   ^bool three-finger-drag
+   ^bool natural-scroll
+   ^f32 pointer-speed
+   ^f32 scroll-speed
+   ^bool scroll-axis-lock
+   ^i32 dwt-ms]
+  {:defaults {:tap true
+              :tap-button-map :lrm
+              :tap-drag true
+              :drag-lock :off
+              :dwt true
+              :three-finger-drag false
+              :natural-scroll true
+              :pointer-speed 0.55f32
+              :scroll-speed 1.0f32
+              :scroll-axis-lock true
+              :dwt-ms 250i32}
    :methods {:tapButton tap-button}})
 
-;; The button libinput sends for a FINGERS-finger tap under this config, or
+;; Cursor appearance and hiding settings (set-cursor!).
+;; size: logical height in pt (default 20).
+;; hide-on-type: macOS NSCursor.setHiddenUntilMouseMoves on non-modifier key press.
+;; hide-idle-ms: optional idle hide timeout in ms (0 = disabled, matching macOS).
+(defstruct CursorConfig
+  [^f32 size
+   ^bool hide-on-type
+   ^i32 hide-idle-ms]
+  {:defaults {:size 20.0f32
+              :hide-on-type true
+              :hide-idle-ms 0i32}})
+
+;; The button libinput/segel sends for a FINGERS-finger tap under this config, or
 ;; nil when such a tap does not click.
 (defn ^:total ^(? u32) tap-button [^Config self ^u32 fingers]
   {:ensures {:disabled-nil (if (not (. self :tap)) (= % nil) true)}}

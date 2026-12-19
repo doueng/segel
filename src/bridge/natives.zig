@@ -236,6 +236,15 @@ fn setTouchpadF(args: []Value) E!Value {
     return Value.makeFix(@intCast(comp.setTouchpad(t)));
 }
 
+/// (set-cursor! {:size 20 :hide-on-type true :hide-idle-ms 0}): cursor size
+/// (logical pt) and macOS hide-on-type / idle-hide settings.
+fn setCursorF(args: []Value) E!Value {
+    try arity(args, 1, "set-cursor!");
+    const c = codecs.decodeCursorConfig(args[0]) catch return fail("segel.core/set-cursor!: invalid config", .{});
+    comp.setCursor(c);
+    return .true;
+}
+
 /// (tap! fingers): a FINGERS-finger touchpad tap as libinput sends it under the
 /// current settings, a press and release of the mapped button on the cursor's
 /// signals (for tests and scripts). Returns the button code (272 left, 273
@@ -1279,6 +1288,7 @@ pub fn define() !void {
     try defN(n, "remove-output!", removeOutputF);
     try defN(n, "gesture!", gestureF);
     try defN(n, "set-touchpad!", setTouchpadF);
+    try defN(n, "set-cursor!", setCursorF);
     try defN(n, "tap!", tapF);
     try defN(n, "scroll!", scrollF);
     try defN(n, "popup-state", popupStateF);

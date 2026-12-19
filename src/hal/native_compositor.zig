@@ -847,7 +847,7 @@ pub const NativeCompositor = struct {
     scene: scene_mod.Scene = .{},
 
     tp_cfg: touchpad.Config = .{},
-    user_speed: f32 = 0.0,
+    user_speed: f32 = 0.55,
     natural_scroll: bool = true,
     session_active: bool = true,
     running: bool = true,
@@ -1439,6 +1439,9 @@ pub const NativeCompositor = struct {
             // A held commit without an acquire eventfd (pre-6.6 kernel) is re-checked soon.
             var wait_ms = if (self.wl.heldCommits(true) > 0 and (timeout_ms < 0 or timeout_ms > 2)) 2 else timeout_ms;
             if (self.sao.state == .settling and (wait_ms < 0 or wait_ms > 50)) wait_ms = 50;
+            if (self.evdev_mgr.nextDeadlineMs(monoMs())) |dl_ms| {
+                if (wait_ms < 0 or wait_ms > dl_ms) wait_ms = dl_ms;
+            }
             const rc = linux.epoll_wait(self.epoll_fd, &evs, evs.len, wait_ms);
             if (@as(isize, @bitCast(rc)) > 0) {
                 stats.epoll_events = @intCast(rc);
@@ -1514,7 +1517,10 @@ pub const NativeCompositor = struct {
         // 3. Input events from evdev_mgr (only when session is active)
         if (self.session_active) {
             var in_buf: [64]evdev.EmittedEvent = undefined;
-            const n_in = self.evdev_mgr.pollEvents(0, self.tp_cfg, self.user_speed, self.natural_scroll, &in_buf);
+            var n_in = self.evdev_mgr.pollEvents(0, self.tp_cfg, self.user_speed, self.natural_scroll, &in_buf);
+            if (n_in < in_buf.len) {
+                n_in += self.evdev_mgr.tickDeadlines(monoMs(), in_buf[n_in..]);
+            }
             stats.input_events = n_in;
             if (n_in > 0) self.deliverInput(in_buf[0..n_in]);
         }

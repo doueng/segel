@@ -163,9 +163,12 @@ pub const EvdevDevice = struct {
     scroll_active_v: bool = false,
     scroll_active_h: bool = false,
     hold_active: bool = false,
+    drag3_down: bool = false,
+    drag3_clutch_deadline_ms: i64 = 0,
     pinch_angle_valid: bool = false,
     prev_pinch_angle_rad: f32 = 0.0,
     has_hi_res_wheel: bool = false,
+    last_mouse_ms: i64 = 0,
 
     // Keyboard state
     km: keymap.ModState = .{},
@@ -262,6 +265,15 @@ pub const EvdevDevice = struct {
                         var btn: u32 = ev.code;
                         if (self.kind == .touchpad and ev.code == gesture.btn_left) {
                             if (pressed) {
+                                // Cancel any active 3-finger drag clutch before handling a physical click.
+                                if (self.drag3_down) {
+                                    self.drag3_down = false;
+                                    self.drag3_clutch_deadline_ms = 0;
+                                    if (n < out.len) {
+                                        out[n] = .{ .pointer_button = .{ .button = gesture.btn_left, .pressed = false } };
+                                        n += 1;
+                                    }
+                                }
                                 // Physical click overrides DWT on non-ellipse contacts and cancels any pending tap.
                                 self.tp.tap_cancelled = true;
                                 self.tp.click_guard_until_ms = now_ms + gesture.click_guard_ms;
@@ -310,11 +322,25 @@ pub const EvdevDevice = struct {
                 }
             },
             EV_REL => {
-                if (ev.code == REL_X and n < out.len) {
-                    out[n] = .{ .pointer_motion = .{ .dx = @floatFromInt(ev.value), .dy = 0 } };
-                    n += 1;
-                } else if (ev.code == REL_Y and n < out.len) {
-                    out[n] = .{ .pointer_motion = .{ .dx = 0, .dy = @floatFromInt(ev.value) } };
+                if ((ev.code == REL_X or ev.code == REL_Y) and n < out.len) {
+                    const raw: f32 = @floatFromInt(ev.value);
+                    var scaled = raw;
+                    if (user_speed > 0.0) {
+                        const dt_ms = if (self.last_mouse_ms > 0 and now_ms > self.last_mouse_ms) @min(now_ms - self.last_mouse_ms, 50) else 8;
+                        self.last_mouse_ms = now_ms;
+                        // Approximate 1000 CPI mouse: counts/ms -> smooth macOS S-curve gain
+                        const v_cps = @abs(raw) / (@as(f32, @floatFromInt(@max(dt_ms, 1))) / 1000.0);
+                        const vn = v_cps / 1400.0;
+                        const v2 = vn * vn;
+                        const base = std.math.clamp(0.55 + user_speed * 1.15, 0.35, 2.2);
+                        const gain = base * (0.65 + 2.35 * (v2 / (v2 + 0.85)));
+                        scaled = raw * gain;
+                    }
+                    if (ev.code == REL_X) {
+                        out[n] = .{ .pointer_motion = .{ .dx = scaled, .dy = 0 } };
+                    } else {
+                        out[n] = .{ .pointer_motion = .{ .dx = 0, .dy = scaled } };
+                    }
                     n += 1;
                 } else if (ev.code == REL_WHEEL_HI_RES and n < out.len) {
                     self.has_hi_res_wheel = true;
@@ -401,7 +427,33 @@ pub const EvdevDevice = struct {
                     self.last_syn_ms = now_ms;
                     const dt_s: f32 = @as(f32, @floatFromInt(@min(dt_ms, 100))) / 1000.0;
                     const was = self.tp.gesture;
-                    const delta = gesture.commit_frame(&self.tp, now_ms, dt_s, user_speed, tp_cfg.dwt, natural_scroll);
+                    const delta = gesture.commit_frame_ex(
+                        &self.tp,
+                        now_ms,
+                        dt_s,
+                        user_speed,
+                        tp_cfg.scroll_speed,
+                        tp_cfg.dwt,
+                        @as(i64, tp_cfg.dwt_ms),
+                        natural_scroll,
+                        tp_cfg.scroll_axis_lock,
+                        tp_cfg.three_finger_drag,
+                    );
+                    // 3-finger drag clutch management:
+                    // - Lifting all fingers from drag_3f arms a 300ms clutch so the user can reposition.
+                    // - Touching down with 1/2/4 fingers or switching gesture releases BTN_LEFT immediately.
+                    if (self.drag3_down and delta.gesture != .drag_3f) {
+                        if (was == .drag_3f and delta.fingers == 0 and self.drag3_clutch_deadline_ms == 0) {
+                            self.drag3_clutch_deadline_ms = now_ms + gesture.drag_3f_clutch_ms;
+                        } else if ((delta.fingers > 0 and delta.fingers != 3) or (self.drag3_clutch_deadline_ms > 0 and now_ms >= self.drag3_clutch_deadline_ms)) {
+                            self.drag3_down = false;
+                            self.drag3_clutch_deadline_ms = 0;
+                            if (n < out.len) {
+                                out[n] = .{ .pointer_button = .{ .button = gesture.btn_left, .pressed = false } };
+                                n += 1;
+                            }
+                        }
+                    }
                     if (self.hold_active and delta.gesture != .hold_2f and n < out.len) {
                         self.hold_active = false;
                         out[n] = .{ .hold_end = .{ .cancelled = delta.gesture != .idle } };
@@ -436,6 +488,18 @@ pub const EvdevDevice = struct {
                             if (!self.hold_active and n < out.len) {
                                 self.hold_active = true;
                                 out[n] = .{ .hold_begin = .{ .fingers = delta.fingers } };
+                                n += 1;
+                            }
+                        },
+                        .drag_3f => {
+                            self.drag3_clutch_deadline_ms = 0;
+                            if (!self.drag3_down and n < out.len) {
+                                self.drag3_down = true;
+                                out[n] = .{ .pointer_button = .{ .button = gesture.btn_left, .pressed = true } };
+                                n += 1;
+                            }
+                            if ((delta.dx != 0 or delta.dy != 0) and n < out.len) {
+                                out[n] = .{ .pointer_motion = .{ .dx = delta.dx, .dy = delta.dy } };
                                 n += 1;
                             }
                         },
@@ -500,6 +564,29 @@ pub const EvdevDevice = struct {
             else => {},
         }
         return n;
+    }
+
+    /// Expire any timed touchpad state (e.g. 3-finger drag 300ms clutch) at `now_ms`.
+    pub fn tickDeadlines(self: *EvdevDevice, now_ms: i64, out: []EmittedEvent) usize {
+        if (self.drag3_down and self.drag3_clutch_deadline_ms > 0 and now_ms >= self.drag3_clutch_deadline_ms) {
+            self.drag3_down = false;
+            self.drag3_clutch_deadline_ms = 0;
+            if (out.len > 0) {
+                out[0] = .{ .pointer_button = .{ .button = gesture.btn_left, .pressed = false } };
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /// Milliseconds until this device's next active deadline, or null if none.
+    pub fn nextDeadlineMs(self: *const EvdevDevice, now_ms: i64) ?i32 {
+        if (self.drag3_down and self.drag3_clutch_deadline_ms > 0) {
+            const rem = self.drag3_clutch_deadline_ms - now_ms;
+            if (rem <= 0) return 0;
+            return @intCast(@min(rem, 1000));
+        }
+        return null;
     }
 
     /// Non-blocking drain of pending `InputEvent`s from `self.fd`.
@@ -752,6 +839,28 @@ pub const EvdevManager = struct {
                     self.removeDevice(idx);
                 }
             }
+        }
+        return total;
+    }
+
+    /// Earliest active touchpad deadline across all slots (ms), for epoll_wait timeout capping.
+    pub fn nextDeadlineMs(self: *const EvdevManager, now_ms: i64) ?i32 {
+        var best: ?i32 = null;
+        for (self.slots) |s| {
+            if (!s.used or s.paused) continue;
+            if (s.dev.nextDeadlineMs(now_ms)) |d| {
+                best = if (best) |b| @min(b, d) else d;
+            }
+        }
+        return best;
+    }
+
+    /// Emit any expired deadline events (e.g. 3-finger drag clutch release) across all slots.
+    pub fn tickDeadlines(self: *EvdevManager, now_ms: i64, out: []EmittedEvent) usize {
+        var total: usize = 0;
+        for (&self.slots) |*s| {
+            if (!s.used or s.paused or total >= out.len) continue;
+            total += s.dev.tickDeadlines(now_ms, out[total..]);
         }
         return total;
     }

@@ -2465,6 +2465,8 @@ pub const Compositor = struct {
         return n;
     }
 
+    pub fn setCursor(_: *Compositor, _: touchpad_mod.CursorConfig) void {}
+
     /// A FINGERS-finger tap as libinput reports it under the current settings: a
     /// press and release of the mapped button on the cursor's button signal, the
     /// path a real tap takes from wlroots' libinput backend (for tests and

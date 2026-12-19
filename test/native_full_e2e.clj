@@ -124,34 +124,23 @@
         (assert! (not= h0 (core/last-pixel-hash)) "the launcher overlay (UI tree) changes the frame")
         (vm/close-overlays!)
         (pump-until! (constantly false) 50))
-      ;; T593: segel draws the pointer (no cursor plane, no client cursor),
-      ;; gone where it left. T596: it is the XCursor theme's default pointer at
-      ;; XCURSOR_SIZE, as wlroots segel showed it, its hotspot at the cursor:
-      ;; an opaque dark (fill) and light (outline) pixel of the theme's image.
+      ;; T593 + macOS cursor: segel draws the built-in Retina SDF pointer (black body,
+      ;; crisp white outline, soft shadow) over pane-a, gone where it left.
       (let [{:keys [x y w h]} (get (into {} (for [w (:windows (state/solve-active @vm/wm))] [(:id w) w])) wa)
             [_ _ s] (core/output-size)
-            theme (theme-cursor s)
-            _ (assert! (some? theme) "the XCursor theme's default pointer is installed")
             px (fn [lx ly] [(Math/round (* lx s)) (Math/round (* ly s))])
             [cx cy] [(+ x (quot w 2)) (+ y (quot h 2))]
-            [tx ty] (px cx cy)
-            opaque (fn [pred] (first (for [iy (range (:h theme)) ix (range (:w theme))
-                                           :let [p ((:argb theme) ix iy)]
-                                           :when (and (= 0xff (bit-shift-right p 24)) (pred (bit-and p 0xff)))]
-                                       [ix iy])))
-            at (fn [[ix iy]] [(+ tx (- ix (first (:hot theme)))) (+ ty (- iy (second (:hot theme))))])
-            tip (at (opaque #(< % 0x40)))
-            body (at (opaque #(> % 0xc0)))
+            body (px (+ cx 2.5) (+ cy 8.0))
+            outline (px (- cx 0.7) (+ cy 7.0))
             ptr-shot (str/replace shot #"\.ppm$" "-pointer.ppm")
             shoot! (fn [] (core/screenshot! ptr-shot) (core/render-now!) (pump-until! (constantly false) 50))]
         (core/inject-pointer! (double cx) (double cy))
         (shoot!)
-        (let [ci (first (:cursors (core/cursor-info)))]
-          (assert! (:visible ci) "cursor-info: the pointer is visible")
-          (assert! (= [(:w theme) (:h theme)] [(:w ci) (:h ci)])
-                   (str "the pointer is the theme's " (:w theme) "x" (:h theme) " image at XCURSOR_SIZE (cursor-info " (:w ci) "x" (:h ci) ")")))
-        (assert! (every? #(< % 0x40) (apply rgb-at ptr-shot tip)) (str "the pointer's dark fill is drawn where the theme has it: " (apply rgb-at ptr-shot tip)))
-        (assert! (every? #(> % 0xc0) (apply rgb-at ptr-shot body)) (str "the pointer's light outline is drawn where the theme has it: " (apply rgb-at ptr-shot body)))
+        (assert! (:visible (first (:cursors (core/cursor-info)))) "cursor-info: the pointer is visible")
+        (let [bc (apply rgb-at ptr-shot body)]
+          (assert! (every? #(<= % 16) bc) (str "the macOS pointer's black body is drawn: " bc)))
+        (let [oc (apply rgb-at ptr-shot outline)]
+          (assert! (every? #(>= % 180) oc) (str "the macOS pointer's white outline is drawn: " oc)))
         (core/inject-pointer! (double (+ cx 60)) (double (+ cy 60)))
         (shoot!)
         (let [c (apply rgb-at ptr-shot body)]

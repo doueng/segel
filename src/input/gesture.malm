@@ -19,6 +19,8 @@
 (defconst ^i64 tap-max-ms 220i64)
 (defconst ^f32 scroll-slop-mm 1.5f32)
 (defconst ^f32 scroll-rail-breakout-mm 7.0f32)
+(defconst ^f32 drag-3f-slop-mm 2.0f32)
+(defconst ^i64 drag-3f-clutch-ms 300i64)
 (defconst ^f32 pinch-span-mm 5.5f32)
 (defconst ^f32 micro-jitter-speed 2.5f32)
 (defconst ^f32 micro-jitter-mm 0.04f32)
@@ -39,7 +41,8 @@
    :swipe-3f
    :swipe-4f
    :force-click
-   :hold-2f])
+   :hold-2f
+   :drag-3f])
 
 (defstruct Contact
   [^bool active
@@ -176,6 +179,15 @@
                                    (and (>= now-ms last-key-ms) (< (- now-ms last-key-ms) dwt-window-ms))))]
     (or big-ellipse typing)))
 
+;; Parameterized DWT window variant used by commit-frame-ex.
+(defn ^:total ^bool is-palm-ms [^f32 major-mm ^f32 minor-mm ^i64 now-ms ^i64 last-key-ms ^bool dwt ^i64 dwt-ms]
+  {:requires {:nonneg-times (and (>= now-ms 0i64) (>= last-key-ms 0i64))}}
+  (let [^bool big-ellipse (or (> major-mm palm-major-mm) (> (* major-mm minor-mm) palm-area-mm2))
+        ^bool typing (and dwt (and (> last-key-ms 0i64)
+                                   (and (> dwt-ms 0i64)
+                                        (and (>= now-ms last-key-ms) (< (- now-ms last-key-ms) dwt-ms)))))]
+    (or big-ellipse typing)))
+
 ;; True iff contact starts in the left/right edge palm guard zone.
 (defn ^:total ^bool is-edge-zone [^f32 x-mm ^f32 width-mm]
   (or (< x-mm edge-zone-mm) (> x-mm (- width-mm edge-zone-mm))))
@@ -248,7 +260,8 @@
                      (+ (* 0.45f32 (. st :vel-dt0)) (+ (* 0.30f32 (. st :vel-dt1)) (+ (* 0.15f32 (. st :vel-dt2)) (* 0.10f32 (. st :vel-dt3))))))))))))))
 
 ;; Recompute active non-palm, non-thumb finger count and centroid/span on SYN_REPORT.
-(defn ^:total ^FrameDelta commit-frame [^(&mut TouchpadState) st ^i64 now-ms ^f32 dt-s ^f32 user-speed ^bool dwt ^bool natural-scroll]
+(defn ^:total ^FrameDelta commit-frame-ex
+  [^(&mut TouchpadState) st ^i64 now-ms ^f32 dt-s ^f32 user-speed ^f32 scroll-speed ^bool dwt ^i64 dwt-ms ^bool natural-scroll ^bool scroll-axis-lock ^bool three-finger-drag]
   {:requires {:nonneg-times (and (>= now-ms 0i64) (>= (. st :tap-start-ms) 0i64))}}
   (let-mut [^usize n-active 0usize
             ^usize n-nonpalm 0usize
@@ -272,7 +285,7 @@
                 (do (set! (. c :start-x-mm) (. c :x-mm))
                     (set! (. c :start-y-mm) (. c :y-mm))
                     (set! (. c :just-touched) false)
-                    (if (is-palm (. c :x-mm) (. st :width-mm) (. c :major-mm) (. c :minor-mm) now-ms (. st :last-key-ms) dwt)
+                    (if (is-palm-ms (. c :major-mm) (. c :minor-mm) now-ms (. st :last-key-ms) dwt dwt-ms)
                       (set! (. c :palm) true)
                       false)
                     (if (is-edge-zone (. c :x-mm) (. st :width-mm))
@@ -471,11 +484,13 @@
                         (if first-scroll
                           (do (set! (. st :scroll-started) true)
                               (set! (. st :scroll-lat-acc) 0.0f32)
-                              (if (>= abs-dy (* 2.0f32 abs-dx))
-                                (set! (. st :scroll-axis-lock) 1u8)
-                                (if (>= abs-dx (* 2.0f32 abs-dy))
-                                  (set! (. st :scroll-axis-lock) 2u8)
-                                  (set! (. st :scroll-axis-lock) 0u8)))
+                              (if scroll-axis-lock
+                                (if (>= abs-dy (* 2.0f32 abs-dx))
+                                  (set! (. st :scroll-axis-lock) 1u8)
+                                  (if (>= abs-dx (* 2.0f32 abs-dy))
+                                    (set! (. st :scroll-axis-lock) 2u8)
+                                    (set! (. st :scroll-axis-lock) 0u8)))
+                                (set! (. st :scroll-axis-lock) 0u8))
                               false)
                           (if (= (. st :scroll-axis-lock) 1u8)
                             (let [^f32 acc (+ (. st :scroll-lat-acc) abs-dx)]
@@ -490,7 +505,7 @@
                               ^f32 lock-dy (if (= (. st :scroll-axis-lock) 2u8) 0.0f32 raw-dy)
                               ^f32 s-dist (sqrt (+ (* lock-dx lock-dx) (* lock-dy lock-dy)))
                               ^f32 s-vel (push-velocity st lock-dx lock-dy s-dist dt-s)
-                              ^f32 s-gain (scroll-gain s-vel)
+                              ^f32 s-gain (* (scroll-gain s-vel) scroll-speed)
                               ^f32 sign (if natural-scroll -1.0f32 1.0f32)]
                           (set! (. st :gesture) :scroll-2f)
                           (set! (. st :tap-cancelled) true)
@@ -498,7 +513,27 @@
                       (do (set! (. st :gesture) :hold-2f)
                           (FrameDelta :hold-2f 0.0f32 0.0f32 1.0f32 2u8 deep-edge 0u8)))))
                 (if (= n-valid 3usize)
-                  (do (set! (. st :gesture) :swipe-3f)
-                      (FrameDelta :swipe-3f dx-mm dy-mm 1.0f32 3u8 deep-edge 0u8))
+                  (if three-finger-drag
+                    (let [^f32 dtx (- cx (. st :start-cx-mm))
+                          ^f32 dty (- cy (. st :start-cy-mm))
+                          ^f32 dtd (sqrt (+ (* dtx dtx) (* dty dty)))]
+                      (if (or (= prev-g :drag-3f) (> dtd drag-3f-slop-mm))
+                        (let [^f32 out-dx (if (= prev-g :drag-3f) dx-mm dtx)
+                              ^f32 out-dy (if (= prev-g :drag-3f) dy-mm dty)
+                              ^f32 out-dist (sqrt (+ (* out-dx out-dx) (* out-dy out-dy)))
+                              ^f32 speed (push-velocity st out-dx out-dy out-dist dt-s)
+                              ^f32 gain (accel-gain speed user-speed)]
+                          (set! (. st :gesture) :drag-3f)
+                          (set! (. st :tap-cancelled) true)
+                          (FrameDelta :drag-3f (* out-dx gain) (* out-dy gain) 1.0f32 3u8 deep-edge 0u8))
+                        (do (set! (. st :gesture) :idle)
+                            (FrameDelta :idle 0.0f32 0.0f32 1.0f32 3u8 deep-edge 0u8))))
+                    (do (set! (. st :gesture) :swipe-3f)
+                        (FrameDelta :swipe-3f dx-mm dy-mm 1.0f32 3u8 deep-edge 0u8)))
                   (do (set! (. st :gesture) :swipe-4f)
                       (FrameDelta :swipe-4f dx-mm dy-mm 1.0f32 nf deep-edge 0u8)))))))))))
+
+;; Backwards-compatible wrapper with default scroll-speed, dwt-ms, axis-lock, and 3f-drag=false.
+(defn ^:total ^FrameDelta commit-frame [^(&mut TouchpadState) st ^i64 now-ms ^f32 dt-s ^f32 user-speed ^bool dwt ^bool natural-scroll]
+  {:requires {:nonneg-times (and (>= now-ms 0i64) (>= (. st :tap-start-ms) 0i64))}}
+  (commit-frame-ex st now-ms dt-s user-speed 1.0f32 dwt dwt-window-ms natural-scroll true false))

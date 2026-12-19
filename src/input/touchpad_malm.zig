@@ -151,8 +151,19 @@ pub const Config = struct {
     tap_drag: bool = true,
     drag_lock: DragLock = .off,
     dwt: bool = true,
+    three_finger_drag: bool = false,
+    natural_scroll: bool = true,
+    pointer_speed: f32 = 0.550000011920929,
+    scroll_speed: f32 = 1.0,
+    scroll_axis_lock: bool = true,
+    dwt_ms: i32 = 250,
 
     pub const tapButton = m_tap_button_1;
+};
+pub const CursorConfig = struct {
+    size: f32 = 20.0,
+    hide_on_type: bool = true,
+    hide_idle_ms: i32 = 0,
 };
 fn m_tap_button_1(self_2: Config, fingers_3: u32) ?u32 {
     const ret_4: ?u32 = blk1: { if (!(self_2).tap) { break :blk1 @as(?u32, null); } else { if ((fingers_3 == rt(u32, 1))) { break :blk1 @as(?u32, rt(u32, 272)); } else { if ((fingers_3 == rt(u32, 2))) { break :blk1 @as(?u32, (switch ((self_2).tap_button_map) { .lrm => rt(u32, 273), .lmr => rt(u32, 274) })); } else { if ((fingers_3 == rt(u32, 3))) { break :blk1 @as(?u32, (switch ((self_2).tap_button_map) { .lrm => rt(u32, 274), .lmr => rt(u32, 273) })); } else { break :blk1 @as(?u32, null); } } } } };

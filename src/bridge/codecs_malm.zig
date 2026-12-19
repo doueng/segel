@@ -189,28 +189,37 @@ pub const parseTapButtonMap = m_parseTapButtonMap_649;
 pub const parseDragLock = m_parseDragLock_650;
 
 // ---- malm.snabb: pre-interned keyword cache & declarative EDN codecs ----
-var _sb_kw_cache: [20]snabb.api.value.Value = @splat(.nil);
+var _sb_kw_cache: [29]snabb.api.value.Value = @splat(.nil);
 pub fn initKeywordCache() !void {
     _sb_kw_cache[0] = try snabb.api.ns.kw("tap");
     _sb_kw_cache[1] = try snabb.api.ns.kw("tap-button-map");
     _sb_kw_cache[2] = try snabb.api.ns.kw("tap-drag");
     _sb_kw_cache[3] = try snabb.api.ns.kw("drag-lock");
     _sb_kw_cache[4] = try snabb.api.ns.kw("dwt");
-    _sb_kw_cache[5] = try snabb.api.ns.kw("lrm");
-    _sb_kw_cache[6] = try snabb.api.ns.kw("lmr");
-    _sb_kw_cache[7] = try snabb.api.ns.kw("off");
-    _sb_kw_cache[8] = try snabb.api.ns.kw("timeout");
-    _sb_kw_cache[9] = try snabb.api.ns.kw("sticky");
-    _sb_kw_cache[10] = try snabb.api.ns.kw("refraction");
-    _sb_kw_cache[11] = try snabb.api.ns.kw("bezel");
-    _sb_kw_cache[12] = try snabb.api.ns.kw("sharp");
-    _sb_kw_cache[13] = try snabb.api.ns.kw("highlight");
-    _sb_kw_cache[14] = try snabb.api.ns.kw("tint-alpha");
-    _sb_kw_cache[15] = try snabb.api.ns.kw("tint");
-    _sb_kw_cache[16] = try snabb.api.ns.kw("tint-r");
-    _sb_kw_cache[17] = try snabb.api.ns.kw("tint-g");
-    _sb_kw_cache[18] = try snabb.api.ns.kw("tint-b");
-    _sb_kw_cache[19] = try snabb.api.ns.kw("tint-a");
+    _sb_kw_cache[5] = try snabb.api.ns.kw("three-finger-drag");
+    _sb_kw_cache[6] = try snabb.api.ns.kw("natural-scroll");
+    _sb_kw_cache[7] = try snabb.api.ns.kw("pointer-speed");
+    _sb_kw_cache[8] = try snabb.api.ns.kw("scroll-speed");
+    _sb_kw_cache[9] = try snabb.api.ns.kw("scroll-axis-lock");
+    _sb_kw_cache[10] = try snabb.api.ns.kw("dwt-ms");
+    _sb_kw_cache[11] = try snabb.api.ns.kw("lrm");
+    _sb_kw_cache[12] = try snabb.api.ns.kw("lmr");
+    _sb_kw_cache[13] = try snabb.api.ns.kw("off");
+    _sb_kw_cache[14] = try snabb.api.ns.kw("timeout");
+    _sb_kw_cache[15] = try snabb.api.ns.kw("sticky");
+    _sb_kw_cache[16] = try snabb.api.ns.kw("size");
+    _sb_kw_cache[17] = try snabb.api.ns.kw("hide-on-type");
+    _sb_kw_cache[18] = try snabb.api.ns.kw("hide-idle-ms");
+    _sb_kw_cache[19] = try snabb.api.ns.kw("refraction");
+    _sb_kw_cache[20] = try snabb.api.ns.kw("bezel");
+    _sb_kw_cache[21] = try snabb.api.ns.kw("sharp");
+    _sb_kw_cache[22] = try snabb.api.ns.kw("highlight");
+    _sb_kw_cache[23] = try snabb.api.ns.kw("tint-alpha");
+    _sb_kw_cache[24] = try snabb.api.ns.kw("tint");
+    _sb_kw_cache[25] = try snabb.api.ns.kw("tint-r");
+    _sb_kw_cache[26] = try snabb.api.ns.kw("tint-g");
+    _sb_kw_cache[27] = try snabb.api.ns.kw("tint-b");
+    _sb_kw_cache[28] = try snabb.api.ns.kw("tint-a");
 }
 inline fn sbKw(comptime idx: usize, comptime name: []const u8) CodecError!snabb.api.value.Value {
     if (_sb_kw_cache[idx] == .nil) {
@@ -242,8 +251,16 @@ inline fn sbReadInt(comptime I: type, v: snabb.api.value.Value) CodecError!I {
 pub fn decodeTouchpadConfig(m: snabb.api.value.Value) CodecError!touchpad.Config {
     var out: touchpad.Config = .{};
     out.tap = true;
+    out.tap_button_map = .lrm;
+    out.tap_drag = true;
     out.drag_lock = .off;
     out.dwt = true;
+    out.three_finger_drag = false;
+    out.natural_scroll = true;
+    out.pointer_speed = 0.55;
+    out.scroll_speed = 1.0;
+    out.scroll_axis_lock = true;
+    out.dwt_ms = 250;
     {
         const _v = try sbMapGet(m, 0, "tap");
         if (_v != .nil) {
@@ -253,7 +270,7 @@ pub fn decodeTouchpadConfig(m: snabb.api.value.Value) CodecError!touchpad.Config
     {
         const _v = try sbMapGet(m, 1, "tap-button-map");
         if (_v != .nil) {
-            out.tap_button_map = blk_en: { const _s = sbNameBytes(_v); if (std.mem.eql(u8, _s, "lrm")) break :blk_en touchpad.TapButtonMap.lrm; if (std.mem.eql(u8, _s, "lmr")) break :blk_en touchpad.TapButtonMap.lmr; return CodecError.ExpectedEnum; };
+            out.tap_button_map = blk_en: { const _s = sbNameBytes(_v); if (std.mem.eql(u8, _s, "lrm")) break :blk_en touchpad.TapButtonMap.lrm; if (std.mem.eql(u8, _s, "lmr")) break :blk_en touchpad.TapButtonMap.lmr; return CodecError.InvalidTapButtonMap; };
         }
     }
     {
@@ -274,10 +291,74 @@ pub fn decodeTouchpadConfig(m: snabb.api.value.Value) CodecError!touchpad.Config
             out.dwt = (_v != .nil and _v != .false);
         }
     }
+    {
+        const _v = try sbMapGet(m, 5, "three-finger-drag");
+        if (_v != .nil) {
+            out.three_finger_drag = (_v != .nil and _v != .false);
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 6, "natural-scroll");
+        if (_v != .nil) {
+            out.natural_scroll = (_v != .nil and _v != .false);
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 7, "pointer-speed");
+        if (_v != .nil) {
+            out.pointer_speed = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (try sbReadFloat(f32, _v))));
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 8, "scroll-speed");
+        if (_v != .nil) {
+            out.scroll_speed = @max(@as(f32, 0.2), @min(@as(f32, 4.0), (try sbReadFloat(f32, _v))));
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 9, "scroll-axis-lock");
+        if (_v != .nil) {
+            out.scroll_axis_lock = (_v != .nil and _v != .false);
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 10, "dwt-ms");
+        if (_v != .nil) {
+            out.dwt_ms = (try sbReadInt(i32, _v));
+        }
+    }
     return out;
 }
 pub fn encodeTouchpadConfig(v: touchpad.Config) CodecError!snabb.api.value.Value {
-    return blk_es: { var _mb = snabb.api.collections.MapBuilder.init(); _mb.put(try sbKw(0, "tap"), snabb.api.value.Value.makeBool((v).tap)) catch return CodecError.ApiError; _mb.put(try sbKw(1, "tap-button-map"), blk_ee: { switch ((v).tap_button_map) { .lrm => break :blk_ee try sbKw(5, "lrm"), .lmr => break :blk_ee try sbKw(6, "lmr"), } }) catch return CodecError.ApiError; _mb.put(try sbKw(2, "tap-drag"), snabb.api.value.Value.makeBool((v).tap_drag)) catch return CodecError.ApiError; _mb.put(try sbKw(3, "drag-lock"), blk_ee: { switch ((v).drag_lock) { .off => break :blk_ee try sbKw(7, "off"), .timeout => break :blk_ee try sbKw(8, "timeout"), .sticky => break :blk_ee try sbKw(9, "sticky"), } }) catch return CodecError.ApiError; _mb.put(try sbKw(4, "dwt"), snabb.api.value.Value.makeBool((v).dwt)) catch return CodecError.ApiError; break :blk_es _mb.finish() catch return CodecError.ApiError; };
+    return blk_es: { var _mb = snabb.api.collections.MapBuilder.init(); _mb.put(try sbKw(0, "tap"), snabb.api.value.Value.makeBool((v).tap)) catch return CodecError.ApiError; _mb.put(try sbKw(1, "tap-button-map"), blk_ee: { switch ((v).tap_button_map) { .lrm => break :blk_ee try sbKw(11, "lrm"), .lmr => break :blk_ee try sbKw(12, "lmr"), } }) catch return CodecError.ApiError; _mb.put(try sbKw(2, "tap-drag"), snabb.api.value.Value.makeBool((v).tap_drag)) catch return CodecError.ApiError; _mb.put(try sbKw(3, "drag-lock"), blk_ee: { switch ((v).drag_lock) { .off => break :blk_ee try sbKw(13, "off"), .timeout => break :blk_ee try sbKw(14, "timeout"), .sticky => break :blk_ee try sbKw(15, "sticky"), } }) catch return CodecError.ApiError; _mb.put(try sbKw(4, "dwt"), snabb.api.value.Value.makeBool((v).dwt)) catch return CodecError.ApiError; _mb.put(try sbKw(5, "three-finger-drag"), snabb.api.value.Value.makeBool((v).three_finger_drag)) catch return CodecError.ApiError; _mb.put(try sbKw(6, "natural-scroll"), snabb.api.value.Value.makeBool((v).natural_scroll)) catch return CodecError.ApiError; _mb.put(try sbKw(7, "pointer-speed"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).pointer_speed))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(8, "scroll-speed"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).scroll_speed))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(9, "scroll-axis-lock"), snabb.api.value.Value.makeBool((v).scroll_axis_lock)) catch return CodecError.ApiError; _mb.put(try sbKw(10, "dwt-ms"), snabb.api.value.Value.makeInt(@intCast((v).dwt_ms))) catch return CodecError.ApiError; break :blk_es _mb.finish() catch return CodecError.ApiError; };
+}
+pub fn decodeCursorConfig(m: snabb.api.value.Value) CodecError!touchpad.CursorConfig {
+    var out: touchpad.CursorConfig = .{};
+    out.size = 20.0;
+    out.hide_on_type = true;
+    out.hide_idle_ms = 0;
+    {
+        const _v = try sbMapGet(m, 16, "size");
+        if (_v != .nil) {
+            out.size = @max(@as(f32, 12.0), @min(@as(f32, 48.0), (try sbReadFloat(f32, _v))));
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 17, "hide-on-type");
+        if (_v != .nil) {
+            out.hide_on_type = (_v != .nil and _v != .false);
+        }
+    }
+    {
+        const _v = try sbMapGet(m, 18, "hide-idle-ms");
+        if (_v != .nil) {
+            out.hide_idle_ms = (try sbReadInt(i32, _v));
+        }
+    }
+    return out;
+}
+pub fn encodeCursorConfig(v: touchpad.CursorConfig) CodecError!snabb.api.value.Value {
+    return blk_es: { var _mb = snabb.api.collections.MapBuilder.init(); _mb.put(try sbKw(16, "size"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).size))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(17, "hide-on-type"), snabb.api.value.Value.makeBool((v).hide_on_type)) catch return CodecError.ApiError; _mb.put(try sbKw(18, "hide-idle-ms"), snabb.api.value.Value.makeInt(@intCast((v).hide_idle_ms))) catch return CodecError.ApiError; break :blk_es _mb.finish() catch return CodecError.ApiError; };
 }
 pub fn decodeGlassOverride(m: snabb.api.value.Value) CodecError!scene.GlassOverride {
     var out: scene.GlassOverride = .{};
@@ -290,37 +371,37 @@ pub fn decodeGlassOverride(m: snabb.api.value.Value) CodecError!scene.GlassOverr
     out.tint_b = std.math.nan(f32);
     out.tint_a = std.math.nan(f32);
     {
-        const _v = try sbMapGet(m, 10, "refraction");
+        const _v = try sbMapGet(m, 19, "refraction");
         if (_v != .nil) {
             out.refraction = (try sbReadFloat(f32, _v));
         }
     }
     {
-        const _v = try sbMapGet(m, 11, "bezel");
+        const _v = try sbMapGet(m, 20, "bezel");
         if (_v != .nil) {
             out.bezel = (try sbReadFloat(f32, _v));
         }
     }
     {
-        const _v = try sbMapGet(m, 12, "sharp");
+        const _v = try sbMapGet(m, 21, "sharp");
         if (_v != .nil) {
             out.sharp = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (try sbReadFloat(f32, _v))));
         }
     }
     {
-        const _v = try sbMapGet(m, 13, "highlight");
+        const _v = try sbMapGet(m, 22, "highlight");
         if (_v != .nil) {
             out.highlight = (try sbReadFloat(f32, _v));
         }
     }
     {
-        const _v = try sbMapGet(m, 14, "tint-alpha");
+        const _v = try sbMapGet(m, 23, "tint-alpha");
         if (_v != .nil) {
             out.tint_a = @max(@as(f32, 0.0), @min(@as(f32, 1.0), (try sbReadFloat(f32, _v))));
         }
     }
     {
-        const _cv = try sbMapGet(m, 15, "tint");
+        const _cv = try sbMapGet(m, 24, "tint");
         if (_cv.is(.string)) {
             const _tc = ui.color_parse_hex(snabb.api.str.bytesOf(_cv), 1.0);
             out.tint_r = _tc.r;
@@ -331,5 +412,5 @@ pub fn decodeGlassOverride(m: snabb.api.value.Value) CodecError!scene.GlassOverr
     return out;
 }
 pub fn encodeGlassOverride(v: scene.GlassOverride) CodecError!snabb.api.value.Value {
-    return blk_es: { var _mb = snabb.api.collections.MapBuilder.init(); _mb.put(try sbKw(10, "refraction"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).refraction))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(11, "bezel"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).bezel))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(12, "sharp"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).sharp))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(13, "highlight"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).highlight))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(16, "tint-r"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_r))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(17, "tint-g"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_g))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(18, "tint-b"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_b))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(19, "tint-a"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_a))) catch return CodecError.ApiError)) catch return CodecError.ApiError; break :blk_es _mb.finish() catch return CodecError.ApiError; };
+    return blk_es: { var _mb = snabb.api.collections.MapBuilder.init(); _mb.put(try sbKw(19, "refraction"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).refraction))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(20, "bezel"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).bezel))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(21, "sharp"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).sharp))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(22, "highlight"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).highlight))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(25, "tint-r"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_r))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(26, "tint-g"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_g))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(27, "tint-b"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_b))) catch return CodecError.ApiError)) catch return CodecError.ApiError; _mb.put(try sbKw(28, "tint-a"), (snabb.api.value.makeDouble(@as(f64, @floatCast((v).tint_a))) catch return CodecError.ApiError)) catch return CodecError.ApiError; break :blk_es _mb.finish() catch return CodecError.ApiError; };
 }

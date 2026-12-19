@@ -54,8 +54,17 @@
 (defcodec touchpad/Config
   {:decode decodeTouchpadConfig
    :encode encodeTouchpadConfig
-   :defaults {:tap true :tap-map :lrm :natural true :drag-lock :off :dwt true}
-   :enum-errors {:tap-map :InvalidTapButtonMap :drag-lock :InvalidDragLock}})
+   :defaults {:tap true :tap-button-map :lrm :tap-drag true :drag-lock :off :dwt true
+              :three-finger-drag false :natural-scroll true :pointer-speed 0.55f32
+              :scroll-speed 1.0f32 :scroll-axis-lock true :dwt-ms 250i32}
+   :clamps {:pointer-speed [0.0f32 1.0f32] :scroll-speed [0.2f32 4.0f32] :dwt-ms [0i32 1000i32]}
+   :enum-errors {:tap-button-map :InvalidTapButtonMap :drag-lock :InvalidDragLock}})
+
+(defcodec touchpad/CursorConfig
+  {:decode decodeCursorConfig
+   :encode encodeCursorConfig
+   :defaults {:size 20.0f32 :hide-on-type true :hide-idle-ms 0i32}
+   :clamps {:size [12.0f32 48.0f32] :hide-idle-ms [0i32 60000i32]}})
 
 (defcodec scene/GlassOverride
   {:decode decodeGlassOverride
