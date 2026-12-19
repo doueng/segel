@@ -219,7 +219,7 @@
     (match ev
       :settle-timer-done :idle
       :lock-requested :locked
-      :biogate-show :settling
+      :biogate-show :prompting
       :biogate-match-ok :settling
       :biogate-match-fail :settling
       :biogate-cancel :settling
@@ -260,7 +260,7 @@
              (= (. m :state) (step-sao (. (old m) :state) ev (. m :boot-pw-cleared)))}}
   (match ev
     :biogate-show
-    (if (= (. m :state) :idle)
+    (if (or (= (. m :state) :idle) (= (. m :state) :settling))
       (set! (. m :last-ok) false)
       false)
 
@@ -306,10 +306,10 @@
   {:ensures {:bounded (<= % trust-phrase-max)}}
   (clamp-len raw-len trust-phrase-max))
 
-;; True when the settling visual confirmation timer has elapsed.
+;; True when the settling visual confirmation timer has elapsed (or has no valid deadline).
 (defn ^:total ^bool settle-expired [^SaoState state ^i64 settle-until-ms ^i64 now-ms]
   {:ensures {:only-settling (if (not= state :settling) (not %) true)}}
-  (and (= state :settling) (> settle-until-ms 0i64) (>= now-ms settle-until-ms)))
+  (and (= state :settling) (or (<= settle-until-ms 0i64) (>= now-ms settle-until-ms))))
 
 ;; Overflow-safe check for whether reconnect_backoff_ms has elapsed since last_attempt_ms.
 (defn ^:total ^bool reconnect-allowed [^i64 last-attempt-ms ^i64 now-ms]

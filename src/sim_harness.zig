@@ -674,6 +674,19 @@ test "Stage 2: roder.malm focus socket handles EPIPE disconnect & reconnect via 
     k.clock.advanceBy(5 * std.time.ns_per_ms);
     const n2 = try k.transport.recv(acc2, &buf);
     try std.testing.expectEqualStrings("focus tern\n", buf[0..n2]);
+
+    // SAO ungrab/grab control commands reach roder cleanly over the same socket.
+    rc.setGrab(false);
+    const acc3 = try k.transport.accept(roder_srv2, true);
+    k.clock.advanceBy(5 * std.time.ns_per_ms);
+    const n3 = try k.transport.recv(acc3, &buf);
+    try std.testing.expectEqualStrings("ungrab\n", buf[0..n3]);
+
+    rc.setGrab(true);
+    const acc4 = try k.transport.accept(roder_srv2, true);
+    k.clock.advanceBy(5 * std.time.ns_per_ms);
+    const n4 = try k.transport.recv(acc4, &buf);
+    try std.testing.expectEqualStrings("grab\n", buf[0..n4]);
 }
 
 test "Stage 2: 100% double-run determinism across Swarm seeds" {

@@ -185,7 +185,7 @@ pub const SaoController = struct {
     pub fn applyEvent(self: *SaoController, ev: SaoEvent) void {
         switch (ev) {
             .biogate_show => |p| {
-                if (self.state == .idle) self.prompt = p;
+                if (self.state == .idle or self.state == .settling) self.prompt = p;
             },
             .lock_requested => self.prompt = .{},
             else => {},
@@ -208,7 +208,7 @@ pub const SaoController = struct {
         }
         self.applyEvent(.{ .physical_key = k });
         if (self.state == .settling and prev != .settling) {
-            self.settle_until_ms = now_ms + settle_duration_ms;
+            self.settle_until_ms = @max(now_ms, 0) + settle_duration_ms;
         }
         return self.state != prev;
     }
@@ -260,8 +260,8 @@ pub const SaoController = struct {
                 @memcpy(self.trust_phrase_buf[0..pn], phrase[0..pn]);
                 self.trust_phrase_len = pn;
             }
-            self.settle_until_ms = 0;
             self.applyEvent(.{ .biogate_show = p });
+            if (self.state == .prompting) self.settle_until_ms = 0;
         } else if (std.mem.eql(u8, verb, "RESULT")) {
             _ = it.next() orelse return; // req_id
             const status = it.next() orelse return;
@@ -271,8 +271,8 @@ pub const SaoController = struct {
             } else {
                 self.applyEvent(.biogate_cancel);
             }
-            if (self.state == .settling and prev != .settling and now_ms > 0) {
-                self.settle_until_ms = now_ms + settle_duration_ms;
+            if (self.state == .settling and prev != .settling) {
+                self.settle_until_ms = @max(now_ms, 0) + settle_duration_ms;
             }
         }
     }
@@ -301,6 +301,11 @@ pub const SaoController = struct {
                     _ = linux.close(self.sock_fd);
                     self.sock_fd = -1;
                     self.rx_len = 0;
+                    if (self.state == .prompting or self.state == .pw_fallback) {
+                        self.state = .idle;
+                        self.settle_until_ms = 0;
+                        changed = true;
+                    }
                 }
                 break;
             }
@@ -607,5 +612,40 @@ test "SAO settle timer, Liquid Glass cmd, and Esc CANCEL wire-back" {
     try t.expect(!ctrl.tick(1500));
     try t.expectEqual(SaoState.settling, ctrl.state);
     try t.expect(ctrl.tick(1200 + SaoController.settle_duration_ms));
+    try t.expectEqual(SaoState.idle, ctrl.state);
+}
+
+test "SAO regression: back-to-back SHOW during settling never wedges settle timer" {
+    const t = std.testing;
+    var ctrl = SaoController{};
+
+    // First prompt completes -> enters settling with deadline 1450.
+    ctrl.handleLineAt("SHOW 1 root_herd_op warn 11111111 amber-cedar First prompt", 1000);
+    try t.expectEqual(SaoState.prompting, ctrl.state);
+    ctrl.handleLineAt("RESULT 1 OK touchid_sep", 1000);
+    try t.expectEqual(SaoState.settling, ctrl.state);
+    try t.expectEqual(@as(i64, 1000 + SaoController.settle_duration_ms), ctrl.settle_until_ms);
+
+    // Second SHOW arrives 50ms later while still in settling (biogate transitions immediately to idle).
+    // Previously this zeroed settle_until_ms while staying in .settling, freezing SAO forever.
+    ctrl.handleLineAt("SHOW 2 ssh_sign normal 22222222 amber-cedar Second prompt", 1050);
+    try t.expectEqual(SaoState.prompting, ctrl.state);
+    try t.expectEqual(@as(u64, 2), ctrl.prompt.req_id);
+    try t.expectEqualStrings("ssh_sign", ctrl.prompt.action());
+    try t.expectEqual(@as(i64, 0), ctrl.settle_until_ms);
+
+    // Second RESULT enters settling with a fresh monotonic deadline and cleanly returns to idle.
+    ctrl.handleLineAt("RESULT 2 DENIED attestation_failed", 1100);
+    try t.expectEqual(SaoState.settling, ctrl.state);
+    try t.expect(!ctrl.last_ok);
+    try t.expectEqual(@as(i64, 1100 + SaoController.settle_duration_ms), ctrl.settle_until_ms);
+    try t.expect(!ctrl.tick(1500));
+    try t.expect(ctrl.tick(1100 + SaoController.settle_duration_ms));
+    try t.expectEqual(SaoState.idle, ctrl.state);
+
+    // Zero/invalid settle deadline in settling must expire immediately rather than wedging.
+    ctrl.state = .settling;
+    ctrl.settle_until_ms = 0;
+    try t.expect(ctrl.tick(2000));
     try t.expectEqual(SaoState.idle, ctrl.state);
 }

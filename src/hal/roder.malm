@@ -14,7 +14,7 @@
    :defaults {:sock-path-buf (array-repeat PathBuf 0u8) :sock-path-len 0usize
               :last-class (array-repeat ClassBuf 0u8) :last-class-len 0usize
               :pushes-ok 0u64 :pushes-err 0u64}
-   :methods {:init roder-init :pushFocus roder-push-focus}})
+   :methods {:init roder-init :pushFocus roder-push-focus :setGrab roder-set-grab}})
 
 (defn ^:total ^RoderClient roder-init [^(slice u8) path]
   {:ensures {:len-exact (= (. % :sock-path-len) (min (len path) 128usize))}}
@@ -63,3 +63,16 @@
               (set! (. self :pushes-ok) (+ (. self :pushes-ok) 1u64))
               (set! (. self :pushes-err) (+ (. self :pushes-err) 1u64)))
             false))))))
+
+;; Release (grab=false) or restore (grab=true) roder's EVIOCGRAB on physical
+;; keyboards. Used while SAO is active so BUS_VIRTUAL uinput stays dropped
+;; while raw physical Esc reaches segel directly.
+(defn ^void roder-set-grab [^(&mut RoderClient) self ^bool grab]
+  (if (= (. self :sock-path-len) 0usize)
+    false
+    (let [ok (zig-expr bool "blk_rg: { const posix = std.posix; const fd = sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0) catch break :blk_rg false; defer sys.close(fd); var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) }; const plen = ($0).sock_path_len; if (plen >= addr.path.len) break :blk_rg true; @memcpy(addr.path[0..plen], ($0).sock_path_buf[0..plen]); sys.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch break :blk_rg false; const line: []const u8 = if ($1) \"grab\\n\" else \"ungrab\\n\"; _ = sys.send(fd, line) catch break :blk_rg false; break :blk_rg true; }"
+                       (addr-mut self) grab)]
+      (if ok
+        (set! (. self :pushes-ok) (+ (. self :pushes-ok) 1u64))
+        (set! (. self :pushes-err) (+ (. self :pushes-err) 1u64)))
+      false)))

@@ -412,6 +412,10 @@ pub const Compositor = struct {
 
     pub fn deinit(self: *Compositor) void {
         self.running = false;
+        if (self.sao_focus_suspended) {
+            self.sao_focus_suspended = false;
+            self.roder.setGrab(true);
+        }
         self.ipcUnwatchAll();
         self.ipc.stop();
         self.dbus.close();
@@ -1287,7 +1291,7 @@ pub const Compositor = struct {
         // password fallback, and ALL other input is swallowed so untrusted windows cannot
         // observe or interfere with a biometric approval prompt.
         if (self.nc.sao.blocksUntrustedIo()) {
-            const now = nowMs();
+            const now = nc_mod.monoMs();
             for (events) |ev| switch (ev) {
                 .key => |k| if (k.pressed) {
                     const changed = switch (k.evdev_code) {
@@ -1396,7 +1400,8 @@ pub const Compositor = struct {
     }
 
     /// Suspend focused client's keyboard (releasing any held keys & sending wl_keyboard.leave)
-    /// while SAO is active, then restore focus cleanly when SAO returns to idle.
+    /// and release roder's EVIOCGRAB so raw physical Esc reaches segel while BUS_VIRTUAL stays
+    /// dropped during SAO, then restore roder grab and window focus when SAO returns to idle.
     fn syncSaoFocus(self: *Compositor) void {
         const active = self.nc.sao.blocksUntrustedIo();
         const wl = &self.nc.wl;
@@ -1404,9 +1409,11 @@ pub const Compositor = struct {
             self.sao_focus_suspended = true;
             self.releaseForwardedKeys();
             if (wl.focused_client) |fc| wl.sendKeyboardLeave(fc, wl.focused_surface_id);
+            self.roder.setGrab(false);
             self.flushClients();
         } else if (!active and self.sao_focus_suspended) {
             self.sao_focus_suspended = false;
+            self.roder.setGrab(true);
             if (!wl.session_locked and self.focused_win_id != 0) {
                 self.focusWindow(self.focused_win_id);
                 self.flushClients();

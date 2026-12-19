@@ -1592,6 +1592,6 @@ fn monoNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-fn monoMs() i64 {
+pub fn monoMs() i64 {
     return @intCast(monoNs() / std.time.ns_per_ms);
 }
