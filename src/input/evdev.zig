@@ -595,7 +595,10 @@ pub const EvdevManager = struct {
             if (idx >= MAX_DEVICES or !self.slots[idx].used) continue;
             if ((ev.events & linux.EPOLL.IN) != 0) {
                 const count = self.slots[idx].dev.readEvents(&raw_buf);
-                if (self.drop_virtual and self.slots[idx].dev.is_virtual) continue;
+                if (self.drop_virtual and self.slots[idx].dev.is_virtual) {
+                    self.slots[idx].dev.km = .{};
+                    continue;
+                }
                 for (raw_buf[0..count]) |ie| {
                     if (total >= out.len) break;
                     total += self.slots[idx].dev.processEvent(ie, tp_cfg, user_speed, natural_scroll, out[total..]);

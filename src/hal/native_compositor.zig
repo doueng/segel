@@ -873,6 +873,9 @@ pub const NativeCompositor = struct {
         const active = self.sao.blocksUntrustedIo();
         self.syncSaoGuards();
         if (changed or active != self.sao_last_active) {
+            if (active and !self.sao_last_active and self.policy == null) {
+                if (self.wl.focused_client) |fc| self.wl.sendKeyboardLeave(fc, self.wl.focused_surface_id);
+            }
             self.sao_last_active = active;
             self.scene.full_damage = true;
             self.out.dirty = true;

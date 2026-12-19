@@ -253,6 +253,11 @@ pub const Compositor = struct {
     was_locked: bool = false,
     /// The last frame showed the Secure Attention Overlay (a change repaints everything).
     was_sao: bool = false,
+    /// Keyboard focus is suspended while SAO is active so clients stop key repeat.
+    sao_focus_suspended: bool = false,
+    /// Keys currently pressed and forwarded to a client (released synthetically on SAO enter).
+    forwarded_keys: [16]ForwardedKey = @splat(.{}),
+    forwarded_keys_len: usize = 0,
 
     router: router_mod.Router = .{},
     scene: scene_mod.Scene = .{},
@@ -279,6 +284,13 @@ pub const Compositor = struct {
 
     pub const GestureKind = types.GestureKind;
     pub const GesturePhase = types.GesturePhase;
+
+    const ForwardedKey = struct {
+        keycode: u32 = 0,
+        keysym: u32 = 0,
+        client_idx: usize = 0,
+        win_id: u64 = 0,
+    };
 
     pub fn socketName(self: *const Compositor) []const u8 {
         return self.socket_name_buf[0..self.socket_name_len];
@@ -421,6 +433,7 @@ pub const Compositor = struct {
         self.flushClients();
         self.ipcWatch();
         const stats = self.nc.stepOnce(wait);
+        self.syncSaoFocus();
         if (stats.frame.rendered) self.afterFrame(stats.frame);
         self.syncWindows();
         self.syncPresence();
@@ -675,6 +688,14 @@ pub const Compositor = struct {
 
     fn destroyWindow(self: *Compositor, w: *Window) void {
         const wid = w.id;
+        var keep: usize = 0;
+        for (self.forwarded_keys[0..self.forwarded_keys_len]) |fk| {
+            if (fk.win_id != wid) {
+                self.forwarded_keys[keep] = fk;
+                keep += 1;
+            }
+        }
+        self.forwarded_keys_len = keep;
         if (w.mapped) self.events.push(.{ .kind = .window_unmap, .id = wid });
         self.nc.sgtg2.removeWindow(wid);
         if (self.focused_win_id == wid) self.focused_win_id = 0;
@@ -769,7 +790,7 @@ pub const Compositor = struct {
             self.applyVisualActivation(win_id);
         }
         const wl = &self.nc.wl;
-        if (wl.session_locked) return;
+        if (wl.session_locked or self.nc.sao.blocksUntrustedIo()) return;
         const w = self.getWindowById(win_id) orelse {
             if (wl.focused_client) |old| wl.sendKeyboardLeave(old, wl.focused_surface_id);
             self.roder.pushFocus("");
@@ -1184,6 +1205,9 @@ pub const Compositor = struct {
         const self: *Compositor = @ptrCast(@alignCast(ctx));
         // Locked: the lock surface's client gets everything, as standalone.
         if (self.nc.wl.session_locked) return self.nc.routeInputEvents(events);
+        // Sync SAO focus & release any keys pressed just before SAO appeared (e.g. Enter
+        // running `biogate exec` before key-up) so terminals never start repeating them.
+        self.syncSaoFocus();
         // Secure Attention Overlay active: physical Esc cancels, physical Tab switches to
         // password fallback, and ALL other input is swallowed so untrusted windows cannot
         // observe or interfere with a biometric approval prompt.
@@ -1198,6 +1222,7 @@ pub const Compositor = struct {
                     };
                     if (changed) {
                         self.nc.syncSaoGuards();
+                        self.syncSaoFocus();
                         self.scheduleAllOutputs();
                     }
                 },
@@ -1235,6 +1260,75 @@ pub const Compositor = struct {
         return .{ depressed, locked };
     }
 
+    fn recordForwardedKey(self: *Compositor, ci: usize, win_id: u64, keycode: u32, keysym: u32, pressed: bool) void {
+        if (pressed) {
+            for (self.forwarded_keys[0..self.forwarded_keys_len]) |*fk| {
+                if (fk.keycode == keycode and fk.client_idx == ci and fk.win_id == win_id) {
+                    fk.keysym = keysym;
+                    return;
+                }
+            }
+            if (self.forwarded_keys_len < self.forwarded_keys.len) {
+                self.forwarded_keys[self.forwarded_keys_len] = .{
+                    .keycode = keycode,
+                    .keysym = keysym,
+                    .client_idx = ci,
+                    .win_id = win_id,
+                };
+                self.forwarded_keys_len += 1;
+            }
+        } else {
+            var keep: usize = 0;
+            for (self.forwarded_keys[0..self.forwarded_keys_len]) |fk| {
+                if (fk.keycode != keycode) {
+                    self.forwarded_keys[keep] = fk;
+                    keep += 1;
+                }
+            }
+            self.forwarded_keys_len = keep;
+        }
+    }
+
+    fn releaseForwardedKeys(self: *Compositor) void {
+        const wl = &self.nc.wl;
+        const t = timeMs();
+        for (self.forwarded_keys[0..self.forwarded_keys_len]) |fk| {
+            wl.sendKeyboardKey(fk.client_idx, t, fk.keycode, false);
+            _ = self.nc.sgtg2.forwardInput(fk.win_id, .{
+                .kind = @intFromEnum(sgtg2.InputKind.key),
+                .mods = 0,
+                .state = 0,
+                .keysym = fk.keysym,
+                .keycode = fk.keycode,
+            });
+        }
+        self.forwarded_keys_len = 0;
+        if (self.mods_depressed != 0) {
+            if (wl.focused_client) |fc| wl.sendKeyboardModifiers(fc, 0, 0, self.mods_locked, 0);
+            self.mods_depressed = 0;
+        }
+        while (self.router.drainActiveHold()) |hid| self.events.push(.{ .kind = .hold_end, .id = hid });
+    }
+
+    /// Suspend focused client's keyboard (releasing any held keys & sending wl_keyboard.leave)
+    /// while SAO is active, then restore focus cleanly when SAO returns to idle.
+    fn syncSaoFocus(self: *Compositor) void {
+        const active = self.nc.sao.blocksUntrustedIo();
+        const wl = &self.nc.wl;
+        if (active and !self.sao_focus_suspended) {
+            self.sao_focus_suspended = true;
+            self.releaseForwardedKeys();
+            if (wl.focused_client) |fc| wl.sendKeyboardLeave(fc, wl.focused_surface_id);
+            self.flushClients();
+        } else if (!active and self.sao_focus_suspended) {
+            self.sao_focus_suspended = false;
+            if (!wl.session_locked and self.focused_win_id != 0) {
+                self.focusWindow(self.focused_win_id);
+                self.flushClients();
+            }
+        }
+    }
+
     /// A key to the focused window: its modifiers, the key, and SGTG v2's copy.
     fn forwardKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool, time_ms: u32, keysym: u32) void {
         const wl = &self.nc.wl;
@@ -1245,6 +1339,7 @@ pub const Compositor = struct {
             self.mods_locked = m[1];
             wl.sendKeyboardModifiers(ci, m[0], 0, m[1], 0);
         }
+        self.recordForwardedKey(ci, self.focused_win_id, keycode, keysym, pressed);
         wl.sendKeyboardKey(ci, time_ms, keycode, pressed);
         _ = self.nc.sgtg2.forwardInput(self.focused_win_id, .{
             .kind = @intFromEnum(sgtg2.InputKind.key),
