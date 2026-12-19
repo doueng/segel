@@ -721,9 +721,11 @@ pub const GestureTracker = struct {
     /// The pinch's scale relative to its begin (the product of frame ratios).
     scale: f32 = 1.0,
 
-    /// Feed one input event; events other than pinch, swipe and gesture_end are ignored.
+    /// Feed one input event; events other than pinch, swipe, hold and gesture_end are ignored.
     pub fn feed(self: *GestureTracker, wl: *wl_server.NativeWaylandServer, target: ?usize, surface_obj_id: u32, time_ms: u32, ev: evdev.EmittedEvent) void {
         switch (ev) {
+            .hold_begin => |h| _ = self.want(wl, target, surface_obj_id, time_ms, .hold, h.fingers),
+            .hold_end => |e| if (self.active == .hold) self.end(wl, time_ms, e.cancelled),
             .swipe => |s| if (self.want(wl, target, surface_obj_id, time_ms, .swipe, s.fingers)) {
                 wl.sendGestureUpdate(self.client, .swipe, time_ms, s.dx_mm * mm_to_px, s.dy_mm * mm_to_px, 1.0, 0);
             },
@@ -1252,11 +1254,15 @@ pub const NativeCompositor = struct {
                 },
                 .scroll => |s| {
                     if (target_ci) |ci| {
-                        if (s.dy != 0) self.wl.sendPointerAxis(ci, time_ms, 0, s.dy);
-                        if (s.dx != 0) self.wl.sendPointerAxis(ci, time_ms, 1, s.dx);
+                        self.wl.sendPointerAxisBundle(ci, time_ms, @intFromEnum(s.source), s.natural, s.dx, s.dy, s.v120_x, s.v120_y);
                     }
                 },
-                .swipe, .pinch, .gesture_end => self.gestures.feed(&self.wl, target_ci, self.wl.focused_surface_id, time_ms, ev),
+                .scroll_stop => |st| {
+                    if (target_ci) |ci| {
+                        self.wl.sendPointerAxisStopBundle(ci, time_ms, @intFromEnum(st.source), st.vertical, st.horizontal);
+                    }
+                },
+                .hold_begin, .hold_end, .swipe, .pinch, .gesture_end => self.gestures.feed(&self.wl, target_ci, self.wl.focused_surface_id, time_ms, ev),
                 else => {},
             }
         }

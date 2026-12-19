@@ -238,6 +238,8 @@ pub const Compositor = struct {
     idle_inhibited: bool = false,
     /// Buttons whose press went to segel's UI: their release goes there too.
     ui_buttons: u8 = 0,
+    /// Client mouse buttons currently held down (implicit pointer grab while non-zero).
+    ptr_buttons: u8 = 0,
     /// The client and surface under the pointer (wl_pointer focus).
     ptr_client: ?usize = null,
     ptr_surface: u32 = 0,
@@ -1272,12 +1274,15 @@ pub const Compositor = struct {
             .pointer_button => |b| self.handlePointerButton(t, b.button, b.pressed),
             .scroll => |s| {
                 if (self.ptr_client) |ci| {
-                    if (s.dy != 0) self.nc.wl.sendPointerAxis(ci, t, 0, s.dy);
-                    if (s.dx != 0) self.nc.wl.sendPointerAxis(ci, t, 1, s.dx);
-                    self.nc.wl.sendPointerFrame(ci);
+                    self.nc.wl.sendPointerAxisBundle(ci, t, @intFromEnum(s.source), s.natural, s.dx, s.dy, s.v120_x, s.v120_y);
                 }
             },
-            .swipe, .pinch, .gesture_end => self.nc.gestures.feed(&self.nc.wl, self.ptr_client, self.ptr_surface, t, ev),
+            .scroll_stop => |st| {
+                if (self.ptr_client) |ci| {
+                    self.nc.wl.sendPointerAxisStopBundle(ci, t, @intFromEnum(st.source), st.vertical, st.horizontal);
+                }
+            },
+            .hold_begin, .hold_end, .swipe, .pinch, .gesture_end => self.nc.gestures.feed(&self.nc.wl, self.ptr_client, self.ptr_surface, t, ev),
             .lid => |l| self.setLid(l.closed),
             .force_click => {},
         };
@@ -1467,14 +1472,27 @@ pub const Compositor = struct {
         var sx: f32 = 0;
         var sy: f32 = 0;
         // Held buttons keep the pointer where they were pressed (implicit grab).
-        if (self.scene.windowAt(x, y)) |pw| {
-            if (self.getWindowById(pw.win_id)) |w| if (w.mapped) {
-                client = w.client_idx;
-                sid = self.surfaceObjId(w);
-                win = w.id;
-                sx = x - @as(f32, @floatFromInt(pw.x));
-                sy = y - @as(f32, @floatFromInt(pw.y));
+        if (self.ptr_buttons != 0 and self.ptr_client != null and self.ptr_win != 0) {
+            if (self.getWindowById(self.ptr_win)) |w| if (w.mapped) {
+                if (self.scene.placed(w.id)) |pw| {
+                    client = w.client_idx;
+                    sid = self.surfaceObjId(w);
+                    win = w.id;
+                    sx = x - @as(f32, @floatFromInt(pw.x));
+                    sy = y - @as(f32, @floatFromInt(pw.y));
+                }
             };
+        }
+        if (sid == 0) {
+            if (self.scene.windowAt(x, y)) |pw| {
+                if (self.getWindowById(pw.win_id)) |w| if (w.mapped) {
+                    client = w.client_idx;
+                    sid = self.surfaceObjId(w);
+                    win = w.id;
+                    sx = x - @as(f32, @floatFromInt(pw.x));
+                    sy = y - @as(f32, @floatFromInt(pw.y));
+                };
+            }
         }
         if (sid == 0) client = null;
         if (client != self.ptr_client or sid != self.ptr_surface) {
@@ -1613,18 +1631,24 @@ pub const Compositor = struct {
                 self.events.push(.{ .kind = .ui_click, .id = click_id, .a = button });
                 return;
             }
-            if (self.scene.windowAt(self.nc.cursor_x, self.nc.cursor_y)) |pw| {
-                if (pw.win_id != self.focused_win_id) {
-                    self.focusWindow(pw.win_id);
-                    self.events.push(.{ .kind = .window_focus, .id = pw.win_id });
+            if (self.ptr_buttons == 0) {
+                if (self.scene.windowAt(self.nc.cursor_x, self.nc.cursor_y)) |pw| {
+                    if (pw.win_id != self.focused_win_id) {
+                        self.focusWindow(pw.win_id);
+                        self.events.push(.{ .kind = .window_focus, .id = pw.win_id });
+                    }
                 }
+                self.updatePointerFocus(time_ms);
             }
-            self.updatePointerFocus(time_ms);
+            self.ptr_buttons |= bit;
+        } else {
+            self.ptr_buttons &= ~bit;
         }
         if (self.ptr_client) |ci| {
             self.nc.wl.sendPointerButton(ci, time_ms, button, pressed);
             self.nc.wl.sendPointerFrame(ci);
         }
+        if (!pressed and self.ptr_buttons == 0) self.updatePointerFocus(time_ms);
         self.scheduleAllOutputs();
     }
 
@@ -1647,8 +1671,11 @@ pub const Compositor = struct {
 
     pub fn injectScroll(self: *Compositor, dy: f64) bool {
         const ci = self.ptr_client orelse return true;
-        self.nc.wl.sendPointerAxis(ci, timeMs(), 0, @floatCast(dy));
-        self.nc.wl.sendPointerFrame(ci);
+        if (dy == 0) {
+            self.nc.wl.sendPointerAxisStopBundle(ci, timeMs(), @intFromEnum(evdev.ScrollSource.finger), true, false);
+        } else {
+            self.nc.wl.sendPointerAxisBundle(ci, timeMs(), @intFromEnum(evdev.ScrollSource.finger), self.nc.natural_scroll, 0, @floatCast(dy), 0, 0);
+        }
         return true;
     }
 

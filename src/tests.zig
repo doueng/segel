@@ -6785,3 +6785,180 @@ test "NativeCompositor: evdev O_NONBLOCK, startup scan, netlink add/remove hotpl
         try std.testing.expect(!comp.evdev_mgr.slots[slot].used);
     }
 }
+
+test "macOS touchpad Phase 1: clickfinger, thumb exclusion, cross-device DWT, cumulative tap, post-scroll guard, atomic wl_pointer v9 scroll + hold" {
+    const native_comp = @import("hal/native_compositor.zig");
+    const evdev = @import("input/evdev.zig");
+    const tp_mod = @import("input/touchpad.zig");
+    const linux = std.os.linux;
+
+    var dev: evdev.EvdevDevice = .{
+        .kind = .touchpad,
+        .cal_x = .{ .min = 0, .max = 10260, .res_per_mm = 90.0 }, // 114 mm
+        .cal_y = .{ .min = 0, .max = 6750, .res_per_mm = 90.0 },  // 75 mm
+    };
+    dev.tp.width_mm = dev.cal_x.spanMm();
+    dev.tp.height_mm = dev.cal_y.spanMm();
+    const cfg: tp_mod.Config = .{};
+    var out: [32]evdev.EmittedEvent = undefined;
+
+    // 1. Clickfinger: 2 fingers down + physical BTN_LEFT press -> BTN_RIGHT;
+    //    lifting one finger before release still releases BTN_RIGHT (never stuck, no phantom tap).
+    _ = tpFrame(&dev, &.{ .{ 0, 4500, 3000 }, .{ 1, 5850, 3000 } }, 1000, &out);
+    const np = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 20000, .type = evdev.EV_KEY, .code = tp_mod.BTN_LEFT, .value = 1 }, cfg, 0, true, &out);
+    try std.testing.expectEqual(@as(usize, 1), np);
+    try std.testing.expectEqual(tp_mod.BTN_RIGHT, out[0].pointer_button.button);
+    try std.testing.expect(out[0].pointer_button.pressed);
+    // Lift finger 1 while button still held, then release BTN_LEFT -> MUST release BTN_RIGHT
+    _ = tpFrame(&dev, &.{ .{ 1, -1, 0 } }, 1050, &out);
+    const nr = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 60000, .type = evdev.EV_KEY, .code = tp_mod.BTN_LEFT, .value = 0 }, cfg, 0, true, &out);
+    try std.testing.expectEqual(@as(usize, 1), nr);
+    try std.testing.expectEqual(tp_mod.BTN_RIGHT, out[0].pointer_button.button);
+    try std.testing.expect(!out[0].pointer_button.pressed);
+    // Lift final finger -> tap was cancelled by physical click (no phantom tap)
+    const nl = tpFrame(&dev, &.{ .{ 0, -1, 0 } }, 1080, &out);
+    for (out[0..nl]) |e| try std.testing.expect(e != .pointer_button);
+
+    // 2. Resting-thumb exclusion: thumb in bottom 18mm (y=68mm -> 6120) + index at y=30mm (2700)
+    //    + physical BTN_LEFT press -> BTN_LEFT (1f), NOT BTN_RIGHT!
+    _ = tpFrame(&dev, &.{ .{ 0, 4500, 2700 }, .{ 1, 5000, 6120 } }, 2000, &out);
+    const nt = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 20000, .type = evdev.EV_KEY, .code = tp_mod.BTN_LEFT, .value = 1 }, cfg, 0, true, &out);
+    try std.testing.expectEqual(@as(usize, 1), nt);
+    try std.testing.expectEqual(tp_mod.BTN_LEFT, out[0].pointer_button.button);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 50000, .type = evdev.EV_KEY, .code = tp_mod.BTN_LEFT, .value = 0 }, cfg, 0, true, &out);
+    _ = tpFrame(&dev, &.{ .{ 0, -1, 0 }, .{ 1, -1, 0 } }, 2080, &out);
+
+    // 3. Cumulative tap_moved: slow 0.6mm/frame drag across 6 frames (3.6mm > 2.5mm) must NOT tap on lift.
+    var x_raw: i32 = 4500;
+    _ = tpFrame(&dev, &.{ .{ 0, 4500, 3000 } }, 3000, &out);
+    var fi: i64 = 1;
+    while (fi <= 6) : (fi += 1) {
+        x_raw += 54; // 0.6 mm/frame
+        const e_x: evdev.InputEvent = .{ .tv_sec = 3, .tv_usec = fi * 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = x_raw };
+        const e_s: evdev.InputEvent = .{ .tv_sec = 3, .tv_usec = fi * 10000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 };
+        _ = dev.processEvent(e_x, cfg, 0, true, &out);
+        _ = dev.processEvent(e_s, cfg, 0, true, &out);
+    }
+    const n_drag_lift = tpFrame(&dev, &.{ .{ 0, -1, 0 } }, 3090, &out);
+    for (out[0..n_drag_lift]) |e| try std.testing.expect(e != .pointer_button);
+
+    // 4. Post-scroll pointer suppression + scroll_stop + hold_begin/hold_end:
+    //    2 fingers land -> hold_begin; move 3mm -> hold_end(cancelled) + scroll; lift 1 finger -> scroll_stop + NO stray pointer jump!
+    var evs: [32]evdev.EmittedEvent = undefined;
+    var ne: usize = 0;
+    ne += tpFrame(&dev, &.{ .{ 0, 4000, 3000 }, .{ 1, 5500, 3000 } }, 4000, evs[ne..]);
+    ne += tpFrame(&dev, &.{ .{ 0, 4000, 3270 }, .{ 1, 5500, 3270 } }, 4016, evs[ne..]); // +3 mm Y
+    ne += tpFrame(&dev, &.{ .{ 0, 4090, 3360 }, .{ 1, -1, 0 } }, 4032, evs[ne..]);       // finger 1 lifts while finger 0 shifts 1mm
+    ne += tpFrame(&dev, &.{ .{ 0, -1, 0 } }, 4048, evs[ne..]);
+    var saw_hold_b = false;
+    var saw_hold_e_cancel = false;
+    var saw_scroll = false;
+    var saw_stop = false;
+    for (evs[0..ne]) |e| switch (e) {
+        .hold_begin => |h| if (h.fingers == 2) {
+            saw_hold_b = true;
+        },
+        .hold_end => |h| if (h.cancelled) {
+            saw_hold_e_cancel = true;
+        },
+        .scroll => |s| if (s.source == .finger and s.dy < 0) {
+            saw_scroll = true;
+        },
+        .scroll_stop => |st| if (st.vertical) {
+            saw_stop = true;
+        },
+        .pointer_motion => return error.UnexpectedPostScrollCursorJump,
+        else => {},
+    };
+    try std.testing.expect(saw_hold_b and saw_hold_e_cancel and saw_scroll and saw_stop);
+
+    // 5. Cross-device DWT in EvdevManager: non-modifier key on keyboard pipe blocks touchpad touch,
+    //    while modifier-only key (KEY_LEFTMETA=125) does NOT block touchpad.
+    var mgr = try evdev.EvdevManager.init();
+    defer mgr.deinit();
+    var kp: [2]i32 = undefined;
+    var tp_pipe: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&kp, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(kp[1]);
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&tp_pipe, .{ .NONBLOCK = true, .CLOEXEC = true }));
+    defer _ = linux.close(tp_pipe[1]);
+    _ = mgr.addDevice(.{ .fd = kp[0], .kind = .keyboard }, -1, "/dev/input/kbd_dwt") orelse return error.TestUnexpectedResult;
+    const tp_slot = mgr.addDevice(.{
+        .fd = tp_pipe[0],
+        .kind = .touchpad,
+        .cal_x = .{ .min = 0, .max = 10260, .res_per_mm = 90.0 },
+        .cal_y = .{ .min = 0, .max = 6750, .res_per_mm = 90.0 },
+    }, -1, "/dev/input/tp_dwt") orelse return error.TestUnexpectedResult;
+    mgr.slots[tp_slot].dev.tp.width_mm = 114.0;
+    mgr.slots[tp_slot].dev.tp.height_mm = 75.0;
+
+    // Modifier key at t=5000ms must NOT update last_typing_key_ms
+    const mod_ev: evdev.InputEvent = .{ .tv_sec = 5, .tv_usec = 0, .type = evdev.EV_KEY, .code = 125, .value = 1 };
+    _ = linux.write(kp[1], std.mem.asBytes(&mod_ev).ptr, @sizeOf(evdev.InputEvent));
+    _ = mgr.pollEvents(5, cfg, 0, true, &out);
+    try std.testing.expectEqual(@as(i64, 0), mgr.slots[tp_slot].dev.tp.last_key_ms);
+
+    // Typing key ('a' = 30) at t=6000ms MUST propagate to touchpad slot
+    const key_ev: evdev.InputEvent = .{ .tv_sec = 6, .tv_usec = 0, .type = evdev.EV_KEY, .code = 30, .value = 1 };
+    _ = linux.write(kp[1], std.mem.asBytes(&key_ev).ptr, @sizeOf(evdev.InputEvent));
+    _ = mgr.pollEvents(5, cfg, 0, true, &out);
+    try std.testing.expectEqual(@as(i64, 6000), mgr.slots[tp_slot].dev.tp.last_key_ms);
+
+    // Touchpad contact landing 50ms later in center of pad is rejected by full-pad DWT
+    const dwt_tp = [_]evdev.InputEvent{
+        .{ .tv_sec = 6, .tv_usec = 50000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_SLOT, .value = 0 },
+        .{ .tv_sec = 6, .tv_usec = 50000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = 50 },
+        .{ .tv_sec = 6, .tv_usec = 50000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 4500 },
+        .{ .tv_sec = 6, .tv_usec = 50000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = 3000 },
+        .{ .tv_sec = 6, .tv_usec = 50000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 },
+        .{ .tv_sec = 6, .tv_usec = 66000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 5400 },
+        .{ .tv_sec = 6, .tv_usec = 66000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 },
+    };
+    _ = linux.write(tp_pipe[1], std.mem.sliceAsBytes(&dwt_tp).ptr, std.mem.sliceAsBytes(&dwt_tp).len);
+    const n_dwt = mgr.pollEvents(5, cfg, 0, true, &out);
+    try std.testing.expectEqual(@as(usize, 0), n_dwt);
+
+    // 6. Atomic wl_pointer v9 scroll bundle + axis_stop + hold gesture on the wire
+    const gpa = std.heap.page_allocator;
+    const comp = try gpa.create(native_comp.NativeCompositor);
+    defer gpa.destroy(comp);
+    try comp.initHeadless(.{ .output_w = 1600, .output_h = 1000, .output_scale = 1 });
+    defer comp.deinit();
+    var t = WlT.wrap(&comp.wl);
+    defer t.deinit();
+    var msgs: [64]WlT.Msg = undefined;
+    const a = try t.connect();
+    t.toplevel(a, 10);
+    t.bind(a, WlT.wl_server.GlobalId.seat, "wl_seat", 9, 15);
+    t.req(a, 15, 0, &.{16}); // get_pointer(16) v9
+    t.req(a, 15, 1, &.{17}); // get_keyboard(17)
+    t.bind(a, WlT.wl_server.GlobalId.pointer_gestures, "zwp_pointer_gestures_v1", 3, 20);
+    t.req(a, 20, 3, &.{ 23, 16 }); // get_hold_gesture(23, pointer)
+    _ = comp.stepOnce(0);
+    WlT.closeFds(msgs[0..t.drain(a, &msgs)]);
+
+    comp.routeInputEvents(&.{
+        .{ .hold_begin = .{ .fingers = 2 } },
+        .{ .hold_end = .{ .cancelled = true } },
+        .{ .scroll = .{ .dx = -4.0, .dy = -8.0, .source = .finger, .natural = true } },
+        .{ .scroll_stop = .{ .vertical = true, .horizontal = true, .source = .finger } },
+    });
+    const m = t.drain(a, &msgs);
+    defer WlT.closeFds(msgs[0..m]);
+    // Hold begin (op 0) & end (op 1, cancelled=1) on obj 23
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..m], 23, 0));
+    const he = WlT.find(msgs[0..m], 23, 1) orelse return error.NoHoldEnd;
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(he, 2)); // cancelled
+    // ensureFocus (enter) + atomic diagonal scroll + atomic stop = 3 wl_pointer.frame (op 5) total
+    try std.testing.expectEqual(@as(usize, 3), WlT.count(msgs[0..m], 16, 5));
+    // Two axis_source (op 6) with value 1 (finger), two axis_relative_direction (op 10) with inverted=1,
+    // two axis (op 4), and two axis_stop (op 7)
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..m], 16, 6));
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..m], 16, 10));
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..m], 16, 4));
+    try std.testing.expectEqual(@as(usize, 2), WlT.count(msgs[0..m], 16, 7));
+    const asrc = WlT.find(msgs[0..m], 16, 6).?;
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(asrc, 0)); // finger
+    const rdir = WlT.find(msgs[0..m], 16, 10).?;
+    try std.testing.expectEqual(@as(u32, 1), WlT.u32At(rdir, 1)); // inverted (natural)
+}

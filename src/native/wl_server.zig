@@ -1791,6 +1791,130 @@ pub const NativeWaylandServer = struct {
         self.sendPointerFrame(ci);
     }
 
+    /// Emit one atomic wl_pointer scroll frame (v5..v9): axis_source, optional
+    /// axis_relative_direction (v9), axis_value120 (v8+) / axis_discrete (v5..v7)
+    /// for wheel sources, vertical/horizontal axis deltas, and a single frame event.
+    pub fn sendPointerAxisBundle(
+        self: *NativeWaylandServer,
+        ci: usize,
+        time_ms: u32,
+        source: u32,
+        natural: bool,
+        dx: f32,
+        dy: f32,
+        v120_x: i32,
+        v120_y: i32,
+    ) void {
+        if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
+        if (dx == 0 and dy == 0 and v120_x == 0 and v120_y == 0) return;
+        const cl = &self.clients[ci];
+        const ptr = for (cl.objects) |o| {
+            if (o.used and o.kind == .pointer) break o;
+        } else return;
+
+        if (ptr.version >= 5) {
+            var sw: WlWriter = .{};
+            sw.putU32(source);
+            cl.queueTx(sw.finish(ptr.id, 6)); // wl_pointer.axis_source = opcode 6
+        }
+        const rel_dir: u32 = if (natural) 1 else 0; // 0=identical, 1=inverted
+        if (dy != 0 or v120_y != 0) {
+            if (ptr.version >= 9) {
+                var dw: WlWriter = .{};
+                dw.putU32(0); // vertical
+                dw.putU32(rel_dir);
+                cl.queueTx(dw.finish(ptr.id, 10)); // wl_pointer.axis_relative_direction
+            }
+            if (source == 0 and v120_y != 0) {
+                if (ptr.version >= 8) {
+                    var vw: WlWriter = .{};
+                    vw.putU32(0);
+                    vw.putI32(v120_y);
+                    cl.queueTx(vw.finish(ptr.id, 9)); // wl_pointer.axis_value120
+                } else if (ptr.version >= 5) {
+                    const disc = @divTrunc(v120_y, 120);
+                    if (disc != 0) {
+                        var dw: WlWriter = .{};
+                        dw.putU32(0);
+                        dw.putI32(disc);
+                        cl.queueTx(dw.finish(ptr.id, 8)); // wl_pointer.axis_discrete
+                    }
+                }
+            }
+            var aw: WlWriter = .{};
+            aw.putU32(time_ms);
+            aw.putU32(0); // vertical
+            aw.putFixed(dy);
+            cl.queueTx(aw.finish(ptr.id, 4)); // wl_pointer.axis
+        }
+        if (dx != 0 or v120_x != 0) {
+            if (ptr.version >= 9) {
+                var dw: WlWriter = .{};
+                dw.putU32(1); // horizontal
+                dw.putU32(rel_dir);
+                cl.queueTx(dw.finish(ptr.id, 10)); // wl_pointer.axis_relative_direction
+            }
+            if (source == 0 and v120_x != 0) {
+                if (ptr.version >= 8) {
+                    var vw: WlWriter = .{};
+                    vw.putU32(1);
+                    vw.putI32(v120_x);
+                    cl.queueTx(vw.finish(ptr.id, 9)); // wl_pointer.axis_value120
+                } else if (ptr.version >= 5) {
+                    const disc = @divTrunc(v120_x, 120);
+                    if (disc != 0) {
+                        var dw: WlWriter = .{};
+                        dw.putU32(1);
+                        dw.putI32(disc);
+                        cl.queueTx(dw.finish(ptr.id, 8)); // wl_pointer.axis_discrete
+                    }
+                }
+            }
+            var aw: WlWriter = .{};
+            aw.putU32(time_ms);
+            aw.putU32(1); // horizontal
+            aw.putFixed(dx);
+            cl.queueTx(aw.finish(ptr.id, 4)); // wl_pointer.axis
+        }
+        self.sendPointerFrame(ci);
+    }
+
+    /// Emit one atomic wl_pointer scroll-stop frame (v5+): axis_source + axis_stop(V/H) + frame.
+    /// Signals finger lift so Chromium/GTK/Firefox/kaj can trigger kinetic fling or snap-back.
+    pub fn sendPointerAxisStopBundle(
+        self: *NativeWaylandServer,
+        ci: usize,
+        time_ms: u32,
+        source: u32,
+        vertical: bool,
+        horizontal: bool,
+    ) void {
+        if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
+        if (!vertical and !horizontal) return;
+        const cl = &self.clients[ci];
+        const ptr = for (cl.objects) |o| {
+            if (o.used and o.kind == .pointer) break o;
+        } else return;
+        if (ptr.version < 5) return;
+
+        var sw: WlWriter = .{};
+        sw.putU32(source);
+        cl.queueTx(sw.finish(ptr.id, 6)); // wl_pointer.axis_source
+        if (vertical) {
+            var w: WlWriter = .{};
+            w.putU32(time_ms);
+            w.putU32(0); // vertical
+            cl.queueTx(w.finish(ptr.id, 7)); // wl_pointer.axis_stop
+        }
+        if (horizontal) {
+            var w: WlWriter = .{};
+            w.putU32(time_ms);
+            w.putU32(1); // horizontal
+            cl.queueTx(w.finish(ptr.id, 7)); // wl_pointer.axis_stop
+        }
+        self.sendPointerFrame(ci);
+    }
+
     pub fn sendPointerFrame(self: *NativeWaylandServer, ci: usize) void {
         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
         const cl = &self.clients[ci];

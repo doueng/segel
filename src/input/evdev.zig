@@ -45,8 +45,23 @@ pub const EV_SW: u16 = 0x05;
 pub const SYN_REPORT: u16 = 0;
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
-pub const REL_WHEEL: u16 = 0x08;
 pub const REL_HWHEEL: u16 = 0x06;
+pub const REL_WHEEL: u16 = 0x08;
+pub const REL_WHEEL_HI_RES: u16 = 0x0b;
+pub const REL_HWHEEL_HI_RES: u16 = 0x0c;
+
+pub const ScrollSource = enum(u32) {
+    wheel = 0,
+    finger = 1,
+    continuous = 2,
+};
+
+pub fn isModifierKey(evdev_code: u32) bool {
+    return switch (evdev_code) {
+        29, 42, 54, 56, 58, 97, 100, 125, 126 => true,
+        else => false,
+    };
+}
 
 pub const ABS_MT_SLOT: u16 = 0x2F;
 pub const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
@@ -96,7 +111,12 @@ pub const EmittedEvent = union(enum) {
     key: struct { evdev_code: u32, pressed: bool, keysym: u32, codepoint: u32, mods: u8 },
     pointer_motion: struct { dx: f32, dy: f32 },
     pointer_button: struct { button: u32, pressed: bool },
-    scroll: struct { dx: f32, dy: f32 },
+    scroll: struct { dx: f32, dy: f32, source: ScrollSource = .finger, natural: bool = true, v120_x: i32 = 0, v120_y: i32 = 0 },
+    /// Fingers lifted from a 2-finger scroll: emits wl_pointer.axis_stop so clients can trigger native fling/snap-back.
+    scroll_stop: struct { vertical: bool = false, horizontal: bool = false, source: ScrollSource = .finger },
+    /// Two fingers landed on the touchpad before crossing scroll slop: lets clients cancel an in-flight fling immediately.
+    hold_begin: struct { fingers: u8 },
+    hold_end: struct { cancelled: bool = false },
     /// One touchpad frame of a 2-finger pinch: the span ratio to the last frame and the centroid's move.
     pinch: struct { scale_delta: f32, fingers: u8, dx_mm: f32 = 0, dy_mm: f32 = 0 },
     swipe: struct { dx_mm: f32, dy_mm: f32, fingers: u8 },
@@ -140,6 +160,10 @@ pub const EvdevDevice = struct {
     cur_slot: usize = 0,
     last_syn_ms: i64 = 0,
     tp: gesture.TouchpadState = .{},
+    scroll_active_v: bool = false,
+    scroll_active_h: bool = false,
+    hold_active: bool = false,
+    has_hi_res_wheel: bool = false,
 
     // Keyboard state
     km: keymap.ModState = .{},
@@ -232,14 +256,45 @@ pub const EvdevDevice = struct {
                 // Mouse/touchpad buttons (0x110..0x11F) vs keyboard keys
                 if (ev.code >= 0x110 and ev.code <= 0x11F) {
                     if (n < out.len and (ev.value == 0 or ev.value == 1)) {
-                        out[n] = .{ .pointer_button = .{ .button = ev.code, .pressed = ev.value == 1 } };
+                        const pressed = (ev.value == 1);
+                        var btn: u32 = ev.code;
+                        if (self.kind == .touchpad and ev.code == gesture.btn_left) {
+                            if (pressed) {
+                                // Physical click overrides DWT on non-ellipse contacts and cancels any pending tap.
+                                self.tp.tap_cancelled = true;
+                                self.tp.click_guard_until_ms = now_ms + gesture.click_guard_ms;
+                                self.tp.click_x_mm = self.tp.prev_cx_mm;
+                                self.tp.click_y_mm = self.tp.prev_cy_mm;
+                                var click_fingers: u8 = self.tp.valid_fingers;
+                                if (click_fingers == 0) {
+                                    for (&self.tp.slots) |*s| {
+                                        if (s.active and !(s.major_mm > gesture.palm_major_mm or s.major_mm * s.minor_mm > gesture.palm_area_mm2)) {
+                                            s.palm = false;
+                                            click_fingers +|= 1;
+                                        }
+                                    }
+                                }
+                                const lmr = (tp_cfg.tap_button_map == .lmr);
+                                btn = gesture.clickfinger_button(click_fingers, lmr);
+                                self.tp.phys_btn_latched = btn;
+                            } else {
+                                if (self.tp.phys_btn_latched != 0) {
+                                    btn = self.tp.phys_btn_latched;
+                                    self.tp.phys_btn_latched = 0;
+                                }
+                                self.tp.click_guard_until_ms = now_ms + gesture.click_guard_ms;
+                                self.tp.click_x_mm = self.tp.prev_cx_mm;
+                                self.tp.click_y_mm = self.tp.prev_cy_mm;
+                            }
+                        }
+                        out[n] = .{ .pointer_button = .{ .button = btn, .pressed = pressed } };
                         n += 1;
                     }
                 } else if (ev.value == 0 or ev.value == 1) {
                     const pressed = (ev.value == 1);
                     const mods = keymap.mod_update(&self.km, ev.code, pressed);
                     const tr = keymap.translate_key(&self.km, ev.code);
-                    if (pressed) self.tp.last_key_ms = now_ms;
+                    if (pressed and !isModifierKey(ev.code)) self.tp.last_key_ms = now_ms;
                     if (n < out.len) {
                         out[n] = .{ .key = .{
                             .evdev_code = ev.code,
@@ -259,13 +314,39 @@ pub const EvdevDevice = struct {
                 } else if (ev.code == REL_Y and n < out.len) {
                     out[n] = .{ .pointer_motion = .{ .dx = 0, .dy = @floatFromInt(ev.value) } };
                     n += 1;
-                } else if (ev.code == REL_WHEEL and n < out.len) {
-                    const sign: f32 = if (natural_scroll) -15.0 else 15.0;
-                    out[n] = .{ .scroll = .{ .dx = 0, .dy = @as(f32, @floatFromInt(ev.value)) * sign } };
+                } else if (ev.code == REL_WHEEL_HI_RES and n < out.len) {
+                    self.has_hi_res_wheel = true;
+                    const sign: f32 = if (natural_scroll) 1.0 else -1.0;
+                    const v120: i32 = if (natural_scroll) ev.value else -ev.value;
+                    out[n] = .{ .scroll = .{
+                        .dx = 0,
+                        .dy = (@as(f32, @floatFromInt(ev.value)) / 120.0) * 15.0 * sign,
+                        .source = .wheel,
+                        .natural = natural_scroll,
+                        .v120_y = v120,
+                    } };
                     n += 1;
-                } else if (ev.code == REL_HWHEEL and n < out.len) {
+                } else if (ev.code == REL_HWHEEL_HI_RES and n < out.len) {
+                    self.has_hi_res_wheel = true;
+                    const sign: f32 = if (natural_scroll) -1.0 else 1.0;
+                    const v120: i32 = if (natural_scroll) -ev.value else ev.value;
+                    out[n] = .{ .scroll = .{
+                        .dx = (@as(f32, @floatFromInt(ev.value)) / 120.0) * 15.0 * sign,
+                        .dy = 0,
+                        .source = .wheel,
+                        .natural = natural_scroll,
+                        .v120_x = v120,
+                    } };
+                    n += 1;
+                } else if (ev.code == REL_WHEEL and !self.has_hi_res_wheel and n < out.len) {
+                    const sign: f32 = if (natural_scroll) 15.0 else -15.0;
+                    const v120: i32 = ev.value * (if (natural_scroll) @as(i32, 120) else @as(i32, -120));
+                    out[n] = .{ .scroll = .{ .dx = 0, .dy = @as(f32, @floatFromInt(ev.value)) * sign, .source = .wheel, .natural = natural_scroll, .v120_y = v120 } };
+                    n += 1;
+                } else if (ev.code == REL_HWHEEL and !self.has_hi_res_wheel and n < out.len) {
                     const sign: f32 = if (natural_scroll) -15.0 else 15.0;
-                    out[n] = .{ .scroll = .{ .dx = @as(f32, @floatFromInt(ev.value)) * sign, .dy = 0 } };
+                    const v120: i32 = ev.value * (if (natural_scroll) @as(i32, -120) else @as(i32, 120));
+                    out[n] = .{ .scroll = .{ .dx = @as(f32, @floatFromInt(ev.value)) * sign, .dy = 0, .source = .wheel, .natural = natural_scroll, .v120_x = v120 } };
                     n += 1;
                 }
             },
@@ -279,30 +360,28 @@ pub const EvdevDevice = struct {
                             if (ev.value < 0) {
                                 slot.active = false;
                                 slot.palm = false;
+                                slot.edge_palm = false;
+                                slot.just_touched = false;
                                 slot.tracking_id = -1;
                                 slot.pressure = 0;
-                            } else {
+                                slot.major_mm = 0;
+                                slot.minor_mm = 0;
+                            } else if (!slot.active or slot.tracking_id != ev.value) {
                                 slot.active = true;
                                 slot.palm = false;
+                                slot.edge_palm = false;
+                                slot.just_touched = true;
                                 slot.tracking_id = ev.value;
-                                slot.start_x_mm = slot.x_mm;
-                                slot.start_y_mm = slot.y_mm;
                             }
                         },
                         ABS_MT_POSITION_X => {
                             slot.x_mm = self.cal_x.toMm(ev.value);
-                            if (gesture.is_palm(slot.x_mm, self.tp.width_mm, slot.major_mm, slot.minor_mm, now_ms, self.tp.last_key_ms, tp_cfg.dwt)) {
-                                slot.palm = true;
-                            }
                         },
                         ABS_MT_POSITION_Y => {
                             slot.y_mm = self.cal_y.toMm(ev.value);
                         },
                         ABS_MT_TOUCH_MAJOR => {
                             slot.major_mm = @as(f32, @floatFromInt(@max(ev.value, 0))) / self.cal_x.res_per_mm;
-                            if (gesture.is_palm(slot.x_mm, self.tp.width_mm, slot.major_mm, slot.minor_mm, now_ms, self.tp.last_key_ms, tp_cfg.dwt)) {
-                                slot.palm = true;
-                            }
                         },
                         ABS_MT_TOUCH_MINOR => {
                             slot.minor_mm = @as(f32, @floatFromInt(@max(ev.value, 0))) / self.cal_y.res_per_mm;
@@ -321,6 +400,17 @@ pub const EvdevDevice = struct {
                     const dt_s: f32 = @as(f32, @floatFromInt(@min(dt_ms, 100))) / 1000.0;
                     const was = self.tp.gesture;
                     const delta = gesture.commit_frame(&self.tp, now_ms, dt_s, user_speed, tp_cfg.dwt, natural_scroll);
+                    if (self.hold_active and delta.gesture != .hold_2f and n < out.len) {
+                        self.hold_active = false;
+                        out[n] = .{ .hold_end = .{ .cancelled = delta.gesture != .idle } };
+                        n += 1;
+                    }
+                    if (was == .scroll_2f and delta.gesture != .scroll_2f and (self.scroll_active_v or self.scroll_active_h) and n < out.len) {
+                        out[n] = .{ .scroll_stop = .{ .vertical = self.scroll_active_v, .horizontal = self.scroll_active_h, .source = .finger } };
+                        self.scroll_active_v = false;
+                        self.scroll_active_h = false;
+                        n += 1;
+                    }
                     if (isMultiFinger(was) and !isMultiFinger(delta.gesture) and n < out.len) {
                         out[n] = .{ .gesture_end = .{} };
                         n += 1;
@@ -339,6 +429,13 @@ pub const EvdevDevice = struct {
                         }
                     }
                     switch (delta.gesture) {
+                        .hold_2f => {
+                            if (!self.hold_active and n < out.len) {
+                                self.hold_active = true;
+                                out[n] = .{ .hold_begin = .{ .fingers = delta.fingers } };
+                                n += 1;
+                            }
+                        },
                         .pointer => {
                             if ((delta.dx != 0 or delta.dy != 0) and n < out.len) {
                                 out[n] = .{ .pointer_motion = .{ .dx = delta.dx, .dy = delta.dy } };
@@ -347,7 +444,9 @@ pub const EvdevDevice = struct {
                         },
                         .scroll_2f => {
                             if ((delta.dx != 0 or delta.dy != 0) and n < out.len) {
-                                out[n] = .{ .scroll = .{ .dx = delta.dx, .dy = delta.dy } };
+                                if (delta.dy != 0) self.scroll_active_v = true;
+                                if (delta.dx != 0) self.scroll_active_h = true;
+                                out[n] = .{ .scroll = .{ .dx = delta.dx, .dy = delta.dy, .source = .finger, .natural = natural_scroll } };
                                 n += 1;
                             }
                         },
@@ -412,6 +511,8 @@ pub const EvdevManager = struct {
     epoll_fd: i32 = -1,
     /// When true (SAO or lockscreen active), drain and drop all BUS_VIRTUAL (uinput/roder) events.
     drop_virtual: bool = false,
+    /// Cross-device DWT timestamp (ms): last non-modifier key press across all keyboards (including roder uinput).
+    last_typing_key_ms: i64 = 0,
     slots: [MAX_DEVICES]Slot = @splat(.{}),
     on_add_ctx: ?*anyopaque = null,
     on_add: ?HotplugHook = null,
@@ -601,6 +702,17 @@ pub const EvdevManager = struct {
                 }
                 for (raw_buf[0..count]) |ie| {
                     if (total >= out.len) break;
+                    // Cross-device DWT: propagate non-modifier typing timestamps from any keyboard
+                    // (physical Apple SPI Keyboard or roder's uinput virtual keyboard) to every touchpad.
+                    if (ie.type == EV_KEY and ie.value == 1 and ie.code < 0x110 and !isModifierKey(ie.code)) {
+                        const tms = ie.timeMs();
+                        if (tms > self.last_typing_key_ms) {
+                            self.last_typing_key_ms = tms;
+                            for (&self.slots) |*ts| {
+                                if (ts.used and ts.dev.kind == .touchpad) ts.dev.tp.last_key_ms = tms;
+                            }
+                        }
+                    }
                     total += self.slots[idx].dev.processEvent(ie, tp_cfg, user_speed, natural_scroll, out[total..]);
                 }
             }
