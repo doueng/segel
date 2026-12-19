@@ -57,7 +57,8 @@
    ^i64 last-key-ms
    ^i64 tap-start-ms
    ^u8 tap-max-fingers
-   ^bool tap-moved]
+   ^bool tap-moved
+   ^u8 prev-fingers]
   {:invariant [(<= active-count max-slots)]
    :defaults {:slots (zeroes ContactArr)
               :active-count 0usize
@@ -71,7 +72,8 @@
               :last-key-ms 0i64
               :tap-start-ms 0i64
               :tap-max-fingers 0u8
-              :tap-moved false}})
+              :tap-moved false
+              :prev-fingers 0u8}})
 
 (defstruct FrameDelta
   [^GestureKind gesture
@@ -164,6 +166,7 @@
           (set! (. st :tap-max-fingers) 0u8)
           (set! (. st :tap-moved) false)
           (set! (. st :prev-span-mm) 0.0f32)
+          (set! (. st :prev-fingers) 0u8)
           (FrameDelta :idle 0.0f32 0.0f32 1.0f32 0u8 false tapped))
         (let [^f32 inv-n (/ 1.0f32 (as f32 (as u32 n-valid)))
               ^f32 cx (* sum-x inv-n)
@@ -181,11 +184,17 @@
               (do (set! (. st :tap-max-fingers) nf) false)
               false))
 
-          (let [^f32 dx-mm (- cx (. st :prev-cx-mm))
-                ^f32 dy-mm (- cy (. st :prev-cy-mm))
+          ;; A finger landing or lifting moves the centroid by about half
+          ;; the finger spacing with no finger moving (T596): that frame
+          ;; rebases the centroid and span and moves nothing, as libinput
+          ;; does, or lifting one of two scrolling fingers throws the pointer.
+          (let [^bool same (= nf (. st :prev-fingers))
+                ^f32 dx-mm (if same (- cx (. st :prev-cx-mm)) 0.0f32)
+                ^f32 dy-mm (if same (- cy (. st :prev-cy-mm)) 0.0f32)
                 ^f32 dist-mm (sqrt (+ (* dx-mm dx-mm) (* dy-mm dy-mm)))]
             (set! (. st :prev-cx-mm) cx)
             (set! (. st :prev-cy-mm) cy)
+            (set! (. st :prev-fingers) nf)
             (if (> dist-mm 1.2f32) (set! (. st :tap-moved) true) false)
 
             (if (= n-valid 1usize)
@@ -198,7 +207,7 @@
                 (let [^f32 sx (- f1x f0x)
                       ^f32 sy (- f1y f0y)
                       ^f32 span (sqrt (+ (* sx sx) (* sy sy)))
-                      ^f32 prev-sp (. st :prev-span-mm)
+                      ^f32 prev-sp (if same (. st :prev-span-mm) 0.0f32)
                       ^f32 s-ratio (if (> prev-sp 4.0f32) (/ span prev-sp) 1.0f32)
                       ^f32 s-diff (if (> s-ratio 1.0f32) (- s-ratio 1.0f32) (- 1.0f32 s-ratio))]
                   (set! (. st :prev-span-mm) span)

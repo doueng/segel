@@ -39,6 +39,9 @@ pub const TexSource = union(enum) {
     gl: struct { name: u32, external: bool = false },
     /// The output's wallpaper, as the executor holds it (setWallpaper).
     wallpaper,
+    /// The pointer's image (premultiplied ARGB), as the executor holds it
+    /// (OutputRenderer.setCursorImage): the XCursor theme's `default`.
+    cursor,
 };
 
 pub const RectCmd = struct {
@@ -149,10 +152,11 @@ pub const arrow_rows = [_][]const u8{
 pub const arrow_w: f32 = 12;
 pub const arrow_h: f32 = arrow_rows.len;
 
-/// Physical px per arrow cell at `scale`: whole pixels, so the arrow stays
-/// crisp (about 15 x 24 logical px at 1.6).
-pub fn arrowUnit(scale: f32) f32 {
-    return @max(1, @round(scale * 1.25));
+/// Physical px per arrow cell for a pointer of `target_px` (XCURSOR_SIZE x
+/// scale), when no XCursor theme is installed: whole pixels, so the arrow
+/// stays crisp, about as tall as the theme's arrow (some 0.8 of its size).
+pub fn arrowUnit(target_px: f32) f32 {
+    return @max(1, @floor(target_px * 0.8 / arrow_h));
 }
 
 pub const Cmd = union(enum) {

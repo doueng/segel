@@ -31,6 +31,7 @@ const evdev = @import("../input/evdev.zig");
 const keymap = @import("../input/keymap_malm.zig");
 const nc_mod = @import("native_compositor.zig");
 const dl = @import("../native/draw_list.zig");
+const xcursor = @import("../native/xcursor.zig");
 const wl_server = @import("../native/wl_server.zig");
 const sgtg2 = @import("sgtg2");
 const native_options = @import("native_options");
@@ -228,6 +229,9 @@ pub const Compositor = struct {
     /// The pointer's box (physical px) in the last composed frame, null when
     /// none was drawn: where the next frame repaints when it moves or hides.
     cursor_drawn: ?scene_mod.Rect = null,
+    /// The XCursor theme's `default` pointer at XCURSOR_SIZE x scale (its
+    /// pixels are the renderer's `.cursor` texture); null draws the arrow.
+    cursor_image: ?struct { w: u32, h: u32, xhot: u32, yhot: u32 } = null,
     dbus_wanted: bool = false,
     windows: [limits.windows_max]Window = @splat(.{}),
     inhibitors: [limits.idle_inhibitors_max]InhibitorSlot = @splat(.{}),
@@ -369,6 +373,7 @@ pub const Compositor = struct {
         self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
         self.nc.cursor_y = @as(f32, @floatFromInt(self.logicalH())) / 2;
+        self.loadCursorTheme();
 
         var ipc_buf: [256]u8 = undefined;
         const ipc_path = if (sys.getenv("SEGEL_LISTEN_SOCKET")) |p| p else blk: {
@@ -1005,7 +1010,7 @@ pub const Compositor = struct {
         const surface_of: nc_mod.OutputRenderer.SurfaceOf = .{ .ctx = @ptrCast(self), .func = surfaceOf };
         self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
         const cursor = self.cursorBox(self.scale);
-        if (cursor) |b| self.nc.out.list.addArrowCursor(@floatFromInt(b.x), @floatFromInt(b.y), dl.arrowUnit(self.scale));
+        if (cursor) |b| self.addPointer(&self.nc.out.list, b, self.scale);
         self.nc.out.composeSao(&self.nc.sao, self.scale, look.cards);
         if (!rectEql(cursor, self.cursor_drawn)) {
             // Above every glass pane: repaint, but no backdrop changed (as gpu.zig's cursor marks).
@@ -1018,7 +1023,7 @@ pub const Compositor = struct {
         for (self.nc.mirrors[1..], 1..) |*m, i| {
             if (m.share == null or !self.nc.wl.outputActive(i)) continue;
             m.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.nc.mirror_scale[i], sc.corner_radius, surface_of, &sc.ui_tree, look);
-            if (self.cursorBox(self.nc.mirror_scale[i])) |b| m.list.addArrowCursor(@floatFromInt(b.x), @floatFromInt(b.y), dl.arrowUnit(self.nc.mirror_scale[i]));
+            if (self.cursorBox(self.nc.mirror_scale[i])) |b| self.addPointer(&m.list, b, self.nc.mirror_scale[i]);
             m.composeSao(&self.nc.sao, self.nc.mirror_scale[i], look.cards);
         }
     }
@@ -1094,14 +1099,42 @@ pub const Compositor = struct {
         };
     }
 
-    /// The pointer's box in physical px at `scale` (its tip at the cursor),
-    /// or null when it is hidden: idle, or its client asked for no cursor.
+    /// The XCursor theme's `default` pointer at XCURSOR_SIZE x the scale, as
+    /// wlroots segel's wlr_xcursor_manager showed it, into the renderer.
+    fn loadCursorTheme(self: *Compositor) void {
+        const alloc = std.heap.page_allocator;
+        var img = xcursor.loadDefault(alloc, self.scale) orelse return;
+        defer img.deinit(alloc);
+        if (!self.nc.out.setCursorImage(img.pixels, img.width, img.height)) return;
+        self.cursor_image = .{ .w = img.width, .h = img.height, .xhot = img.xhot, .yhot = img.yhot };
+    }
+
+    /// The pointer's box in physical px at `scale` (its hotspot at the
+    /// cursor), or null when it is hidden: idle, or its client asked for no
+    /// cursor. The theme's image is drawn 1:1 on the primary output.
     fn cursorBox(self: *const Compositor, scale: f32) ?scene_mod.Rect {
         if (self.cursor_hidden or self.nc.wl.cursorHiddenBy(self.ptr_client)) return null;
-        const u = dl.arrowUnit(scale);
         const x: i32 = @intFromFloat(@round(self.nc.cursor_x * scale));
         const y: i32 = @intFromFloat(@round(self.nc.cursor_y * scale));
+        if (self.cursor_image) |ci| {
+            const k = scale / self.scale;
+            const px = struct {
+                fn of(v: u32, f: f32) i32 {
+                    return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * f));
+                }
+            }.of;
+            return .{ .x = x - px(ci.xhot, k), .y = y - px(ci.yhot, k), .w = @max(1, px(ci.w, k)), .h = @max(1, px(ci.h, k)) };
+        }
+        const u = dl.arrowUnit(@floatFromInt(xcursor.targetPx(xcursor.envSize(), scale)));
         return .{ .x = x, .y = y, .w = @intFromFloat(dl.arrow_w * u), .h = @intFromFloat(dl.arrow_h * u) };
+    }
+
+    /// The pointer into `list` over `box` (cursorBox at `scale`).
+    fn addPointer(self: *const Compositor, list: *dl.DrawList, box: scene_mod.Rect, scale: f32) void {
+        const r: dl.Rect = .{ .x = @floatFromInt(box.x), .y = @floatFromInt(box.y), .w = @floatFromInt(box.w), .h = @floatFromInt(box.h) };
+        if (self.cursor_image != null) {
+            list.addTexture(.{ .src = .cursor, .rect = r, .has_alpha = true, .clip = list.output() });
+        } else list.addArrowCursor(r.x, r.y, dl.arrowUnit(@floatFromInt(xcursor.targetPx(xcursor.envSize(), scale))));
     }
 
     fn rectEql(a: ?scene_mod.Rect, b: ?scene_mod.Rect) bool {

@@ -163,6 +163,8 @@ pub const OutputRenderer = struct {
     /// The wallpaper's pixels (soft) or its size (gpu: the texture is egl's).
     wallpaper: SoftSurface = .{},
     has_wallpaper: bool = false,
+    /// The pointer's image (soft) or its size (gpu: the texture is egl's).
+    cursor: SoftSurface = .{},
 
     // gpu
     gpu: egl.Gpu = .{},
@@ -269,6 +271,7 @@ pub const OutputRenderer = struct {
         for (&self.soft_surfaces) |*s| self.dropSoft(s);
         self.dropSoft(&self.wallpaper);
         self.has_wallpaper = false;
+        self.dropSoft(&self.cursor);
         self.soft_glass.deinit();
         if (self.check_fb.len > 0) gpa.free(self.check_fb);
         if (self.check_px.len > 0) gpa.free(self.check_px);
@@ -371,7 +374,30 @@ pub const OutputRenderer = struct {
             },
             .gl => null,
             .wallpaper => if (self.wallpaper.pixels.len == 0) null else .{ .pixels = self.wallpaper.pixels, .width = self.wallpaper.width, .height = self.wallpaper.height, .stride_px = self.wallpaper.width, .has_alpha = false },
+            .cursor => if (self.cursor.pixels.len == 0) null else .{ .pixels = self.cursor.pixels, .width = self.cursor.width, .height = self.cursor.height, .stride_px = self.cursor.width, .has_alpha = true },
         };
+    }
+
+    /// The pointer's image for the `.cursor` texture source: `argb`,
+    /// premultiplied rows of `width` x `height` (an XCursor image).
+    pub fn setCursorImage(self: *OutputRenderer, argb: []const u32, width: u32, height: u32) bool {
+        const n = @as(usize, width) * height;
+        if (n == 0 or argb.len < n) return false;
+        self.dropSoft(&self.cursor);
+        switch (self.mode) {
+            .none => return false,
+            .soft => {
+                const px = gpa.alloc(u32, n) catch return false;
+                @memcpy(px, argb[0..n]);
+                self.cursor.pixels = px;
+            },
+            .gpu => if (!self.gpu_ready or !self.gpu.setCursorImage(argb[0..n], width, height)) return false,
+        }
+        self.cursor.width = width;
+        self.cursor.height = height;
+        self.cursor.has_alpha = true;
+        self.dirty = true;
+        return true;
     }
 
     /// Show `rgb` (packed rows of a `width` x `height` image) under every

@@ -5862,6 +5862,105 @@ fn tpFrame(dev: anytype, comptime contacts: []const [3]i32, ms: i64, out: []@imp
     return n;
 }
 
+test "xcursor: the theme image of the nominal size nearest XCURSOR_SIZE x scale, hotspot and premultiplied pixels (T596)" {
+    const xcursor = @import("native/xcursor.zig");
+    const gpa = std.testing.allocator;
+    // An XCursor file with 24 and 32 px images (each w=h=size, hotspot (3,1),
+    // every pixel 0xAA000000 + size), as Adwaita's `default` holds them.
+    const sizes = [_]u32{ 24, 32 };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const put = struct {
+        fn u(l: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .little);
+            try l.appendSlice(a, &b);
+        }
+    }.u;
+    try buf.appendSlice(gpa, "Xcur");
+    try put(&buf, gpa, 16);
+    try put(&buf, gpa, 0x10000);
+    try put(&buf, gpa, sizes.len);
+    var pos: u32 = 16 + 12 * sizes.len;
+    for (sizes) |s| {
+        try put(&buf, gpa, 0xfffd0002);
+        try put(&buf, gpa, s);
+        try put(&buf, gpa, pos);
+        pos += 36 + s * s * 4;
+    }
+    for (sizes) |s| {
+        for ([_]u32{ 36, 0xfffd0002, s, 1, s, s, 3, 1, 0 }) |v| try put(&buf, gpa, v);
+        for (0..s * s) |_| try put(&buf, gpa, 0xAA000000 + s);
+    }
+    // XCURSOR_SIZE 20 at 1.6 asks for 32 px: the 32 image, drawn 1:1.
+    try std.testing.expectEqual(@as(u32, 32), xcursor.targetPx(20, 1.6));
+    var big = xcursor.parseBest(gpa, buf.items, xcursor.targetPx(20, 1.6)) orelse return error.NoImage;
+    defer big.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 32), big.width);
+    try std.testing.expectEqual(@as(u32, 32), big.height);
+    try std.testing.expectEqual(@as(u32, 3), big.xhot);
+    try std.testing.expectEqual(@as(u32, 1), big.yhot);
+    try std.testing.expectEqual(@as(u32, 0xAA000000 + 32), big.pixels[0]);
+    // At scale 1, 20 px is nearest the 24 image; a tie (28) takes the first.
+    var small = xcursor.parseBest(gpa, buf.items, 20) orelse return error.NoImage;
+    defer small.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 24), small.width);
+    var tie = xcursor.parseBest(gpa, buf.items, 28) orelse return error.NoImage;
+    defer tie.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 24), tie.width);
+    // A file cut short, or not an XCursor file, loads nothing.
+    try std.testing.expect(xcursor.parseBest(gpa, buf.items[0 .. buf.items.len - 4], 32) == null);
+    try std.testing.expect(xcursor.parseBest(gpa, "P6 not a cursor", 32) == null);
+}
+
+test "touchpad: a finger landing or lifting mid-gesture moves neither the pointer nor the page (T596)" {
+    // The centroid of the fingers jumps by half their spacing when one lands
+    // or lifts; that jump is not finger motion. Before T596 lifting one of two
+    // scrolling fingers threw the pointer ~10 mm x the flick gain across the
+    // screen, and a second finger landing scrolled the page by the jump x 8.
+    const evdev = @import("input/evdev.zig");
+    var dev: evdev.EvdevDevice = .{
+        .kind = .touchpad,
+        .cal_x = .{ .min = 0, .max = 10260, .res_per_mm = 90.0 },
+        .cal_y = .{ .min = 0, .max = 6750, .res_per_mm = 90.0 },
+    };
+    dev.tp.width_mm = dev.cal_x.spanMm();
+    dev.tp.height_mm = dev.cal_y.spanMm();
+    var evs: [16]evdev.EmittedEvent = undefined;
+    const Sum = struct {
+        motion: f32 = 0,
+        scroll: f32 = 0,
+        fn of(es: []const evdev.EmittedEvent) @This() {
+            var s: @This() = .{};
+            for (es) |e| switch (e) {
+                .pointer_motion => |m| s.motion += @abs(m.dx) + @abs(m.dy),
+                .scroll => |sc| s.scroll += @abs(sc.dx) + @abs(sc.dy),
+                else => {},
+            };
+            return s;
+        }
+    };
+    // One finger moving 1 mm a frame: the pointer follows it.
+    _ = tpFrame(&dev, &.{.{ 0, 4000, 3000 }}, 1000, &evs);
+    const moved = Sum.of(evs[0..tpFrame(&dev, &.{.{ 0, 4090, 3000 }}, 1016, &evs)]);
+    try std.testing.expect(moved.motion > 0);
+    // A second finger lands 20 mm to the right: no scroll from the centroid's 10 mm jump.
+    const landed = Sum.of(evs[0..tpFrame(&dev, &.{.{ 1, 5890, 3000 }}, 1032, &evs)]);
+    try std.testing.expectEqual(@as(f32, 0), landed.motion);
+    try std.testing.expect(landed.scroll < 2 * 8); // at most 1 mm of scroll (8 per mm)
+    // Both scroll down 1 mm a frame: the page scrolls by 8 per mm.
+    const scrolled = Sum.of(evs[0..tpFrame(&dev, &.{ .{ 0, 4090, 3090 }, .{ 1, 5890, 3090 } }, 1048, &evs)]);
+    try std.testing.expectApproxEqAbs(@as(f32, 8), scrolled.scroll, 0.5);
+    _ = tpFrame(&dev, &.{ .{ 0, 4090, 3180 }, .{ 1, 5890, 3180 } }, 1064, &evs);
+    // One finger lifts: the pointer stays where it is.
+    const lifted = Sum.of(evs[0..tpFrame(&dev, &.{.{ 1, -1, 0 }}, 1080, &evs)]);
+    try std.testing.expect(lifted.motion < 2); // under 2 logical px, not a jump
+    try std.testing.expectEqual(@as(f32, 0), lifted.scroll);
+    // The finger left on the pad moves the pointer by its own motion again.
+    const after = Sum.of(evs[0..tpFrame(&dev, &.{.{ 0, 4180, 3180 }}, 1096, &evs)]);
+    try std.testing.expect(after.motion > 0 and after.motion < moved.motion * 3);
+}
+
 test "native: touchpad swipe and pinch reach the focused client as zwp_pointer_gestures_v1 begin/update/end" {
     const native_comp = @import("hal/native_compositor.zig");
     const evdev = @import("input/evdev.zig");

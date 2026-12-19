@@ -375,6 +375,9 @@ const NoGpu = struct {
     pub fn setWallpaper(_: *NoGpu, _: []const u8, _: u32, _: u32) bool {
         return false;
     }
+    pub fn setCursorImage(_: *NoGpu, _: []const u32, _: u32, _: u32) bool {
+        return false;
+    }
     pub fn createFenceFd(_: *NoGpu) i32 {
         return -1;
     }
@@ -660,6 +663,8 @@ const RealGpu = struct {
     wallpaper_cmd: ?dl.TexCmd = null,
     clear_col: dl.Color = .{},
     wp_tex: u32 = 0,
+    /// The pointer's image (setCursorImage), the `.cursor` texture source.
+    cursor_tex: u32 = 0,
     surfaces: [MAX_SURFACES]SurfTex = @splat(.{}),
     glyph_verts: [GLYPH_BATCH * 6 * 8]f32 = undefined,
     scratch: ?[]u8 = null,
@@ -739,6 +744,8 @@ const RealGpu = struct {
             self.invalidateGlass();
             if (self.wp_tex != 0) GlApi.glDeleteTextures(1, &self.wp_tex);
             self.wp_tex = 0;
+            if (self.cursor_tex != 0) GlApi.glDeleteTextures(1, &self.cursor_tex);
+            self.cursor_tex = 0;
             for ([_]*Prog{ &self.p_rect, &self.p_tex, &self.p_ext, &self.p_glyph, &self.p_edge, &self.p_down, &self.p_up }) |p| {
                 if (p.id != 0) GlApi.glDeleteProgram(p.id);
                 p.* = .{};
@@ -1096,6 +1103,7 @@ const RealGpu = struct {
                         external = g.external;
                     },
                     .wallpaper => name = self.wp_tex,
+                    .cursor => name = self.cursor_tex,
                 }
                 if (name == 0) return false;
                 const p = if (external) &self.p_ext else &self.p_tex;
@@ -1393,6 +1401,24 @@ const RealGpu = struct {
         self.wp_tex = uploadRgbaTex(width, height, rgba.ptr);
         self.invalidateGlass();
         return self.wp_tex != 0;
+    }
+
+    /// The pointer's image (premultiplied ARGB rows, as an XCursor file
+    /// holds them) as the `.cursor` texture source.
+    pub fn setCursorImage(self: *RealGpu, argb: []const u32, width: u32, height: u32) bool {
+        const n = @as(usize, width) * height;
+        if (width == 0 or height == 0 or argb.len < n) return false;
+        const rgba = std.heap.page_allocator.alloc(u8, n * 4) catch return false;
+        defer std.heap.page_allocator.free(rgba);
+        for (argb[0..n], 0..) |p, i| {
+            rgba[i * 4] = @truncate(p >> 16);
+            rgba[i * 4 + 1] = @truncate(p >> 8);
+            rgba[i * 4 + 2] = @truncate(p);
+            rgba[i * 4 + 3] = @truncate(p >> 24);
+        }
+        if (self.cursor_tex != 0) GlApi.glDeleteTextures(1, &self.cursor_tex);
+        self.cursor_tex = uploadRgbaTex(width, height, rgba.ptr);
+        return self.cursor_tex != 0;
     }
 
     fn pushGlyph(self: *RealGpu, i: usize, gc: dl.GlyphCmd) void {

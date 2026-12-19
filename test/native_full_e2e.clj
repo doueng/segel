@@ -59,6 +59,32 @@
         i (+ (count hdr) (* 3 (+ x (* y (parse-long w)))))]
     (mapv #(bit-and (aget bs (+ i %)) 0xff) [0 1 2])))
 
+(defn u32le [bs i]
+  (reduce (fn [acc k] (bit-or acc (bit-shift-left (bit-and (aget bs (+ i k)) 0xff) (* 8 k)))) 0 (range 4)))
+
+(defn theme-cursor
+  "The XCursor theme's default pointer as segel loads it (T596): XCURSOR_THEME
+  (else Adwaita) at XCURSOR_SIZE (else 20) x SCALE physical px, the image of
+  the nearest nominal size, as {:w :h :hot [x y] :argb fn}, or nil without one."
+  [scale]
+  (let [home (System/getenv "HOME")
+        dirs (if-let [p (System/getenv "XCURSOR_PATH")]
+               (str/split p #":")
+               [(str home "/.local/share/icons") (str home "/.icons") "/usr/share/icons" "/usr/share/pixmaps" "/run/current-system/profile/share/icons"])
+        themes (distinct [(or (System/getenv "XCURSOR_THEME") "Adwaita") "Adwaita"])
+        size (or (some-> (System/getenv "XCURSOR_SIZE") parse-long) 20)
+        target (Math/round (* size (double scale)))
+        file (first (for [t themes d dirs :let [f (str d "/" t "/cursors/default")] :when (fs/exists? f)] f))]
+    (when file
+      (let [bs (fs/read-all-bytes file)
+            imgs (for [i (range (u32le bs 12)) :let [o (+ 16 (* i 12))] :when (= 0xfffd0002 (u32le bs o))]
+                   {:nominal (u32le bs (+ o 4)) :pos (u32le bs (+ o 8))})
+            best (apply min-key #(Math/abs (- (:nominal %) target)) imgs)
+            {:keys [pos]} (first (filter #(= (:nominal best) (:nominal %)) imgs))
+            w (u32le bs (+ pos 16))]
+        {:w w :h (u32le bs (+ pos 20)) :hot [(u32le bs (+ pos 24)) (u32le bs (+ pos 28))]
+         :argb (fn [x y] (u32le bs (+ pos 36 (* 4 (+ x (* y w))))))}))))
+
 (println "native_full e2e: WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path))
 (assert! (not (str/blank? (core/socket-name))) "Wayland socket is listening")
 (assert! (not (str/blank? (core/ipc-path))) "IPC socket is listening")
@@ -98,23 +124,34 @@
         (assert! (not= h0 (core/last-pixel-hash)) "the launcher overlay (UI tree) changes the frame")
         (vm/close-overlays!)
         (pump-until! (constantly false) 50))
-      ;; T593: segel draws the pointer (no cursor plane, no client cursor):
-      ;; its black tip and white body over pane-a, gone where it left.
+      ;; T593: segel draws the pointer (no cursor plane, no client cursor),
+      ;; gone where it left. T596: it is the XCursor theme's default pointer at
+      ;; XCURSOR_SIZE, as wlroots segel showed it, its hotspot at the cursor:
+      ;; an opaque dark (fill) and light (outline) pixel of the theme's image.
       (let [{:keys [x y w h]} (get (into {} (for [w (:windows (state/solve-active @vm/wm))] [(:id w) w])) wa)
             [_ _ s] (core/output-size)
-            u (max 1 (Math/round (* s 1.25)))
+            theme (theme-cursor s)
+            _ (assert! (some? theme) "the XCursor theme's default pointer is installed")
             px (fn [lx ly] [(Math/round (* lx s)) (Math/round (* ly s))])
             [cx cy] [(+ x (quot w 2)) (+ y (quot h 2))]
             [tx ty] (px cx cy)
-            tip [(+ tx (quot u 2)) (+ ty (quot u 2))]
-            body [(+ tx (* 2 u) (quot u 2)) (+ ty (* 5 u) (quot u 2))]
+            opaque (fn [pred] (first (for [iy (range (:h theme)) ix (range (:w theme))
+                                           :let [p ((:argb theme) ix iy)]
+                                           :when (and (= 0xff (bit-shift-right p 24)) (pred (bit-and p 0xff)))]
+                                       [ix iy])))
+            at (fn [[ix iy]] [(+ tx (- ix (first (:hot theme)))) (+ ty (- iy (second (:hot theme))))])
+            tip (at (opaque #(< % 0x40)))
+            body (at (opaque #(> % 0xc0)))
             ptr-shot (str/replace shot #"\.ppm$" "-pointer.ppm")
             shoot! (fn [] (core/screenshot! ptr-shot) (core/render-now!) (pump-until! (constantly false) 50))]
         (core/inject-pointer! (double cx) (double cy))
         (shoot!)
-        (assert! (:visible (first (:cursors (core/cursor-info)))) "cursor-info: the pointer is visible")
-        (assert! (= [0 0 0] (apply rgb-at ptr-shot tip)) (str "the pointer's tip is drawn at the cursor: " (apply rgb-at ptr-shot tip)))
-        (assert! (= [255 255 255] (apply rgb-at ptr-shot body)) (str "the pointer's body is drawn: " (apply rgb-at ptr-shot body)))
+        (let [ci (first (:cursors (core/cursor-info)))]
+          (assert! (:visible ci) "cursor-info: the pointer is visible")
+          (assert! (= [(:w theme) (:h theme)] [(:w ci) (:h ci)])
+                   (str "the pointer is the theme's " (:w theme) "x" (:h theme) " image at XCURSOR_SIZE (cursor-info " (:w ci) "x" (:h ci) ")")))
+        (assert! (every? #(< % 0x40) (apply rgb-at ptr-shot tip)) (str "the pointer's dark fill is drawn where the theme has it: " (apply rgb-at ptr-shot tip)))
+        (assert! (every? #(> % 0xc0) (apply rgb-at ptr-shot body)) (str "the pointer's light outline is drawn where the theme has it: " (apply rgb-at ptr-shot body)))
         (core/inject-pointer! (double (+ cx 60)) (double (+ cy 60)))
         (shoot!)
         (let [c (apply rgb-at ptr-shot body)]
