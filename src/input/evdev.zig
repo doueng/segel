@@ -117,8 +117,8 @@ pub const EmittedEvent = union(enum) {
     /// Two fingers landed on the touchpad before crossing scroll slop: lets clients cancel an in-flight fling immediately.
     hold_begin: struct { fingers: u8 },
     hold_end: struct { cancelled: bool = false },
-    /// One touchpad frame of a 2-finger pinch: the span ratio to the last frame and the centroid's move.
-    pinch: struct { scale_delta: f32, fingers: u8, dx_mm: f32 = 0, dy_mm: f32 = 0 },
+    /// One touchpad frame of a 2-finger pinch: the span ratio to the last frame, centroid move, and rotation (degrees).
+    pinch: struct { scale_delta: f32, fingers: u8, dx_mm: f32 = 0, dy_mm: f32 = 0, rotation_deg: f32 = 0 },
     swipe: struct { dx_mm: f32, dy_mm: f32, fingers: u8 },
     /// The pinch or swipe in progress ended: its fingers lifted or became a pointer or scroll.
     gesture_end: struct { cancelled: bool = false },
@@ -163,6 +163,8 @@ pub const EvdevDevice = struct {
     scroll_active_v: bool = false,
     scroll_active_h: bool = false,
     hold_active: bool = false,
+    pinch_angle_valid: bool = false,
+    prev_pinch_angle_rad: f32 = 0.0,
     has_hi_res_wheel: bool = false,
 
     // Keyboard state
@@ -412,6 +414,7 @@ pub const EvdevDevice = struct {
                         n += 1;
                     }
                     if (isMultiFinger(was) and !isMultiFinger(delta.gesture) and n < out.len) {
+                        self.pinch_angle_valid = false;
                         out[n] = .{ .gesture_end = .{} };
                         n += 1;
                     }
@@ -451,8 +454,30 @@ pub const EvdevDevice = struct {
                             }
                         },
                         .pinch_2f => {
+                            var rot_deg: f32 = 0.0;
+                            var f0: ?[2]f32 = null;
+                            var f1: ?[2]f32 = null;
+                            for (self.tp.slots) |s| {
+                                if (s.active and !s.palm and !s.edge_palm) {
+                                    if (f0 == null) f0 = .{ s.x_mm, s.y_mm } else if (f1 == null) {
+                                        f1 = .{ s.x_mm, s.y_mm };
+                                        break;
+                                    }
+                                }
+                            }
+                            if (f0 != null and f1 != null) {
+                                const ang = std.math.atan2(f1.?[1] - f0.?[1], f1.?[0] - f0.?[0]);
+                                if (self.pinch_angle_valid) {
+                                    var diff = ang - self.prev_pinch_angle_rad;
+                                    while (diff > std.math.pi) diff -= 2.0 * std.math.pi;
+                                    while (diff < -std.math.pi) diff += 2.0 * std.math.pi;
+                                    rot_deg = diff * (180.0 / std.math.pi);
+                                }
+                                self.prev_pinch_angle_rad = ang;
+                                self.pinch_angle_valid = true;
+                            }
                             if (n < out.len) {
-                                out[n] = .{ .pinch = .{ .scale_delta = delta.scale_delta, .fingers = delta.fingers, .dx_mm = delta.dx, .dy_mm = delta.dy } };
+                                out[n] = .{ .pinch = .{ .scale_delta = delta.scale_delta, .fingers = delta.fingers, .dx_mm = delta.dx, .dy_mm = delta.dy, .rotation_deg = rot_deg } };
                                 n += 1;
                             }
                         },

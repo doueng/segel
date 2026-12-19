@@ -736,7 +736,7 @@ pub const GestureTracker = struct {
             },
             .pinch => |p| if (self.want(wl, target, surface_obj_id, time_ms, .pinch, p.fingers)) {
                 self.scale *= p.scale_delta;
-                wl.sendGestureUpdate(self.client, .pinch, time_ms, p.dx_mm * mm_to_px, p.dy_mm * mm_to_px, self.scale, 0);
+                wl.sendGestureUpdate(self.client, .pinch, time_ms, p.dx_mm * mm_to_px, p.dy_mm * mm_to_px, self.scale, p.rotation_deg);
             },
             .gesture_end => |e| self.end(wl, time_ms, e.cancelled),
             else => {},

@@ -7073,3 +7073,71 @@ test "macOS cursor Phase 2: Retina SDF atlas polarity/shadow, all 34 shapes, Sof
     t.step();
     try std.testing.expect(t.srv.activeCursor(ci) == .hidden);
 }
+
+test "macOS physics Phase 3: C-inf S-curve pointer accel, velocity smoother, scroll accel, dominant-axis rail + breakout, pinch rotation" {
+    const gesture = @import("input/gesture_malm.zig");
+    const evdev = @import("input/evdev.zig");
+
+    // 1. Pointer accel curve: strictly monotonic, precise at low speed, fast ballistic flick at high speed
+    const g_low = gesture.accel_gain(5.0, 0.55);
+    const g_mid = gesture.accel_gain(80.0, 0.55);
+    const g_high = gesture.accel_gain(350.0, 0.55);
+    try std.testing.expect(g_low > 2.0 and g_low < 4.5);
+    try std.testing.expect(g_mid > g_low * 2.0);
+    try std.testing.expect(g_high > g_mid * 2.0 and g_high < 40.0);
+
+    // 2. Scroll accel curve: fine precision at low speed (~4 px/mm), strong flick boost at high speed
+    const s_low = gesture.scroll_gain(10.0);
+    const s_high = gesture.scroll_gain(260.0);
+    try std.testing.expect(s_low > 3.5 and s_low < 5.0);
+    try std.testing.expect(s_high > 16.0 and s_high < 25.0);
+
+    // 3. Dominant-axis vertical scroll rail suppresses slight horizontal wobble, then unlocks past 7mm drift
+    var dev: evdev.EvdevDevice = .{
+        .kind = .touchpad,
+        .cal_x = .{ .min = 0, .max = 10260, .res_per_mm = 90.0 },
+        .cal_y = .{ .min = 0, .max = 6750, .res_per_mm = 90.0 },
+    };
+    dev.tp.width_mm = 114.0;
+    dev.tp.height_mm = 75.0;
+    var out: [16]evdev.EmittedEvent = undefined;
+
+    _ = tpFrame(&dev, &.{ .{ 0, 4000, 2000 }, .{ 1, 5500, 2000 } }, 1000, &out);
+    // Nearly vertical move: +0.5mm X (45), +4.0mm Y (360) -> locks vertical rail (dx == 0, dy < 0 natural)
+    const n1 = tpFrame(&dev, &.{ .{ 0, 4045, 2360 }, .{ 1, 5545, 2360 } }, 1016, &out);
+    var saw_locked_v = false;
+    for (out[0..n1]) |e| switch (e) {
+        .scroll => |s| {
+            try std.testing.expectEqual(@as(f32, 0.0), s.dx);
+            try std.testing.expect(s.dy < 0.0);
+            saw_locked_v = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_locked_v);
+
+    // Deliberate 8mm horizontal drift (+720 units X) breaks out of vertical rail -> dx != 0
+    const n2 = tpFrame(&dev, &.{ .{ 0, 4765, 2450 }, .{ 1, 6265, 2450 } }, 1032, &out);
+    var saw_unlocked_h = false;
+    for (out[0..n2]) |e| switch (e) {
+        .scroll => |s| if (s.dx != 0.0) {
+            saw_unlocked_h = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_unlocked_h);
+    _ = tpFrame(&dev, &.{ .{ 0, -1, 0 }, .{ 1, -1, 0 } }, 1048, &out);
+
+    // 4. Pinch rotation angle computed across 2-finger spread+rotate
+    _ = tpFrame(&dev, &.{ .{ 0, 4000, 3000 }, .{ 1, 6000, 3000 } }, 2000, &out); // 22.2mm horizontal
+    _ = tpFrame(&dev, &.{ .{ 0, 3500, 3000 }, .{ 1, 6500, 3000 } }, 2020, &out); // 33.3mm -> enters pinch_2f
+    const n_rot = tpFrame(&dev, &.{ .{ 0, 3500, 2600 }, .{ 1, 6500, 3400 } }, 2040, &out); // rotated clockwise
+    var saw_rot = false;
+    for (out[0..n_rot]) |e| switch (e) {
+        .pinch => |p| if (@abs(p.rotation_deg) > 5.0) {
+            saw_rot = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_rot);
+}
