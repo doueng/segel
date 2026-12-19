@@ -74,6 +74,27 @@ pub const ABS_MT_PRESSURE: u16 = 0x3A;
 pub const SW_LID: u16 = 0x00;
 pub const BUS_VIRTUAL: u16 = 0x06;
 pub const EVIOCGID: u32 = 0x8008_4502; // _IOR('E', 0x02, struct input_id)
+pub const EVIOCSCLOCKID: u32 = 0x4004_45a0; // _IOW('E', 0xa0, int)
+pub const CLOCK_MONOTONIC_ID: i32 = 1;
+
+/// Request CLOCK_MONOTONIC timestamps from Linux evdev so input_event times
+/// match `NativeCompositor`'s monotonic deadline clock (ignored on non-evdev fds).
+pub fn setMonotonicClock(fd: i32) void {
+    if (fd < 0) return;
+    var clk: i32 = CLOCK_MONOTONIC_ID;
+    _ = linux.ioctl(fd, EVIOCSCLOCKID, @intFromPtr(&clk));
+}
+
+/// Resolution (units/mm) for ABS_MT_TOUCH_MAJOR / MINOR given kernel absinfo.
+/// When the kernel leaves resolution=0 (hid-magicmouse on Apple SPI/MTP and
+/// Magic Trackpad 2), calibrate directly against libinput's AttrPalmSizeThreshold
+/// so normal fingers are never misclassified as palms.
+pub fn touchSizeResPerMm(info: InputAbsInfo, pos_res: f32) f32 {
+    if (info.resolution > 0) return @floatFromInt(info.resolution);
+    if (info.maximum == 5000) return 1600.0 / gesture.palm_major_mm;
+    if (info.maximum == 1020) return 900.0 / gesture.palm_major_mm;
+    return if (pos_res > 1.0) pos_res else 90.0;
+}
 
 pub const InputId = extern struct {
     bustype: u16 = 0,
@@ -157,6 +178,8 @@ pub const EvdevDevice = struct {
     // Touchpad multitouch state
     cal_x: AxisCalibration = .{},
     cal_y: AxisCalibration = .{},
+    cal_major_res: f32 = 90.0,
+    cal_minor_res: f32 = 90.0,
     cur_slot: usize = 0,
     last_syn_ms: i64 = 0,
     tp: gesture.TouchpadState = .{},
@@ -187,6 +210,7 @@ pub const EvdevDevice = struct {
     /// Classify a newly opened `/dev/input/eventN` fd via EVIOCGBIT/EVIOCGABS ioctls.
     pub fn initFromFd(fd: i32) EvdevDevice {
         setNonBlock(fd);
+        setMonotonicClock(fd);
         var dev: EvdevDevice = .{ .fd = fd };
         var id: InputId = .{};
         if (@as(isize, @bitCast(linux.ioctl(fd, EVIOCGID, @intFromPtr(&id)))) >= 0) {
@@ -230,6 +254,12 @@ pub const EvdevDevice = struct {
                 };
                 dev.tp.width_mm = dev.cal_x.spanMm();
                 dev.tp.height_mm = dev.cal_y.spanMm();
+                var amaj: InputAbsInfo = .{};
+                var amin: InputAbsInfo = .{};
+                const rmaj = linux.ioctl(fd, @as(u32, 0x8018_4540) + ABS_MT_TOUCH_MAJOR, @intFromPtr(&amaj));
+                const rmin = linux.ioctl(fd, @as(u32, 0x8018_4540) + ABS_MT_TOUCH_MINOR, @intFromPtr(&amin));
+                dev.cal_major_res = if (@as(isize, @bitCast(rmaj)) >= 0) touchSizeResPerMm(amaj, dev.cal_x.res_per_mm) else dev.cal_x.res_per_mm;
+                dev.cal_minor_res = if (@as(isize, @bitCast(rmin)) >= 0) touchSizeResPerMm(amin, dev.cal_y.res_per_mm) else dev.cal_y.res_per_mm;
                 return dev;
             }
         }
@@ -284,6 +314,7 @@ pub const EvdevDevice = struct {
                                     for (&self.tp.slots) |*s| {
                                         if (s.active and !(s.major_mm > gesture.palm_major_mm or s.major_mm * s.minor_mm > gesture.palm_area_mm2)) {
                                             s.palm = false;
+                                            s.dwt_palm = false;
                                             click_fingers +|= 1;
                                         }
                                     }
@@ -389,6 +420,7 @@ pub const EvdevDevice = struct {
                                 slot.active = false;
                                 slot.palm = false;
                                 slot.edge_palm = false;
+                                slot.dwt_palm = false;
                                 slot.just_touched = false;
                                 slot.tracking_id = -1;
                                 slot.pressure = 0;
@@ -398,6 +430,7 @@ pub const EvdevDevice = struct {
                                 slot.active = true;
                                 slot.palm = false;
                                 slot.edge_palm = false;
+                                slot.dwt_palm = false;
                                 slot.just_touched = true;
                                 slot.tracking_id = ev.value;
                             }
@@ -409,10 +442,12 @@ pub const EvdevDevice = struct {
                             slot.y_mm = self.cal_y.toMm(ev.value);
                         },
                         ABS_MT_TOUCH_MAJOR => {
-                            slot.major_mm = @as(f32, @floatFromInt(@max(ev.value, 0))) / self.cal_x.res_per_mm;
+                            const res = if (self.cal_major_res > 1.0) self.cal_major_res else self.cal_x.res_per_mm;
+                            slot.major_mm = @as(f32, @floatFromInt(@max(ev.value, 0))) / res;
                         },
                         ABS_MT_TOUCH_MINOR => {
-                            slot.minor_mm = @as(f32, @floatFromInt(@max(ev.value, 0))) / self.cal_y.res_per_mm;
+                            const res = if (self.cal_minor_res > 1.0) self.cal_minor_res else self.cal_y.res_per_mm;
+                            slot.minor_mm = @as(f32, @floatFromInt(@max(ev.value, 0))) / res;
                         },
                         ABS_MT_PRESSURE => {
                             slot.pressure = ev.value;
@@ -522,7 +557,7 @@ pub const EvdevDevice = struct {
                             var f0: ?[2]f32 = null;
                             var f1: ?[2]f32 = null;
                             for (self.tp.slots) |s| {
-                                if (s.active and !s.palm and !s.edge_palm) {
+                                if (s.active and !s.palm and !s.edge_palm and !s.dwt_palm) {
                                     if (f0 == null) f0 = .{ s.x_mm, s.y_mm } else if (f1 == null) {
                                         f1 = .{ s.x_mm, s.y_mm };
                                         break;
@@ -746,6 +781,7 @@ pub const EvdevManager = struct {
         }
         s.dev.close();
         setNonBlock(new_fd);
+        setMonotonicClock(new_fd);
         s.dev.fd = new_fd;
         s.dev.km = .{ .layout = s.dev.km.layout };
         s.paused = false;

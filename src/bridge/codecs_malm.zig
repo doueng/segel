@@ -260,7 +260,7 @@ pub fn decodeTouchpadConfig(m: snabb.api.value.Value) CodecError!touchpad.Config
     out.pointer_speed = 0.55;
     out.scroll_speed = 1.0;
     out.scroll_axis_lock = true;
-    out.dwt_ms = 250;
+    out.dwt_ms = 180;
     {
         const _v = try sbMapGet(m, 0, "tap");
         if (_v != .nil) {

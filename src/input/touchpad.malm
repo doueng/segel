@@ -26,7 +26,7 @@
 ;; pointer-speed: macOS tracking speed slider (0.0..1.0, default 0.55).
 ;; scroll-speed: scroll sensitivity multiplier (0.2..4.0, default 1.0).
 ;; scroll-axis-lock: dominant-axis vertical/horizontal scroll rail.
-;; dwt-ms: full-pad disable-while-typing window in ms (default 250).
+;; dwt-ms: full-pad disable-while-typing window in ms (default 180).
 (defstruct Config
   [^bool tap
    ^TapButtonMap tap-button-map
@@ -49,7 +49,7 @@
               :pointer-speed 0.55f32
               :scroll-speed 1.0f32
               :scroll-axis-lock true
-              :dwt-ms 250i32}
+              :dwt-ms 180i32}
    :methods {:tapButton tap-button}})
 
 ;; Cursor appearance and hiding settings (set-cursor!).

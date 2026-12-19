@@ -56,7 +56,7 @@
    :encode encodeTouchpadConfig
    :defaults {:tap true :tap-button-map :lrm :tap-drag true :drag-lock :off :dwt true
               :three-finger-drag false :natural-scroll true :pointer-speed 0.55f32
-              :scroll-speed 1.0f32 :scroll-axis-lock true :dwt-ms 250i32}
+              :scroll-speed 1.0f32 :scroll-axis-lock true :dwt-ms 180i32}
    :clamps {:pointer-speed [0.0f32 1.0f32] :scroll-speed [0.2f32 4.0f32] :dwt-ms [0i32 1000i32]}
    :enum-errors {:tap-button-map :InvalidTapButtonMap :drag-lock :InvalidDragLock}})
 

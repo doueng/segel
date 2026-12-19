@@ -1507,7 +1507,7 @@ pub const Compositor = struct {
         const dy = y - self.nc.cursor_y;
         if (self.cursor_hidden) {
             self.cursor_reveal_dist += @sqrt(dx * dx + dy * dy);
-            if (self.cursor_reveal_dist >= 2.0) self.showCursor();
+            if (self.cursor_reveal_dist >= 1.5) self.showCursor();
         } else {
             self.cursor_last_move_ms = nowMs();
         }

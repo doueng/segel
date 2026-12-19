@@ -7347,3 +7347,86 @@ test "native SGTG v2 cells use the frame's metrics, not the slab header's initia
     }
     try std.testing.expect(reach.legacy > 0 and reach.header_bigger > 0 and reach.header_smaller > 0);
 }
+
+test "regression: Apple SPI Trackpad ABS_MT_TOUCH_MAJOR calibration and DWT center breakout" {
+    const evdev = @import("input/evdev.zig");
+    const cfg: touchpad.Config = .{ .dwt = true, .dwt_ms = 180 };
+
+    // Apple SPI Trackpad (hid-magicmouse MTP): position res=95, touch major/minor max=5000 res=0.
+    const spi_res = evdev.touchSizeResPerMm(.{ .minimum = 0, .maximum = 5000, .resolution = 0 }, 95.0);
+    var dev: evdev.EvdevDevice = .{
+        .kind = .touchpad,
+        .cal_x = .{ .min = -5600, .max = 5705, .res_per_mm = 95.0 },
+        .cal_y = .{ .min = -7400, .max = 200, .res_per_mm = 95.0 },
+        .cal_major_res = spi_res,
+        .cal_minor_res = spi_res,
+    };
+    dev.tp.width_mm = dev.cal_x.spanMm();
+    dev.tp.height_mm = dev.cal_y.spanMm();
+
+    var out: [16]evdev.EmittedEvent = undefined;
+    // Frame 1: fingertip touches down lightly, then flattens to normal Apple SPI size (1450x1250).
+    _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = 1 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 0 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = -3600 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MAJOR, .value = 600 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MINOR, .value = 500 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = 0, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+
+    var moved_px: f32 = 0;
+    for (1..6) |step| {
+        const usec: i64 = @intCast(step * 8000);
+        const raw_x: i32 = @intCast(step * 190); // 2mm per frame
+        _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = raw_x }, cfg, 0.55, true, &out);
+        _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MAJOR, .value = 1450 }, cfg, 0.55, true, &out);
+        _ = dev.processEvent(.{ .tv_sec = 1, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MINOR, .value = 1250 }, cfg, 0.55, true, &out);
+        const n = dev.processEvent(.{ .tv_sec = 1, .tv_usec = usec, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+        for (out[0..n]) |ev| switch (ev) {
+            .pointer_motion => |m| moved_px += m.dx,
+            else => {},
+        };
+    }
+    try std.testing.expect(moved_px > 20.0);
+
+    // Lift finger; real palm (> libinput AttrPalmSizeThreshold=1600) must be rejected.
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = -1 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 0, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = 2 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 0 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = -3600 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MAJOR, .value = 1700 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MINOR, .value = 1500 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 10000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 20000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 500 }, cfg, 0.55, true, &out);
+    const n_palm = dev.processEvent(.{ .tv_sec = 2, .tv_usec = 20000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+    try std.testing.expectEqual(@as(usize, 0), n_palm);
+
+    // Lift palm; touch down during DWT window in center of pad, stay suppressed during DWT,
+    // then break out cleanly once DWT expires and finger deliberately glides > 6mm.
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 0, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = -1 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 0, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+
+    dev.tp.last_key_ms = 3000;
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 100000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = 3 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 100000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 0 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 100000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = -3600 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 100000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MAJOR, .value = 900 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 100000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MINOR, .value = 800 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 100000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+    // Still inside 180ms DWT: suppressed even on slight nudge.
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 140000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 200 }, cfg, 0.55, true, &out);
+    const n_dwt = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 140000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+    try std.testing.expectEqual(@as(usize, 0), n_dwt);
+    // After DWT expires (3220ms) and finger glides > 6mm (800 units ~ 8.4mm), breakout succeeds cleanly.
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 220000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 800 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 220000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+    _ = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 236000, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = 1000 }, cfg, 0.55, true, &out);
+    const n_after = dev.processEvent(.{ .tv_sec = 3, .tv_usec = 236000, .type = evdev.EV_SYN, .code = evdev.SYN_REPORT, .value = 0 }, cfg, 0.55, true, &out);
+    var breakout_dx: f32 = 0;
+    for (out[0..n_after]) |ev| switch (ev) {
+        .pointer_motion => |m| breakout_dx += m.dx,
+        else => {},
+    };
+    try std.testing.expect(breakout_dx > 5.0);
+}

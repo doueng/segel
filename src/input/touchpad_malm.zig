@@ -156,7 +156,7 @@ pub const Config = struct {
     pointer_speed: f32 = 0.550000011920929,
     scroll_speed: f32 = 1.0,
     scroll_axis_lock: bool = true,
-    dwt_ms: i32 = 250,
+    dwt_ms: i32 = 180,
 
     pub const tapButton = m_tap_button_1;
 };
