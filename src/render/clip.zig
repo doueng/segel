@@ -2,6 +2,7 @@
 //! what changed (render/gpu.zig): every draw stays inside this rect, and a
 //! draw that needs its own scissor (a clipped window, a glass edge strip)
 //! narrows it and restores it after.
+const std = @import("std");
 const c = @import("../c.zig").c;
 
 // Box and Boxes are Malm (render/clip.malm, T503): zig build malm regenerates
@@ -24,6 +25,7 @@ pub const Clip = struct {
         if (self.whole()) {
             c.glDisable(c.GL_SCISSOR_TEST);
         } else {
+            std.debug.assert(self.region.w >= 0 and self.region.h >= 0);
             c.glEnable(c.GL_SCISSOR_TEST);
             c.glScissor(self.region.x, self.region.y, self.region.w, self.region.h);
         }
@@ -34,6 +36,7 @@ pub const Clip = struct {
     pub fn narrow(self: Clip, b: Box) bool {
         const r = b.intersect(self.region.intersect(self.output));
         if (r.empty()) return false;
+        std.debug.assert(r.w > 0 and r.h > 0);
         c.glEnable(c.GL_SCISSOR_TEST);
         c.glScissor(r.x, r.y, r.w, r.h);
         return true;
@@ -52,5 +55,6 @@ pub const Boxes = m.Boxes;
 
 /// The live boxes of BS.
 pub fn live(bs: *const Boxes) []const Box {
+    std.debug.assert(bs.len <= bs.items.len);
     return bs.items[0..bs.len];
 }

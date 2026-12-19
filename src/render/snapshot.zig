@@ -125,6 +125,7 @@ pub const SnapshotPool = struct {
     /// Pick an existing slot for (win_id, kind), else an inactive slot, else
     /// the oldest active slot.
     pub fn allocSlot(self: *SnapshotPool, win_id: u64, kind: Kind) *WindowSnap {
+        std.debug.assert(kind != .none);
         for (&self.slots) |*s| {
             if (s.active and s.win_id == win_id and s.kind == kind) return s;
         }
@@ -165,6 +166,7 @@ pub const SnapshotPool = struct {
     pub fn captureWsFromFbo(self: *SnapshotPool, src_fbo: c.GLuint, phys_w: i32, phys_h: i32, dur_ms: u32) bool {
         if (phys_w <= 0 or phys_h <= 0 or dur_ms == 0) return false;
         if (!ensureTarget(&self.ws.tex, &self.ws.fb, &self.ws.tex_w, &self.ws.tex_h, phys_w, phys_h)) return false;
+        std.debug.assert(self.ws.tex != 0 and self.ws.fb != 0);
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, src_fbo);
         c.glBindTexture(c.GL_TEXTURE_2D, self.ws.tex);
         c.glCopyTexSubImage2D(c.GL_TEXTURE_2D, 0, 0, 0, 0, 0, phys_w, phys_h);
@@ -207,6 +209,7 @@ pub const SnapshotPool = struct {
             if (s.start_ms == 0) s.start_ms = t_now;
             const dur: f32 = @floatFromInt(s.dur_ms);
             s.t = std.math.clamp(@as(f32, @floatFromInt(t_now - s.start_ms)) / dur, 0.0, 1.0);
+            std.debug.assert(s.t >= 0.0 and s.t <= 1.0);
             if (s.t >= 1.0) {
                 s.active = false;
                 s.kind = .none;
@@ -221,6 +224,7 @@ pub const SnapshotPool = struct {
                 if (self.ws.start_ms == 0) self.ws.start_ms = t_now;
                 const dur: f32 = @floatFromInt(self.ws.dur_ms);
                 self.ws.t = std.math.clamp(@as(f32, @floatFromInt(t_now - self.ws.start_ms)) / dur, 0.0, 1.0);
+                std.debug.assert(self.ws.t >= 0.0 and self.ws.t <= 1.0);
                 if (self.ws.t >= 1.0) {
                     self.ws.active = false;
                 } else {

@@ -108,6 +108,8 @@ pub const GlassCmd = struct {
         const x1 = @min(@ceil(self.rect.x + self.rect.w + reach), @as(f32, @floatFromInt(out_w)));
         const y1 = @min(@ceil(self.rect.y + self.rect.h + reach), @as(f32, @floatFromInt(out_h)));
         if (x1 - x0 < 16 or y1 - y0 < 16) return null;
+        std.debug.assert(x0 >= 0 and y0 >= 0);
+        std.debug.assert(x1 - x0 >= 16 and y1 - y0 >= 16);
         return .{ @intFromFloat(x0), @intFromFloat(y0), @intFromFloat(x1 - x0), @intFromFloat(y1 - y0) };
     }
 };
@@ -241,6 +243,9 @@ pub const DrawList = struct {
             inline else => |c| .{ c.rect, c.clip },
         };
         if (r.intersect(clip).intersect(self.output()).isEmpty()) return;
+        std.debug.assert(self.len <= self.cmds.len);
+        std.debug.assert(std.math.isFinite(r.x) and std.math.isFinite(r.y) and std.math.isFinite(r.w) and std.math.isFinite(r.h));
+        std.debug.assert(r.w > 0 and r.h > 0);
         if (self.len >= self.cmds.len) {
             self.dropped += 1;
             return;
@@ -283,14 +288,19 @@ pub const DrawList = struct {
         const before = self.len;
         self.push(.{ .glass = cmd });
         if (self.len == before) return null;
+        std.debug.assert(cmd.slot < GLASS_SLOTS);
         self.glass_n += 1;
+        std.debug.assert(self.glass_n <= GLASS_SLOTS);
         return before;
     }
 
     /// The light catch of the glass at `idx` (addGlass), over what was drawn since.
     pub fn addGlassRim(self: *DrawList, idx: ?usize) void {
         const i = idx orelse return;
+        std.debug.assert(i < self.len);
+        std.debug.assert(self.cmds[i] == .glass);
         var g = self.cmds[i].glass;
+        std.debug.assert(g.slot < GLASS_SLOTS);
         if (g.prm.highlight <= 0) return;
         g.rim = true;
         self.push(.{ .glass = g });

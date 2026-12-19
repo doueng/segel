@@ -185,6 +185,7 @@ pub const Sgtg2Pool = struct {
     }
 
     fn closeClient(self: *Sgtg2Pool, idx: usize) void {
+        std.debug.assert(idx < MAX_CLIENTS);
         if (!self.clients[idx].used) return;
         if (self.clients[idx].fd >= 0) {
             if (self.watcher) |w| w.removeFd(w.ctx, self.clients[idx].fd, self.clients[idx].watch);
@@ -200,6 +201,7 @@ pub const Sgtg2Pool = struct {
     }
 
     fn releaseSurface(self: *Sgtg2Pool, idx: usize) void {
+        std.debug.assert(idx < limits.sgtg2_surfaces_max);
         const s = &self.surfaces[idx];
         if (!s.used) return;
         const sid = s.surface_id;
@@ -222,6 +224,7 @@ pub const Sgtg2Pool = struct {
     }
 
     fn destroyImageSlot(self: *Sgtg2Pool, idx: usize) void {
+        std.debug.assert(idx < limits.sgtg2_images_max);
         const im = &self.images[idx];
         if (!im.used) return;
         if (im.pending_fd >= 0) _ = linux.close(im.pending_fd);
@@ -297,6 +300,7 @@ pub const Sgtg2Pool = struct {
     }
 
     fn handleMsg(self: *Sgtg2Pool, client_idx: usize, hdr: sgtg2.MsgHeader, payload: []const u8, fds: []const i32) bool {
+        std.debug.assert(client_idx < MAX_CLIENTS);
         var keep_fds = false;
         defer if (!keep_fds) {
             for (fds) |fd| _ = linux.close(fd);
@@ -346,6 +350,7 @@ pub const Sgtg2Pool = struct {
                     if (input_ring) |ir| sgtg2.munmapInputRing(ir);
                     return false;
                 };
+                std.debug.assert(si < limits.sgtg2_surfaces_max);
 
                 const s = &self.surfaces[si];
                 const prev_win = s.win_id;
@@ -394,6 +399,7 @@ pub const Sgtg2Pool = struct {
                 }
                 var evicted: [limits.sgtg2_images_max]usize = undefined;
                 const acq = self.budget.acquire(p.surface_id, p.image_id, bytes, self.frame_counter, &evicted) orelse return false;
+                std.debug.assert(acq.idx < limits.sgtg2_images_max and acq.evicted_len <= evicted.len);
                 for (evicted[0..acq.evicted_len]) |ev_idx| {
                     self.destroyImageSlot(ev_idx);
                 }
@@ -520,6 +526,8 @@ pub const Sgtg2Pool = struct {
             if (!s.used or s.win_id != win_id) continue;
             const sl = s.slab orelse return null;
             const res = sgtg2.beginRead(sl) orelse return null;
+            std.debug.assert(res.slot_idx < sgtg2.SLOTS);
+            std.debug.assert((res.seq & 1) == 0 and res.seq > 0);
             s.last_gen = res.meta.frame_gen;
             s.needs_repaint = false;
             return .{
@@ -534,6 +542,7 @@ pub const Sgtg2Pool = struct {
 
     pub fn findImageTex(self: *Sgtg2Pool, surface_id: u64, image_id: u32) ?*const ImageTex {
         const idx = self.budget.find(surface_id, image_id) orelse return null;
+        std.debug.assert(idx < limits.sgtg2_images_max);
         if (!self.images[idx].used or self.images[idx].gl_tex == 0) return null;
         self.budget.touch(idx, self.frame_counter);
         return &self.images[idx];

@@ -270,6 +270,8 @@ if command -v quint >/dev/null; then
   # xdg-activation focus rules (T399); test/activation_mbt.clj replays its traces (gate 24).
   quint test --main=activation specs/quint/activation.qnt | tail -n 3
   quint run --max-samples=2000 --max-steps=30 --invariant=allInvariants specs/quint/activation.qnt | tail -n 3
+  # SGTG v2 wait-free triple-buffered seqlock protocol (virke/src/sgtg2.zig, src/render/sgtg2_core.zig).
+  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/sgtg2_triple.qnt | tail -n 6
 else
   echo "SKIPPED: quint not on PATH"
 fi

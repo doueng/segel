@@ -5,6 +5,7 @@
 //! run cleanly without a display server.
 const std = @import("std");
 const sgtg2 = @import("sgtg2");
+const limits = @import("../limits.zig");
 const m = @import("sgtg2_core_malm.zig");
 
 pub const BgRun = m.BgRun;
@@ -34,10 +35,12 @@ pub fn coalesceRowBg(row_cells: []const sgtg2.TermCell, out: []BgRun) usize {
             x += 1;
         }
         if (n < out.len) {
+            std.debug.assert(x0 < x and x <= len);
             out[n] = .{ .x0 = x0, .x1 = @intCast(x), .rgba = rgba };
             n += 1;
         }
     }
+    std.debug.assert(n <= out.len);
     return n;
 }
 
@@ -61,6 +64,8 @@ pub const ImageBudget = struct {
     }
 
     fn storeStats(self: *ImageBudget, st: m.BudgetStats) void {
+        std.debug.assert(st.total_bytes <= limits.sgtg2_image_bytes_max);
+        std.debug.assert(st.used_count <= limits.sgtg2_images_max);
         self.total_bytes = st.total_bytes;
         self.used_count = st.used_count;
         self.evictions = st.evictions;
@@ -123,6 +128,8 @@ pub const ImageBudget = struct {
             self.storeStats(st);
             return null;
         };
+        std.debug.assert(idx < limits.sgtg2_images_max);
+        std.debug.assert(ev_len <= evicted_out.len);
         self.storeStats(st);
         return .{ .idx = idx, .evicted_len = ev_len };
     }
@@ -148,6 +155,10 @@ pub fn scanFrameZeroAlloc(slab: *const sgtg2.Sgtg2Slab, prev_gen: u64) FrameScan
     const res = sgtg2.beginRead(slab) orelse return .{};
     const meta = res.meta;
     const slot = res.slot;
+    std.debug.assert(res.slot_idx < sgtg2.SLOTS);
+    std.debug.assert((res.seq & 1) == 0 and res.seq > 0);
+    std.debug.assert(meta.rows <= sgtg2.MAX_ROWS and meta.span_count <= sgtg2.MAX_SPANS);
+    std.debug.assert(@as(usize, meta.cols) * @as(usize, meta.rows) <= sgtg2.MAX_CELLS);
 
     const incremental = m.is_incremental_frame(prev_gen, meta.frame_gen, meta.flags, sgtg2.FLAG_FULL_DAMAGE);
     const cols: usize = meta.cols;

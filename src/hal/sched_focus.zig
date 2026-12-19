@@ -23,8 +23,11 @@ pub const FocusMap = extern struct {
     reserved: [6]u32 = @splat(0),
 
     pub fn publish(self: *volatile FocusMap, next: FocusMap) void {
+        std.debug.assert(next.next_vblank_ns >= next.frame_start_ns);
+        std.debug.assert(next.refresh_mhz > 0);
         const s = @atomicLoad(u32, @as(*const u32, @ptrCast(@volatileCast(&self.seq))), .monotonic);
-        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&self.seq))), s +% 1, .release);
+        const odd = s +% 1;
+        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&self.seq))), odd, .release);
         self.compositor_tgid = next.compositor_tgid;
         self.focused_tgid = next.focused_tgid;
         self.focused_aux_tgid = next.focused_aux_tgid;
@@ -32,7 +35,9 @@ pub const FocusMap = extern struct {
         self.next_vblank_ns = next.next_vblank_ns;
         self.refresh_mhz = next.refresh_mhz;
         self.flags = next.flags;
-        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&self.seq))), s +% 2, .release);
+        const even = s +% 2;
+        std.debug.assert(((odd ^ even) & 1) == 1);
+        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&self.seq))), even, .release);
     }
 };
 
