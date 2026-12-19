@@ -114,6 +114,22 @@ pub const CursorInfo = struct {
     y: f64 = 0,
 };
 
+/// Detailed cursor visibility & visual state breakdown for `segel.core/cursor-info`.
+pub const CursorDetail = struct {
+    compositor_hidden: bool = false,
+    client_hidden: bool = false,
+    mode: []const u8 = "shape",
+    shape: u32 = 1,
+    surface_id: u32 = 0,
+    reveal_dist: f64 = 0,
+    ptr_win: u64 = 0,
+    drawn: bool = false,
+    drawn_x: i32 = 0,
+    drawn_y: i32 = 0,
+    drawn_w: i32 = 0,
+    drawn_h: i32 = 0,
+};
+
 pub const GestureKind = enum { swipe, pinch, hold };
 pub const GesturePhase = enum { begin, update, end, cancel };
 

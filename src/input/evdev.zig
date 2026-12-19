@@ -634,10 +634,53 @@ pub const EvdevDevice = struct {
     }
 };
 
+/// Privacy-safe evdev flight-recorder entry (32 bytes).
+/// Touchpad and mouse events preserve raw `InputEvent` values; keyboard events
+/// are anonymized to placeholder keycodes (`KEY_A`=30 non-mod, `KEY_LEFTSHIFT`=42 mod)
+/// so traces never store typed text/passwords while preserving exact DWT and
+/// hide-on-type timing.
+pub const TraceRecord = extern struct {
+    tv_sec: i64 = 0,
+    tv_usec: i64 = 0,
+    type: u16 = 0,
+    code: u16 = 0,
+    value: i32 = 0,
+    dev_kind: u8 = 0,
+    flags: u8 = 0, // bit 0 = is_virtual
+    _pad: [6]u8 = @splat(0),
+
+    pub fn toInputEvent(self: TraceRecord) InputEvent {
+        return .{
+            .tv_sec = self.tv_sec,
+            .tv_usec = self.tv_usec,
+            .type = self.type,
+            .code = self.code,
+            .value = self.value,
+        };
+    }
+};
+
+/// Binary header for dumped `.evtrace` files (`dump-input-trace!` / `replay-input-trace!`).
+pub const TraceHeader = extern struct {
+    pub const MAGIC: [8]u8 = "SGLEVTR1".*;
+    magic: [8]u8 = MAGIC,
+    version: u32 = 1,
+    count: u32 = 0,
+    cal_x_min: i32 = -5600,
+    cal_x_max: i32 = 5705,
+    cal_y_min: i32 = -7400,
+    cal_y_max: i32 = 200,
+    cal_x_res: f32 = 95.0,
+    cal_y_res: f32 = 95.0,
+    cal_major_res: f32 = 1600.0 / gesture.palm_major_mm,
+    cal_minor_res: f32 = 1600.0 / gesture.palm_major_mm,
+};
+
 /// Multi-device Linux `evdev` manager backed by a single `epoll` fd with
 /// hotplug add/remove hooks (zero libinput / libudev).
 pub const EvdevManager = struct {
     pub const MAX_DEVICES: usize = 32;
+    pub const TRACE_CAP: usize = 8192;
 
     pub const Slot = struct {
         used: bool = false,
@@ -665,6 +708,10 @@ pub const EvdevManager = struct {
     on_add: ?HotplugHook = null,
     on_remove_ctx: ?*anyopaque = null,
     on_remove: ?HotplugHook = null,
+    /// Rolling flight-recorder ring buffer (page-allocated lazily; zero stack bloat).
+    trace_ring: ?*[TRACE_CAP]TraceRecord = null,
+    trace_head: usize = 0,
+    trace_count: usize = 0,
 
     pub fn init() !EvdevManager {
         const rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
@@ -676,6 +723,12 @@ pub const EvdevManager = struct {
         for (0..MAX_DEVICES) |i| {
             if (self.slots[i].used) self.removeDevice(i);
         }
+        if (self.trace_ring) |ring| {
+            std.heap.page_allocator.destroy(ring);
+            self.trace_ring = null;
+        }
+        self.trace_head = 0;
+        self.trace_count = 0;
         if (self.epoll_fd >= 0) {
             _ = linux.close(self.epoll_fd);
             self.epoll_fd = -1;
@@ -749,6 +802,177 @@ pub const EvdevManager = struct {
     pub fn addDeviceFd(self: *EvdevManager, fd: i32, dev_id: i32, path: []const u8) ?usize {
         const dev = EvdevDevice.initFromFd(fd);
         return self.addDevice(dev, dev_id, path);
+    }
+
+    /// Attach an in-memory (fd = -1) device slot for deterministic headless injection
+    /// and `.evtrace` replay through the full `EvdevManager` pipeline.
+    pub fn addVirtualDevice(self: *EvdevManager, dev: EvdevDevice, path: []const u8) ?usize {
+        if (path.len > 0) {
+            if (self.findByPath(path)) |existing| return existing;
+        }
+        for (&self.slots, 0..) |*s, i| {
+            if (!s.used) {
+                s.* = .{ .used = true, .paused = false, .dev_id = -1, .dev = dev };
+                s.dev.fd = -1;
+                const n = @min(path.len, s.path_buf.len);
+                @memcpy(s.path_buf[0..n], path[0..n]);
+                s.path_len = n;
+                if (self.on_add) |cb| cb(self.on_add_ctx, i, s.dev.kind, s.path());
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// Append one raw evdev event to the rolling privacy-safe flight recorder.
+    pub fn recordTrace(self: *EvdevManager, kind: DeviceKind, is_virtual: bool, ie: InputEvent) void {
+        if (kind == .unknown or kind == .lid_switch) return;
+        const ring = self.trace_ring orelse blk: {
+            const alloc = std.heap.page_allocator.create([TRACE_CAP]TraceRecord) catch return;
+            self.trace_ring = alloc;
+            break :blk alloc;
+        };
+        var rec: TraceRecord = .{
+            .tv_sec = ie.tv_sec,
+            .tv_usec = ie.tv_usec,
+            .type = ie.type,
+            .code = ie.code,
+            .value = ie.value,
+            .dev_kind = @intFromEnum(kind),
+            .flags = if (is_virtual) 1 else 0,
+        };
+        if (kind == .keyboard) {
+            if (ie.type != EV_KEY or (ie.value != 0 and ie.value != 1)) return;
+            // Anonymize keycodes so traces never contain typed text or passwords.
+            rec.code = if (isModifierKey(ie.code)) 42 else 30;
+        }
+        ring[self.trace_head] = rec;
+        self.trace_head = (self.trace_head + 1) % TRACE_CAP;
+        if (self.trace_count < TRACE_CAP) self.trace_count += 1;
+    }
+
+    /// Snapshot touchpad calibration from the first active touchpad slot (or Apple SPI defaults).
+    pub fn traceHeader(self: *const EvdevManager) TraceHeader {
+        var hdr: TraceHeader = .{ .count = @intCast(self.trace_count) };
+        for (self.slots) |s| {
+            if (s.used and s.dev.kind == .touchpad) {
+                hdr.cal_x_min = s.dev.cal_x.min;
+                hdr.cal_x_max = s.dev.cal_x.max;
+                hdr.cal_y_min = s.dev.cal_y.min;
+                hdr.cal_y_max = s.dev.cal_y.max;
+                hdr.cal_x_res = s.dev.cal_x.res_per_mm;
+                hdr.cal_y_res = s.dev.cal_y.res_per_mm;
+                hdr.cal_major_res = s.dev.cal_major_res;
+                hdr.cal_minor_res = s.dev.cal_minor_res;
+                break;
+            }
+        }
+        return hdr;
+    }
+
+    fn writeAllFd(fd: i32, bytes: []const u8) bool {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc = linux.write(fd, bytes[off..].ptr, bytes.len - off);
+            if (@as(isize, @bitCast(rc)) <= 0) return false;
+            off += rc;
+        }
+        return true;
+    }
+
+    /// Dump the rolling flight recorder (`TraceHeader` + oldest-to-newest `TraceRecord`s)
+    /// to `path` using pure Linux syscalls. Returns number of records written.
+    pub fn dumpTrace(self: *const EvdevManager, path: []const u8) !usize {
+        if (path.len == 0 or path.len >= 512) return error.InvalidPath;
+        var zpath: [513]u8 = @splat(0);
+        @memcpy(zpath[0..path.len], path);
+        const rc = linux.open(@ptrCast(&zpath), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+        if (@as(isize, @bitCast(rc)) < 0) return error.OpenFailed;
+        const fd: i32 = @intCast(rc);
+        defer _ = linux.close(fd);
+
+        const hdr = self.traceHeader();
+        if (!writeAllFd(fd, std.mem.asBytes(&hdr))) return error.WriteFailed;
+        if (self.trace_ring) |ring| {
+            if (self.trace_count > 0) {
+                const start = (self.trace_head + TRACE_CAP - self.trace_count) % TRACE_CAP;
+                const first_len = @min(self.trace_count, TRACE_CAP - start);
+                if (!writeAllFd(fd, std.mem.sliceAsBytes(ring[start .. start + first_len]))) return error.WriteFailed;
+                if (first_len < self.trace_count) {
+                    const rem = self.trace_count - first_len;
+                    if (!writeAllFd(fd, std.mem.sliceAsBytes(ring[0..rem]))) return error.WriteFailed;
+                }
+            }
+        }
+        return self.trace_count;
+    }
+
+    /// Load a `.evtrace` binary file written by `dumpTrace` into `hdr_out` and `recs_out`.
+    pub fn loadTraceFile(path: []const u8, hdr_out: *TraceHeader, recs_out: []TraceRecord) !usize {
+        if (path.len == 0 or path.len >= 512) return error.InvalidPath;
+        var zpath: [513]u8 = @splat(0);
+        @memcpy(zpath[0..path.len], path);
+        const rc = linux.open(@ptrCast(&zpath), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (@as(isize, @bitCast(rc)) < 0) return error.OpenFailed;
+        const fd: i32 = @intCast(rc);
+        defer _ = linux.close(fd);
+
+        const hdr_bytes = std.mem.asBytes(hdr_out);
+        var h_off: usize = 0;
+        while (h_off < hdr_bytes.len) {
+            const n = linux.read(fd, hdr_bytes[h_off..].ptr, hdr_bytes.len - h_off);
+            if (@as(isize, @bitCast(n)) <= 0) return error.TruncatedHeader;
+            h_off += n;
+        }
+        if (!std.mem.eql(u8, &hdr_out.magic, &TraceHeader.MAGIC) or hdr_out.version != 1) return error.BadMagic;
+
+        const want = @min(@as(usize, hdr_out.count), recs_out.len);
+        const rec_bytes = std.mem.sliceAsBytes(recs_out[0..want]);
+        var r_off: usize = 0;
+        while (r_off < rec_bytes.len) {
+            const n = linux.read(fd, rec_bytes[r_off..].ptr, rec_bytes.len - r_off);
+            if (@as(isize, @bitCast(n)) <= 0) break;
+            r_off += n;
+        }
+        return r_off / @sizeOf(TraceRecord);
+    }
+
+    /// Feed raw `InputEvent`s through slot `idx` using the exact same cross-device DWT,
+    /// flight-recorder, and `EvdevDevice.processEvent` path as live `pollEvents`.
+    pub fn feedDeviceEvents(
+        self: *EvdevManager,
+        idx: usize,
+        raw_events: []const InputEvent,
+        tp_cfg: touchpad.Config,
+        user_speed: f32,
+        natural_scroll: bool,
+        out: []EmittedEvent,
+    ) usize {
+        if (idx >= MAX_DEVICES or !self.slots[idx].used) return 0;
+        if (self.drop_virtual and self.slots[idx].dev.is_virtual) {
+            self.slots[idx].dev.km = .{};
+            return 0;
+        }
+        var total: usize = 0;
+        const kind = self.slots[idx].dev.kind;
+        const is_virt = self.slots[idx].dev.is_virtual;
+        for (raw_events) |ie| {
+            self.recordTrace(kind, is_virt, ie);
+            if (total >= out.len) break;
+            // Cross-device DWT: propagate non-modifier typing timestamps from any keyboard
+            // (physical Apple SPI Keyboard or roder's uinput virtual keyboard) to every touchpad.
+            if (ie.type == EV_KEY and ie.value == 1 and ie.code < 0x110 and !isModifierKey(ie.code)) {
+                const tms = ie.timeMs();
+                if (tms > self.last_typing_key_ms) {
+                    self.last_typing_key_ms = tms;
+                    for (&self.slots) |*ts| {
+                        if (ts.used and ts.dev.kind == .touchpad) ts.dev.tp.last_key_ms = tms;
+                    }
+                }
+            }
+            total += self.slots[idx].dev.processEvent(ie, tp_cfg, user_speed, natural_scroll, out[total..]);
+        }
+        return total;
     }
 
     /// Detach and close a slot's revoked fd while keeping its `dev_id`, path, and layout
@@ -844,25 +1068,7 @@ pub const EvdevManager = struct {
             if (idx >= MAX_DEVICES or !self.slots[idx].used) continue;
             if ((ev.events & linux.EPOLL.IN) != 0) {
                 const count = self.slots[idx].dev.readEvents(&raw_buf);
-                if (self.drop_virtual and self.slots[idx].dev.is_virtual) {
-                    self.slots[idx].dev.km = .{};
-                    continue;
-                }
-                for (raw_buf[0..count]) |ie| {
-                    if (total >= out.len) break;
-                    // Cross-device DWT: propagate non-modifier typing timestamps from any keyboard
-                    // (physical Apple SPI Keyboard or roder's uinput virtual keyboard) to every touchpad.
-                    if (ie.type == EV_KEY and ie.value == 1 and ie.code < 0x110 and !isModifierKey(ie.code)) {
-                        const tms = ie.timeMs();
-                        if (tms > self.last_typing_key_ms) {
-                            self.last_typing_key_ms = tms;
-                            for (&self.slots) |*ts| {
-                                if (ts.used and ts.dev.kind == .touchpad) ts.dev.tp.last_key_ms = tms;
-                            }
-                        }
-                    }
-                    total += self.slots[idx].dev.processEvent(ie, tp_cfg, user_speed, natural_scroll, out[total..]);
-                }
+                total += self.feedDeviceEvents(idx, raw_buf[0..count], tp_cfg, user_speed, natural_scroll, out[total..]);
             }
             if ((ev.events & (linux.EPOLL.HUP | linux.EPOLL.ERR)) != 0) {
                 // Session-managed devices hit EPOLLERR|EPOLLHUP on EVIOCREVOKE during

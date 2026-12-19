@@ -18,6 +18,7 @@ const limits = @import("../limits.zig");
 const comp_mod = @import("../hal/backend.zig").comp_mod;
 const hal = @import("../hal/types.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
+const evdev_mod = @import("../input/evdev.zig");
 const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
@@ -569,6 +570,79 @@ fn injectButtonF(args: []Value) E!Value {
     return .nil;
 }
 
+/// (inject-evdev! dev-kind [[ms type code value] ...]): feed raw Linux
+/// input_event tuples through the full EvdevManager -> gesture.malm -> onInput
+/// -> wl_server pipeline (headless/sim only). Returns emitted event count or nil.
+fn injectEvdevF(args: []Value) E!Value {
+    try arity(args, 2, "inject-evdev!");
+    const kname = try asBytes(args[0], "inject-evdev!");
+    const kind: evdev_mod.DeviceKind = if (std.mem.eql(u8, kname, "touchpad"))
+        .touchpad
+    else if (std.mem.eql(u8, kname, "keyboard"))
+        .keyboard
+    else if (std.mem.eql(u8, kname, "mouse"))
+        .mouse
+    else
+        return fail("segel.core/inject-evdev!: kind must be :touchpad, :keyboard or :mouse", .{});
+
+    var evs: [512]evdev_mod.InputEvent = undefined;
+    var n: usize = 0;
+    var seq = try api.seq.seq(args[1]);
+    while (seq != .nil) : (seq = try api.seq.next(seq)) {
+        if (n >= evs.len) return fail("segel.core/inject-evdev!: batch too large (max 512)", .{});
+        const item = try api.seq.first(seq);
+        var s = try api.seq.seq(item);
+        if (s == .nil) return fail("segel.core/inject-evdev!: expected [ms type code value]", .{});
+        const ms = try asInt(try api.seq.first(s), "inject-evdev!");
+        s = try api.seq.next(s);
+        if (s == .nil) return fail("segel.core/inject-evdev!: expected [ms type code value]", .{});
+        const etype: u16 = @intCast(@max(0, try asInt(try api.seq.first(s), "inject-evdev!")));
+        s = try api.seq.next(s);
+        if (s == .nil) return fail("segel.core/inject-evdev!: expected [ms type code value]", .{});
+        const ecode: u16 = @intCast(@max(0, try asInt(try api.seq.first(s), "inject-evdev!")));
+        s = try api.seq.next(s);
+        if (s == .nil) return fail("segel.core/inject-evdev!: expected [ms type code value]", .{});
+        const eval: i32 = @intCast(try asInt(try api.seq.first(s), "inject-evdev!"));
+        evs[n] = .{
+            .tv_sec = @divTrunc(ms, 1000),
+            .tv_usec = @mod(ms, 1000) * 1000,
+            .type = etype,
+            .code = ecode,
+            .value = eval,
+        };
+        n += 1;
+    }
+    const emitted = comp.injectEvdevEvents(kind, evs[0..n]) orelse return .nil;
+    return Value.makeFix(@intCast(emitted));
+}
+
+/// (tick-input-deadlines! now-ms): expire touchpad deadlines (e.g. 3-finger drag clutch)
+/// at NOW-MS in headless/sim mode; returns emitted event count or nil.
+fn tickInputDeadlinesF(args: []Value) E!Value {
+    try arity(args, 1, "tick-input-deadlines!");
+    const ms = try asInt(args[0], "tick-input-deadlines!");
+    const emitted = comp.tickInputDeadlines(ms) orelse return .nil;
+    return Value.makeFix(@intCast(emitted));
+}
+
+/// (dump-input-trace! path): dump the rolling privacy-safe evdev flight recorder
+/// to PATH; returns record count or nil on error/unsupported backend.
+fn dumpInputTraceF(args: []Value) E!Value {
+    try arity(args, 1, "dump-input-trace!");
+    const path = try asBytes(args[0], "dump-input-trace!");
+    const n = comp.dumpInputTrace(path) catch return .nil;
+    return Value.makeFix(@intCast(n));
+}
+
+/// (replay-input-trace! path): replay a `.evtrace` file through EvdevManager -> onInput
+/// -> wl_server (headless/sim only); returns emitted event count or nil.
+fn replayInputTraceF(args: []Value) E!Value {
+    try arity(args, 1, "replay-input-trace!");
+    const path = try asBytes(args[0], "replay-input-trace!");
+    const n = comp.replayInputTrace(path) catch return .nil;
+    return Value.makeFix(@intCast(n));
+}
+
 fn cursorPosF(args: []Value) E!Value {
     try arity(args, 0, "cursor-pos");
     if (comp.cursorPos()) |p| {
@@ -596,11 +670,26 @@ fn cursorInfoF(args: []Value) E!Value {
         }, false);
     }
     const n = curs.len;
+    const det = comp.cursorDetail();
+    const drawn_box: Value = if (det.drawn) try api.coll.mapFromKvs(&.{
+        try kwV("x"), Value.makeFix(det.drawn_x),
+        try kwV("y"), Value.makeFix(det.drawn_y),
+        try kwV("w"), Value.makeFix(det.drawn_w),
+        try kwV("h"), Value.makeFix(det.drawn_h),
+    }, false) else .nil;
     return api.coll.mapFromKvs(&.{
-        try kwV("x"),       try dblV(cx),
-        try kwV("y"),       try dblV(cy),
-        try kwV("hidden"),  if (comp.cursor_hidden) .true else .false,
-        try kwV("cursors"), try api.coll.vectorFrom(list[0..n]),
+        try kwV("x"),                 try dblV(cx),
+        try kwV("y"),                 try dblV(cy),
+        try kwV("hidden"),            if (comp.cursor_hidden) .true else .false,
+        try kwV("compositor-hidden"), if (det.compositor_hidden) .true else .false,
+        try kwV("client-hidden"),     if (det.client_hidden) .true else .false,
+        try kwV("mode"),              try kwV(det.mode),
+        try kwV("shape"),             Value.makeFix(@intCast(det.shape)),
+        try kwV("surface-id"),        Value.makeFix(@intCast(det.surface_id)),
+        try kwV("reveal-dist"),       try dblV(det.reveal_dist),
+        try kwV("ptr-win"),           Value.makeFix(@intCast(det.ptr_win)),
+        try kwV("drawn-box"),         drawn_box,
+        try kwV("cursors"),           try api.coll.vectorFrom(list[0..n]),
     }, false);
 }
 
@@ -1310,6 +1399,10 @@ pub fn define() !void {
     try defN(n, "send-key!", sendKeyF);
     try defN(n, "inject-pointer!", injectPointerF);
     try defN(n, "inject-button!", injectButtonF);
+    try defN(n, "inject-evdev!", injectEvdevF);
+    try defN(n, "tick-input-deadlines!", tickInputDeadlinesF);
+    try defN(n, "dump-input-trace!", dumpInputTraceF);
+    try defN(n, "replay-input-trace!", replayInputTraceF);
     try defN(n, "cursor-pos", cursorPosF);
     try defN(n, "cursor-info", cursorInfoF);
     try defN(n, "lock-software-cursors!", lockSoftwareCursorsF);

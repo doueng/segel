@@ -1277,6 +1277,91 @@ pub const NativeCompositor = struct {
         if (self.policy) |p| p.input(p.ctx, events) else self.routeInputEvents(events);
     }
 
+    /// Lazily attach an in-memory virtual evdev device (with Apple SPI Trackpad
+    /// calibration defaults for `.touchpad`) for headless injection and trace replay.
+    pub fn ensureVirtualEvdev(self: *NativeCompositor, kind: evdev.DeviceKind) ?usize {
+        const path = switch (kind) {
+            .touchpad => "virtual:touchpad",
+            .keyboard => "virtual:keyboard",
+            .mouse => "virtual:mouse",
+            else => return null,
+        };
+        if (self.evdev_mgr.findByPath(path)) |idx| return idx;
+        var dev: evdev.EvdevDevice = .{ .kind = kind, .fd = -1, .is_virtual = false };
+        if (kind == .touchpad) {
+            const spi_res = evdev.touchSizeResPerMm(.{ .minimum = 0, .maximum = 5000, .resolution = 0 }, 95.0);
+            dev.cal_x = .{ .min = -5600, .max = 5705, .res_per_mm = 95.0 };
+            dev.cal_y = .{ .min = -7400, .max = 200, .res_per_mm = 95.0 };
+            dev.cal_major_res = spi_res;
+            dev.cal_minor_res = spi_res;
+            dev.tp.width_mm = dev.cal_x.spanMm();
+            dev.tp.height_mm = dev.cal_y.spanMm();
+        } else if (kind == .keyboard) {
+            dev.km.layout = self.wl.layout;
+        }
+        return self.evdev_mgr.addVirtualDevice(dev, path);
+    }
+
+    /// Inject raw Linux `InputEvent`s through the full production `EvdevManager ->
+    /// EvdevDevice -> gesture.malm -> deliverInput -> wl_server` pipeline.
+    pub fn injectEvdevEvents(self: *NativeCompositor, kind: evdev.DeviceKind, raw_events: []const evdev.InputEvent) usize {
+        const idx = self.ensureVirtualEvdev(kind) orelse return 0;
+        var total: usize = 0;
+        var offset: usize = 0;
+        while (offset < raw_events.len) {
+            const chunk_end = @min(offset + 32, raw_events.len);
+            var out: [64]evdev.EmittedEvent = undefined;
+            const n = self.evdev_mgr.feedDeviceEvents(idx, raw_events[offset..chunk_end], self.tp_cfg, self.user_speed, self.natural_scroll, &out);
+            if (n > 0 and self.session_active) self.deliverInput(out[0..n]);
+            total += n;
+            offset = chunk_end;
+        }
+        return total;
+    }
+
+    /// Tick touchpad deadlines (e.g. 3-finger drag clutch) at `now_ms` and deliver emitted events.
+    pub fn tickInputDeadlines(self: *NativeCompositor, now_ms: i64) usize {
+        var out: [32]evdev.EmittedEvent = undefined;
+        const n = self.evdev_mgr.tickDeadlines(now_ms, &out);
+        if (n > 0 and self.session_active) self.deliverInput(out[0..n]);
+        return n;
+    }
+
+    /// Dump the rolling privacy-safe evdev flight recorder to `path`.
+    pub fn dumpInputTrace(self: *const NativeCompositor, path: []const u8) !usize {
+        return self.evdev_mgr.dumpTrace(path);
+    }
+
+    /// Replay a `.evtrace` file through the full `EvdevManager -> deliverInput` pipeline,
+    /// applying the trace header's touchpad calibration first.
+    pub fn replayInputTrace(self: *NativeCompositor, path: []const u8) !usize {
+        var hdr: evdev.TraceHeader = .{};
+        const recs = try std.heap.page_allocator.alloc(evdev.TraceRecord, evdev.EvdevManager.TRACE_CAP);
+        defer std.heap.page_allocator.free(recs);
+        const count = try evdev.EvdevManager.loadTraceFile(path, &hdr, recs);
+        if (self.ensureVirtualEvdev(.touchpad)) |tp_idx| {
+            const dev = &self.evdev_mgr.slots[tp_idx].dev;
+            dev.cal_x = .{ .min = hdr.cal_x_min, .max = hdr.cal_x_max, .res_per_mm = hdr.cal_x_res };
+            dev.cal_y = .{ .min = hdr.cal_y_min, .max = hdr.cal_y_max, .res_per_mm = hdr.cal_y_res };
+            dev.cal_major_res = hdr.cal_major_res;
+            dev.cal_minor_res = hdr.cal_minor_res;
+            dev.tp.width_mm = dev.cal_x.spanMm();
+            dev.tp.height_mm = dev.cal_y.spanMm();
+        }
+        var total: usize = 0;
+        for (recs[0..count]) |rec| {
+            const kind: evdev.DeviceKind = switch (rec.dev_kind) {
+                @intFromEnum(evdev.DeviceKind.keyboard) => .keyboard,
+                @intFromEnum(evdev.DeviceKind.mouse) => .mouse,
+                @intFromEnum(evdev.DeviceKind.touchpad) => .touchpad,
+                else => continue,
+            };
+            const ie = [1]evdev.InputEvent{rec.toInputEvent()};
+            total += self.injectEvdevEvents(kind, &ie);
+        }
+        return total;
+    }
+
     fn syncSceneLayout(self: *NativeCompositor) usize {
         var wins: [wl_server.MAX_TOPLEVELS]scene_mod.PlacedWindow = undefined;
         var count: usize = 0;

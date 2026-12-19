@@ -26,6 +26,7 @@ const dbus_mod = @import("../bridge/dbus.zig");
 const greetd_mod = @import("../bridge/greetd.zig");
 const ring_mod = @import("../ring.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
+const evdev = @import("../input/evdev.zig");
 const presence = @import("presence.zig");
 const wl_hooks = @import("wl_hooks_malm.zig");
 
@@ -1485,6 +1486,22 @@ pub const Compositor = struct {
         self.dispatchKeyDecision(mods, keycode, pressed, false, 0, null);
     }
 
+    pub fn injectEvdevEvents(_: *Compositor, _: evdev.DeviceKind, _: []const evdev.InputEvent) ?usize {
+        return null;
+    }
+
+    pub fn tickInputDeadlines(_: *Compositor, _: i64) ?usize {
+        return null;
+    }
+
+    pub fn dumpInputTrace(_: *const Compositor, _: []const u8) !usize {
+        return error.Unsupported;
+    }
+
+    pub fn replayInputTrace(_: *Compositor, _: []const u8) !usize {
+        return error.Unsupported;
+    }
+
     /// Inject a simulated pointer motion to logical (lx, ly) (headless E2E & automation).
     pub fn injectPointerMotion(self: *Compositor, lx: f64, ly: f64) void {
         self.showCursor();
@@ -2581,6 +2598,13 @@ pub const Compositor = struct {
             }
         }
         return buf[0..n];
+    }
+
+    pub fn cursorDetail(self: *const Compositor) types.CursorDetail {
+        return .{
+            .compositor_hidden = self.cursor_hidden,
+            .mode = if (self.cursor_hidden) "hidden" else "shape",
+        };
     }
 
     pub fn lockSoftwareCursors(self: *Compositor, lock: bool) void {

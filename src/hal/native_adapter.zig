@@ -259,6 +259,8 @@ pub const Compositor = struct {
     animating: bool = false,
     /// A resize glide moved windows this frame: repaint everything.
     gliding: bool = false,
+    /// Previous frame was gliding: final snap frame also repaints everything.
+    was_gliding: bool = false,
     frame_start_us: i64 = 0,
     /// Each wl_server surface's commit count when a frame last took it in.
     surf_commit_seen: [wl_server.MAX_SURFACES]u64 = @splat(0),
@@ -481,6 +483,7 @@ pub const Compositor = struct {
     fn layoutFlipped(self: *Compositor) void {
         self.applyStagedTransaction();
         self.syncSuspendedStates();
+        self.updatePointerFocus(timeMs());
         self.scheduleAllOutputs();
     }
 
@@ -693,6 +696,12 @@ pub const Compositor = struct {
                 self.push(.window_map, w.id, w.appIdSlice(), w.titleSlice());
             } else if (w.mapped and !has_buffer) {
                 w.mapped = false;
+                if (self.ptr_win == w.id) {
+                    self.ptr_win = 0;
+                    self.ptr_client = null;
+                    self.ptr_surface = 0;
+                    self.updatePointerFocus(timeMs());
+                }
                 self.events.push(.{ .kind = .window_unmap, .id = w.id });
             }
             if (self.scene.onClientCommit(w.id, tl.acked_serial)) {
@@ -723,6 +732,7 @@ pub const Compositor = struct {
             self.ptr_surface = 0;
         }
         w.* = .{};
+        self.updatePointerFocus(timeMs());
         self.events.push(.{ .kind = .window_destroy, .id = wid });
         self.scheduleAllOutputs();
     }
@@ -1059,7 +1069,8 @@ pub const Compositor = struct {
             sc.markFullDamage();
         }
         const sao_active = self.nc.sao.blocksUntrustedIo();
-        if (self.gliding or out.locked or out.locked != self.was_locked or sao_active or sao_active != self.was_sao) sc.markFullDamage();
+        if (self.gliding or self.was_gliding or out.locked or out.locked != self.was_locked or sao_active or sao_active != self.was_sao) sc.markFullDamage();
+        self.was_gliding = self.gliding;
         self.was_locked = out.locked;
         self.was_sao = sao_active;
         const items = out.list.cmds[0..out.list.len];
@@ -1199,7 +1210,10 @@ pub const Compositor = struct {
         const wl = &self.nc.wl;
         for (&wl.surfaces, 0..) |*s, i| {
             if (!s.used) {
-                self.surf_commit_seen[i] = 0;
+                if (self.surf_commit_seen[i] != 0) {
+                    self.surf_commit_seen[i] = 0;
+                    self.scene.markFullDamage();
+                }
                 continue;
             }
             if (s.commit_count == self.surf_commit_seen[i]) continue;
@@ -1314,12 +1328,12 @@ pub const Compositor = struct {
         const t = timeMs();
         for (events) |ev| switch (ev) {
             .key => |k| {
-                if (self.cursor_hide_on_type and k.pressed and !evdev.isModifierKey(k.evdev_code)) {
+                const forwarded = self.dispatchKeyDecision(k.mods, k.evdev_code, k.pressed, false, t, k.keysym, k.codepoint);
+                if (forwarded and self.cursor_hide_on_type and k.pressed and !evdev.isModifierKey(k.evdev_code)) {
                     self.cursor_hidden = true;
                     self.cursor_reveal_dist = 0.0;
                     if (self.cursor_drawn != null) self.scheduleDamaged();
                 }
-                self.dispatchKeyDecision(k.mods, k.evdev_code, k.pressed, false, t, k.keysym, k.codepoint);
             },
             .pointer_motion => |m| self.pointerMotion(m.dx, m.dy, t),
             .pointer_button => |b| self.handlePointerButton(t, b.button, b.pressed),
@@ -1442,7 +1456,7 @@ pub const Compositor = struct {
         });
     }
 
-    fn dispatchKeyDecision(self: *Compositor, mods: u8, keycode: u32, pressed: bool, is_repeat: bool, time_ms: u32, keysym: u32, codepoint: u32) void {
+    fn dispatchKeyDecision(self: *Compositor, mods: u8, keycode: u32, pressed: bool, is_repeat: bool, time_ms: u32, keysym: u32, codepoint: u32) bool {
         const rmods = mods & (router_mod.Mod.shift | router_mod.Mod.ctrl | router_mod.Mod.alt | router_mod.Mod.super);
         self.syncShortcutsInhibit();
         const decision = if (self.nc.wl.shortcutsInhibited())
@@ -1450,7 +1464,10 @@ pub const Compositor = struct {
         else
             self.router.process(self.getFocusedClass(), rmods, keycode, pressed, is_repeat);
         switch (decision) {
-            .forward => self.forwardKey(mods, keycode, pressed, time_ms, keysym),
+            .forward => {
+                self.forwardKey(mods, keycode, pressed, time_ms, keysym);
+                return true;
+            },
             .swallow => {},
             .vt_switch => |vt| {
                 while (self.router.drainActiveHold()) |hid| self.events.push(.{ .kind = .hold_end, .id = hid });
@@ -1485,6 +1502,7 @@ pub const Compositor = struct {
             .leader_cancel => self.events.push(.{ .kind = .leader_cancel }),
             .remap_send => |rs| self.sendSyntheticKey(rs.mods, rs.keycode),
         }
+        return false;
     }
 
     pub fn sendSyntheticKey(self: *Compositor, mods: u8, keycode: u32) void {
@@ -1499,7 +1517,32 @@ pub const Compositor = struct {
     }
 
     pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {
-        self.dispatchKeyDecision(mods, keycode, pressed, false, timeMs(), 0, 0);
+        _ = self.dispatchKeyDecision(mods, keycode, pressed, false, timeMs(), 0, 0);
+    }
+
+    pub fn injectEvdevEvents(self: *Compositor, kind: evdev.DeviceKind, events: []const evdev.InputEvent) ?usize {
+        if (self.mode != .headless and self.mode != .sim) return null;
+        const n = self.nc.injectEvdevEvents(kind, events);
+        self.flushClients();
+        return n;
+    }
+
+    pub fn tickInputDeadlines(self: *Compositor, now_ms: i64) ?usize {
+        if (self.mode != .headless and self.mode != .sim) return null;
+        const n = self.nc.tickInputDeadlines(now_ms);
+        self.flushClients();
+        return n;
+    }
+
+    pub fn dumpInputTrace(self: *const Compositor, path: []const u8) !usize {
+        return self.nc.dumpInputTrace(path);
+    }
+
+    pub fn replayInputTrace(self: *Compositor, path: []const u8) !usize {
+        if (self.mode != .headless and self.mode != .sim) return error.NotHeadless;
+        const n = try self.nc.replayInputTrace(path);
+        self.flushClients();
+        return n;
     }
 
     fn showCursor(self: *Compositor) void {
@@ -1715,6 +1758,7 @@ pub const Compositor = struct {
     }
 
     pub fn injectPointerMotion(self: *Compositor, lx: f64, ly: f64) void {
+        self.showCursor();
         self.moveCursor(@floatCast(lx), @floatCast(ly), timeMs());
         self.scheduleAllOutputs();
     }
@@ -1866,6 +1910,39 @@ pub const Compositor = struct {
         const h: i32 = if (box) |b| b.h else 0;
         for (buf[0..n]) |*ci| ci.* = .{ .enabled = true, .visible = box != null, .hw = false, .w = w, .h = h, .x = self.nc.cursor_x, .y = self.nc.cursor_y };
         return buf[0..n];
+    }
+
+    pub fn cursorDetail(self: *const Compositor) types.CursorDetail {
+        const active = self.nc.wl.activeCursor(self.ptr_client);
+        var det: types.CursorDetail = .{
+            .compositor_hidden = self.cursor_hidden,
+            .client_hidden = self.nc.wl.cursorHiddenBy(self.ptr_client),
+            .reveal_dist = self.cursor_reveal_dist,
+            .ptr_win = self.ptr_win,
+        };
+        if (self.cursor_drawn) |b| {
+            det.drawn = true;
+            det.drawn_x = b.x;
+            det.drawn_y = b.y;
+            det.drawn_w = b.w;
+            det.drawn_h = b.h;
+        }
+        if (self.cursor_hidden) {
+            det.mode = "hidden";
+        } else switch (active) {
+            .hidden => det.mode = "hidden",
+            .shape => |s| {
+                det.mode = "shape";
+                det.shape = s;
+            },
+            .surface => |cs| {
+                det.mode = "surface";
+                if (cs.surface_idx < self.nc.wl.surfaces.len) {
+                    det.surface_id = self.nc.wl.surfaces[cs.surface_idx].obj_id;
+                }
+            },
+        }
+        return det;
     }
 
     /// NativeCompositor's cursors are software ones on every output already.
