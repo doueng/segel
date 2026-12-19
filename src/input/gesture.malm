@@ -9,6 +9,7 @@
 (defconst ^f32 edge-zone-mm 10.0f32)
 (defconst ^f32 edge-breakout-mm 8.0f32)
 (defconst ^f32 dwt-breakout-mm 6.0f32)
+(defconst ^f32 dwt-2f-breakout-mm 2.5f32)
 (defconst ^f32 thumb-bottom-mm 18.0f32)
 (defconst ^f32 thumb-sep-mm 15.0f32)
 (defconst ^f32 thumb-move-mm 3.0f32)
@@ -268,6 +269,8 @@
   {:requires {:nonneg-times (and (>= now-ms 0i64) (>= (. st :tap-start-ms) 0i64))}}
   (let-mut [^usize n-active 0usize
             ^usize n-nonpalm 0usize
+            ^usize n-dwt-2f-moved 0usize
+            ^bool any-dwt-broke false
             ^f32 min-y 1000.0f32
             ^usize n-valid 0usize
             ^f32 sum-x 0.0f32
@@ -278,60 +281,78 @@
             ^f32 f1x 0.0f32
             ^f32 f1y 0.0f32
             ^bool any-moved false]
-    ;; Pass 1: finalize newly landed slots (after ABS_MT_POSITION_{X,Y} arrived),
-    ;; evaluate sticky palm & edge-palm guard, and find topmost finger y for thumb exclusion.
-    (for-range [i 0usize max-slots] {:max 10 :invariant [(<= i max-slots) (<= n-active i) (<= n-nonpalm n-active)]}
-      (let-mut [c (aget (. st :slots) i)]
-        (if (. c :active)
-          (do (set! n-active (+ n-active 1usize))
-              (if (. c :just-touched)
-                (do (set! (. c :start-x-mm) (. c :x-mm))
-                    (set! (. c :start-y-mm) (. c :y-mm))
-                    (set! (. c :just-touched) false)
-                    (if (or (> (. c :major-mm) palm-major-mm) (> (* (. c :major-mm) (. c :minor-mm)) palm-area-mm2))
-                      (set! (. c :palm) true)
+    (let [^bool dwt-expired (or (not dwt)
+                                (or (<= dwt-ms 0i64)
+                                    (or (<= (. st :last-key-ms) 0i64)
+                                        (>= (- now-ms (. st :last-key-ms)) dwt-ms))))]
+      ;; Pass 1: finalize newly landed slots (after ABS_MT_POSITION_{X,Y} arrived)
+      ;; and evaluate sticky palm, edge-palm, and DWT breakout conditions.
+      (for-range [i 0usize max-slots] {:max 10 :invariant [(<= i max-slots) (<= n-active i)]}
+        (let-mut [c (aget (. st :slots) i)]
+          (if (. c :active)
+            (do (set! n-active (+ n-active 1usize))
+                (if (. c :just-touched)
+                  (do (set! (. c :start-x-mm) (. c :x-mm))
+                      (set! (. c :start-y-mm) (. c :y-mm))
+                      (set! (. c :just-touched) false)
+                      (if (or (> (. c :major-mm) palm-major-mm) (> (* (. c :major-mm) (. c :minor-mm)) palm-area-mm2))
+                        (set! (. c :palm) true)
+                        false)
+                      (if (not dwt-expired)
+                        (set! (. c :dwt-palm) true)
+                        false)
+                      (if (is-edge-zone (. c :x-mm) (. st :width-mm))
+                        (set! (. c :edge-palm) true)
+                        false)
                       false)
-                    (if (and dwt (and (> (. st :last-key-ms) 0i64)
-                                      (and (> dwt-ms 0i64)
-                                           (and (>= now-ms (. st :last-key-ms))
-                                                (< (- now-ms (. st :last-key-ms)) dwt-ms)))))
-                      (set! (. c :dwt-palm) true)
-                      false)
-                    (if (is-edge-zone (. c :x-mm) (. st :width-mm))
-                      (set! (. c :edge-palm) true)
-                      false)
+                  (do (if (or (> (. c :major-mm) palm-major-mm) (> (* (. c :major-mm) (. c :minor-mm)) palm-area-mm2))
+                        (set! (. c :palm) true)
+                        false)
+                      (if (. c :edge-palm)
+                        (let [^f32 ex (- (. c :x-mm) (. c :start-x-mm))
+                              ^f32 ey (- (. c :y-mm) (. c :start-y-mm))
+                              ^f32 ed (sqrt (+ (* ex ex) (* ey ey)))]
+                          (if (and (not (is-edge-zone (. c :x-mm) (. st :width-mm))) (> ed edge-breakout-mm))
+                            (set! (. c :edge-palm) false)
+                            false))
+                        false)
+                      (if (. c :dwt-palm)
+                        (let [^f32 dx-d (- (. c :x-mm) (. c :start-x-mm))
+                              ^f32 dy-d (- (. c :y-mm) (. c :start-y-mm))
+                              ^f32 dd (sqrt (+ (* dx-d dx-d) (* dy-d dy-d)))]
+                          (if (and dwt-expired (and (not (. c :palm)) (not (is-edge-zone (. c :x-mm) (. st :width-mm)))))
+                            (do (if (> dd dwt-2f-breakout-mm)
+                                  (do (set! n-dwt-2f-moved (+ n-dwt-2f-moved 1usize)) false)
+                                  false)
+                                (if (> dd dwt-breakout-mm)
+                                  (do (set! (. c :dwt-palm) false)
+                                      (set! any-dwt-broke true)
+                                      false)
+                                  false))
+                            false))
+                        false)
+                      false))
+                (set! (aget (. st :slots) i) c)
+                false)
+            false)))
+      ;; Pass 1b: if DWT expired and either a center contact broke out or 2+ center
+      ;; contacts moved together (> 2.5mm), clear dwt-palm atomically across all
+      ;; non-palm, non-edge contacts so a 2-finger scroll never splits into a 1f jump.
+      (let [^bool release-all-dwt (and dwt-expired (or any-dwt-broke (>= n-dwt-2f-moved 2usize)))]
+        (for-range [i 0usize max-slots] {:max 10 :invariant [(<= i max-slots) (<= n-nonpalm i)]}
+          (let-mut [c (aget (. st :slots) i)]
+            (if (. c :active)
+              (do (if (and release-all-dwt (and (. c :dwt-palm) (and (not (. c :palm)) (not (. c :edge-palm)))))
+                    (do (set! (. c :dwt-palm) false)
+                        (set! (aget (. st :slots) i) c)
+                        false)
                     false)
-                (do (if (or (> (. c :major-mm) palm-major-mm) (> (* (. c :major-mm) (. c :minor-mm)) palm-area-mm2))
-                      (set! (. c :palm) true)
-                      false)
-                    (if (. c :edge-palm)
-                      (let [^f32 ex (- (. c :x-mm) (. c :start-x-mm))
-                            ^f32 ey (- (. c :y-mm) (. c :start-y-mm))
-                            ^f32 ed (sqrt (+ (* ex ex) (* ey ey)))]
-                        (if (and (not (is-edge-zone (. c :x-mm) (. st :width-mm))) (> ed edge-breakout-mm))
-                          (set! (. c :edge-palm) false)
-                          false))
-                      false)
-                    (if (. c :dwt-palm)
-                      (let [^f32 dx-d (- (. c :x-mm) (. c :start-x-mm))
-                            ^f32 dy-d (- (. c :y-mm) (. c :start-y-mm))
-                            ^f32 dd (sqrt (+ (* dx-d dx-d) (* dy-d dy-d)))
-                            ^bool dwt-expired (or (not dwt)
-                                                  (or (<= dwt-ms 0i64)
-                                                      (or (<= (. st :last-key-ms) 0i64)
-                                                          (>= (- now-ms (. st :last-key-ms)) dwt-ms))))]
-                        (if (and dwt-expired (and (not (is-edge-zone (. c :x-mm) (. st :width-mm))) (> dd dwt-breakout-mm)))
-                          (set! (. c :dwt-palm) false)
-                          false))
-                      false)
+                  (if (and (not (. c :palm)) (and (not (. c :edge-palm)) (not (. c :dwt-palm))))
+                    (do (set! n-nonpalm (+ n-nonpalm 1usize))
+                        (if (< (. c :y-mm) min-y) (do (set! min-y (. c :y-mm)) false) false)
+                        false)
                     false))
-              (set! (aget (. st :slots) i) c)
-              (if (and (not (. c :palm)) (and (not (. c :edge-palm)) (not (. c :dwt-palm))))
-                (do (set! n-nonpalm (+ n-nonpalm 1usize))
-                    (if (< (. c :y-mm) min-y) (do (set! min-y (. c :y-mm)) false) false)
-                    false)
-                false))
-          false)))
+              false)))))
     (set! (. st :active-count) n-active)
 
     ;; Pass 2: aggregate valid fingers, excluding resting thumbs in the bottom zone
@@ -496,31 +517,40 @@
                         (FrameDelta :pinch-2f dx-mm dy-mm s-ratio 2u8 deep-edge 0u8))
                     (if (or (. st :scroll-started) (> tdist scroll-slop-mm))
                       (let [^bool first-scroll (not (. st :scroll-started))
-                            ^f32 raw-dx (if first-scroll tdx dx-mm)
-                            ^f32 raw-dy (if first-scroll tdy dy-mm)
+                            ^f32 raw-dx dx-mm
+                            ^f32 raw-dy dy-mm
                             ^f32 abs-dx (if (< raw-dx 0.0f32) (- 0.0f32 raw-dx) raw-dx)
-                            ^f32 abs-dy (if (< raw-dy 0.0f32) (- 0.0f32 raw-dy) raw-dy)]
-                        ;; Dominant-axis scroll rail: lock on initial direction (>= 2:1 ratio -> ~26 deg cone),
-                        ;; and unlock smoothly if deliberate orthogonal drift exceeds 7.0 mm.
+                            ^f32 abs-dy (if (< raw-dy 0.0f32) (- 0.0f32 raw-dy) raw-dy)
+                            ^f32 abs-tdx (if (< tdx 0.0f32) (- 0.0f32 tdx) tdx)
+                            ^f32 abs-tdy (if (< tdy 0.0f32) (- 0.0f32 tdy) tdy)]
+                        ;; Dominant-axis scroll rail: lock on cumulative slop direction (>= 2:1 ratio),
+                        ;; accumulate signed lateral drift (with decay on primary-axis motion so zero-mean
+                        ;; hand tremor never unlocks the rail), and unlock smoothly past 7.0 mm.
                         (if first-scroll
                           (do (set! (. st :scroll-started) true)
                               (set! (. st :scroll-lat-acc) 0.0f32)
                               (if scroll-axis-lock
-                                (if (>= abs-dy (* 2.0f32 abs-dx))
+                                (if (>= abs-tdy (* 2.0f32 abs-tdx))
                                   (set! (. st :scroll-axis-lock) 1u8)
-                                  (if (>= abs-dx (* 2.0f32 abs-dy))
+                                  (if (>= abs-tdx (* 2.0f32 abs-tdy))
                                     (set! (. st :scroll-axis-lock) 2u8)
                                     (set! (. st :scroll-axis-lock) 0u8)))
                                 (set! (. st :scroll-axis-lock) 0u8))
                               false)
                           (if (= (. st :scroll-axis-lock) 1u8)
-                            (let [^f32 acc (+ (. st :scroll-lat-acc) abs-dx)]
-                              (set! (. st :scroll-lat-acc) acc)
-                              (if (> acc scroll-rail-breakout-mm) (do (set! (. st :scroll-axis-lock) 0u8) false) false))
+                            (let [^f32 next-acc (if (< abs-dx (* 0.25f32 abs-dy))
+                                                  (* (. st :scroll-lat-acc) 0.85f32)
+                                                  (+ (. st :scroll-lat-acc) raw-dx))
+                                  ^f32 abs-acc (if (< next-acc 0.0f32) (- 0.0f32 next-acc) next-acc)]
+                              (set! (. st :scroll-lat-acc) next-acc)
+                              (if (> abs-acc scroll-rail-breakout-mm) (do (set! (. st :scroll-axis-lock) 0u8) false) false))
                             (if (= (. st :scroll-axis-lock) 2u8)
-                              (let [^f32 acc (+ (. st :scroll-lat-acc) abs-dy)]
-                                (set! (. st :scroll-lat-acc) acc)
-                                (if (> acc scroll-rail-breakout-mm) (do (set! (. st :scroll-axis-lock) 0u8) false) false))
+                              (let [^f32 next-acc (if (< abs-dy (* 0.25f32 abs-dx))
+                                                    (* (. st :scroll-lat-acc) 0.85f32)
+                                                    (+ (. st :scroll-lat-acc) raw-dy))
+                                    ^f32 abs-acc (if (< next-acc 0.0f32) (- 0.0f32 next-acc) next-acc)]
+                                (set! (. st :scroll-lat-acc) next-acc)
+                                (if (> abs-acc scroll-rail-breakout-mm) (do (set! (. st :scroll-axis-lock) 0u8) false) false))
                               false)))
                         (let [^f32 lock-dx (if (= (. st :scroll-axis-lock) 1u8) 0.0f32 raw-dx)
                               ^f32 lock-dy (if (= (. st :scroll-axis-lock) 2u8) 0.0f32 raw-dy)
@@ -531,7 +561,10 @@
                           (set! (. st :gesture) :scroll-2f)
                           (set! (. st :tap-cancelled) true)
                           (FrameDelta :scroll-2f (* (* lock-dx s-gain) sign) (* (* lock-dy s-gain) sign) 1.0f32 2u8 deep-edge 0u8)))
-                      (do (set! (. st :gesture) :hold-2f)
+                      (do (if (> dist-mm 0.0f32)
+                            (do (push-velocity st dx-mm dy-mm dist-mm dt-s) false)
+                            false)
+                          (set! (. st :gesture) :hold-2f)
                           (FrameDelta :hold-2f 0.0f32 0.0f32 1.0f32 2u8 deep-edge 0u8)))))
                 (if (= n-valid 3usize)
                   (if three-finger-drag
