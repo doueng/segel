@@ -11,7 +11,7 @@
                          ^f32 radius ^f32 border-w ^ui/Color border-col
                          ^f32 opacity ^bool floating ^bool fullscreen
                          ^bool opaque-surface ^bool glass ^geo/GlassOverride glass-over
-                         ^geo/FRect draw ^geo/FRect from]
+                         ^geo/FRect draw ^geo/FRect from ^u8 drop]
   {:defaults {:win-id 0u64 :x 0i32 :y 0i32 :w 0i32 :h 0i32
               :radius 11.0f32 :border-w 0.0f32
               :border-col (ui/Color 0.0f32 0.0f32 0.0f32 0.0f32)
@@ -20,8 +20,29 @@
               :glass-over (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
                                             (nan f32) (nan f32) (nan f32) (nan f32))
               :draw (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)
-              :from (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)}
+              :from (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)
+              :drop 0u8}
    :methods {:slot pw-slot}})
+
+;; A drop-down window's :drop: 0 is an ordinary window, drop-down one
+;; that slides down to its slot from above the screen, drop-up one that slides
+;; back up out of sight.
+(defconst ^u8 drop-down 1u8)
+(defconst ^u8 drop-up 2u8)
+
+;; Where a drop-down window with slot S draws when it is K of the way down:
+;; at K = 0 just above the screen's top edge (its bottom on y = 0), at K = 1
+;; its slot; past 1 (the spring's overshoot) a little below it.
+(defn ^:total ^geo/FRect drop-rect [^geo/FRect s ^f32 k]
+  (geo/FRect (. s :x)
+             (- (. s :y) (* (- 1.0f32 k) (+ (. s :y) (. s :h))))
+             (. s :w) (. s :h)))
+
+;; How far down a drop-down is at time T in [0, 1] of a slide that began at
+;; FROM toward TARGET (1 down, 0 up): the spring, so it goes a little past
+;; and settles; FROM at T = 0, TARGET at T >= 1.
+(defn ^:total ^f32 drop-progress [^f32 from ^f32 target ^f32 t]
+  (+ from (* (- target from) (uim/spring t))))
 
 (defn ^geo/FRect pw-slot [^PlacedWindow self]
   (geo/FRect (as f32 (. self :x)) (as f32 (. self :y))
@@ -38,7 +59,8 @@
                 (geo/GlassOverride (nan f32) (nan f32) (nan f32) (nan f32)
                                    (nan f32) (nan f32) (nan f32) (nan f32))
                 (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)
-                (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)))
+                (geo/FRect 0.0f32 0.0f32 0.0f32 0.0f32)
+                0u8))
 
 (defn- ^geo/GlassParams default-glass []
   (geo/GlassParams 11.0f32 24.0f32 0.6f32 1.0f32
@@ -58,7 +80,9 @@
                   ^geo/Rect backdrop-damage ^bool backdrop-full
                   ^OwnDamageArr own-damage ^usize own-len
                   ^geo/PerfStats perf
-                  ^u32 motion-ms ^i64 motion-start-ms ^bool moving]
+                  ^u32 motion-ms ^i64 motion-start-ms ^bool moving
+                  ^u64 drop-win ^bool drop-down-to ^f32 drop-from ^f32 drop-k
+                  ^i64 drop-start-ms ^u32 drop-ms ^bool dropping]
   {:defaults {:active-wins (uninit PlacedWinArr) :active-len 0usize
               :pending-wins (uninit PlacedWinArr) :pending-len 0usize :has-pending false
               :barrier (uninit BarrierArr) :barrier-len 0usize
@@ -75,7 +99,9 @@
               :backdrop-damage (geo/Rect 0i32 0i32 0i32 0i32) :backdrop-full true
               :own-damage (uninit OwnDamageArr) :own-len 0usize
               :perf (zeroes geo/PerfStats)
-              :motion-ms 0u32 :motion-start-ms 0i64 :moving false}
+              :motion-ms 0u32 :motion-start-ms 0i64 :moving false
+              :drop-win 0u64 :drop-down-to false :drop-from 0.0f32 :drop-k 0.0f32
+              :drop-start-ms 0i64 :drop-ms 360u32 :dropping false}
    :methods {:resetVisuals scene-reset-visuals
              :markFullDamage scene-mark-full-damage
              :addDamage scene-add-damage
@@ -93,6 +119,7 @@
              :checkBarrierTimeout scene-check-barrier-timeout
              :tickUi scene-tick-ui
              :tickMotion scene-tick-motion
+             :tickDrop scene-tick-drop
              :directScanoutCandidate scene-direct-scanout-candidate
              :isBackgroundOccluded scene-is-background-occluded
              :backgroundOccluder scene-background-occluder
@@ -193,9 +220,34 @@
         (recur (+ i 1usize)))
       false)))
 
+(defn- ^void scene-drop-retarget [^(&mut Scene) self ^PlacedWindow w]
+  (let [down (= (. w :drop) drop-down)]
+    ;; A drop-down that was not on screen starts out of sight, above it.
+    (if (not= (. self :drop-win) (. w :win-id))
+      (do (set! (. self :drop-win) (. w :win-id))
+          (set! (. self :drop-k) 0.0f32)
+          (set! (. self :drop-down-to) false)
+          (set! (. self :dropping) false)
+          false)
+      false)
+    ;; Down or up from wherever it is now, so a toggle mid-slide turns back.
+    (if (not= (. self :drop-down-to) down)
+      (do (set! (. self :drop-down-to) down)
+          (set! (. self :drop-from) (. self :drop-k))
+          (set! (. self :drop-start-ms) 0i64)
+          (if (= (. self :drop-ms) 0u32)
+            (do (set! (. self :drop-k) (if down 1.0f32 0.0f32))
+                (set! (. self :dropping) false)
+                false)
+            (do (set! (. self :dropping) true) false))
+          false)
+      false)
+    false))
+
 (defn- ^void scene-activate-slice [^(&mut Scene) self ^(slice PlacedWindow) wins ^usize n]
   (let-mut [next (uninit PlacedWinArr)
-            any false]
+            any false
+            seen-drop false]
     (loop [^usize i 0usize]
       (if (< i n)
         (let [w (aget wins i)
@@ -203,24 +255,38 @@
           (let-mut [nw w]
             (set! (. nw :draw) to)
             (set! (. nw :from) to)
-            (if (and (> (. self :motion-ms) 0u32) (not (. w :fullscreen)))
-              (loop [^usize j 0usize]
-                (if (< j (. self :active-len))
-                  (let [old (aget (. self :active-wins) j)]
-                    (if (and (= (. old :win-id) (. w :win-id)) (not (. old :fullscreen)))
-                      (if (and (and (not (geo/same-rect (. old :draw) to)) (> (. (. old :draw) :w) 0.0f32))
-                               (> (. (. old :draw) :h) 0.0f32))
-                        (do (set! (. nw :from) (. old :draw))
-                            (set! (. nw :draw) (. old :draw))
-                            (set! any true)
-                            false)
-                        false)
-                      (recur (+ j 1usize))))
-                  false))
-              false)
+            (if (and (> (. w :drop) 0u8) (not seen-drop))
+              ;; A drop-down slides on its own spring (tickDrop), never glides.
+              (do (scene-drop-retarget self w)
+                  (set! (. nw :draw) (drop-rect to (. self :drop-k)))
+                  (set! seen-drop true)
+                  false)
+              (if (and (> (. self :motion-ms) 0u32) (not (. w :fullscreen)))
+                (loop [^usize j 0usize]
+                  (if (< j (. self :active-len))
+                    (let [old (aget (. self :active-wins) j)]
+                      (if (and (= (. old :win-id) (. w :win-id)) (not (. old :fullscreen)))
+                        (if (and (and (not (geo/same-rect (. old :draw) to)) (> (. (. old :draw) :w) 0.0f32))
+                                 (and (> (. (. old :draw) :h) 0.0f32) (= (. old :drop) 0u8)))
+                          (do (set! (. nw :from) (. old :draw))
+                              (set! (. nw :draw) (. old :draw))
+                              (set! any true)
+                              false)
+                          false)
+                        (recur (+ j 1usize))))
+                    false))
+                false))
             (set! (aget next i) nw))
           (recur (+ i 1usize)))
         false))
+    ;; No drop-down in this layout: the next one starts out of sight again.
+    (if (not seen-drop)
+      (do (set! (. self :drop-win) 0u64)
+          (set! (. self :drop-k) 0.0f32)
+          (set! (. self :drop-down-to) false)
+          (set! (. self :dropping) false)
+          false)
+      false)
     (zig-expr void "@memcpy(($0).active_wins[0..$2], ($1)[0..$2])" (addr-mut self) (addr next) n)
     (set! (. self :active-len) n)
     (set! (. self :moving) any)
@@ -229,40 +295,10 @@
     false))
 
 (defn- ^void scene-activate-pending [^(&mut Scene) self]
-  (let [n (. self :pending-len)]
-    (let-mut [next (uninit PlacedWinArr)
-              any false]
-      (loop [^usize i 0usize]
-        (if (< i n)
-          (let [w (aget (. self :pending-wins) i)
-                to (pw-slot w)]
-            (let-mut [nw w]
-              (set! (. nw :draw) to)
-              (set! (. nw :from) to)
-              (if (and (> (. self :motion-ms) 0u32) (not (. w :fullscreen)))
-                (loop [^usize j 0usize]
-                  (if (< j (. self :active-len))
-                    (let [old (aget (. self :active-wins) j)]
-                      (if (and (= (. old :win-id) (. w :win-id)) (not (. old :fullscreen)))
-                        (if (and (and (not (geo/same-rect (. old :draw) to)) (> (. (. old :draw) :w) 0.0f32))
-                                 (> (. (. old :draw) :h) 0.0f32))
-                          (do (set! (. nw :from) (. old :draw))
-                              (set! (. nw :draw) (. old :draw))
-                              (set! any true)
-                              false)
-                          false)
-                        (recur (+ j 1usize))))
-                    false))
-                false)
-              (set! (aget next i) nw))
-            (recur (+ i 1usize)))
-          false))
-      (zig-expr void "@memcpy(($0).active_wins[0..$2], ($1)[0..$2])" (addr-mut self) (addr next) n)
-      (set! (. self :active-len) n)
-      (set! (. self :moving) any)
-      (set! (. self :motion-start-ms) 0i64)
-      (scene-mark-full-damage self)
-      false)))
+  ;; A copy: the slice must not borrow self, which activation changes.
+  (let [pending (. self :pending-wins)
+        n (. self :pending-len)]
+    (scene-activate-slice self (zig-expr (slice PlacedWindow) "($0)[0..]" (addr pending)) n)))
 
 (defn- ^void scene-commit-pending [^(&mut Scene) self ^bool timed-out]
   (scene-activate-pending self)
@@ -388,7 +424,7 @@
         false)
       (> (. (. self :ui-motion) :len) 0usize))))
 
-(defn- ^bool scene-tick-motion [^(&mut Scene) self ^i64 now-ms]
+(defn- ^bool scene-tick-glide [^(&mut Scene) self ^i64 now-ms]
   (if (not (. self :moving))
     false
     (do
@@ -402,7 +438,10 @@
         (loop [^usize i 0usize] {:bound (- (. self :active-len) i)}
           (if (< i (. self :active-len))
             (let [w (aget (. self :active-wins) i)]
-              (set! (. (aget (. self :active-wins) i) :draw) (geo/lerp-rect (. w :from) (pw-slot w) k))
+              (if (= (. w :drop) 0u8)
+                (do (set! (. (aget (. self :active-wins) i) :draw) (geo/lerp-rect (. w :from) (pw-slot w) k))
+                    false)
+                false)
               (recur (+ i 1usize)))
             false))
         (if (>= t 1.0f32)
@@ -411,13 +450,51 @@
         (scene-mark-full-damage self)
         (. self :moving)))))
 
+;; The drop-down's slide: drop-k springs from drop-from to 1 (down) or
+;; 0 (up) over drop-ms, and the drop-down draws at drop-rect of its slot.
+(defn- ^bool scene-tick-drop [^(&mut Scene) self ^i64 now-ms]
+  (if (not (. self :dropping))
+    false
+    (do
+      (if (= (. self :drop-start-ms) 0i64)
+        (set! (. self :drop-start-ms) (max now-ms 1i64))
+        0i64)
+      (let [dur (as f32 (max (. self :drop-ms) 1u32))
+            raw (/ (as f32 (as f64 (- now-ms (. self :drop-start-ms)))) dur)
+            t (max 0.0f32 (min raw 1.0f32))
+            target (if (. self :drop-down-to) 1.0f32 0.0f32)
+            ;; Settled, exactly at its end (the slot, or just out of sight).
+            k (if (>= t 1.0f32) target (drop-progress (. self :drop-from) target t))]
+        (set! (. self :drop-k) k)
+        (loop [^usize i 0usize] {:bound (- (. self :active-len) i)}
+          (if (< i (. self :active-len))
+            (let [w (aget (. self :active-wins) i)]
+              (if (= (. w :win-id) (. self :drop-win))
+                (do (set! (. (aget (. self :active-wins) i) :draw) (drop-rect (pw-slot w) k))
+                    false)
+                false)
+              (recur (+ i 1usize)))
+            false))
+        (if (>= t 1.0f32)
+          (set! (. self :dropping) false)
+          false)
+        (scene-mark-full-damage self)
+        (. self :dropping)))))
+
+;; One frame of motion: the resize glide and the drop-down's slide. True
+;; while either still moves.
+(defn- ^bool scene-tick-motion [^(&mut Scene) self ^i64 now-ms]
+  (let [gliding (scene-tick-glide self now-ms)
+        dropping (scene-tick-drop self now-ms)]
+    (or gliding dropping)))
+
 (defn- ^bool scene-glassy [^(& Scene) self ^PlacedWindow w]
   (and (and (. w :glass) (. self :glass-enabled)) (not (. w :fullscreen))))
 
 (defn- ^(? u64) scene-direct-scanout-candidate [^(& Scene) self ^i32 logical-w ^i32 logical-h]
   (if (or (> (. (. self :ui-tree) :quads-len) 0usize) (> (. (. self :ui-tree) :runs-len) 0usize))
     nil
-    (if (or (= (. self :active-len) 0usize) (. self :moving))
+    (if (or (= (. self :active-len) 0usize) (or (. self :moving) (. self :dropping)))
       nil
       (let [top (aget (. self :active-wins) (- (. self :active-len) 1usize))]
         (if (or (or (scene-glassy self top) (or (not (. top :opaque-surface)) (< (. top :opacity) 0.999f32)))
@@ -465,8 +542,10 @@
             fy (as f32 (. w :y))
             fw (as f32 (. w :w))
             fh (as f32 (. w :h))]
-        (if (and (and (>= lx fx) (< lx (+ fx fw)))
-                 (and (>= ly fy) (< ly (+ fy fh))))
+        ;; A drop-down on its way up takes no clicks: it is leaving.
+        (if (and (and (and (>= lx fx) (< lx (+ fx fw)))
+                      (and (>= ly fy) (< ly (+ fy fh))))
+                 (not= (. w :drop) drop-up))
           (some w)
           (recur j)))
       nil)))

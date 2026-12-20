@@ -25,7 +25,9 @@
 #      gets zwp_pointer_gestures_v1 pinch, swipe and hold, as Chrome takes pinch to zoom,
 #      and tap clicks (two fingers right by default, :lrm; :lmr; tap off)
 #  10. Layout properties (test/layout_props.clj): xmonad-style generative invariants and
-#      laws over the pure model (segel.state, segel.layout), shrunk to minimal command lists
+#      laws over the pure model (segel.state, segel.layout), shrunk to minimal command lists;
+#      the drop-down terminal (test/dropdown_props.clj): down means focused, top-aligned
+#      at :drop-height, over fullscreen, focus back to the window it came down over
 #  11. Tiling latency (test/tiling_e2e.clj): map-to-tiled and close-to-retiled budgets with
 #      fast, Ghostty-, Chrome-speed and stuck clients, the screen checked against the model,
 #      no redundant configures, workspace, float and fullscreen requests over the IPC socket
@@ -329,6 +331,10 @@ echo "== 5c. Tab pills spring (test/tabmotion_e2e.clj, T440): with :tab-ms a tab
 echo "   they were to their new rects, a little past and back, then stop drawing; :tab-ms 0 at once"
 run_in_env sh -c './build/segel --headless-eval "(load-file \"test/tabmotion_e2e.clj\")"'
 
+echo "== 5d. Drop-down terminal (test/dropdown_e2e.clj): the toggle launches its program once, it"
+echo "   springs down top-aligned at half height over a fullscreen window, focused, and back up out of sight"
+run_in_env sh -c 'SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval "(load-file \"test/dropdown_e2e.clj\")"'
+
 echo "== 6. Session regressions (private D-Bus, headless)"
 run_in_env test/session_repro.sh
 
@@ -375,6 +381,7 @@ run_in_env sh -c '
 
 echo "== 10. Layout properties (generative, in segel's runtime)"
 run_in_env ./build/segel --eval '(load-file "test/layout_props.clj")'
+run_in_env ./build/segel --eval '(load-file "test/dropdown_props.clj")'
 
 echo "== 11. Tiling latency and screen-vs-model (headless, real clients, IPC)"
 TILING_DIR=$(mktemp -d /tmp/segel-tiling-XXXXXX)

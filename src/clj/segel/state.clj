@@ -32,6 +32,13 @@
     :focus-history {}    ;; ws -> win ids in the order they had focus, most recent last
     :ws-fullscreen {}    ;; ws -> win id or nil
     :rules default-rules
+    ;; The drop-down terminal: windows a :dropdown rule claims live
+    ;; here, on no workspace. :ids oldest first, the last one is the one that
+    ;; shows; :wins their attributes; :shown it is down (and has the focus);
+    ;; :leaving it slides up and still draws until release-dropdown;
+    ;; :want a toggle asked for one before any mapped; :return the window
+    ;; that had the focus before it came down.
+    :dropdown {:ids [] :wins {} :shown false :leaving false :want false :return nil}
     :opts layout/default-opts}))
 
 (defn match-rule [rules {:keys [class title tag]}]
@@ -102,6 +109,36 @@
 
 (declare solve-active)
 
+(defn dropdown-current
+  "The drop-down window that shows when the drop-down is down, or nil."
+  [st]
+  (peek (get-in st [:dropdown :ids])))
+
+(defn dropdown?
+  "ID is a drop-down window."
+  [st id]
+  (contains? (get-in st [:dropdown :wins]) id))
+
+(defn drop-ms
+  "How long the drop-down's slide takes (ms)."
+  [st]
+  (long (max 0 (:drop-ms (merge layout/default-opts (:opts st)) 0))))
+
+(defn- dropdown-placement
+  "The drop-down's entry in the layout: its rect, and :drop 1 while it comes
+  or stays down, 2 while it slides up."
+  [st]
+  (let [{:keys [shown leaving wins]} (:dropdown st)
+        cur (dropdown-current st)]
+    (when (and cur (or shown leaving))
+      (let [opts (merge layout/default-opts (:opts st))
+            g (get-in wins [cur :glass])]
+        (cond-> (assoc (layout/dropdown-rect (:output st) opts)
+                       :id cur
+                       :drop (if shown 1 2)
+                       :drop-ms (drop-ms st))
+          g (assoc :glass g))))))
+
 (defn visible-ids
   "Return the set of window IDs currently visible on the active workspace."
   [st]
@@ -129,14 +166,16 @@
                 floats fs (:output st) (:opts st))]
     ;; Liquid Glass (a :glass rule) under each window that asked for it, never
     ;; under a fullscreen one, which should stay eligible for direct scanout.
+    ;; The drop-down goes over everything, a fullscreen window too.
     (update solved :windows
             (fn [wins]
-              (mapv (fn [w]
-                      (let [g (get-in st [:windows (:id w) :glass])]
-                        (if (and g (not (:fullscreen w)))
-                          (assoc w :glass g)
-                          w)))
-                    wins)))))
+              (cond-> (mapv (fn [w]
+                              (let [g (get-in st [:windows (:id w) :glass])]
+                                (if (and g (not (:fullscreen w)))
+                                  (assoc w :glass g)
+                                  w)))
+                            wins)
+                (dropdown-placement st) (conj (dropdown-placement st)))))))
 
 (declare map-window focus-fullscreen)
 
@@ -153,7 +192,10 @@
   (let [st' (map-window st w)
         ws (get-in st' [:windows id :ws])
         solved (solve-ws st' ws)]
-    (or (some #(when (= id (:id %)) %) (:windows solved))
+    (or (when (dropdown? st' id)
+          ;; Down or not, its first frame is at its own size.
+          (assoc (layout/dropdown-rect (:output st') (:opts st')) :id id))
+        (some #(when (= id (:id %)) %) (:windows solved))
         ;; One that waits for the hub will most likely be a new tab: the
         ;; tab group's rect, so it draws its first frame at that size.
         (when (contains? (:awaiting st') id)
@@ -261,15 +303,21 @@
   (let [active (:active-ws st)
         shown (set (map :id (:windows (solve-active st))))
         wss (set (keep :ws (vals (:windows st))))]
-    (vec (for [ws wss
-               r (ws-all-placements st ws)
-               :when (not (and (= ws active) (contains? shown (:id r))))]
-           (select-keys r [:id :w :h :fullscreen])))))
+    (into (vec (for [ws wss
+                     r (ws-all-placements st ws)
+                     :when (not (and (= ws active) (contains? shown (:id r))))]
+                 (select-keys r [:id :w :h :fullscreen])))
+          ;; Drop-down windows out of sight, at the size they come down at.
+          (let [{:keys [w h]} (layout/dropdown-rect (:output st) (:opts st))]
+            (for [id (get-in st [:dropdown :ids])
+                  :when (not (contains? shown id))]
+              {:id id :w w :h h :fullscreen false})))))
 
 (defn layout-key
   "What hidden-placements depends on (titles excluded: they change often)."
   [st]
   [(:output st) (:opts st) (:ws-order st) (:ws-trees st) (:ws-hidden st) (:ws-rex-tabs st) (:ws-fullscreen st)
+   (select-keys (:dropdown st) [:ids :shown :leaving])
    (into {} (map (fn [[id w]] [id (select-keys w [:ws :floating :w :h :center])])) (:windows st))])
 
 (defn- pick-focus
@@ -280,7 +328,8 @@
   window that shows can have the focus, else keys go to one the person can't see."
   [st ws]
   (let [shows (set (map :id (:windows (solve-ws st ws))))
-        ok? #(and % (shows %))]
+        ;; The drop-down is on no workspace: never a workspace's pick.
+        ok? #(and % (shows %) (not (dropdown? st %)))]
     (some #(when (ok? %) %)
           (concat [(get-in st [:ws-focus ws])]
                   (rseq (get-in st [:focus-history ws] []))
@@ -330,6 +379,23 @@
       [(nth restore i) (into (subvec restore 0 i) (subvec restore (inc i)))]
       [nil restore])))
 
+(declare show-dropdown map-workspace-window)
+
+(defn- map-dropdown
+  "Add drop-down window ID (its RULE says :dropdown): it is the one that
+  shows from now on, and it comes down at once when the drop-down is down
+  or a toggle asked for it (:want); else it waits out of sight."
+  [st {:keys [id class title tag]} rule]
+  (let [{:keys [shown want]} (:dropdown st)
+        st (-> st
+               (update-in [:dropdown :ids] (fnil conj []) id)
+               (assoc-in [:dropdown :wins id] {:id id :class (or class "") :title (or title "")
+                                               :tag (or tag "") :glass (:glass rule false)})
+               (assoc-in [:dropdown :want] false))]
+    (if (or shown want)
+      (show-dropdown st)
+      st)))
+
 (defn map-window
   "Add a newly mapped window, applying window rules (workspace, floating,
   border). A window a restarted segel expects (:restore) goes back where it
@@ -338,11 +404,20 @@
   without the focus until a reconcile names it or release-awaiting lets it
   show: tiled beside the tab group for a frame first, it would flicker. One a
   rule says to :fullscreen (a tiled window) covers its workspace's output from
-  its first frame, with no gaps, border or glass."
-  [st {:keys [id class title tag at]}]
-  (if (contains? (:windows st) id)
+  its first frame, with no gaps, border or glass. One a rule says to
+  :dropdown goes to the drop-down (map-dropdown)."
+  [st {:keys [id class title tag at] :as w}]
+  (if (or (contains? (:windows st) id) (dropdown? st id))
     st
     (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
+          rule (match-rule (:rules st) {:class class :title title :tag tag})]
+      (if (:dropdown rule)
+        (map-dropdown (update st :pending-tags dissoc id) (assoc w :tag tag) rule)
+        (map-workspace-window st w)))))
+
+(defn- map-workspace-window
+  [st {:keys [id class title tag at]}]
+  (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
           st (update st :pending-tags dissoc id)
           [slot restore] (take-restore (:restore st) (or class "") (or title ""))
           st (if slot (assoc st :restore restore) st)
@@ -385,7 +460,7 @@
                  :else st)]
         (if (and (:fullscreen rule) (not floating?) (not await?))
           (-> st (assoc-in [:ws-fullscreen ws] id) (focus-fullscreen id))
-          st)))))
+          st))))
 
 (defn heir
   "The tab that shows once ACTIVE goes from OLD, the tab order it was in,
@@ -426,10 +501,12 @@
           :else nil))
       tree)))
 
+(declare unmap-dropdown)
+
 (defn unmap-window
   "Remove a closed/unmapped window cleanly from all workspaces, trees, and focus."
   [st id]
-  (if-let [w (get-in st [:windows id])]
+  (if-let [w (when-not (dropdown? st id) (get-in st [:windows id]))]
     (let [ws (:ws w)
           st (-> st
                  (update :windows dissoc id)
@@ -448,7 +525,7 @@
       (-> st
           (assoc :focused new-focus)
           (cond-> new-focus (note-focus (:active-ws st) new-focus))))
-    st))
+    (if (dropdown? st id) (unmap-dropdown st id) st)))
 
 (declare focus-window)
 
@@ -573,6 +650,85 @@
               ;; Elsewhere: it has the focus there when that workspace shows.
               :else (note-focus st ws id)))))
       st)))
+
+(defn show-dropdown
+  "Bring the drop-down down over the active workspace with the focus,
+  remembering the window it takes the focus from. No drop-down window:
+  unchanged."
+  [st]
+  (if-let [cur (dropdown-current st)]
+    (let [f (:focused st)]
+      (-> st
+          (update :dropdown assoc :shown true :leaving false :want false
+                  :return (if (and f (not (dropdown? st f))) f (get-in st [:dropdown :return])))
+          (assoc :focused cur)))
+    st))
+
+(defn- give-focus-back
+  "After the drop-down went up: the focus goes back to the window it came
+  down over when that still shows, else to the active workspace's pick."
+  [st]
+  (let [r (get-in st [:dropdown :return])
+        ws (:active-ws st)
+        nf (if (and r (contains? (:windows st) r) (= ws (get-in st [:windows r :ws]))
+                    (contains? (visible-ids st) r))
+             r
+             (pick-focus st ws))]
+    (cond-> (-> st (assoc :focused nf) (assoc-in [:dropdown :return] nil))
+      nf (note-focus ws nf))))
+
+(defn hide-dropdown
+  "Send the drop-down up (it slides out of sight, :leaving, until
+  release-dropdown) and give the focus back. Not down: unchanged."
+  [st]
+  (if (get-in st [:dropdown :shown])
+    (-> st
+        (update :dropdown assoc :shown false :leaving true)
+        give-focus-back)
+    st))
+
+(defn toggle-dropdown
+  "Cmd+P: down when up, up when down. With no drop-down window yet it
+  only marks that one is wanted (:want), so the window the caller launches
+  comes down as it maps; a second toggle before it maps takes that back."
+  [st]
+  (cond
+    (get-in st [:dropdown :shown]) (hide-dropdown st)
+    (dropdown-current st) (show-dropdown st)
+    :else (update-in st [:dropdown :want] not)))
+
+(defn settle-dropdown
+  "The drop-down shows only while it has the focus: when the focus went to
+  another window (a click below it, a workspace switch, a new window) it
+  goes up, and the focus stays where it went."
+  [st]
+  (let [{:keys [shown]} (:dropdown st)]
+    (if (and shown (not= (:focused st) (dropdown-current st)))
+      (update st :dropdown assoc :shown false :leaving true :return nil)
+      st)))
+
+(defn release-dropdown
+  "Its slide up over, the drop-down leaves the layout."
+  [st]
+  (if (get-in st [:dropdown :leaving])
+    (assoc-in st [:dropdown :leaving] false)
+    st))
+
+(defn- unmap-dropdown
+  "Drop-down window ID closed. When it was the one down, the one before it
+  comes down in its place, or, the last one gone, the focus goes back."
+  [st id]
+  (let [was (dropdown-current st)
+        st (-> st
+               (update-in [:dropdown :ids] #(vec (remove #{id} %)))
+               (update-in [:dropdown :wins] dissoc id))]
+    (cond
+      (not= id was) st
+      (not (get-in st [:dropdown :shown])) (assoc-in st [:dropdown :leaving] false)
+      (dropdown-current st) (assoc st :focused (dropdown-current st))
+      :else (-> st
+                (update :dropdown assoc :shown false :leaving false)
+                give-focus-back))))
 
 (defn toggle-float [st id]
   (if-let [w (get-in st [:windows id])]

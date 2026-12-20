@@ -57,12 +57,21 @@
 
 (defonce ^:private last-sync (atom {}))
 
+;; When the drop-down began to slide up (ms), until release-dropdown! takes
+;; it out of the layout.
+(defonce ^:private dropdown-leaving-at (atom nil))
+
 (defn sync-scene!
   "Commit active workspace layout + unified Dusk UI tree to Zig atomically.
   Only what changed goes to Zig: a title or an overlay does not re-commit the
   layout (each commit redraws the screen and its blur), and windows that do
   not show are sized ahead for their workspace or tab."
   []
+  ;; The drop-down shows only while it has the focus (state/settle-dropdown).
+  (let [st (swap! wm state/settle-dropdown)]
+    (cond
+      (not (get-in st [:dropdown :leaving])) (reset! dropdown-leaving-at nil)
+      (nil? @dropdown-leaving-at) (reset! dropdown-leaving-at (System/currentTimeMillis))))
   (let [st @wm
         solved (state/solve-active st)
         ui-s @ui-state
@@ -153,6 +162,51 @@
                (string? (:tag rule)) (update :tag re-pattern))]
     (swap! wm state/set-rule rule)
     :ok))
+
+(defonce ^:private dropdown-launch (atom nil))
+
+(defn set-dropdown!
+  "Make windows of CLASS (a regex or pattern string) the drop-down terminal:
+  LAUNCH (a fn) starts one when toggle-dropdown! finds none; HEIGHT is the
+  share of the screen it covers from the top (0.5), MS its slide (360; 0 at
+  once)."
+  [{:keys [class launch height ms]}]
+  (set-rule! {:name "dropdown" :class class :dropdown true})
+  (reset! dropdown-launch launch)
+  (swap! wm update :opts merge (cond-> {} height (assoc :drop-height height) ms (assoc :drop-ms ms)))
+  (resync!)
+  :ok)
+
+(defn dropdown
+  "The drop-down's state: its windows (:ids, the last one shows), :shown,
+  :leaving (sliding up)."
+  []
+  (select-keys (:dropdown @wm) [:ids :shown :leaving :want :return]))
+
+(defn toggle-dropdown!
+  "Bring the drop-down terminal down over everything, or send it back up
+  and give the focus back. With none open yet, set-dropdown!'s :launch
+  starts one, which comes down as it maps."
+  []
+  (let [prev (:focused @wm)
+        launch @dropdown-launch]
+    (when (or launch (state/dropdown-current @wm))
+      (swap! wm state/toggle-dropdown)
+      (when (and launch (get-in @wm [:dropdown :want]))
+        (launch))
+      (sync-scene!)
+      (broadcast-focus-if-changed! prev))
+    (:shown (dropdown))))
+
+(defn release-dropdown!
+  "Take the drop-down out of the layout once its slide up is over (main's
+  loop calls it every step)."
+  []
+  (when-let [at @dropdown-leaving-at]
+    (when (>= (System/currentTimeMillis)
+              (+ at (state/drop-ms @wm) 40))
+      (swap! wm state/release-dropdown)
+      (sync-scene!))))
 
 (defn focus-dir! [dir]
   (let [prev (:focused @wm)]
@@ -1023,6 +1077,7 @@
               {:keys [osd osd-until notifications]} @ui-state
               osd-expired? (and osd (>= now osd-until))
               notif-expired? (some #(and (:expires-at %) (>= now (:expires-at %))) notifications)]
+          (release-dropdown!)
           (when (or osd-expired? notif-expired?)
             (swap! ui-state
                    (fn [u]

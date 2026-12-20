@@ -407,6 +407,14 @@ fn commitLayoutF(args: []Value) E!Value {
         const glass_v = try mapGet(item, "glass");
         placed[n].glass = asBool(glass_v);
         if (glass_v.is(.array_map) or glass_v.is(.hash_map)) placed[n].glass_over = try glassOverride(glass_v);
+        // The drop-down: :drop 1 slides it down, 2 back up, over
+        // :drop-ms (0 shows and hides it at once).
+        const drop_v = try mapGet(item, "drop");
+        if (drop_v != .nil) {
+            placed[n].drop = @intCast(std.math.clamp(try asInt(drop_v, "commit-layout!"), 0, 2));
+            const ms_v = try mapGet(item, "drop-ms");
+            if (ms_v != .nil) comp.scene.drop_ms = @intCast(std.math.clamp(try asInt(ms_v, "commit-layout!"), 0, 5000));
+        }
         n += 1;
         seq = try api.seq.next(seq);
     }

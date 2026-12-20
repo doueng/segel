@@ -230,6 +230,108 @@ test "the tab spring goes a little past its end and settles there (T440)" {
     try std.testing.expect(@abs(motion_mod.spring(0.95) - 1) < 0.01);
 }
 
+/// What the drop-down property saw, so a run that never reached a case fails.
+const DropReach = struct {
+    downs_settled: usize = 0,
+    ups_settled: usize = 0,
+    reversed_mid_slide: usize = 0,
+    overshoot_seen: usize = 0,
+    at_once: usize = 0,
+    others_beside: usize = 0,
+};
+
+test "the drop-down springs from above the screen to its top-half slot and back, turning mid-slide without a jump" {
+    const cfg = TestCfg.init("drop-down", "SEGEL_DROP_SEED", 0x641, "SEGEL_DROP_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    var reach = DropReach{};
+
+    // The curve's endpoints: FROM at t = 0, TARGET from t = 1 on, for any start.
+    for (0..200) |_| {
+        const from = rnd.float(f32) * 1.2 - 0.1;
+        const target: f32 = if (rnd.boolean()) 1 else 0;
+        try std.testing.expectEqual(from, scene_mod.dropProgress(from, target, 0));
+        try std.testing.expect(@abs(scene_mod.dropProgress(from, target, 1) - target) < 1e-5);
+    }
+
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var sc = scene_mod.Scene{};
+        sc.motion_ms = 0;
+        // The output and the drop-down's slot on it: top-aligned, half its height.
+        const vw: i32 = rnd.intRangeAtMost(i32, 320, 2560);
+        const vh: i32 = rnd.intRangeAtMost(i32, 240, 1600);
+        const slot = scene_mod.PlacedWindow{ .win_id = 77, .x = 9, .y = 0, .w = vw - 18, .h = @divTrunc(vh, 2), .floating = true };
+        const sf = scene_mod.FRect{ .x = 9, .y = 0, .w = @floatFromInt(vw - 18), .h = @floatFromInt(@divTrunc(vh, 2)) };
+        const reduce = rnd.uintLessThan(u8, 6) == 0;
+        sc.drop_ms = if (reduce) 0 else rnd.intRangeAtMost(u32, 120, 600);
+        const others = rnd.uintLessThan(usize, 3);
+        var now: i64 = 1000;
+        var down = false;
+        var slide_end: i64 = 0;
+        var shown_any = false;
+        for (0..rnd.intRangeAtMost(usize, 2, 14)) |_| {
+            const before_k = sc.drop_k;
+            const was_moving = sc.dropping;
+            // Toggle (down <-> up) or just let time pass.
+            if (!shown_any or rnd.boolean()) {
+                down = if (!shown_any) true else !down;
+                shown_any = true;
+                var wins: [4]scene_mod.PlacedWindow = undefined;
+                for (0..others) |i| wins[i] = .{ .win_id = 1 + i, .x = 9, .y = 9, .w = vw - 18, .h = vh - 18 };
+                wins[others] = slot;
+                wins[others].drop = if (down) scene_mod.drop_down else scene_mod.drop_up;
+                sc.stageLayout(wins[0 .. others + 1], &.{}, now);
+                if (others > 0) reach.others_beside += 1;
+                const dw = sc.active_wins[others].draw;
+                // A toggle starts from where the drop-down is drawn: no jump
+                // (unless the slide takes no time at all).
+                if (sc.drop_ms > 0) try std.testing.expectEqual(scene_mod.dropRect(sf, before_k).y, dw.y);
+                if (was_moving) reach.reversed_mid_slide += 1;
+                if (sc.drop_ms == 0) {
+                    reach.at_once += 1;
+                    try std.testing.expect(!sc.dropping);
+                    try std.testing.expectEqual(scene_mod.dropRect(sf, if (down) 1 else 0).y, dw.y);
+                }
+                // The first frame after the toggle begins the slide where it was.
+                _ = sc.tickMotion(now);
+                if (sc.drop_ms > 0) try std.testing.expectEqual(scene_mod.dropRect(sf, before_k).y, sc.active_wins[others].draw.y);
+                slide_end = now + sc.drop_ms;
+            }
+            now += rnd.intRangeAtMost(i64, 1, 450);
+            const moving = sc.tickMotion(now);
+            try std.testing.expect(!moving or sc.directScanoutCandidate(vw, vh) == null);
+            const w = sc.active_wins[others];
+            // Same size and column always; only its height on screen moves.
+            try std.testing.expectEqual(sf.x, w.draw.x);
+            try std.testing.expectEqual(sf.w, w.draw.w);
+            try std.testing.expectEqual(sf.h, w.draw.h);
+            // Never further than a bubble past either end.
+            const span = sf.y + sf.h;
+            try std.testing.expect(w.draw.y <= sf.y + 0.09 * span and w.draw.y >= -sf.h - 0.09 * span);
+            if (w.draw.y > sf.y + 0.5) reach.overshoot_seen += 1;
+            for (sc.active_wins[0..others]) |o| try std.testing.expectEqual(@as(f32, @floatFromInt(o.y)), o.draw.y);
+            if (now >= slide_end) {
+                try std.testing.expect(!moving);
+                if (down) {
+                    try std.testing.expectEqual(sf, w.draw);
+                    reach.downs_settled += 1;
+                } else {
+                    // Out of sight: its bottom on the screen's top edge.
+                    try std.testing.expectEqual(@as(f32, 0), w.draw.y + w.draw.h);
+                    reach.ups_settled += 1;
+                }
+            }
+        }
+    }
+    inline for (@typeInfo(DropReach).@"struct".field_names) |name| {
+        if (@field(reach, name) == 0) {
+            std.debug.print("drop-down reach: never {s}\n", .{name});
+            return error.ReachMissed;
+        }
+    }
+}
+
 var motion_tree: ui_mod.UiTree = .{};
 
 /// TREE holding one pill per (id, x, w): a quad and a label run each.

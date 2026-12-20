@@ -21,7 +21,12 @@
    :tab-bar-height 18
    ;; As far from its windows as its pills are apart (segel.ui/tab-gap).
    :tab-bar-gap 6
-   :scale 1.6})
+   :scale 1.6
+   ;; The drop-down terminal: the share of the output's height it
+   ;; covers from the top edge, and how long its spring slide takes (0: at
+   ;; once).
+   :drop-height 0.5
+   :drop-ms 360})
 
 (defn snap-coord
   "Snap a logical coordinate so (logical * scale) lands near a physical pixel."
@@ -235,6 +240,24 @@
                     tiled)]
         {:windows (into (:windows tiled) (float-rects floats))
          :tab-bars (:tab-bars tiled)}))))
+
+(defn dropdown-rect
+  "Where the drop-down shows on a [VW VH] output: top-aligned (its top on
+  the output's top edge), :drop-height of the height, as wide as the tiled
+  area (inset by :gaps-out on the sides)."
+  [[vw vh] opts]
+  (let [opts (merge default-opts opts)
+        out (max 0 (min (snap-coord (:gaps-out opts 9)) (quot (dec (max 1 vw)) 2)))
+        share (let [s (:drop-height opts)] (if (number? s) (max 0.1 (min 1.0 (double s))) 0.5))]
+    {:x out
+     :y 0
+     :w (max 1 (- vw (* 2 out)))
+     :h (max 1 (snap-coord (* vh share)))
+     :radius (:radius opts 11)
+     :border-w 0
+     :opacity 1.0
+     :floating true
+     :fullscreen false}))
 
 (defn neighbor-in-direction
   "Pure geometric directional focus/move lookup among placed window rects."
