@@ -379,6 +379,7 @@ pub const Compositor = struct {
         self.nc.wl.defer_initial_configure = true;
         self.nc.wl.presence_managed = true;
         self.nc.wl.popup_bounds = .{ .ctx = @ptrCast(self), .func = popupBounds };
+        self.nc.wl.overlay_grab = &self.router.overlay_grab;
         self.nc.policy = .{ .ctx = @ptrCast(self), .input = onInput, .compose = onCompose };
         self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;

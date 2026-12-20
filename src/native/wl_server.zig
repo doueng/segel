@@ -799,6 +799,9 @@ pub const VirtualKeyboard = struct {
     obj_id: u32 = 0,
     keymap_fd: i32 = -1,
     keymap_size: u32 = 0,
+    /// Keys (below 256) whose press an overlay grab took; their release is
+    /// dropped too, so the focused client sees neither half.
+    grabbed: [4]u64 = @splat(0),
 };
 
 /// Virtual pointer requests, queued for the compositor that owns the cursor.
@@ -1407,6 +1410,10 @@ pub const NativeWaylandServer = struct {
     session_locked: bool = false,
     /// True whenever biogate SAO is active: blocks screencopy and Wayland virtual input.
     sao_active: bool = false,
+    /// The router's overlay grab (palette, window hints, HUD): while set,
+    /// virtual keyboard keys stay away from the focused client, as hardware
+    /// keys do. Null when no router is attached (tests of the server alone).
+    overlay_grab: ?*const bool = null,
     lock_client: ?u16 = null,
     lock_obj_id: u32 = 0,
     lock_surfaces: [MAX_LOCK_SURFACES]LockSurface = @splat(.{}),
@@ -4757,6 +4764,19 @@ pub const NativeWaylandServer = struct {
                         const state = readU32(body, &pos) orelse return;
                         if (vk.keymap_fd < 0) return postError(cl, obj_id, 0, "no keymap");
                         if (self.sao_active or self.session_locked) return;
+                        const grab = if (self.overlay_grab) |g| g.* else false;
+                        if (key < 256) {
+                            const bit = @as(u64, 1) << @intCast(key & 63);
+                            const word = &vk.grabbed[key >> 6];
+                            if (state != 0 and grab) {
+                                word.* |= bit;
+                                return;
+                            }
+                            if (state == 0 and (word.* & bit) != 0) {
+                                word.* &= ~bit;
+                                return;
+                            }
+                        } else if (state != 0 and grab) return;
                         const target = self.focused_client orelse return;
                         self.ensureKeymap(target, @intCast(slot_idx));
                         self.emitKeyboardKey(target, time_ms, key, state != 0);
