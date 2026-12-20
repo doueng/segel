@@ -1680,6 +1680,10 @@ pub const Compositor = struct {
     }
 
     fn windowView(self: *Compositor, w: *const Window) ?wl_server.WindowView {
+        // A window drawn from its SGTG grid fills its slot whatever buffer its
+        // surface holds (Kaj attaches 1x1), as composeWith draws it: one surface
+        // unit is one logical px of the slot.
+        if (self.nc.sgtg2.hasReadySurface(w.id)) return null;
         const tl = self.toplevelOf(w) orelse return null;
         if (tl.surface_idx >= self.nc.wl.surfaces.len) return null;
         const s = &self.nc.wl.surfaces[tl.surface_idx];
