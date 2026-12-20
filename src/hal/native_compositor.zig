@@ -899,6 +899,18 @@ pub const NativeCompositor = struct {
         self.sao_watched_fd = want;
     }
 
+    /// Fill the screencopy frames waiting in copy() (grim, Cmd+Shift+I's
+    /// capture) from the output as it was last shown.
+    fn serviceScreencopy(self: *NativeCompositor) void {
+        const w: u32 = self.out.width;
+        const h: u32 = self.out.height;
+        const px = std.heap.page_allocator.alloc(u32, @as(usize, w) * h) catch
+            return self.wl.completeScreencopy(null, 0, 0, monoNs());
+        defer std.heap.page_allocator.free(px);
+        const ok = w > 0 and h > 0 and self.out.readback(px);
+        self.wl.completeScreencopy(if (ok) px else null, w, h, monoNs());
+    }
+
     fn tickSao(self: *NativeCompositor, now_ms: i64) void {
         if (self.sao_path_len > 0 and self.sao.sock_fd < 0) {
             _ = self.sao.connectIfNeeded(self.sao_path_buf[0..self.sao_path_len], now_ms);
@@ -1617,6 +1629,7 @@ pub const NativeCompositor = struct {
 
         // 4. Wayland client wire protocol dispatch
         self.wl.step();
+        if (self.wl.screencopyPending()) self.serviceScreencopy();
         self.syncClientEpoll();
         self.applyProtocolRequests();
 

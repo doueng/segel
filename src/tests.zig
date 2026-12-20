@@ -4095,7 +4095,9 @@ test "E2E NativeCompositor: Wayland SHM/xdg/popup/layer/clipboard/dmabuf/screenc
     try std.testing.expect(comp.wl.subsurfaces[0].used and comp.wl.subsurfaces[0].x == 12 and comp.wl.subsurfaces[0].y == 24);
     try std.testing.expectEqual(@as(i32, 640), comp.wl.surfaces[0].pending.viewport_dst_w);
     try std.testing.expect(comp.wl.buffers[1].used and comp.wl.buffers[1].kind == .dmabuf and comp.wl.buffers[1].dmabuf_plane_count == 1);
-    try std.testing.expect(comp.wl.screencopy_frames[0].ready_sent);
+    // The compositor's step answers the copy (failed: 26 is not a buffer of the output's size).
+    try std.testing.expect(comp.wl.screencopy_frames[0].ready_sent or comp.wl.screencopy_frames[0].failed_sent);
+    try std.testing.expect(!comp.wl.screencopyPending());
     _ = drainWire(svA[1], &msgs, &rx_fds, &rx_fd_n);
 
     // Destroy popup & verify wl_display.delete_id emitted
@@ -5199,6 +5201,523 @@ test "wl_server: clipboard and primary selection cross wl_data_device, primary-s
     try std.testing.expectEqual(@as(u32, 0), WlT.u32At(cleared, 0));
 }
 
+/// The four selection families a device can speak, as the tests drive them.
+const SelFam = enum(u2) { core, primary, wlr, ext };
+
+const SelDev = struct {
+    used: bool = false,
+    ver: u32 = 1,
+    id: u32 = 0,
+    /// Per selection (0 clipboard, 1 primary): got any selection event, the
+    /// offer it named (0 = empty), and that offer's mime set.
+    seen: [2]bool = .{ false, false },
+    offer: [2]u32 = .{ 0, 0 },
+    mask: [2]u8 = .{ 0, 0 },
+};
+
+const SelSrc = struct { used: bool = false, id: u32 = 0, fam: SelFam = .core, mask: u8 = 0 };
+const SelOwner = struct { k: usize, src: u32, mask: u8, fam: SelFam };
+
+const SelClient = struct {
+    k: usize = 0,
+    /// Never destroys a superseded offer (the leak that filled segel's table).
+    hoards: bool = false,
+    next_id: u32 = 10,
+    mgr: [4]u32 = @splat(0),
+    mgr_ver: [4]u32 = @splat(0),
+    devs: [4]SelDev = @splat(.{}),
+    /// Offers being announced: id -> mimes seen so far (a small ring).
+    pend_id: [32]u32 = @splat(0),
+    pend_mask: [32]u8 = @splat(0),
+    pend_n: usize = 0,
+    /// Superseded offers this client kept (hoarders only).
+    stale: [64]u32 = @splat(0),
+    stale_fam: [64]SelFam = @splat(.core),
+    stale_n: usize = 0,
+    srcs: [8]SelSrc = @splat(.{}),
+
+    fn id(c: *SelClient) u32 {
+        c.next_id += 1;
+        return c.next_id;
+    }
+};
+
+const sel_mimes = [_][]const u8{ "text/plain", "text/plain;charset=utf-8", "UTF8_STRING", "image/png", "text/html" };
+
+/// Which selection events a device of `fam` at `ver` gets (wlr v1 has no primary).
+fn selApplies(fam: SelFam, ver: u32, w: usize) bool {
+    return switch (fam) {
+        .core => w == 0,
+        .primary => w == 1,
+        .wlr => w == 0 or ver >= 2,
+        .ext => true,
+    };
+}
+
+fn selEventOp(fam: SelFam, w: usize) u16 {
+    return switch (fam) {
+        .core => 5,
+        .primary => 1,
+        .wlr, .ext => if (w == 0) 1 else 3,
+    };
+}
+
+const SelReach = struct { overflow: usize = 0, fresh_after_overflow: usize = 0, pasted: usize = 0, stale_receive: usize = 0, cleared: usize = 0, hoarders: usize = 0 };
+
+const SelCase = struct {
+    t: *WlT,
+    cl: [6]SelClient = @splat(.{}),
+    n: usize = 0,
+    model: [2]?SelOwner = .{ null, null },
+    offers_issued: usize = 0,
+    msgs: []WlT.Msg,
+    counts: [6]usize = @splat(0),
+
+    const G = WlT.wl_server.GlobalId;
+
+    fn bindMgr(s: *SelCase, c: *SelClient, fam: SelFam, r: std.Random) void {
+        const f = @intFromEnum(fam);
+        if (c.mgr[f] != 0) return;
+        const mid = c.id();
+        const ver: u32 = switch (fam) {
+            .core => 3,
+            .primary, .ext => 1,
+            .wlr => r.intRangeAtMost(u32, 1, 2),
+        };
+        switch (fam) {
+            .core => s.t.bind(c.k, G.data_device_manager, "wl_data_device_manager", ver, mid),
+            .primary => s.t.bind(c.k, G.primary_selection_manager, "zwp_primary_selection_device_manager_v1", ver, mid),
+            .wlr => s.t.bind(c.k, G.data_control_manager, "zwlr_data_control_manager_v1", ver, mid),
+            .ext => s.t.bind(c.k, G.ext_data_control_manager, "ext_data_control_manager_v1", ver, mid),
+        }
+        c.mgr[f] = mid;
+        c.mgr_ver[f] = ver;
+    }
+
+    /// Step the server, then read every client's events into its state:
+    /// offers and their mimes, selection events (a non-hoarder destroys the
+    /// offer each one supersedes). Returns how many source send events came.
+    fn pump(s: *SelCase) !usize {
+        s.t.step();
+        var sends: usize = 0;
+        for (s.cl[0..s.n], 0..) |*c, ci| {
+            const msgs = s.msgs[ci * 256 ..][0..256];
+            const n = s.t.drain(c.k, msgs);
+            s.counts[ci] = n;
+            try std.testing.expect(n < msgs.len); // nothing lost to the test's own buffer
+            for (msgs[0..n]) |*m| {
+                if (m.obj >= 0xff000000 and m.op == 0) { // offer(mime) on an announced offer
+                    for (c.pend_id[0..@min(c.pend_n, 32)], 0..) |pid, pi| if (pid == m.obj) {
+                        const mime = WlT.str(m, 0);
+                        for (sel_mimes, 0..) |sm, bi| if (std.mem.eql(u8, sm, mime)) {
+                            c.pend_mask[pi] |= @as(u8, 1) << @intCast(bi);
+                        };
+                    };
+                    continue;
+                }
+                for (&c.devs, 0..) |*d, fi| {
+                    if (!d.used or d.id != m.obj) continue;
+                    const fam: SelFam = @enumFromInt(fi);
+                    if (m.op == 0) { // data_offer(new id)
+                        c.pend_id[c.pend_n % 32] = WlT.u32At(m, 0);
+                        c.pend_mask[c.pend_n % 32] = 0;
+                        c.pend_n += 1;
+                        s.offers_issued += 1;
+                        continue;
+                    }
+                    for (0..2) |w| {
+                        if (!selApplies(fam, d.ver, w) or m.op != selEventOp(fam, w)) continue;
+                        const new = WlT.u32At(m, 0);
+                        const old = d.offer[w];
+                        if (old != 0 and old != new) {
+                            if (c.hoards) {
+                                if (c.stale_n < c.stale.len) {
+                                    c.stale[c.stale_n] = old;
+                                    c.stale_fam[c.stale_n] = fam;
+                                    c.stale_n += 1;
+                                }
+                            } else s.t.req(c.k, old, if (fam == .core) 2 else 1, &.{}); // destroy
+                        }
+                        d.seen[w] = true;
+                        d.offer[w] = new;
+                        d.mask[w] = 0;
+                        if (new != 0) {
+                            for (c.pend_id[0..@min(c.pend_n, 32)], 0..) |pid, pi| if (pid == new) {
+                                d.mask[w] = c.pend_mask[pi];
+                            };
+                        }
+                    }
+                }
+                // a source's send(mime, fd)
+                for (c.srcs) |src| if (src.used and src.id == m.obj and m.op == (if (src.fam == .core) @as(u16, 1) else 0)) {
+                    sends += 1;
+                };
+            }
+        }
+        return sends;
+    }
+
+    /// Safety, after every step: every device agrees with the model, and the
+    /// server holds no more offers than live (device, selection) pairs.
+    fn check(s: *SelCase) !void {
+        var pairs: usize = 0;
+        for (s.cl[0..s.n]) |*c| for (c.devs, 0..) |d, fi| {
+            if (!d.used) continue;
+            const fam: SelFam = @enumFromInt(fi);
+            for (0..2) |w| {
+                if (!selApplies(fam, d.ver, w)) continue;
+                pairs += 1;
+                const want = s.model[w];
+                // A data-control or primary device hears its selection as soon as
+                // it exists; a wl_data_device at the latest when there is one.
+                if (fam != .core or want != null) try std.testing.expect(d.seen[w]);
+                if (!d.seen[w]) continue;
+                try std.testing.expectEqual(want != null, d.offer[w] != 0);
+                if (want) |o| try std.testing.expectEqual(o.mask, d.mask[w]);
+            }
+        };
+        var live: usize = 0;
+        for (s.t.srv.data_offers) |o| live += @intFromBool(o.used);
+        try std.testing.expect(live <= pairs);
+    }
+
+    fn setModel(s: *SelCase, w: usize, o: ?SelOwner) void {
+        s.model[w] = o;
+    }
+};
+
+test "wl_server: selections reach every device whatever the clients keep (T617: a full offer table hung wl-paste)" {
+    // Promise: every data-control or primary device hears the current
+    // selection when it is made and whenever it changes, and pasting from
+    // the offer it holds reaches the owner, however many offers other
+    // clients never destroyed. Model: who owns each selection and its
+    // mimes. Swarm per case: 2..6 clients, a share of hoarders (none, some,
+    // all), action weights, and run length from a handful to 300 steps.
+    // On the old server a hoarder filled the 32-slot offer table and every
+    // later device got no selection event at all.
+    const cfg = TestCfg.init("selection-model", "SEGEL_SEL_SEED", 0x7617, "SEGEL_SEL_CASES", 120);
+    var master = std.Random.DefaultPrng.init(cfg.seed);
+    var reach = SelReach{};
+    const msgs = try std.testing.allocator.alloc(WlT.Msg, 6 * 256);
+    defer std.testing.allocator.free(msgs);
+    const linux = std.os.linux;
+    const Act = enum { device, copy, clear, drop_src, paste, stale_paste };
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var prng = std.Random.DefaultPrng.init(master.random().int(u64));
+        const r = prng.random();
+        var t = try WlT.init();
+        defer t.deinit();
+        var s = SelCase{ .t = &t, .msgs = msgs };
+        s.n = r.intRangeAtMost(usize, 2, 6);
+        const hoard_pct: u8 = switch (r.uintLessThan(u8, 3)) {
+            0 => 0,
+            1 => 50,
+            else => 100,
+        };
+        var hoarders: usize = 0;
+        for (s.cl[0..s.n]) |*c| {
+            c.* = .{ .k = try t.connect(), .hoards = r.uintLessThan(u8, 100) < hoard_pct };
+            hoarders += @intFromBool(c.hoards);
+        }
+        reach.hoarders += hoarders;
+        var weights: [std.meta.fieldNames(Act).len]u32 = undefined;
+        var total: u32 = 0;
+        while (total == 0) {
+            for (&weights) |*w| w.* = if (r.uintLessThan(u8, 4) != 0) r.intRangeAtMost(u32, 1, 10) else 0;
+            total = 0;
+            for (weights) |w| total += w;
+        }
+        weights[@intFromEnum(Act.device)] += 1; // every case can make a device
+        total += 1;
+        const steps: usize = switch (r.uintLessThan(u8, 6)) {
+            0, 1 => r.uintAtMost(usize, 8),
+            2, 3 => r.intRangeAtMost(usize, 9, 60),
+            else => r.intRangeAtMost(usize, 61, 300),
+        };
+        var overflowed = false;
+        for (0..steps) |step| {
+            errdefer std.debug.print("selection model: case {d} step {d}\n", .{ case, step });
+            var pick = r.uintLessThan(u32, total);
+            const act: Act = for (weights, 0..) |w, i| {
+                if (pick < w) break @enumFromInt(i);
+                pick -= w;
+            } else unreachable;
+            const c = &s.cl[r.uintLessThan(usize, s.n)];
+            const fam = r.enumValue(SelFam);
+            const f = @intFromEnum(fam);
+            switch (act) {
+                .device => {
+                    if (c.devs[f].used) continue;
+                    s.bindMgr(c, fam, r);
+                    const did = c.id();
+                    c.devs[f] = .{ .used = true, .id = did, .ver = c.mgr_ver[f] };
+                    s.t.req(c.k, c.mgr[f], 1, &.{ did, 0 }); // get_(data_)device(id, seat)
+                    _ = try s.pump();
+                    const fresh = &c.devs[f];
+                    if (s.offers_issued > 32 and hoarders > 0) {
+                        for (0..2) |w| if (selApplies(fam, fresh.ver, w) and s.model[w] != null and fresh.offer[w] != 0) {
+                            reach.fresh_after_overflow += 1;
+                        };
+                    }
+                },
+                .copy => {
+                    if (!c.devs[f].used) continue;
+                    const d = c.devs[f];
+                    var w: usize = if (fam == .primary) 1 else 0;
+                    if ((fam == .ext or (fam == .wlr and d.ver >= 2)) and r.boolean()) w = 1;
+                    // The server keeps MAX_DATA_SOURCES live sources; clients
+                    // here destroy theirs only by drop_src, so stay under it.
+                    var live_srcs: usize = 0;
+                    for (s.cl[0..s.n]) |*x| for (x.srcs) |sx| {
+                        live_srcs += @intFromBool(sx.used);
+                    };
+                    if (live_srcs >= WlT.wl_server.MAX_DATA_SOURCES) continue;
+                    const slot = for (&c.srcs) |*sl| {
+                        if (!sl.used) break sl;
+                    } else continue;
+                    const sid = c.id();
+                    s.t.req(c.k, c.mgr[f], 0, &.{sid}); // create_(data_)source
+                    const mask: u8 = r.intRangeAtMost(u8, 1, 31);
+                    for (sel_mimes, 0..) |mime, bi| if (mask & (@as(u8, 1) << @intCast(bi)) != 0) {
+                        var ww: WlT.W = .{};
+                        ww.putString(mime);
+                        s.t.send(c.k, ww.finish(sid, 0));
+                    };
+                    slot.* = .{ .used = true, .id = sid, .fam = fam, .mask = mask };
+                    switch (fam) {
+                        .core => s.t.req(c.k, d.id, 1, &.{ sid, 1 }),
+                        .primary => s.t.req(c.k, d.id, 0, &.{ sid, 1 }),
+                        .wlr, .ext => s.t.req(c.k, d.id, if (w == 0) 0 else 2, &.{sid}),
+                    }
+                    s.setModel(w, .{ .k = c.k, .src = sid, .mask = mask, .fam = fam });
+                    _ = try s.pump();
+                },
+                .clear => {
+                    if (!c.devs[f].used or fam == .core or fam == .primary) continue;
+                    const d = c.devs[f];
+                    const w: usize = if ((fam == .ext or d.ver >= 2) and r.boolean()) 1 else 0;
+                    s.t.req(c.k, d.id, if (w == 0) 0 else 2, &.{0});
+                    if (s.model[w] != null) reach.cleared += 1;
+                    s.setModel(w, null);
+                    _ = try s.pump();
+                },
+                .drop_src => {
+                    const si = r.uintLessThan(usize, c.srcs.len);
+                    const src = c.srcs[si];
+                    if (!src.used) continue;
+                    s.t.req(c.k, src.id, 1, &.{}); // destroy
+                    c.srcs[si] = .{};
+                    for (0..2) |w| if (s.model[w]) |o| if (o.k == c.k and o.src == src.id) {
+                        s.setModel(w, null);
+                        reach.cleared += 1;
+                    };
+                    _ = try s.pump();
+                },
+                .paste, .stale_paste => {
+                    // A stale receive first (when asked and kept), then a paste
+                    // from the current offer: the stale one must reach nobody
+                    // and must not take the paste's fd.
+                    var stale_pipe: [2]i32 = .{ -1, -1 };
+                    if (act == .stale_paste and c.stale_n > 0) {
+                        const si = r.uintLessThan(usize, c.stale_n);
+                        _ = linux.pipe2(&stale_pipe, .{ .CLOEXEC = true });
+                        var ww: WlT.W = .{};
+                        ww.putString("text/plain");
+                        s.t.sendFd(c.k, ww.finish(c.stale[si], if (c.stale_fam[si] == .core) 1 else 0), stale_pipe[1]);
+                        _ = linux.close(stale_pipe[1]);
+                        reach.stale_receive += 1;
+                    }
+                    defer if (stale_pipe[0] >= 0) {
+                        _ = linux.close(stale_pipe[0]);
+                    };
+                    const d = c.devs[f];
+                    var w: usize = 2;
+                    if (d.used) for (0..2) |ww| if (selApplies(fam, d.ver, ww) and d.offer[ww] != 0) {
+                        w = ww;
+                    };
+                    var pipe: [2]i32 = .{ -1, -1 };
+                    var mime_i: usize = 0;
+                    if (w < 2) {
+                        const mask = d.mask[w];
+                        if (mask == 0) return error.OfferWithoutMimes;
+                        while (mask & (@as(u8, 1) << @intCast(mime_i)) == 0) mime_i += 1;
+                        _ = linux.pipe2(&pipe, .{ .CLOEXEC = true });
+                        var ww: WlT.W = .{};
+                        ww.putString(sel_mimes[mime_i]);
+                        s.t.sendFd(c.k, ww.finish(d.offer[w], if (fam == .core) 1 else 0), pipe[1]);
+                        _ = linux.close(pipe[1]);
+                    }
+                    defer if (pipe[0] >= 0) {
+                        _ = linux.close(pipe[0]);
+                    };
+                    const sends = try s.pump();
+                    try std.testing.expectEqual(@as(usize, @intFromBool(w < 2)), sends);
+                    if (stale_pipe[0] >= 0) { // the server dropped its end: EOF, nothing written
+                        var b: [1]u8 = undefined;
+                        try std.testing.expectEqual(@as(usize, 0), linux.read(stale_pipe[0], &b, 1));
+                    }
+                    if (w < 2) {
+                        const o = s.model[w].?;
+                        const oc = for (s.cl[0..s.n], 0..) |*x, xi| {
+                            if (x.k == o.k) break xi;
+                        } else unreachable;
+                        const om = s.msgs[oc * 256 ..][0..s.counts[oc]];
+                        const send = WlT.find(om, o.src, if (o.fam == .core) 1 else 0) orelse return error.NoSend;
+                        try std.testing.expectEqualStrings(sel_mimes[mime_i], WlT.str(send, 0));
+                        try std.testing.expect(send.fd >= 0);
+                        _ = linux.write(send.fd, "p", 1);
+                        WlT.closeFds(om);
+                        var b: [2]u8 = undefined;
+                        try std.testing.expectEqual(@as(usize, 1), linux.read(pipe[0], &b, 2));
+                        reach.pasted += 1;
+                    }
+                },
+            }
+            try s.check();
+            if (!overflowed and s.offers_issued > 32 and hoarders > 0) {
+                overflowed = true;
+                reach.overflow += 1;
+            }
+        }
+    }
+    errdefer std.debug.print("selection model reach: {any}\n", .{reach});
+    // Reach: hoarding past the old table, a device made after it, pastes
+    // (fresh and through a superseded offer), selections emptied.
+    try std.testing.expect(reach.overflow > 0);
+    try std.testing.expect(reach.fresh_after_overflow > 0);
+    try std.testing.expect(reach.pasted > 0);
+    try std.testing.expect(reach.stale_receive > 0);
+    try std.testing.expect(reach.cleared > 0);
+}
+
+const ScReach = struct { ready_v1: usize = 0, ready_v3: usize = 0, failed: usize = 0, clipped: usize = 0, scaled: usize = 0 };
+
+test "wl_server: screencopy speaks the bound version and copies the composed pixels (T617: grim aborted on event 6)" {
+    // Promise: a screencopy client gets only the events its bound version
+    // has (buffer_done from v3; grim binds v1 and libwayland aborts on
+    // anything else), and a copy into a matching wl_shm buffer holds the
+    // output's pixels over the asked region (opaque; outside the output,
+    // black), or else failed. Model: the region scaled to physical px and
+    // cropped from a random frame. Swarm per case: version, output size and
+    // scale, full or region (boundary menu: 0, edges, past the edge), and a
+    // buffer that matches or is off in size, format, stride or pool length.
+    const linux = std.os.linux;
+    const G = WlT.wl_server.GlobalId;
+    const cfg = TestCfg.init("screencopy-model", "SEGEL_SC_SEED", 0x617c, "SEGEL_SC_CASES", 150);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const r = prng.random();
+    var reach = ScReach{};
+    var msgs: [64]WlT.Msg = undefined;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var t = try WlT.init();
+        defer t.deinit();
+        const ow = r.intRangeAtMost(i32, 1, 48);
+        const oh = r.intRangeAtMost(i32, 1, 48);
+        t.srv.output_w = ow;
+        t.srv.output_h = oh;
+        const s120 = ([_]i32{ 120, 150, 192, 240 })[r.uintLessThan(usize, 4)];
+        t.srv.output_scale_120 = @intCast(s120);
+        const px = try std.testing.allocator.alloc(u32, @intCast(ow * oh));
+        defer std.testing.allocator.free(px);
+        for (px) |*p| p.* = r.int(u32);
+        const ver = r.intRangeAtMost(u32, 1, 3);
+        const a = try t.connect();
+        t.bind(a, G.screencopy_manager, "zwlr_screencopy_manager_v1", ver, 4);
+        t.bind(a, G.shm, "wl_shm", 1, 5);
+        // full output, or a region (logical px) from a boundary menu
+        const region = r.boolean();
+        const edge = [_]i32{ 0, 1, -3, ow - 1, ow, oh, @divTrunc(ow, 2) };
+        var lx: i32 = 0;
+        var ly: i32 = 0;
+        var lw: i32 = ow;
+        var lh: i32 = oh;
+        if (region) {
+            lx = edge[r.uintLessThan(usize, edge.len)];
+            ly = edge[r.uintLessThan(usize, edge.len)];
+            lw = r.intRangeAtMost(i32, 1, 40);
+            lh = r.intRangeAtMost(i32, 1, 40);
+            t.req(a, 4, 1, &.{ 10, 0, 0, @bitCast(lx), @bitCast(ly), @bitCast(lw), @bitCast(lh) });
+        } else t.req(a, 4, 0, &.{ 10, 1, 0 });
+        t.step();
+        var n = t.drain(a, &msgs);
+        // model of the frame in physical px
+        const fx: i32 = if (region) @divTrunc(lx * s120, 120) else 0;
+        const fy: i32 = if (region) @divTrunc(ly * s120, 120) else 0;
+        const fw: i32 = @max(if (region) @divTrunc(lw * s120, 120) else ow, 1);
+        const fh: i32 = @max(if (region) @divTrunc(lh * s120, 120) else oh, 1);
+        errdefer std.debug.print("screencopy case {d}: v{d} out {d}x{d}@{d} frame {d},{d} {d}x{d}\n", .{ case, ver, ow, oh, s120, fx, fy, fw, fh });
+        const buf_ev = WlT.find(msgs[0..n], 10, 0) orelse return error.NoBufferEvent;
+        try std.testing.expectEqual(@as(u32, @intCast(fw)), WlT.u32At(buf_ev, 1));
+        try std.testing.expectEqual(@as(u32, @intCast(fh)), WlT.u32At(buf_ev, 2));
+        try std.testing.expectEqual(@as(u32, @intCast(fw * 4)), WlT.u32At(buf_ev, 3));
+        const fmt = WlT.u32At(buf_ev, 0);
+        try std.testing.expect(fmt == 0 or fmt == 1);
+        // Only events this version has: buffer 0, flags 1, ready 2, failed 3;
+        // damage 4 from v2; linux_dmabuf 5 and buffer_done 6 from v3.
+        for (msgs[0..n]) |m| if (m.obj == 10) try std.testing.expect(m.op <= 3 or (ver >= 2 and m.op == 4) or (ver >= 3 and m.op <= 6));
+        try std.testing.expectEqual(@as(usize, @intFromBool(ver >= 3)), WlT.count(msgs[0..n], 10, 6));
+        if (region and (fx < 0 or fy < 0 or fx + fw > ow or fy + fh > oh)) reach.clipped += 1;
+        if (region and s120 != 120) reach.scaled += 1;
+
+        // The client's buffer: matching, or off in one way.
+        const fault = r.uintLessThan(u8, 6); // 0..2 match, 3 size, 4 format, 5 pool shorter than its claim
+        const bw: i32 = if (fault == 3) fw + 1 else fw;
+        const stride: i32 = bw * 4 + @as(i32, if (r.boolean()) 0 else 8);
+        const bfmt: u32 = if (fault == 4) 0x34325258 else ([_]u32{ 0, 1 })[r.uintLessThan(usize, 2)];
+        const off: i32 = if (r.boolean()) 0 else 64;
+        const size: i32 = off + stride * fh;
+        const mfd: i32 = @intCast(linux.memfd_create("sc", 0));
+        defer _ = linux.close(mfd);
+        _ = linux.ftruncate(mfd, if (fault == 5) @divTrunc(size, 2) else size);
+        var w: WlT.W = .{};
+        w.putU32(11);
+        w.putI32(size);
+        t.sendFd(a, w.finish(5, 0), mfd); // create_pool(11, fd, size)
+        t.req(a, 11, 0, &.{ 12, @bitCast(off), @bitCast(bw), @bitCast(fh), @bitCast(stride), bfmt });
+        const with_damage = ver >= 2 and r.boolean();
+        t.req(a, 10, if (with_damage) 2 else 0, &.{12});
+        t.req(a, 10, 0, &.{12}); // a second copy of the same frame is ignored
+        t.step();
+        n = t.drain(a, &msgs);
+        try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 10, 2)); // not ready before the pixels
+        try std.testing.expect(t.srv.screencopyPending());
+        const give = r.uintLessThan(u8, 8) != 0;
+        t.srv.completeScreencopy(if (give) px else null, @intCast(ow), @intCast(oh), 5 * std.time.ns_per_s + 7);
+        n = t.drain(a, &msgs);
+        try std.testing.expect(!t.srv.screencopyPending());
+        const ok = give and fault <= 2;
+        try std.testing.expectEqual(@as(usize, @intFromBool(ok)), WlT.count(msgs[0..n], 10, 2));
+        try std.testing.expectEqual(@as(usize, @intFromBool(!ok)), WlT.count(msgs[0..n], 10, 3));
+        for (msgs[0..n]) |m| if (m.obj == 10) try std.testing.expect(m.op <= 3 or (ver >= 2 and m.op == 4) or (ver >= 3 and m.op <= 6));
+        if (!ok) {
+            reach.failed += 1;
+            continue;
+        }
+        const ready = WlT.find(msgs[0..n], 10, 2).?;
+        try std.testing.expectEqual(@as(u32, 5), WlT.u32At(ready, 1));
+        if (ver == 1) reach.ready_v1 += 1 else if (ver == 3) reach.ready_v3 += 1;
+        const got = try std.testing.allocator.alloc(u8, @intCast(size));
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqual(got.len, linux.pread(mfd, got.ptr, got.len, 0));
+        for (0..@intCast(fh)) |y| for (0..@intCast(fw)) |x| {
+            const sx = fx + @as(i32, @intCast(x));
+            const sy = fy + @as(i32, @intCast(y));
+            const inside = sx >= 0 and sy >= 0 and sx < ow and sy < oh;
+            const want: u32 = (if (inside) px[@intCast(sy * ow + sx)] else 0) | 0xff000000;
+            const at: usize = @intCast(off + @as(i32, @intCast(y)) * stride + @as(i32, @intCast(x)) * 4);
+            try std.testing.expectEqual(want, std.mem.readInt(u32, got[at..][0..4], .little));
+        };
+    }
+    errdefer std.debug.print("screencopy reach: {any}\n", .{reach});
+    try std.testing.expect(reach.ready_v1 > 0);
+    try std.testing.expect(reach.ready_v3 > 0);
+    try std.testing.expect(reach.failed > 0);
+    try std.testing.expect(reach.clipped > 0);
+    try std.testing.expect(reach.scaled > 0);
+}
+
 test "wl_server: session lock locks, refuses a second locker, survives the locker's death, unlocks" {
     var t = try WlT.init();
     defer t.deinit();
@@ -6260,7 +6779,8 @@ test "SAO blocks screencopy, Wayland virtual keyboard, and invokes sao.zig unit/
     var msgs: [32]WlT.Msg = undefined;
     const n = t.drain(a, &msgs);
     defer WlT.closeFds(msgs[0..n]);
-    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..n], 30, 4)); // failed
+    try std.testing.expectEqual(@as(usize, 1), WlT.count(msgs[0..n], 30, 3)); // failed (event 3; 4 is v2's damage)
+    try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 30, 4));
     try std.testing.expectEqual(@as(usize, 0), WlT.count(msgs[0..n], 30, 0)); // no buffer offered
 
     // 2. Virtual keyboard key(time=1, key=28 [Enter], state=1) MUST be dropped while SAO is active!

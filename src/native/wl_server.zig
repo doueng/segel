@@ -25,7 +25,11 @@ pub const MAX_LAYER_SURFACES = 32;
 pub const MAX_BUFFERS = 128;
 pub const MAX_POOLS = 64;
 pub const MAX_DATA_SOURCES = 16;
-pub const MAX_DATA_OFFERS = 32;
+/// Live selection offers. A device holds at most one per selection (a new
+/// one retires the last), so this bounds devices x selections, not history.
+pub const MAX_DATA_OFFERS = 128;
+/// slot_idx of an offer object whose table slot was retired: its requests are inert.
+const inert_slot: u16 = std.math.maxInt(u16);
 pub const MAX_DMABUF_PARAMS = 32;
 pub const MAX_SCREENCOPY_FRAMES = 16;
 pub const MAX_SYNC_TIMELINES = 32;
@@ -496,19 +500,29 @@ pub const DataOffer = struct {
     obj_id: u32 = 0,
     source_idx: u16 = 0,
     family: SelectionFamily = .core,
+    /// The device it was offered on, and for which selection: the next offer
+    /// of that selection on that device retires this one.
+    dev_id: u32 = 0,
+    which: Selection = .clipboard,
 };
 
 pub const ScreencopyFrame = struct {
     used: bool = false,
     client_idx: u16 = 0,
     obj_id: u32 = 0,
+    /// The manager's bound version: buffer_done (event 6) exists from v3 only,
+    /// and a client aborts on an event its version lacks (grim binds v1).
+    version: u32 = 1,
     overlay_cursor: bool = false,
     x: i32 = 0,
     y: i32 = 0,
     width: i32 = 0,
     height: i32 = 0,
     copied_buffer_id: u32 = 0,
+    /// copy() came and waits for the compositor's next completeScreencopy.
+    copy_pending: bool = false,
     ready_sent: bool = false,
+    failed_sent: bool = false,
 };
 
 /// Which protocol a selection source or offer speaks: its event and request
@@ -2136,29 +2150,30 @@ pub const NativeWaylandServer = struct {
 
     /// Offer selection `which` on device `dev_id` (a new offer of `family`,
     /// its mime types, then the device's selection event `sel_opcode`).
+    /// Every device's selection event ends the life of the offer it last got
+    /// for that selection (wl_data_device.selection, the data-control
+    /// selection events), so this always sends one: with an offer when the
+    /// selection has a source and an offer fits, a null offer otherwise. A
+    /// fresh device that got nothing would wait forever (wl-paste hung so).
     fn sendOffer(self: *NativeWaylandServer, ci: usize, dev_id: u32, family: SelectionFamily, which: Selection, sel_opcode: u16) void {
         const cl = &self.clients[ci];
+        self.retireOffers(ci, dev_id, which);
         const src_idx = self.selectionPtr(which).*;
         const src: ?*DataSource = if (src_idx) |si| (if (self.data_sources[si].used) &self.data_sources[si] else null) else null;
-        if (src == null) {
-            var nw: WlWriter = .{};
-            nw.putU32(0); // null offer clears the selection
-            cl.queueTx(nw.finish(dev_id, sel_opcode));
-            return;
-        }
+        if (src == null) return sendNullSelection(cl, dev_id, sel_opcode);
         const offer_id = cl.allocServerId();
         var offer_slot: ?u16 = null;
         for (&self.data_offers, 0..) |*do, oi| {
             if (!do.used) {
-                do.* = .{ .used = true, .client_idx = @intCast(ci), .obj_id = offer_id, .source_idx = src_idx.?, .family = family };
+                do.* = .{ .used = true, .client_idx = @intCast(ci), .obj_id = offer_id, .source_idx = src_idx.?, .family = family, .dev_id = dev_id, .which = which };
                 offer_slot = @intCast(oi);
                 break;
             }
         }
-        const os = offer_slot orelse return;
+        const os = offer_slot orelse return sendNullSelection(cl, dev_id, sel_opcode);
         if (!cl.addObj(offer_id, family.offerKind(), if (family == .core) 3 else 1, os)) {
             self.data_offers[os] = .{};
-            return;
+            return sendNullSelection(cl, dev_id, sel_opcode);
         }
         var dw: WlWriter = .{};
         dw.putU32(offer_id);
@@ -2171,6 +2186,108 @@ pub const NativeWaylandServer = struct {
         var sw: WlWriter = .{};
         sw.putU32(offer_id);
         cl.queueTx(sw.finish(dev_id, sel_opcode));
+    }
+
+    fn sendNullSelection(cl: *Client, dev_id: u32, sel_opcode: u16) void {
+        var nw: WlWriter = .{};
+        nw.putU32(0); // null offer clears the selection
+        cl.queueTx(nw.finish(dev_id, sel_opcode));
+    }
+
+    /// Free the table slot of the offer device `dev_id` last got for `which`.
+    /// The client's object stays (the client destroys it) but goes inert, so
+    /// a client that never destroys superseded offers cannot fill the table.
+    fn retireOffers(self: *NativeWaylandServer, ci: usize, dev_id: u32, which: Selection) void {
+        const cl = &self.clients[ci];
+        for (&self.data_offers) |*do| if (do.used and do.client_idx == ci and do.dev_id == dev_id and do.which == which) {
+            if (cl.findObj(do.obj_id)) |o| o.slot_idx = inert_slot;
+            do.* = .{};
+        };
+    }
+
+    /// A request on a retired offer: receive's fd is closed (so later fds stay
+    /// matched to their requests), destroy frees the id, the rest do nothing.
+    fn inertOfferRequest(cl: *Client, obj_id: u32, receive: bool, destroy: bool) void {
+        if (receive) if (cl.takeRxFd()) |fd| {
+            _ = linux.close(fd);
+        };
+        if (destroy) destroyObj(cl, obj_id);
+    }
+
+    /// A screencopy frame waits for the compositor's pixels.
+    pub fn screencopyPending(self: *const NativeWaylandServer) bool {
+        for (&self.screencopy_frames) |*sf| if (sf.used and sf.copy_pending) return true;
+        return false;
+    }
+
+    /// Answer every frame waiting in copy(): fill its wl_shm buffer from `px`
+    /// (the output's composed pixels, 0xAARRGGBB rows `w` wide and `h` tall,
+    /// top row first) and send flags + ready; a frame whose buffer is not a
+    /// wl_shm buffer of the advertised size and format, or with no pixels to
+    /// give (null), gets failed.
+    pub fn completeScreencopy(self: *NativeWaylandServer, px: ?[]const u32, w: u32, h: u32, ts_ns: u64) void {
+        for (&self.screencopy_frames) |*sf| {
+            if (!sf.used or !sf.copy_pending) continue;
+            sf.copy_pending = false;
+            const cl = &self.clients[sf.client_idx];
+            if (!cl.used) {
+                sf.* = .{};
+                continue;
+            }
+            const filled = if (px) |p| self.fillScreencopy(sf, p, w, h) else false;
+            if (filled) {
+                var fw: WlWriter = .{};
+                fw.putU32(0); // flags: not y-inverted
+                cl.queueTx(fw.finish(sf.obj_id, 1));
+                const secs = ts_ns / std.time.ns_per_s;
+                var rw: WlWriter = .{};
+                rw.putU32(@truncate(secs >> 32));
+                rw.putU32(@truncate(secs));
+                rw.putU32(@intCast(ts_ns % std.time.ns_per_s));
+                cl.queueTx(rw.finish(sf.obj_id, 2)); // ready
+                sf.ready_sent = true;
+            } else {
+                var fw: WlWriter = .{};
+                cl.queueTx(fw.finish(sf.obj_id, 3)); // failed
+                sf.failed_sent = true;
+            }
+            _ = cl.flushTx();
+        }
+    }
+
+    fn fillScreencopy(self: *NativeWaylandServer, sf: *const ScreencopyFrame, px: []const u32, w: u32, h: u32) bool {
+        if (px.len < @as(usize, w) * h) return false;
+        const cl = &self.clients[sf.client_idx];
+        const o = cl.findObj(sf.copied_buffer_id) orelse return false;
+        if (o.kind != .buffer or o.slot_idx >= self.buffers.len) return false;
+        const b = &self.buffers[o.slot_idx];
+        if (!b.used or b.kind != .shm or b.width != sf.width or b.height != sf.height) return false;
+        if (b.format != 0 and b.format != 1) return false; // ARGB8888 / XRGB8888
+        if (b.stride < b.width * 4 or b.pool_idx >= self.pools.len) return false;
+        const pool = &self.pools[b.pool_idx];
+        if (!pool.used or pool.fd < 0) return false;
+        const bw: usize = @intCast(b.width);
+        const bh: usize = @intCast(b.height);
+        const stride: usize = @intCast(b.stride);
+        if (b.offset + stride * (bh - 1) + bw * 4 > pool.size) return false;
+        // A pool shorter than it claims would SIGBUS on the write.
+        const end = linux.lseek(pool.fd, 0, linux.SEEK.END);
+        if (linux.errno(end) != .SUCCESS or end < pool.size) return false;
+        const rc = linux.mmap(null, pool.size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, pool.fd, 0);
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const base: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(rc);
+        defer _ = linux.munmap(base, pool.size);
+        for (0..bh) |y| {
+            const row = base + b.offset + y * stride;
+            const sy = @as(i64, sf.y) + @as(i64, @intCast(y));
+            for (0..bw) |x| {
+                const sx = @as(i64, sf.x) + @as(i64, @intCast(x));
+                const inside = sy >= 0 and sy < h and sx >= 0 and sx < w;
+                const v: u32 = if (inside) px[@as(usize, @intCast(sy)) * w + @as(usize, @intCast(sx))] else 0;
+                std.mem.writeInt(u32, row[x * 4 ..][0..4], v | 0xff000000, .little);
+            }
+        }
+        return true;
     }
 
     /// offer.receive(mime, fd): the source's owner gets send(mime, fd).
@@ -3781,7 +3898,7 @@ pub const NativeWaylandServer = struct {
                 else => {},
             },
             .data_offer => {
-                if (slot_idx >= self.data_offers.len) return;
+                if (slot_idx >= self.data_offers.len) return inertOfferRequest(cl, obj_id, opcode == 1, opcode == 2);
                 const do = &self.data_offers[slot_idx];
                 switch (opcode) {
                     1 => { // receive(mime_type, fd) -> forward wl_data_source.send(mime_type, fd) to owner
@@ -3891,11 +4008,19 @@ pub const NativeWaylandServer = struct {
                         rw = readI32(body, &pos) orelse return;
                         rh = readI32(body, &pos) orelse return;
                     }
+                    if (opcode == 1) { // the region is in logical px, the buffer in physical
+                        const s120: i32 = @intCast(@max(self.output_scale_120, 120));
+                        rx = @divTrunc(rx * s120, 120);
+                        ry = @divTrunc(ry * s120, 120);
+                        rw = @divTrunc(rw * s120, 120);
+                        rh = @divTrunc(rh * s120, 120);
+                    }
                     if (self.sao_active or self.session_locked) {
-                        // Refuse screencopy while SAO or lockscreen is active (opcode 4 = failed).
-                        if (cl.addObj(fid, .screencopy_frame, 3, 0)) {
+                        // Refuse screencopy while SAO or lockscreen is active (failed = event 3;
+                        // 4 is damage, which a v1 client such as grim aborts on).
+                        if (cl.addObj(fid, .screencopy_frame, obj.version, inert_slot)) {
                             var fw: WlWriter = .{};
-                            cl.queueTx(fw.finish(fid, 4));
+                            cl.queueTx(fw.finish(fid, 3));
                         }
                         return;
                     }
@@ -3908,20 +4033,23 @@ pub const NativeWaylandServer = struct {
                                 .overlay_cursor = ov_cur,
                                 .x = rx,
                                 .y = ry,
-                                .width = rw,
-                                .height = rh,
+                                .width = @max(rw, 1),
+                                .height = @max(rh, 1),
+                                .version = obj.version,
                             };
-                            _ = cl.addObj(fid, .screencopy_frame, 3, @intCast(sfi));
-                            // buffer(format=ARGB8888, w, h, stride) = opcode 0
+                            _ = cl.addObj(fid, .screencopy_frame, obj.version, @intCast(sfi));
+                            // buffer(format=XRGB8888, w, h, stride) = opcode 0: the
+                            // composed frame's alpha means nothing in a screenshot.
                             var bw: WlWriter = .{};
-                            bw.putU32(0); // WL_SHM_FORMAT_ARGB8888
-                            bw.putU32(@intCast(@max(rw, 1)));
-                            bw.putU32(@intCast(@max(rh, 1)));
-                            bw.putU32(@intCast(@max(rw, 1) * 4));
+                            bw.putU32(1); // WL_SHM_FORMAT_XRGB8888
+                            bw.putU32(@intCast(sf.width));
+                            bw.putU32(@intCast(sf.height));
+                            bw.putU32(@intCast(sf.width * 4));
                             cl.queueTx(bw.finish(fid, 0));
-                            // buffer_done = opcode 6
-                            var dw: WlWriter = .{};
-                            cl.queueTx(dw.finish(fid, 6));
+                            if (obj.version >= 3) { // buffer_done = opcode 6, since v3
+                                var dw: WlWriter = .{};
+                                cl.queueTx(dw.finish(fid, 6));
+                            }
                             break;
                         }
                     }
@@ -3930,21 +4058,19 @@ pub const NativeWaylandServer = struct {
                 else => {},
             },
             .screencopy_frame => {
-                if (slot_idx >= self.screencopy_frames.len) return;
+                if (slot_idx >= self.screencopy_frames.len) {
+                    if (opcode == 1) destroyObj(cl, obj_id); // a refused frame
+                    return;
+                }
                 const sf = &self.screencopy_frames[slot_idx];
                 switch (opcode) {
                     0, 2 => { // copy(buffer) | copy_with_damage(buffer)
                         const bid = readU32(body, &pos) orelse return;
+                        if (sf.copy_pending or sf.ready_sent or sf.failed_sent) return; // one copy per frame
+                        // The compositor fills it from the composed output
+                        // (completeScreencopy), then flags + ready go out.
                         sf.copied_buffer_id = bid;
-                        var fw: WlWriter = .{};
-                        fw.putU32(0); // flags = 0
-                        cl.queueTx(fw.finish(obj_id, 1)); // flags = opcode 1
-                        var rw: WlWriter = .{};
-                        rw.putU32(0); // tv_sec_hi
-                        rw.putU32(1); // tv_sec_lo
-                        rw.putU32(0); // tv_nsec
-                        cl.queueTx(rw.finish(obj_id, 2)); // ready = opcode 2
-                        sf.ready_sent = true;
+                        sf.copy_pending = true;
                     },
                     1 => { // destroy
                         sf.* = .{};
@@ -4160,7 +4286,7 @@ pub const NativeWaylandServer = struct {
                 }
             },
             .primary_selection_offer, .data_control_offer, .ext_data_control_offer => {
-                if (slot_idx >= self.data_offers.len) return;
+                if (slot_idx >= self.data_offers.len) return inertOfferRequest(cl, obj_id, opcode == 0, opcode == 1);
                 switch (opcode) {
                     0 => { // receive(mime, fd)
                         const mime = readString(body, &pos) orelse return;
