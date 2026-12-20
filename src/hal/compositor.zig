@@ -506,7 +506,7 @@ pub const Compositor = struct {
         c.wlr_log_init(if (sys.getenv("SEGEL_WLR_DEBUG") != null) c.WLR_DEBUG else c.WLR_ERROR, null);
         self.gpu.init();
 
-        const kw_path = sys.getenv("RODER_SOCKET") orelse "/run/roder.sock";
+        const kw_path = roder_mod.socketPath(mode, sys.getenv("RODER_SOCKET"), sys.getenv("WAYLAND_DISPLAY") != null);
         self.roder = roder_mod.RoderClient.init(kw_path);
 
         const had_outer_wayland = (sys.getenv("WAYLAND_DISPLAY") != null);

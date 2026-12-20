@@ -341,7 +341,7 @@ pub const Compositor = struct {
         self.ipc.listen_fd = -1;
         for (&self.ipc.clients) |*cl| cl.fd = -1;
         self.dbus.next_id = 1;
-        self.roder = roder_mod.RoderClient.init(sys.getenv("RODER_SOCKET") orelse "/run/roder.sock");
+        self.roder = roder_mod.RoderClient.init(roder_mod.socketPath(mode, sys.getenv("RODER_SOCKET"), sys.getenv("WAYLAND_DISPLAY") != null));
         self.gpu.atlas.init();
 
         const sock_path = try self.pickSocket();
