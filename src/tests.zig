@@ -5012,6 +5012,50 @@ test "native render: GPU mode without -Dnative_gpu fails cleanly and leaves noth
 
 // ---- Daily-driver Wayland protocols on the native server, at the wire ----
 
+test "a Wayland client's pid is the process that connected, and the focused client's is what j313_sched boosts" {
+    // A kernel contract (SO_PEERCRED across processes), so a forked client:
+    // a socketpair would report this test's own pid on both ends.
+    const wl_server = @import("native/wl_server.zig");
+    const linux = std.os.linux;
+    var name: [32]u8 = @splat(0);
+    const label = try std.fmt.bufPrint(name[1..], "segel-peercred-{d}", .{linux.getpid()});
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[0 .. label.len + 1], name[0 .. label.len + 1]);
+    const alen: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + label.len + 1);
+    const lfd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(lfd);
+    try std.testing.expectEqual(@as(usize, 0), linux.bind(lfd, @ptrCast(&addr), alen));
+    try std.testing.expectEqual(@as(usize, 0), linux.listen(lfd, 1));
+
+    const child: i32 = @intCast(@as(isize, @bitCast(linux.fork())));
+    try std.testing.expect(child >= 0);
+    if (child == 0) {
+        const cfd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0));
+        if (linux.connect(cfd, @ptrCast(&addr), alen) != 0) linux.exit(1);
+        var b: [1]u8 = undefined;
+        // Stay connected until the server hangs up, so the pid is still this one's.
+        _ = linux.read(cfd, &b, 1);
+        linux.exit(0);
+    }
+    const afd: i32 = @intCast(linux.accept(lfd, null, null));
+    try std.testing.expect(afd >= 0);
+
+    const srv = try std.testing.allocator.create(wl_server.NativeWaylandServer);
+    defer std.testing.allocator.destroy(srv);
+    srv.* = .{};
+    const ci = srv.addClientFd(afd) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, @intCast(child)), srv.clients[ci].pid);
+    try std.testing.expectEqual(@as(u32, 0), srv.focusedClientPid());
+    srv.focused_client = ci;
+    try std.testing.expectEqual(@as(u32, @intCast(child)), srv.focusedClientPid());
+    srv.deinit(); // closes afd: the child reads EOF and exits
+    try std.testing.expectEqual(@as(u32, 0), srv.focusedClientPid());
+    var status: i32 = 0;
+    _ = linux.waitpid(child, &status, 0);
+    const st: u32 = @bitCast(status);
+    try std.testing.expect(linux.W.IFEXITED(st) and linux.W.EXITSTATUS(st) == 0);
+}
+
 const WlT = struct {
     const wl_server = @import("native/wl_server.zig");
     const wl_wire = @import("native/wl_wire_malm.zig");

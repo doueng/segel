@@ -1277,6 +1277,16 @@ pub const GlobalId = struct {
     pub const xdg_output_manager: u32 = 35;
 };
 
+const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+fn peerPid(fd: i32) u32 {
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    const rc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len);
+    if (linux.errno(rc) != .SUCCESS or len != @sizeOf(Ucred) or cred.pid <= 0) return 0;
+    return @intCast(cred.pid);
+}
+
 pub const Client = struct {
     used: bool = false,
     fd: i32 = -1,
@@ -1293,9 +1303,13 @@ pub const Client = struct {
     last_pong_serial: u32 = 0,
     /// Whose keymap this client's wl_keyboards hold: -1 the seat's, else a virtual keyboard slot.
     keymap_src: i16 = -1,
+    /// The connecting process (SO_PEERCRED at accept), 0 when the kernel gave none:
+    /// the pid wl_client_get_credentials gives the wlroots backend, which
+    /// j313_sched boosts while this client has the keyboard (hal/sched_focus.zig).
+    pid: u32 = 0,
 
     pub fn init(fd: i32) Client {
-        var cl: Client = .{ .used = true, .fd = fd };
+        var cl: Client = .{ .used = true, .fd = fd, .pid = peerPid(fd) };
         // Object ID 1 is always wl_display
         cl.objects[0] = .{ .used = true, .id = 1, .kind = .display, .version = 1 };
         return cl;
@@ -2391,6 +2405,13 @@ pub const NativeWaylandServer = struct {
         var w: WlWriter = .{};
         cl.queueTx(w.finish(ls.obj_id, 1)); // zwlr_layer_surface_v1.closed = opcode 1
         _ = cl.flushTx();
+    }
+
+    /// Who has the keyboard, as j313_sched's focus_map names it: 0 for nobody.
+    pub fn focusedClientPid(self: *const NativeWaylandServer) u32 {
+        const ci = self.focused_client orelse return 0;
+        if (ci >= MAX_CLIENTS or !self.clients[ci].used) return 0;
+        return self.clients[ci].pid;
     }
 
     pub fn sendKeyboardEnter(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32, keys: []const u32) void {

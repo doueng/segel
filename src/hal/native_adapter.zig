@@ -25,6 +25,7 @@ const image = @import("../render/image.zig");
 const roder_mod = @import("roder.zig");
 const frame_facts = @import("frame_facts.zig");
 const facts = @import("facts");
+const sched_focus_mod = @import("sched_focus.zig");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
 const greetd_mod = @import("../bridge/greetd.zig");
@@ -228,6 +229,9 @@ pub const Compositor = struct {
     facts_ring: ?facts.SpscRing = null,
     facts_off: bool = false,
 
+    /// As compositor.zig: j313_sched boosts the focused client and segel by this map.
+    sched_focus: sched_focus_mod.SchedFocus = .{},
+
     next_win_id: u64 = 1,
     focused_win_id: u64 = 0,
     cursor_last_move_ms: i64 = 0,
@@ -358,6 +362,7 @@ pub const Compositor = struct {
         self.greeter = greeter;
         self.mode = mode;
         self.facts_off = greeter or mode == .headless or mode == .sim or sys.getenv("VIRKE_FACTS_DISABLE") != null;
+        self.sched_focus = .{ .disabled = mode == .headless or mode == .sim };
         self.scale = if (scale > 0) scale else limits.m1_scale;
         self.scene.full_damage = true;
         self.scene.blur_enabled = true;
@@ -454,11 +459,28 @@ pub const Compositor = struct {
         self.nc.out.atlas = null;
         if (self.facts_ring) |*r| r.close();
         self.facts_ring = null;
+        self.sched_focus.deinit();
         self.nc.deinit();
         self.wl_claim.release();
         self.gpu.atlas.deinit();
         if (self.gpu.wp_rgb) |b| std.heap.page_allocator.free(b);
         self.gpu.wp_rgb = null;
+    }
+
+    fn syncSchedFocus(self: *Compositor) void {
+        const pid = self.nc.wl.focusedClientPid();
+        if (pid != self.sched_focus.focused_tgid) self.sched_focus.setFocus(pid, 0);
+    }
+
+    /// The scanout mode's refresh in mHz, from its pixel clock as the DRM
+    /// probe derives it (vrefresh is rounded to whole Hz); 0 off KMS, which
+    /// publishFrame takes as 60 Hz.
+    fn refreshMhz(self: *const Compositor) u32 {
+        const pipe = self.nc.out.pipe orelse return 0;
+        const m = pipe.mode;
+        const total: u64 = @as(u64, m.htotal) * m.vtotal;
+        if (m.clock > 0 and total > 0) return @intCast(@min(@as(u64, m.clock) * 1_000_000 / total, std.math.maxInt(u32)));
+        return m.vrefresh * 1000;
     }
 
     fn logicalW(self: *const Compositor) i32 {
@@ -491,6 +513,9 @@ pub const Compositor = struct {
         self.syncWindows();
         self.syncPresence();
         self.applyClientRequests();
+        // Keyboard focus moves in many places (focusWindow, lock, SAO, popups,
+        // client exit); following the server's focused client here catches all.
+        self.syncSchedFocus();
 
         const now = nowMs();
         self.ipc.acceptPending(now);
@@ -1054,6 +1079,8 @@ pub const Compositor = struct {
         const springing = self.scene.tickUi(now, self.scale);
         self.animating = gliding or springing;
         self.gliding = gliding;
+        self.syncSchedFocus();
+        self.sched_focus.publishFrame(self.refreshMhz(), self.animating);
         var wins: [limits.layout_rects_max]scene_mod.PlacedWindow = undefined;
         var n: usize = 0;
         for (self.scene.active_wins[0..self.scene.active_len]) |pw| {
