@@ -488,6 +488,7 @@ pub const Compositor = struct {
     pub fn init(self: *Compositor, mode: BackendMode, head_w: i32, head_h: i32, scale: f32) !void {
         self.next_win_id = 1;
         self.touchpad = .{};
+        self.sched_focus = .{ .disabled = mode == .headless or mode == .sim };
         self.scene.full_damage = true;
         self.scene.blur_enabled = true;
         self.scene.blur_passes = 2;

@@ -73,9 +73,11 @@ pub const SchedFocus = struct {
     focused_aux_tgid: u32 = 0,
     last_refresh_mhz: u32 = 60000,
     last_flags: u32 = 0,
+    /// Headless and sim segels (tests) leave the live scheduler's focus_map alone.
+    disabled: bool = false,
 
     fn ensureMapped(self: *SchedFocus, now_ns: u64) void {
-        if (self.ptr != null) return;
+        if (self.ptr != null or self.disabled) return;
         if (self.last_probe_ns != 0 and now_ns >= self.last_probe_ns and
             (now_ns - self.last_probe_ns) < 5_000_000_000) return;
         self.last_probe_ns = now_ns;
