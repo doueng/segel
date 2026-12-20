@@ -7733,3 +7733,113 @@ test "pbt: touchpad scroll onset, decaying signed rail, finger transitions, atom
     }
     try std.testing.expect(reach.slow_tremor > 0 and reach.natural_false > 0 and reach.rail_breakout > 0 and reach.finger_drop > 0 and reach.dwt_2f > 0 and reach.trace_roundtrip > 0);
 }
+
+test "a click lands on the surface pixel drawn under the pointer (xdg geometry, viewport, fractional scale)" {
+    // T615: windowed Chrome's clicks landed up to 10 px up-left of what it
+    // drew, since segel-native stretched its whole buffer (shadow too) into
+    // the tile and mapped the pointer to the buffer's corner. Oracle: the
+    // SoftRaster draws a surface whose every pixel encodes its own buffer
+    // coordinates through the window's WindowView uv; the pixel under each
+    // pointer point must decode to where WindowView.toSurface sends that point.
+    const wl_server = @import("native/wl_server.zig");
+    const dl = @import("native/draw_list.zig");
+    const cfg = TestCfg.init("click-on-drawn", "SEGEL_CLICK_SEED", 615, "SEGEL_CLICK_CASES", 400);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const S = struct {
+        // Boundary menu: no inset, 1 px, Chrome's 10, GTK's 16-30, odd sizes.
+        fn inset(r: std.Random) i32 {
+            const menu = [_]i32{ 0, 0, 1, 10, 10, 16, 23, 30 };
+            return if (r.boolean()) menu[r.uintLessThan(usize, menu.len)] else r.intRangeAtMost(i32, 0, 40);
+        }
+    };
+    const scales = [_]f32{ 1.0, 1.25, 1.5, 1.6, 2.0 };
+    var buf_px: [256 * 256]u32 = undefined;
+    var out_px: [320 * 320]u32 = undefined;
+    var cmds: [4]dl.Cmd = undefined;
+    var offset_cases: usize = 0;
+    var viewport_cases: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const out_scale = scales[rnd.uintLessThan(usize, scales.len)];
+        // The window (logical), its inset in the surface, so the surface size.
+        const gw = rnd.intRangeAtMost(i32, 8, 120);
+        const gh = rnd.intRangeAtMost(i32, 8, 120);
+        const gx = S.inset(rnd);
+        const gy = S.inset(rnd);
+        const sw = gx + gw + S.inset(rnd);
+        const sh = gy + gh + S.inset(rnd);
+        // The buffer: integer buffer_scale, or a viewport at the output's scale (Chrome).
+        var st: wl_server.SurfaceState = .{};
+        var bw: i32 = undefined;
+        var bh: i32 = undefined;
+        if (rnd.boolean()) {
+            st.buffer_scale = rnd.intRangeAtMost(i32, 1, 2);
+            bw = sw * st.buffer_scale;
+            bh = sh * st.buffer_scale;
+        } else {
+            st.viewport_dst_w = sw;
+            st.viewport_dst_h = sh;
+            bw = @intFromFloat(@round(@as(f32, @floatFromInt(sw)) * out_scale));
+            bh = @intFromFloat(@round(@as(f32, @floatFromInt(sh)) * out_scale));
+            viewport_cases += 1;
+        }
+        if (bw > 256 or bh > 256) continue;
+        const geom = rnd.uintLessThan(u8, 5) != 0;
+        if (geom) {
+            st.has_window_geom = true;
+            st.window_geom = .{ .x = gx, .y = gy, .w = gw, .h = gh };
+            if (gx > 0 or gy > 0) offset_cases += 1;
+        }
+        const ubw: u32 = @intCast(bw);
+        const ubh: u32 = @intCast(bh);
+        for (0..ubh) |y| for (0..ubw) |x| {
+            buf_px[y * ubw + x] = 0xFF000000 | (@as(u32, @intCast(y)) << 12) | @as(u32, @intCast(x));
+        };
+        const view = wl_server.windowView(st, bw, bh).?;
+        // The slot is the window's size (a settled tile), at a random place.
+        const slot_w: f32 = view.w;
+        const slot_h: f32 = view.h;
+        const slot_x: f32 = @floatFromInt(rnd.intRangeAtMost(i32, 0, 20));
+        const slot_y: f32 = @floatFromInt(rnd.intRangeAtMost(i32, 0, 20));
+        const rect: dl.Rect = .{ .x = slot_x * out_scale, .y = slot_y * out_scale, .w = slot_w * out_scale, .h = slot_h * out_scale };
+        if (rect.x + rect.w > 320 or rect.y + rect.h > 320) continue;
+        var list = dl.DrawList.init(&cmds, 320, 320, .{ .r = 0, .g = 0, .b = 0, .a = 1 });
+        list.addTexture(.{ .src = .{ .surface = 1 }, .rect = rect, .uv = view.uv(), .has_alpha = false, .clip = rect });
+        const Ctx = struct {
+            img: dl.SoftImage,
+            fn lookup(ctx: ?*anyopaque, src: dl.TexSource) ?dl.SoftImage {
+                _ = src;
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                return self.img;
+            }
+        };
+        var ctx: Ctx = .{ .img = .{ .pixels = buf_px[0 .. ubw * ubh], .width = ubw, .height = ubh, .stride_px = ubw, .has_alpha = false } };
+        const target: dl.SoftTarget = .{ .pixels = &out_px, .width = 320, .height = 320, .stride_px = 320 };
+        _ = dl.rasterize(&list, &target, .{ .ctx = @ptrCast(&ctx), .lookup = Ctx.lookup }, null);
+        // One buffer pixel, logical: the sampling grain either side may land on.
+        const grain_x = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(bw));
+        const grain_y = @as(f32, @floatFromInt(sh)) / @as(f32, @floatFromInt(bh));
+        for (0..12) |_| {
+            const px: u32 = @intFromFloat(@floor(rect.x + 1 + rnd.float(f32) * (rect.w - 2)));
+            const py: u32 = @intFromFloat(@floor(rect.y + 1 + rnd.float(f32) * (rect.h - 2)));
+            const c = target.at(px, py);
+            const bx: f32 = @floatFromInt(c & 0xFFF);
+            const by: f32 = @floatFromInt((c >> 12) & 0xFFF);
+            // The pointer at that pixel's centre, logical from the slot.
+            const dx = (@as(f32, @floatFromInt(px)) + 0.5) / out_scale - slot_x;
+            const dy = (@as(f32, @floatFromInt(py)) + 0.5) / out_scale - slot_y;
+            const s = view.toSurface(dx, dy, slot_w, slot_h);
+            // Drawn: buffer pixel bx spans [bx, bx+1) x grain logical in the surface.
+            try std.testing.expect(s[0] >= bx * grain_x - 0.01 and s[0] <= (bx + 1) * grain_x + 0.01);
+            try std.testing.expect(s[1] >= by * grain_y - 0.01 and s[1] <= (by + 1) * grain_y + 0.01);
+            // And back: fromSurface undoes toSurface.
+            const back = view.fromSurface(s[0], s[1], slot_w, slot_h);
+            try std.testing.expectApproxEqAbs(dx, back[0], 0.01);
+            try std.testing.expectApproxEqAbs(dy, back[1], 0.01);
+        }
+    }
+    // Reach: insets (Chrome's shadow) and viewports (fractional scale) both ran.
+    try std.testing.expect(offset_cases > cfg.cases / 10);
+    try std.testing.expect(viewport_cases > cfg.cases / 10);
+}

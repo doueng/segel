@@ -9,3 +9,4 @@ local.env
 *.img
 /tmp/
 zig-pkg/
+build-nf/

@@ -1567,6 +1567,34 @@ pub const Compositor = struct {
         if (!rectEql(self.cursorBox(self.scale), self.cursor_drawn)) self.scheduleDamaged();
     }
 
+    /// Surface-local point of logical (X, Y) over window W placed at PW: the
+    /// slot shows the window's xdg geometry (wl_server.WindowView), so its
+    /// top-left is the geometry's origin, not the surface's (Chrome's and
+    /// GTK's shadow lies outside it). Without this a windowed Chrome got
+    /// every click up to 10 px up and left of the pixel under the pointer.
+    fn surfacePoint(self: *Compositor, w: *const Window, pw: scene_mod.PlacedWindow, x: f32, y: f32) [2]f32 {
+        const dx = x - @as(f32, @floatFromInt(pw.x));
+        const dy = y - @as(f32, @floatFromInt(pw.y));
+        const v = self.windowView(w) orelse return .{ dx, dy };
+        return v.toSurface(dx, dy, @floatFromInt(pw.w), @floatFromInt(pw.h));
+    }
+
+    /// surfacePoint's inverse: the logical point of surface point (SX, SY).
+    fn layoutPoint(self: *Compositor, w: *const Window, pw: scene_mod.PlacedWindow, sx: f32, sy: f32) [2]f32 {
+        const ox: f32 = @floatFromInt(pw.x);
+        const oy: f32 = @floatFromInt(pw.y);
+        const v = self.windowView(w) orelse return .{ ox + sx, oy + sy };
+        const d = v.fromSurface(sx, sy, @floatFromInt(pw.w), @floatFromInt(pw.h));
+        return .{ ox + d[0], oy + d[1] };
+    }
+
+    fn windowView(self: *Compositor, w: *const Window) ?wl_server.WindowView {
+        const tl = self.toplevelOf(w) orelse return null;
+        if (tl.surface_idx >= self.nc.wl.surfaces.len) return null;
+        const s = &self.nc.wl.surfaces[tl.surface_idx];
+        return wl_server.windowView(s.current, s.buf_w, s.buf_h);
+    }
+
     fn updatePointerFocus(self: *Compositor, time_ms: u32) void {
         const wl = &self.nc.wl;
         const x = self.nc.cursor_x;
@@ -1583,8 +1611,7 @@ pub const Compositor = struct {
                     client = w.client_idx;
                     sid = self.surfaceObjId(w);
                     win = w.id;
-                    sx = x - @as(f32, @floatFromInt(pw.x));
-                    sy = y - @as(f32, @floatFromInt(pw.y));
+                    sx, sy = self.surfacePoint(w, pw, x, y);
                 }
             };
         }
@@ -1594,8 +1621,7 @@ pub const Compositor = struct {
                     client = w.client_idx;
                     sid = self.surfaceObjId(w);
                     win = w.id;
-                    sx = x - @as(f32, @floatFromInt(pw.x));
-                    sy = y - @as(f32, @floatFromInt(pw.y));
+                    sx, sy = self.surfacePoint(w, pw, x, y);
                 };
             }
         }
@@ -1632,16 +1658,18 @@ pub const Compositor = struct {
             if (pc.kind == .lock) {
                 dx = 0;
                 dy = 0;
-            } else if (self.scene.placed(self.ptr_win)) |pw| {
-                const sx: f64 = @as(f64, self.nc.cursor_x) - @as(f64, @floatFromInt(pw.x));
-                const sy: f64 = @as(f64, self.nc.cursor_y) - @as(f64, @floatFromInt(pw.y));
-                // Surface-local as wl_pointer: the placed box is what has the pointer.
+            } else if (self.scene.placed(self.ptr_win)) |pw| if (self.getWindowById(self.ptr_win)) |w| {
+                // Surface-local as wl_pointer (surfacePoint), confined there, back to logical.
+                const s = self.surfacePoint(w, pw, self.nc.cursor_x, self.nc.cursor_y);
+                const sx: f64 = s[0];
+                const sy: f64 = s[1];
                 const region = pc.effectiveRegion(pw.w, pw.h);
                 if (wl_server.regionConfine(&region, sx, sy, sx + dx, sy + dy)) |p| {
-                    dx = p[0] - sx;
-                    dy = p[1] - sy;
+                    const l = self.layoutPoint(w, pw, @floatCast(p[0]), @floatCast(p[1]));
+                    dx = @as(f64, l[0]) - @as(f64, self.nc.cursor_x);
+                    dy = @as(f64, l[1]) - @as(f64, self.nc.cursor_y);
                 }
-            }
+            };
         }
         self.moveCursor(@floatCast(@as(f64, self.nc.cursor_x) + dx), @floatCast(@as(f64, self.nc.cursor_y) + dy), time_ms);
     }
@@ -1654,10 +1682,12 @@ pub const Compositor = struct {
         var want: ?u16 = null;
         if (self.ptr_client) |ci| if (wl.surfaceIdxFor(ci, self.ptr_surface)) |si| if (wl.constraintFor(si)) |idx| {
             const pc = &wl.constraints[idx];
-            const inside = !pc.has_region or if (self.scene.placed(self.ptr_win)) |pw|
-                wl_server.regionBoxAt(&pc.region, @intFromFloat(@floor(self.nc.cursor_x - @as(f32, @floatFromInt(pw.x)))), @intFromFloat(@floor(self.nc.cursor_y - @as(f32, @floatFromInt(pw.y))))) != null
-            else
-                false;
+            const pw_opt = self.scene.placed(self.ptr_win);
+            const w_opt = self.getWindowById(self.ptr_win);
+            const inside = !pc.has_region or if (pw_opt != null and w_opt != null) blk: {
+                const s = self.surfacePoint(w_opt.?, pw_opt.?, self.nc.cursor_x, self.nc.cursor_y);
+                break :blk wl_server.regionBoxAt(&pc.region, @intFromFloat(@floor(s[0])), @intFromFloat(@floor(s[1]))) != null;
+            } else false;
             if (pc.active or inside) want = idx;
         };
         const old = wl.activeConstraint();
@@ -1666,8 +1696,7 @@ pub const Compositor = struct {
             const pc = &wl.constraints[o];
             if (pc.kind == .lock and pc.hint_set) {
                 if (self.windowOfSurface(pc.surface_idx)) |w| if (self.scene.placed(w.id)) |pw| {
-                    self.nc.cursor_x = @as(f32, @floatFromInt(pw.x)) + pc.hint_x;
-                    self.nc.cursor_y = @as(f32, @floatFromInt(pw.y)) + pc.hint_y;
+                    self.nc.cursor_x, self.nc.cursor_y = self.layoutPoint(w, pw, pc.hint_x, pc.hint_y);
                 };
             }
             wl.setConstraintActive(o, false);

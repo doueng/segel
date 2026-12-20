@@ -271,6 +271,59 @@ pub const SurfaceState = struct {
     buffer_scale: i32 = 1,
 };
 
+/// The part of a surface that is its window, logical px within the surface
+/// (its xdg window geometry; GTK and Chrome draw a shadow around it), and the
+/// surface's whole logical size SW x SH. The renderer shows only this part in
+/// the window's slot and pointer input maps the slot back onto it, so a click
+/// lands on the pixel drawn under the pointer.
+pub const WindowView = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    sw: f32,
+    sh: f32,
+
+    /// Texture coordinates of the view within the surface's buffer.
+    pub fn uv(self: WindowView) [4]f32 {
+        return .{ self.x / self.sw, self.y / self.sh, (self.x + self.w) / self.sw, (self.y + self.h) / self.sh };
+    }
+
+    /// Surface-local point for (DX, DY) logical from the top-left of a slot
+    /// SLOT_W x SLOT_H that shows this view.
+    pub fn toSurface(self: WindowView, dx: f32, dy: f32, slot_w: f32, slot_h: f32) [2]f32 {
+        const kx = if (slot_w > 0) self.w / slot_w else 1;
+        const ky = if (slot_h > 0) self.h / slot_h else 1;
+        return .{ self.x + dx * kx, self.y + dy * ky };
+    }
+
+    /// toSurface's inverse: the offset from the slot's top-left of surface point (SX, SY).
+    pub fn fromSurface(self: WindowView, sx: f32, sy: f32, slot_w: f32, slot_h: f32) [2]f32 {
+        const kx = if (self.w > 0 and slot_w > 0) slot_w / self.w else 1;
+        const ky = if (self.h > 0 and slot_h > 0) slot_h / self.h else 1;
+        return .{ (sx - self.x) * kx, (sy - self.y) * ky };
+    }
+};
+
+/// The WindowView of a surface whose current state is ST with a BUF_W x
+/// BUF_H buffer, or null before it has one.
+pub fn windowView(st: SurfaceState, buf_w: i32, buf_h: i32) ?WindowView {
+    if (buf_w <= 0 or buf_h <= 0) return null;
+    const bs: f32 = @floatFromInt(@max(st.buffer_scale, 1));
+    const sw: f32 = if (st.viewport_dst_w > 0) @floatFromInt(st.viewport_dst_w) else @as(f32, @floatFromInt(buf_w)) / bs;
+    const sh: f32 = if (st.viewport_dst_h > 0) @floatFromInt(st.viewport_dst_h) else @as(f32, @floatFromInt(buf_h)) / bs;
+    const full: WindowView = .{ .x = 0, .y = 0, .w = sw, .h = sh, .sw = sw, .sh = sh };
+    if (!st.has_window_geom or st.window_geom.w <= 0 or st.window_geom.h <= 0) return full;
+    // The geometry is clipped to the surface (xdg-shell: it is the window's
+    // part of the surface; a larger one says nothing more).
+    const x0 = std.math.clamp(@as(f32, @floatFromInt(st.window_geom.x)), 0, sw);
+    const y0 = std.math.clamp(@as(f32, @floatFromInt(st.window_geom.y)), 0, sh);
+    const x1 = std.math.clamp(@as(f32, @floatFromInt(st.window_geom.x + st.window_geom.w)), 0, sw);
+    const y1 = std.math.clamp(@as(f32, @floatFromInt(st.window_geom.y + st.window_geom.h)), 0, sh);
+    if (x1 - x0 < 1 or y1 - y0 < 1) return full;
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0, .sw = sw, .sh = sh };
+}
+
 pub const Surface = struct {
     used: bool = false,
     client_idx: u16 = 0,

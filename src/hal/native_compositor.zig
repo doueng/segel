@@ -506,7 +506,12 @@ pub const OutputRenderer = struct {
             }
             const sidx = surface_of.get(wl, w.win_id) orelse continue;
             if (sidx >= wl.surfaces.len or !wl.surfaces[sidx].used) continue;
-            self.list.addSurface(sidx, rect, true, r);
+            // Only the window's part of the surface fills the slot: a
+            // shadow a client draws around it (Chrome, GTK) stays outside,
+            // as pointer input maps it (native_adapter updatePointerFocus).
+            const surf = &wl.surfaces[sidx];
+            const view = wl_server.windowView(surf.current, surf.buf_w, surf.buf_h);
+            self.list.addTexture(.{ .src = .{ .surface = sidx }, .rect = rect, .uv = if (view) |v| v.uv() else .{ 0, 0, 1, 1 }, .has_alpha = true, .radius = r, .clip = rect });
         }
         self.list.ui_shift = glass.ui_shift;
         if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas, glass.cards);

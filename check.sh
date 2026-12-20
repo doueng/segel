@@ -273,6 +273,13 @@ chrome_scroll_rc=$?
 set -e
 if [ "$chrome_scroll_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_scroll_rc" -ne 0 ]; then exit "$chrome_scroll_rc"; fi
 
+echo "== 2e. Real Chrome click accuracy, windowed and fullscreen (T615: a click lands on the pixel drawn under the pointer)"
+set +e
+run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/chrome_click_e2e.bb
+chrome_click_rc=$?
+set -e
+if [ "$chrome_click_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_click_rc" -ne 0 ]; then exit "$chrome_click_rc"; fi
+
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
 run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
 
