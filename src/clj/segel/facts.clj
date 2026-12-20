@@ -6,17 +6,34 @@
 
 (defonce ^:private ring-handle (atom nil))
 (defonce ^:private ring-tried? (atom false))
+;; Only the login session's segel writes facts. Headless, nested and eval
+;; runs are tests, and their layouts would otherwise become the newest
+;; :segel/checkpoint on desktop/session main, which a restore replays.
+(defonce ^:private live-session? (atom false))
+
+(defn live-session!
+  "Marks this segel as the login session, the one whose state facts record."
+  []
+  (reset! live-session? true))
 (defonce ^:private pre-scrub-stack (atom []))
 
 (defn available? []
   (boolean (find-ns 'snabb.facts)))
+
+(defn- producing?
+  "True when this process may write facts: the login session, or a test
+   that pointed VIRKE_FACTS_RUNTIME_DIR at a factd of its own."
+  []
+  (and (available?)
+       (not= "1" (System/getenv "VIRKE_FACTS_DISABLE"))
+       (or @live-session? (some? (System/getenv "VIRKE_FACTS_RUNTIME_DIR")))))
 
 (defn- fvar [sym]
   (when-let [ns-obj (find-ns 'snabb.facts)]
     (ns-resolve ns-obj sym)))
 
 (defn- ensure-ring! []
-  (when (and (available?) (not= "1" (System/getenv "VIRKE_FACTS_DISABLE")))
+  (when (producing?)
     (or @ring-handle
         (when-not @ring-tried?
           (reset! ring-tried? true)
@@ -72,7 +89,7 @@
 (defn emit-state-checkpoint!
   "Emit active workspace, focus class, and full stable-slot keyframe to virke.facts."
   [st & {:keys [durable?]}]
-  (when (available?)
+  (when (producing?)
     (let [ckpt (checkpoint-of st)
           eid-desk ((fvar 'entity-id) "desktop/session" "main")
           eid-seg ((fvar 'entity-id) "segel/state" "main")

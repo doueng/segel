@@ -258,6 +258,7 @@ fn entry(args: []const [:0]const u8) anyerror!void {
     }
 
     setBuild();
+    if (login_session) _ = try evalStr("(segel.facts/live-session!)");
     _ = try evalStr("(segel.main/main)");
     // (segel.main/restart!): segel-session starts segel again, the login stays.
     if (try evalStr("@segel.main/restart-requested") == .true) {
