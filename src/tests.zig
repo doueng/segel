@@ -7470,12 +7470,12 @@ test "pbt: touchpad scroll onset, decaying signed rail, finger transitions, atom
             f1: ?[2]i32,
             out: []evdev.EmittedEvent,
         ) usize {
-            var raw: [16]evdev.InputEvent = undefined;
+            var raw: [20]evdev.InputEvent = undefined;
             var k: usize = 0;
             const sec = @divTrunc(t_ms, 1000);
             const usec = @mod(t_ms, 1000) * 1000;
             const add = struct {
-                fn a(buf: *[16]evdev.InputEvent, idx: *usize, s: i64, u: i64, ty: u16, co: u16, va: i32) void {
+                fn a(buf: *[20]evdev.InputEvent, idx: *usize, s: i64, u: i64, ty: u16, co: u16, va: i32) void {
                     buf[idx.*] = .{ .tv_sec = s, .tv_usec = u, .type = ty, .code = co, .value = va };
                     idx.* += 1;
                 }
@@ -7500,8 +7500,15 @@ test "pbt: touchpad scroll onset, decaying signed rail, finger transitions, atom
             } else {
                 add(&raw, &k, sec, usec, evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, -1);
             }
+            // Emit real Linux MT Protocol B EV_KEY tool state on every frame.
+            const n_down: u8 = @as(u8, @intFromBool(f0 != null)) + @as(u8, @intFromBool(f1 != null));
+            add(&raw, &k, sec, usec, evdev.EV_KEY, evdev.BTN_TOUCH, if (n_down > 0) 1 else 0);
+            add(&raw, &k, sec, usec, evdev.EV_KEY, evdev.BTN_TOOL_FINGER, if (n_down == 1) 1 else 0);
+            add(&raw, &k, sec, usec, evdev.EV_KEY, evdev.BTN_TOOL_DOUBLETAP, if (n_down == 2) 1 else 0);
             add(&raw, &k, sec, usec, evdev.EV_SYN, evdev.SYN_REPORT, 0);
-            return mgr.feedDeviceEvents(slot_idx, raw[0..k], tp_cfg, 0.55, natural, out);
+            const emitted = mgr.feedDeviceEvents(slot_idx, raw[0..k], tp_cfg, 0.55, natural, out);
+            for (out[0..emitted]) |ev| std.debug.assert(ev != .key);
+            return emitted;
         }
     }.frame;
 

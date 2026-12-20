@@ -71,6 +71,13 @@ pub const ABS_MT_POSITION_Y: u16 = 0x36;
 pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const ABS_MT_PRESSURE: u16 = 0x3A;
 
+pub const BTN_TOOL_FINGER: u16 = 0x145;
+pub const BTN_TOOL_QUINTTAP: u16 = 0x148;
+pub const BTN_TOUCH: u16 = 0x14a;
+pub const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
+pub const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
+pub const BTN_TOOL_QUADTAP: u16 = 0x14f;
+
 pub const SW_LID: u16 = 0x00;
 pub const BUS_VIRTUAL: u16 = 0x06;
 pub const EVIOCGID: u32 = 0x8008_4502; // _IOR('E', 0x02, struct input_id)
@@ -335,6 +342,11 @@ pub const EvdevDevice = struct {
                         out[n] = .{ .pointer_button = .{ .button = btn, .pressed = pressed } };
                         n += 1;
                     }
+                } else if (self.kind == .touchpad or self.kind == .mouse or (ev.code >= 0x100 and ev.code <= 0x15F)) {
+                    // Linux MT Protocol B trackpads emit BTN_TOUCH (0x14a) and BTN_TOOL_*
+                    // (0x145..0x14f) on every touch and finger-count change. Never treat
+                    // pointer/touchpad EV_KEY or BTN_MISC..BTN_DIGI codes as keyboard keys
+                    // (which would trigger hide-on-type, self-trigger DWT, and leak bogus keys).
                 } else if (ev.value == 0 or ev.value == 1) {
                     const pressed = (ev.value == 1);
                     const mods = keymap.mod_update(&self.km, ev.code, pressed);
@@ -961,7 +973,7 @@ pub const EvdevManager = struct {
             if (total >= out.len) break;
             // Cross-device DWT: propagate non-modifier typing timestamps from any keyboard
             // (physical Apple SPI Keyboard or roder's uinput virtual keyboard) to every touchpad.
-            if (ie.type == EV_KEY and ie.value == 1 and ie.code < 0x110 and !isModifierKey(ie.code)) {
+            if (kind == .keyboard and ie.type == EV_KEY and ie.value == 1 and ie.code < 0x100 and !isModifierKey(ie.code)) {
                 const tms = ie.timeMs();
                 if (tms > self.last_typing_key_ms) {
                     self.last_typing_key_ms = tms;

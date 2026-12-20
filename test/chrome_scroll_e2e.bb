@@ -64,6 +64,8 @@
 
 (let [r (p/shell {:out :string :err :string :continue true
                   :extra-env {"WAYLAND_DISPLAY" "" "SEGEL_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
+                              "XDG_CONFIG_HOME" (str dir "/cfg")
+                              "XDG_STATE_HOME" (str dir "/state")
                               "RODER_SOCKET" (str dir "/roder.sock")
                               "CHROME_OUT" dir "CHROME_PROFILE_ROOT" profile-root}}
                  "timeout" "120" segel-bin "--headless-eval" (str "(load-file " (pr-str scenario) ")"))

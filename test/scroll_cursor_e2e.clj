@@ -37,6 +37,10 @@
 (def ABS_MT_POSITION_X 0x35)
 (def ABS_MT_POSITION_Y 0x36)
 (def ABS_MT_TRACKING_ID 0x39)
+(def BTN_TOOL_FINGER 0x145)
+(def BTN_TOUCH 0x14a)
+(def BTN_TOOL_DOUBLETAP 0x14d)
+(def BTN_TOOL_TRIPLETAP 0x14e)
 
 (def KEY_A 30)
 (def KEY_S 31)
@@ -45,22 +49,29 @@
 (def KEY_LEFTMETA 125)
 
 (defn mt-frame
-  "Build raw Linux input_event tuples for one Apple SPI Trackpad frame at T ms.
+  "Build raw Linux input_event tuples for one Apple SPI Trackpad frame at T ms,
+  including the kernel's MT Protocol B EV_KEY tool events (BTN_TOUCH,
+  BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP).
   CONTACTS is a seq of {:slot :id :x :y :major :minor}; :id -1 lifts the slot."
   [t contacts]
-  (let [evs (mapcat (fn [{:keys [slot id x y major minor]
-                          :or {major 900 minor 800}}]
-                      (if (neg? id)
-                        [[t EV_ABS ABS_MT_SLOT slot]
-                         [t EV_ABS ABS_MT_TRACKING_ID -1]]
-                        [[t EV_ABS ABS_MT_SLOT slot]
-                         [t EV_ABS ABS_MT_TRACKING_ID id]
-                         [t EV_ABS ABS_MT_POSITION_X x]
-                         [t EV_ABS ABS_MT_POSITION_Y y]
-                         [t EV_ABS ABS_MT_TOUCH_MAJOR major]
-                         [t EV_ABS ABS_MT_TOUCH_MINOR minor]]))
-                    contacts)]
-    (conj (vec evs) [t EV_SYN SYN_REPORT 0])))
+  (let [n-down (count (remove #(neg? (:id %)) contacts))
+        abs-evs (mapcat (fn [{:keys [slot id x y major minor]
+                              :or {major 900 minor 800}}]
+                          (if (neg? id)
+                            [[t EV_ABS ABS_MT_SLOT slot]
+                             [t EV_ABS ABS_MT_TRACKING_ID -1]]
+                            [[t EV_ABS ABS_MT_SLOT slot]
+                             [t EV_ABS ABS_MT_TRACKING_ID id]
+                             [t EV_ABS ABS_MT_POSITION_X x]
+                             [t EV_ABS ABS_MT_POSITION_Y y]
+                             [t EV_ABS ABS_MT_TOUCH_MAJOR major]
+                             [t EV_ABS ABS_MT_TOUCH_MINOR minor]]))
+                        contacts)
+        tool-evs [[t EV_KEY BTN_TOUCH (if (pos? n-down) 1 0)]
+                  [t EV_KEY BTN_TOOL_FINGER (if (= n-down 1) 1 0)]
+                  [t EV_KEY BTN_TOOL_DOUBLETAP (if (= n-down 2) 1 0)]
+                  [t EV_KEY BTN_TOOL_TRIPLETAP (if (= n-down 3) 1 0)]]]
+    (conj (vec (concat abs-evs tool-evs)) [t EV_SYN SYN_REPORT 0])))
 
 (defn inject-tp! [frames]
   (doseq [f frames]
@@ -200,7 +211,11 @@
             (assert! (< first-mag 6.0)
                      (format "smooth scroll onset without slop velocity spike (first |dy|=%.2f < 6.0)" first-mag)))
           (assert! (empty? h-axes)
-                   (str "zero-mean lateral tremor (18mm unsigned) never breaks vertical rail; h-axes=" (count h-axes)))))
+                   (str "zero-mean lateral tremor (18mm unsigned) never breaks vertical rail; h-axes=" (count h-axes)))
+          (assert! (not-any? #(str/starts-with? % "key ") lines)
+                   "touchpad BTN_TOUCH/BTN_TOOL_* events never leak as wl_keyboard.key")
+          (assert! (not (:compositor-hidden (core/cursor-info)))
+                   "touchpad BTN_TOUCH/BTN_TOOL_* events never trigger hide-on-type")))
 
       ;; --- 2. Deliberate horizontal breakout past 7mm ---
       (let [before-h (count (filter #(= 1 (:axis %)) (parse-axes (read-lines log-a))))

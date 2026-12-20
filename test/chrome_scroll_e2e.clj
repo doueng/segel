@@ -41,10 +41,14 @@
 (def ABS_MT_POSITION_X 0x35)
 (def ABS_MT_POSITION_Y 0x36)
 (def ABS_MT_TRACKING_ID 0x39)
+(def BTN_TOOL_FINGER 0x145)
+(def BTN_TOUCH 0x14a)
+(def BTN_TOOL_DOUBLETAP 0x14d)
 (def KEY_A 30)
 
 (defn mt-frame [t contacts]
-  (let [evs (mapcat (fn [{:keys [slot id x y major minor]
+  (let [n-down (count (remove #(neg? (:id %)) contacts))
+        evs (mapcat (fn [{:keys [slot id x y major minor]
                           :or {major 900 minor 800}}]
                       (if (neg? id)
                         [[t EV_ABS ABS_MT_SLOT slot]
@@ -55,8 +59,11 @@
                          [t EV_ABS ABS_MT_POSITION_Y y]
                          [t EV_ABS ABS_MT_TOUCH_MAJOR major]
                          [t EV_ABS ABS_MT_TOUCH_MINOR minor]]))
-                    contacts)]
-    (conj (vec evs) [t EV_SYN SYN_REPORT 0])))
+                    contacts)
+        tool-evs [[t EV_KEY BTN_TOUCH (if (pos? n-down) 1 0)]
+                  [t EV_KEY BTN_TOOL_FINGER (if (= n-down 1) 1 0)]
+                  [t EV_KEY BTN_TOOL_DOUBLETAP (if (= n-down 2) 1 0)]]]
+    (conj (vec (concat evs tool-evs)) [t EV_SYN SYN_REPORT 0])))
 
 (defn inject-tp-paced! [frames step-ms]
   (doseq [f frames]
@@ -120,8 +127,8 @@
 
 (pump-until! #(and (seq (core/scene-windows))
                    (some-> (win-title) (str/includes? "TELEM:")))
-             25000)
-(pump! 1500)
+             45000)
+(pump! 1000)
 
 (def win (first (core/scene-windows)))
 (swap! facts assoc :window win :output (core/output-size))
