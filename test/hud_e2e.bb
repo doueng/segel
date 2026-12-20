@@ -44,7 +44,7 @@
           key! (fn [[a b]] ((f 'handle-event!) {:kind :overlay-key :a a :b b}))
           keys-seen (atom [])
           opts {:title \"System\" :chord \"SUPER+D\"
-                :feed [\"sh\" \"-c\" \"echo \\\"$@\\\" > " fed "\" \"feed\"]
+                :feed [\"sh\" \"-c\" \"echo \\\"$@\\\" >> " fed "\" \"feed\"]
                 :on-key #(swap! keys-seen conj %)}
           r (atom {})]
       (swap! @(ns-resolve 'segel.main 'wm) assoc :output [1600 1000])
@@ -109,8 +109,11 @@
       (gate! (= (inc (:gen r)) (:gen2 r)) "each opening is a new generation")
       (gate! (false? (:chord-open r)) "the HUD's own chord closes it")
       (gate! (and (false? (:palette-open r)) (false? (:after-palette r))) "another overlay opening closes it and stops its feed")
-      (let [line (when (fs/exists? fed) (str/trim (slurp fed)))]
-        (gate! (= (str "--gen " (:gen3 r)) line) (str "the feed was started with --gen N (" (pr-str line) ")")))
+      ;; Each opening starts its own feed; they run at once, so each
+      ;; appends its line and their order is free.
+      (let [lines (when (fs/exists? fed) (str/split-lines (str/trim (slurp fed))))
+            want (map #(str "--gen " (% r)) [:gen :gen2 :gen3])]
+        (gate! (= (sort want) (sort lines)) (str "each opening started its feed with its --gen N (" (pr-str lines) ")")))
       (gate! (fs/exists? shot) "the frame was saved")))
   (catch Exception e (gate! false (str "hud: " (ex-message e)))))
 
