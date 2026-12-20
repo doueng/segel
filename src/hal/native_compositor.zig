@@ -948,8 +948,8 @@ pub const NativeCompositor = struct {
     /// is `out`): each mirrors the primary's layout at `mirror_scale`.
     mirrors: [wl_server.MAX_OUTPUTS]OutputRenderer = @splat(.{}),
     mirror_scale: [wl_server.MAX_OUTPUTS]f32 = @splat(1.0),
-    /// An SGTG v2 slab woke the loop: the adapter repaints the output (it
-    /// cannot tell which window's grid moved).
+    /// An SGTG v2 slab woke the loop: the adapter repaints the boxes of
+    /// the windows whose surfaces woke (damageSgtg2Wakes).
     sgtg2_dirty: bool = false,
     /// drmSyncobjOps' context (points into this struct: the compositor stays put once initialised).
     syncobj: DrmSyncobj = .{ .drm = undefined },
@@ -992,7 +992,9 @@ pub const NativeCompositor = struct {
         if (self.sao.tick(now_ms)) changed = true;
         const active = self.sao.blocksUntrustedIo();
         self.syncSaoGuards();
-        if (changed or active != self.sao_last_active) {
+        // composeSao draws only while it blocks: a line biogate sends while the
+        // overlay is hidden (HELLO, a trust phrase) changes nothing on screen.
+        if ((changed and active) or active != self.sao_last_active) {
             if (active and !self.sao_last_active and self.policy == null) {
                 if (self.wl.focused_client) |fc| self.wl.sendKeyboardLeave(fc, self.wl.focused_surface_id);
             }

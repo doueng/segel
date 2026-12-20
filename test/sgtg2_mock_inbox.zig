@@ -4,9 +4,14 @@
 //! 2 sealed RGBA8888 image memfds, attaches them via SCM_RIGHTS, and animates
 //! 60 Hz fractional smooth scroll across proportional headings, monospace code,
 //! a structured TableDesc, and 2 GPU-composited images.
+//!
+//! SGTG2_FRAMES (60) frames, SGTG2_INTERVAL_MS (0) apart, tagged SGTG2_TAG
+//! (sgtg2-mock-inbox). With SGTG2_HOLD=1 it then stays attached until stdin
+//! closes, so a test can watch an idle attached surface and then a detach.
 const std = @import("std");
 const linux = std.os.linux;
 const sgtg2 = @import("sgtg2");
+const sys = @import("sys");
 
 fn createGradientImage(w: u32, h: u32, r_bias: u8, g_bias: u8, b_bias: u8) !i32 {
     const bytes = @as(usize, w) * @as(usize, h) * 4;
@@ -29,7 +34,7 @@ fn createGradientImage(w: u32, h: u32, r_bias: u8, g_bias: u8, b_bias: u8) !i32 
 }
 
 pub fn main() !void {
-    const sock_path = std.posix.getenv("SGTG2_SOCKET") orelse {
+    const sock_path = sys.getenv("SGTG2_SOCKET") orelse {
         std.debug.print("SGTG2_SOCKET not set\n", .{});
         return;
     };
@@ -53,7 +58,8 @@ pub fn main() !void {
     defer sgtg2.munmapSlab(slab);
 
     var attach: sgtg2.AttachSurfacePayload = .{ .surface_id = 0x56415256, .wl_surface_id = 0, .flags = 0 };
-    const tag = "sgtg2-mock-inbox";
+    const tag = sys.getenv("SGTG2_TAG") orelse "sgtg2-mock-inbox";
+    if (tag.len > attach.tag.len) return error.TagTooLong;
     @memcpy(attach.tag[0..tag.len], tag);
     try sgtg2.sendMsgWithFds(sfd, .{ .opcode = @intFromEnum(sgtg2.KajOp.attach_surface), .req_id = 1 }, std.mem.asBytes(&attach), &.{ slab_fd, wake_fd });
 
@@ -88,8 +94,11 @@ pub fn main() !void {
         .{ .text = "(-> *1 (filter #(> (:size %) 1024)) (take 5))", .px = 20, .face = .mono_regular, .fg = 0xFF88C0D0 },
     };
 
-    // Animate 60 frames of smooth fractional scroll (0.5 px per frame)
-    for (0..60) |f| {
+    const frames = envInt("SGTG2_FRAMES", 60);
+    const interval_ms = envInt("SGTG2_INTERVAL_MS", 0);
+    // Smooth fractional scroll, 0.5 px per frame.
+    for (0..frames) |f| {
+        if (f > 0 and interval_ms > 0) sleepMs(interval_ms);
         const slot = writer.beginFrame();
         slot.meta = .{
             .flags = sgtg2.FLAG_READY | sgtg2.FLAG_FOCUSED | sgtg2.FLAG_OPAQUE | sgtg2.FLAG_FULL_DAMAGE,
@@ -122,4 +131,22 @@ pub fn main() !void {
         _ = writer.commitFrame();
         sgtg2.signalWake(wake_fd);
     }
+    std.debug.print("sgtg2-mock: published {d}\n", .{frames});
+    if (sys.getenv("SGTG2_HOLD") != null) {
+        var buf: [64]u8 = undefined;
+        while (true) {
+            const n = linux.read(0, &buf, buf.len);
+            if (@as(isize, @bitCast(n)) <= 0) break;
+        }
+    }
+}
+
+fn envInt(name: []const u8, default: usize) usize {
+    const v = sys.getenv(name) orelse return default;
+    return std.fmt.parseInt(usize, v, 10) catch default;
+}
+
+fn sleepMs(ms: usize) void {
+    var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = linux.nanosleep(&ts, null);
 }

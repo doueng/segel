@@ -1113,6 +1113,11 @@ pub const Compositor = struct {
             .ui_shift = sc.ui_motion.shift,
         };
         const surface_of: nc_mod.OutputRenderer.SurfaceOf = .{ .ctx = @ptrCast(self), .func = surfaceOf };
+        // Before composeWith: its snapshotFor clears which surfaces woke.
+        self.damageSgtg2Wakes(wins[0..n]);
+        var shown: [limits.layout_rects_max]u64 = undefined;
+        for (wins[0..n], shown[0..n]) |w, *id| id.* = w.win_id;
+        self.nc.sgtg2.noteShown(shown[0..n]);
         self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
         const cursor = self.cursorBox(self.scale);
         const cursor_sig = self.cursorSig();
@@ -1146,10 +1151,6 @@ pub const Compositor = struct {
         out.cache_glass = true;
         out.damage_check = self.gpu.damage_check;
         self.damageCommits();
-        if (self.nc.sgtg2_dirty) {
-            self.nc.sgtg2_dirty = false;
-            sc.markFullDamage();
-        }
         const sao_active = self.nc.sao.blocksUntrustedIo();
         if (self.gliding or self.was_gliding or out.locked or out.locked != self.was_locked or sao_active or sao_active != self.was_sao) sc.markFullDamage();
         self.was_gliding = self.gliding;
@@ -1318,6 +1319,24 @@ pub const Compositor = struct {
             const s_: f32 = self.scale;
             const slot = physRect(.{ .x = @as(f32, @floatFromInt(pw.x)) * s_, .y = @as(f32, @floatFromInt(pw.y)) * s_, .w = @as(f32, @floatFromInt(pw.w)) * s_, .h = @as(f32, @floatFromInt(pw.h)) * s_ }, 2);
             if (pw.glass) self.scene.addOwnDamage(w.id, slot) else self.scene.addDamage(slot);
+        }
+    }
+
+    /// SGTG v2 wakes as damage, as damageCommits does for Wayland commits:
+    /// the drawn box of each shown window whose surface published a frame
+    /// (its own damage when glass, so its blur keeps) and nothing for a
+    /// window not shown. Only an attach or detach repaints the output: it
+    /// changes what a window shows before bindSgtg2 has told us which one.
+    fn damageSgtg2Wakes(self: *Compositor, wins: []const scene_mod.PlacedWindow) void {
+        if (!self.nc.sgtg2_dirty) return;
+        self.nc.sgtg2_dirty = false;
+        const pool = &self.nc.sgtg2;
+        if (pool.topology_changed) return self.scene.markFullDamage();
+        const s: f32 = self.scale;
+        for (wins) |w| {
+            if (!pool.hasNeedsRepaint(w.win_id)) continue;
+            const slot = physRect(.{ .x = @as(f32, @floatFromInt(w.x)) * s, .y = @as(f32, @floatFromInt(w.y)) * s, .w = @as(f32, @floatFromInt(w.w)) * s, .h = @as(f32, @floatFromInt(w.h)) * s }, 2);
+            if (w.glass) self.scene.addOwnDamage(w.win_id, slot) else self.scene.addDamage(slot);
         }
     }
 

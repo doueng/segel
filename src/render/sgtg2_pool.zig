@@ -56,6 +56,10 @@ pub const SurfaceEntry = struct {
     wake_watch: WatchHandle = null,
     last_gen: u64 = 0,
     needs_repaint: bool = false,
+    /// Its window was drawn on the last composed frame (true until a policy
+    /// says otherwise): a wake while hidden keeps needs_repaint for when it
+    /// shows but does not wake the output, which has nothing to repaint.
+    shown: bool = true,
 };
 
 pub const ImageTex = struct {
@@ -275,7 +279,11 @@ pub const Sgtg2Pool = struct {
                 const res = sgtg2.recvMsgWithFds(cfd, &payload_buf, &fds) catch |err| switch (err) {
                     error.WouldBlock => break,
                     else => {
+                        // A hang-up detaches the client's surfaces: their windows
+                        // show their Wayland buffers again, so repaint as a detach does.
                         self.closeClient(ci);
+                        self.topology_changed = true;
+                        woke = true;
                         break;
                     },
                 };
@@ -291,7 +299,7 @@ pub const Sgtg2Pool = struct {
             if (!s.used or s.wake_efd < 0) continue;
             if (sgtg2.drainWake(s.wake_efd) > 0) {
                 s.needs_repaint = true;
-                woke = true;
+                if (s.shown) woke = true;
             }
         }
 
@@ -503,6 +511,15 @@ pub const Sgtg2Pool = struct {
         if (!self.surfaces[surface_idx].used) return;
         self.surfaces[surface_idx].needs_repaint = true;
         self.any_wake = true;
+    }
+
+    /// Which windows a frame drew: a surface bound to none of SHOWN stops
+    /// waking the output until it is drawn again (an unbound one still wakes it).
+    pub fn noteShown(self: *Sgtg2Pool, shown: []const u64) void {
+        for (&self.surfaces) |*s| {
+            if (!s.used or s.win_id == 0) continue;
+            s.shown = std.mem.indexOfScalar(u64, shown, s.win_id) != null;
+        }
     }
 
     pub fn hasNeedsRepaint(self: *const Sgtg2Pool, win_id: u64) bool {
