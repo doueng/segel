@@ -708,6 +708,31 @@ pub const LayerSurface = struct {
     }
 };
 
+/// zwlr_layer_surface_v1.anchor bits.
+pub const layer_anchor_top: u32 = 1;
+pub const layer_anchor_bottom: u32 = 2;
+pub const layer_anchor_left: u32 = 4;
+pub const layer_anchor_right: u32 = 8;
+
+/// Where layer surface LS goes on an output BW x BH logical, as wlroots
+/// arranges it: {x, y, w, h} logical. A side it is anchored to alone holds
+/// it at that side's margin; anchored to both sides or neither it is centred
+/// (margins ignored); a size of 0 (only valid anchored to both sides)
+/// stretches it between the margins.
+pub fn layerBox(ls: LayerSurface, bw: f32, bh: f32) [4]f32 {
+    const x = layerAxis(ls.anchor & layer_anchor_left != 0, ls.anchor & layer_anchor_right != 0, @floatFromInt(ls.width), @floatFromInt(ls.margin_left), @floatFromInt(ls.margin_right), bw);
+    const y = layerAxis(ls.anchor & layer_anchor_top != 0, ls.anchor & layer_anchor_bottom != 0, @floatFromInt(ls.height), @floatFromInt(ls.margin_top), @floatFromInt(ls.margin_bottom), bh);
+    return .{ x[0], y[0], x[1], y[1] };
+}
+
+/// layerBox along one axis: {start, size}.
+fn layerAxis(lo: bool, hi: bool, size: f32, m_lo: f32, m_hi: f32, extent: f32) [2]f32 {
+    if (size <= 0) return .{ m_lo, @max(extent - m_lo - m_hi, 0) };
+    if (lo and !hi) return .{ m_lo, size };
+    if (hi and !lo) return .{ extent - size - m_hi, size };
+    return .{ (extent - size) / 2, size };
+}
+
 pub const DataSource = struct {
     used: bool = false,
     client_idx: u16 = 0,

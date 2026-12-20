@@ -536,6 +536,58 @@ test "a client's viewport source box picks its texture coordinates" {
     try std.testing.expectEqual([4]f32{ 0, 0, 1, 1 }, scene_mod.sourceUv(0, 0, 0, 0, 0, 0));
 }
 
+test "a layer surface sits where zwlr-layer-shell says: at an anchored side's margin, centred otherwise, stretched at size 0" {
+    const wl_server = @import("native/wl_server.zig");
+    const cfg = TestCfg.init("layer-box", "SEGEL_LAYER_SEED", 0x653, "SEGEL_LAYER_CASES", 2000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    // Per axis, how often each placement came up: low side, high side, centred, stretched.
+    var reach = [4]usize{ 0, 0, 0, 0 };
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const out = [2]f32{ @floatFromInt(rnd.intRangeAtMost(u32, 320, 3840)), @floatFromInt(rnd.intRangeAtMost(u32, 240, 2400)) };
+        const ls: wl_server.LayerSurface = .{
+            .used = true,
+            .anchor = rnd.int(u4),
+            .width = if (rnd.uintLessThan(u8, 4) == 0) 0 else rnd.intRangeAtMost(u32, 1, 400),
+            .height = if (rnd.uintLessThan(u8, 4) == 0) 0 else rnd.intRangeAtMost(u32, 1, 400),
+            .margin_top = rnd.intRangeAtMost(i32, -20, 120),
+            .margin_right = rnd.intRangeAtMost(i32, -20, 120),
+            .margin_bottom = rnd.intRangeAtMost(i32, -20, 120),
+            .margin_left = rnd.intRangeAtMost(i32, -20, 120),
+        };
+        const b = wl_server.layerBox(ls, out[0], out[1]);
+        // The two axes: anchors low/high, size, margins low/high, extent; box start and size.
+        const axes = [2]struct { lo: bool, hi: bool, size: u32, m_lo: i32, m_hi: i32, extent: f32, at: f32, len: f32 }{
+            .{ .lo = ls.anchor & 4 != 0, .hi = ls.anchor & 8 != 0, .size = ls.width, .m_lo = ls.margin_left, .m_hi = ls.margin_right, .extent = out[0], .at = b[0], .len = b[2] },
+            .{ .lo = ls.anchor & 1 != 0, .hi = ls.anchor & 2 != 0, .size = ls.height, .m_lo = ls.margin_top, .m_hi = ls.margin_bottom, .extent = out[1], .at = b[1], .len = b[3] },
+        };
+        for (axes) |a| {
+            const m_lo: f32 = @floatFromInt(a.m_lo);
+            const m_hi: f32 = @floatFromInt(a.m_hi);
+            if (a.size == 0) {
+                // Size 0: the client asks to span the axis between its margins.
+                reach[3] += 1;
+                try std.testing.expectEqual(m_lo, a.at);
+                try std.testing.expectEqual(@max(a.extent - m_lo - m_hi, 0), a.len);
+                continue;
+            }
+            try std.testing.expectEqual(@as(f32, @floatFromInt(a.size)), a.len);
+            if (a.lo and !a.hi) {
+                reach[0] += 1;
+                try std.testing.expectEqual(m_lo, a.at);
+            } else if (a.hi and !a.lo) {
+                reach[1] += 1;
+                try std.testing.expectApproxEqAbs(a.extent - m_hi, a.at + a.len, 1e-3);
+            } else {
+                reach[2] += 1;
+                try std.testing.expectApproxEqAbs(a.extent / 2, a.at + a.len / 2, 1e-3);
+            }
+        }
+    }
+    for (reach) |n| try std.testing.expect(n * 20 > cfg.cases);
+}
+
 test "a layout that opens a window drops the waits and shows at once" {
     var sc = scene_mod.Scene{};
     const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 1582, .h = 982 }};
