@@ -8939,3 +8939,161 @@ test "pbt: touchpad corpus — real ChromiumOS touchpad logs on the M1 pad, muta
     try std.testing.expect(reach.motion > 0 and reach.scroll > 0 and reach.pinch > 0 and reach.swipe > 0 and reach.hold > 0 and reach.button > 0);
     try std.testing.expect(reach.warp > 0 and reach.jitter > 0 and reach.syn_drop > 0 and reach.syn_dup > 0 and reach.slot_rev > 0);
 }
+
+const WlSockReach = struct { reused_dead: usize = 0, skipped_live: usize = 0, skipped_locked: usize = 0, exhausted: usize = 0, second_claims: usize = 0 };
+
+test "wayland-N claim: dead sockets and stale locks are reused, live or locked names never taken (real fs PBT)" {
+    // Regression: killed test segels left 61 dead wayland-N sockets in
+    // /run/user/1000 and the session segel exited NoFreeSocket. Each case fills
+    // a scratch runtime dir with real sockets and flocks and checks claim
+    // against the model: the lowest name that is neither locked nor accepting.
+    const linux = std.os.linux;
+    const ws = @import("native/wayland_socket.zig");
+    const cfg = TestCfg.init("wl-socket-claim", "SEGEL_WLSOCK_SEED", 0x5ec7, "SEGEL_WLSOCK_CASES", 40);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const State = enum { absent, dead_socket, dead_lock, dead_both, live_unlocked, locked, locked_live };
+    const free_states = [_]State{ .absent, .dead_socket, .dead_lock, .dead_both };
+    const busy_states = [_]State{ .live_unlocked, .locked, .locked_live };
+    const P = struct {
+        fn at(buf: *[108]u8, dir: []const u8, n: u32, lock: bool) [*:0]const u8 {
+            buf.* = @splat(0);
+            _ = std.fmt.bufPrint(buf[0..107], "{s}/wayland-{d}{s}", .{ dir, n, if (lock) ".lock" else "" }) catch unreachable;
+            return @ptrCast(buf);
+        }
+        fn bound(path: [*:0]const u8, live: bool) !i32 {
+            const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+            var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+            const s = std.mem.span(path);
+            @memcpy(addr.path[0..s.len], s);
+            try std.testing.expectEqual(@as(usize, 0), linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
+            if (!live) {
+                _ = linux.close(fd); // the socket file stays, nobody accepts: a dead socket
+                return -1;
+            }
+            try std.testing.expectEqual(@as(usize, 0), linux.listen(fd, 64));
+            return fd;
+        }
+        fn lockFile(path: [*:0]const u8, hold: bool) i32 {
+            const fd: i32 = @intCast(linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600));
+            if (!hold) {
+                _ = linux.close(fd);
+                return -1;
+            }
+            _ = linux.flock(fd, ws.LOCK_EX);
+            return fd;
+        }
+        fn exists(path: [*:0]const u8) bool {
+            return linux.access(path, 0) == 0;
+        }
+        fn lockedByOther(path: [*:0]const u8) bool {
+            const fd: i32 = @intCast(linux.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0));
+            defer _ = linux.close(fd);
+            return linux.errno(linux.flock(fd, ws.LOCK_EX | ws.LOCK_NB)) != .SUCCESS;
+        }
+        fn accepts(path: [*:0]const u8) bool {
+            const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+            defer _ = linux.close(fd);
+            var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+            const s = std.mem.span(path);
+            @memcpy(addr.path[0..s.len], s);
+            return linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)) == 0;
+        }
+    };
+
+    var dir_buf: [64]u8 = @splat(0);
+    const dir = try std.fmt.bufPrint(dir_buf[0..63], "/tmp/segel-wlsock-{d}", .{linux.getpid()});
+    _ = linux.mkdir(@ptrCast(&dir_buf), 0o700);
+    defer _ = linux.rmdir(@ptrCast(&dir_buf));
+    var pb: [108]u8 = undefined;
+    var lb: [108]u8 = undefined;
+    var reach = WlSockReach{};
+
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var states: [ws.limit]State = @splat(.absent);
+        var sock_fds: [ws.limit]i32 = @splat(-1);
+        var lock_fds: [ws.limit]i32 = @splat(-1);
+        defer for (ws.first..ws.limit) |i| {
+            const n: u32 = @intCast(i);
+            if (sock_fds[i] >= 0) _ = linux.close(sock_fds[i]);
+            if (lock_fds[i] >= 0) _ = linux.close(lock_fds[i]);
+            _ = linux.unlink(P.at(&pb, dir, n, false));
+            _ = linux.unlink(P.at(&lb, dir, n, true));
+        };
+        const busy_pct = ([_]u32{ 0, 30, 90, 100 })[rnd.uintLessThan(usize, 4)];
+        var expected: ?u32 = null;
+        for (ws.first..ws.limit) |i| {
+            const n: u32 = @intCast(i);
+            const st = if (rnd.uintLessThan(u32, 100) < busy_pct) busy_states[rnd.uintLessThan(usize, busy_states.len)] else free_states[rnd.uintLessThan(usize, free_states.len)];
+            states[i] = st;
+            const sp = P.at(&pb, dir, n, false);
+            const lp = P.at(&lb, dir, n, true);
+            switch (st) {
+                .absent => {},
+                .dead_socket => _ = try P.bound(sp, false),
+                .dead_lock => _ = P.lockFile(lp, false),
+                .dead_both => {
+                    _ = try P.bound(sp, false);
+                    _ = P.lockFile(lp, false);
+                },
+                .live_unlocked => sock_fds[i] = try P.bound(sp, true),
+                .locked => lock_fds[i] = P.lockFile(lp, true),
+                .locked_live => {
+                    sock_fds[i] = try P.bound(sp, true);
+                    lock_fds[i] = P.lockFile(lp, true);
+                },
+            }
+            if (expected == null and std.mem.indexOfScalar(State, &free_states, st) != null) expected = n;
+        }
+
+        const want = expected orelse {
+            try std.testing.expectError(error.NoFreeSocket, ws.claim(dir));
+            reach.exhausted += 1;
+            continue;
+        };
+        var c = try ws.claim(dir);
+        defer c.release();
+        try std.testing.expectEqual(want, c.n);
+        var name_buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&name_buf, "wayland-{d}", .{want}), c.name());
+        try std.testing.expectEqualStrings(std.mem.span(P.at(&pb, dir, want, false)), c.path());
+        // The dead socket is gone so bind can take the name, and the lock is ours.
+        try std.testing.expect(!P.exists(P.at(&pb, dir, want, false)));
+        try std.testing.expect(P.lockedByOther(P.at(&lb, dir, want, true)));
+        if (states[want] == .dead_socket or states[want] == .dead_both) reach.reused_dead += 1;
+        for (ws.first..want) |i| switch (states[i]) {
+            .live_unlocked => reach.skipped_live += 1,
+            .locked, .locked_live => reach.skipped_locked += 1,
+            else => {},
+        };
+        // No live display was touched.
+        for (ws.first..ws.limit) |i| if (sock_fds[i] >= 0) try std.testing.expect(P.accepts(P.at(&pb, dir, @intCast(i), false)));
+
+        // A second segel while the first holds its name gets the next free one.
+        var next: ?u32 = null;
+        for (want + 1..ws.limit) |i| if (std.mem.indexOfScalar(State, &free_states, states[i]) != null) {
+            next = @intCast(i);
+            break;
+        };
+        if (next) |nx| {
+            var c2 = try ws.claim(dir);
+            try std.testing.expectEqual(nx, c2.n);
+            c2.release();
+            reach.second_claims += 1;
+        } else try std.testing.expectError(error.NoFreeSocket, ws.claim(dir));
+
+        // Release leaves nothing behind, and the name is claimable again.
+        c.release();
+        try std.testing.expect(!P.exists(P.at(&pb, dir, want, false)));
+        try std.testing.expect(!P.exists(P.at(&lb, dir, want, true)));
+        var again = try ws.claim(dir);
+        try std.testing.expectEqual(want, again.n);
+        again.release();
+    }
+    try std.testing.expect(reach.reused_dead > 0);
+    try std.testing.expect(reach.skipped_live > 0);
+    try std.testing.expect(reach.skipped_locked > 0);
+    try std.testing.expect(reach.exhausted > 0);
+    try std.testing.expect(reach.second_claims > 0);
+}

@@ -33,6 +33,7 @@ const nc_mod = @import("native_compositor.zig");
 const dl = @import("../native/draw_list.zig");
 const xcursor = @import("../native/xcursor.zig");
 const wl_server = @import("../native/wl_server.zig");
+const wayland_socket = @import("../native/wayland_socket.zig");
 const sgtg2 = @import("sgtg2");
 const native_options = @import("native_options");
 
@@ -53,12 +54,6 @@ fn nowMs() i64 {
 
 fn nowUs() i64 {
     return @intCast(@divTrunc(sys.nanoTimestamp(), 1_000));
-}
-
-fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
-    const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
-    buf[s.len] = 0;
-    return buf[0..s.len :0];
 }
 
 fn copyInto(dst: []u8, len: *usize, src: []const u8) bool {
@@ -211,6 +206,8 @@ pub const Compositor = struct {
     scale: f32 = limits.m1_scale,
     socket_name_buf: [64]u8 = @splat(0),
     socket_name_len: usize = 0,
+    /// The wayland-N name and its lock, held until deinit.
+    wl_claim: wayland_socket.Claim = .{},
     output_name: []const u8 = "HEADLESS-1",
     internal: bool = false,
     /// Hotplugged headless outputs' names by wl_server slot (HEADLESS-2, ...).
@@ -319,20 +316,13 @@ pub const Compositor = struct {
         return self.socket_name_buf[0..self.socket_name_len];
     }
 
-    /// The first free $XDG_RUNTIME_DIR/wayland-N, as wl_display_add_socket_auto picks.
-    fn pickSocket(self: *Compositor, path_buf: *[108]u8) ![]const u8 {
-        const rt = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
-        var n: u32 = 1;
-        while (n < 64) : (n += 1) {
-            const name = std.fmt.bufPrint(&self.socket_name_buf, "wayland-{d}", .{n}) catch unreachable;
-            const full = bufPrintZ(path_buf, "{s}/{s}", .{ rt, name }) catch return error.NameTooLong;
-            var lock_buf: [112]u8 = undefined;
-            const lock = bufPrintZ(&lock_buf, "{s}.lock", .{full}) catch return error.NameTooLong;
-            if (linux.access(full, 0) == 0 or linux.access(lock, 0) == 0) continue;
-            self.socket_name_len = name.len;
-            return full;
-        }
-        return error.NoFreeSocket;
+    /// Claims the first free $XDG_RUNTIME_DIR/wayland-N (native/wayland_socket.zig).
+    fn pickSocket(self: *Compositor) ![]const u8 {
+        self.wl_claim = try wayland_socket.claim(sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp");
+        const name = self.wl_claim.name();
+        @memcpy(self.socket_name_buf[0..name.len], name);
+        self.socket_name_len = name.len;
+        return self.wl_claim.path();
     }
 
     pub fn init(self: *Compositor, mode: BackendMode, head_w: i32, head_h: i32, scale: f32) !void {
@@ -354,8 +344,8 @@ pub const Compositor = struct {
         self.roder = roder_mod.RoderClient.init(sys.getenv("RODER_SOCKET") orelse "/run/roder.sock");
         self.gpu.atlas.init();
 
-        var sock_buf: [108]u8 = @splat(0);
-        const sock_path = try self.pickSocket(&sock_buf);
+        const sock_path = try self.pickSocket();
+        errdefer self.wl_claim.release();
         var cfg: nc_mod.Config = .{
             .output_w = head_w,
             .output_h = head_h,
@@ -434,6 +424,7 @@ pub const Compositor = struct {
         self.nc.policy = null;
         self.nc.out.atlas = null;
         self.nc.deinit();
+        self.wl_claim.release();
         self.gpu.atlas.deinit();
         if (self.gpu.wp_rgb) |b| std.heap.page_allocator.free(b);
         self.gpu.wp_rgb = null;
