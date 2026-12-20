@@ -8438,3 +8438,356 @@ test "xdg popup placement: slide keeps a fitting menu on the output, flip mirror
     const cb = wl_server.placePopup(corner, .{ .x = 0, .y = 0, .w = 1600, .h = 1000 });
     try std.testing.expectEqual(wl_server.PopupBox{ .x = 1290, .y = 590, .w = 300, .h = 400 }, cb);
 }
+
+test "pbt: touchpad corpus — real ChromiumOS touchpad logs on the M1 pad, mutated, leave segel clean" {
+    // Oracle for inputs nobody scripted (T622, answer.html section 3c): 60 human
+    // evdev logs from ChromiumOS touchpad-tests (palm, thumb, pinch, scroll, swipe,
+    // fling, click, tap, drag), rescaled onto the M1 Apple SPI trackpad by
+    // test/touch_corpus.bb into .evtrace (SGLEVTR1). Each case replays one log
+    // through EvdevManager under a random touchpad Config, either as recorded or
+    // after random mutations: time warp, position jitter, a dropped or duplicated
+    // SYN_REPORT, reversed slot order inside a frame. The logs come from other
+    // pads and stacks, so nothing gates on their gestures; the properties are the
+    // ones any touchpad stack owes after real input:
+    //   bounded   every pointer/scroll delta is finite and no larger than the
+    //             largest gain times the pad's diagonal
+    //   released  every button pressed is released once, after all fingers lift
+    //   closed    a finger scroll ends in scroll_stop, a hold in hold_end and a
+    //             pinch or swipe in gesture_end
+    //   reset     a plain one-finger slide afterwards moves the pointer the way
+    //             the finger went, and does nothing else
+    // check.sh builds the corpus into SEGEL_TOUCH_CORPUS; without it this skips.
+    const evdev = @import("input/evdev.zig");
+    const dir = sys.getenv("SEGEL_TOUCH_CORPUS") orelse return error.SkipZigTest;
+    const cfg = TestCfg.init("touchpad-corpus", "SEGEL_CORPUS_SEED", 0x622, "SEGEL_CORPUS_CASES", 240);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const alloc = std.heap.page_allocator;
+
+    const cap = evdev.EvdevManager.TRACE_CAP;
+    const recs = try alloc.alloc(evdev.TraceRecord, cap);
+    defer alloc.free(recs);
+    const evs = try alloc.alloc(evdev.InputEvent, cap * 2);
+    defer alloc.free(evs);
+    const tmp = try alloc.alloc(evdev.InputEvent, cap * 2);
+    defer alloc.free(tmp);
+
+    // Load every NN.evtrace (written in order by touch_corpus.bb build).
+    var traces: [100]struct { start: usize, len: usize, hdr: evdev.TraceHeader } = undefined;
+    var n_traces: usize = 0;
+    const store = try alloc.alloc(evdev.TraceRecord, 100 * 2600);
+    defer alloc.free(store);
+    var used: usize = 0;
+    while (n_traces < traces.len) : (n_traces += 1) {
+        var pbuf: [600]u8 = undefined;
+        const path = std.fmt.bufPrint(&pbuf, "{s}/{d:0>2}.evtrace", .{ dir, n_traces }) catch break;
+        var hdr: evdev.TraceHeader = .{};
+        const n = evdev.EvdevManager.loadTraceFile(path, &hdr, recs) catch break;
+        if (used + n > store.len) break;
+        @memcpy(store[used .. used + n], recs[0..n]);
+        traces[n_traces] = .{ .start = used, .len = n, .hdr = hdr };
+        used += n;
+    }
+    // The corpus is the oracle's input: an empty or short one is a broken check, not a pass.
+    try std.testing.expect(n_traces >= 50);
+
+    const S = struct {
+        fn isSyn(e: evdev.InputEvent) bool {
+            return e.type == evdev.EV_SYN and e.code == 0;
+        }
+        fn finite(x: f32) bool {
+            return std.math.isFinite(x);
+        }
+        /// Reverse the order of the slot blocks (ABS_MT_SLOT + its ABS events) of the
+        /// frame ending at SYN index `end` in buf[0..n.*], then reselect the frame's
+        /// last slot so later frames' implicit-slot events keep their meaning; other
+        /// events of the frame follow in their order. Grows n by one when it reorders.
+        fn reverseSlots(buf: []evdev.InputEvent, n: *usize, scratch: []evdev.InputEvent, begin: usize, end: usize) bool {
+            var starts: [32]usize = undefined;
+            var ends: [32]usize = undefined;
+            var ns: usize = 0;
+            var i = begin;
+            while (i < end and ns < starts.len) : (i += 1) {
+                if (buf[i].type != evdev.EV_ABS or buf[i].code != evdev.ABS_MT_SLOT) continue;
+                starts[ns] = i;
+                var j = i + 1;
+                while (j < end and buf[j].type == evdev.EV_ABS and buf[j].code != evdev.ABS_MT_SLOT) : (j += 1) {}
+                ends[ns] = j;
+                ns += 1;
+            }
+            if (ns < 2 or n.* + 1 > buf.len) return false;
+            var k_out: usize = 0;
+            var k = ns;
+            while (k > 0) {
+                k -= 1;
+                for (buf[starts[k]..ends[k]]) |e| {
+                    scratch[k_out] = e;
+                    k_out += 1;
+                }
+            }
+            scratch[k_out] = buf[starts[ns - 1]];
+            k_out += 1;
+            for (0..ns) |b| {
+                const lim = if (b + 1 < ns) starts[b + 1] else end;
+                for (buf[ends[b]..lim]) |e| {
+                    scratch[k_out] = e;
+                    k_out += 1;
+                }
+            }
+            std.debug.assert(k_out == end - starts[0] + 1);
+            std.mem.copyBackwards(evdev.InputEvent, buf[end + 1 .. n.* + 1], buf[end..n.*]);
+            @memcpy(buf[starts[0] .. starts[0] + k_out], scratch[0..k_out]);
+            n.* += 1;
+            return true;
+        }
+    };
+
+    var reach = struct {
+        mutated: usize = 0,
+        warp: usize = 0,
+        jitter: usize = 0,
+        syn_drop: usize = 0,
+        syn_dup: usize = 0,
+        slot_rev: usize = 0,
+        motion: usize = 0,
+        scroll: usize = 0,
+        pinch: usize = 0,
+        swipe: usize = 0,
+        hold: usize = 0,
+        button: usize = 0,
+    }{};
+
+    var out: [64]evdev.EmittedEvent = undefined;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const ti = case % n_traces;
+        const tr = traces[ti];
+        var n: usize = tr.len;
+        for (store[tr.start .. tr.start + n], 0..) |r, i| evs[i] = r.toInputEvent();
+
+        // Mutations (the first pass over the corpus replays it as recorded).
+        if (case >= n_traces) {
+            reach.mutated += 1;
+            const ops = rnd.intRangeAtMost(u8, 1, 4);
+            for (0..ops) |_| switch (rnd.uintLessThan(u8, 5)) {
+                0 => { // time warp: every gap scaled by 1/4 .. 4
+                    reach.warp += 1;
+                    const f: f64 = std.math.pow(f64, 4.0, rnd.float(f64) * 2.0 - 1.0);
+                    const t0: f64 = @floatFromInt(evs[0].tv_sec * 1_000_000 + evs[0].tv_usec);
+                    for (evs[0..n]) |*e| {
+                        const t: f64 = @floatFromInt(e.tv_sec * 1_000_000 + e.tv_usec);
+                        const w: i64 = @intFromFloat(t0 + (t - t0) * f);
+                        e.tv_sec = @divTrunc(w, 1_000_000);
+                        e.tv_usec = @mod(w, 1_000_000);
+                    }
+                },
+                1 => { // position jitter up to ~0.6 mm
+                    reach.jitter += 1;
+                    const j = rnd.intRangeAtMost(i32, 1, 60);
+                    for (evs[0..n]) |*e| if (e.type == evdev.EV_ABS and (e.code == evdev.ABS_MT_POSITION_X or e.code == evdev.ABS_MT_POSITION_Y)) {
+                        e.value += rnd.intRangeAtMost(i32, -j, j);
+                    };
+                },
+                2 => { // drop one SYN_REPORT (not the last): two frames merge
+                    const at = rnd.uintLessThan(usize, n - 1);
+                    var i = at;
+                    while (i < n - 1 and !S.isSyn(evs[i])) : (i += 1) {}
+                    if (i < n - 1) {
+                        reach.syn_drop += 1;
+                        std.mem.copyForwards(evdev.InputEvent, evs[i .. n - 1], evs[i + 1 .. n]);
+                        n -= 1;
+                    }
+                },
+                3 => { // duplicate one SYN_REPORT: an empty frame
+                    if (n + 1 < evs.len) {
+                        var i = rnd.uintLessThan(usize, n);
+                        while (i < n and !S.isSyn(evs[i])) : (i += 1) {}
+                        if (i < n) {
+                            reach.syn_dup += 1;
+                            std.mem.copyBackwards(evdev.InputEvent, evs[i + 1 .. n + 1], evs[i..n]);
+                            n += 1;
+                        }
+                    }
+                },
+                else => { // reverse the slot order inside one multi-finger frame
+                    var end = rnd.uintLessThan(usize, n);
+                    while (end < n and !S.isSyn(evs[end])) : (end += 1) {}
+                    if (end < n) {
+                        var begin = end;
+                        while (begin > 0 and !S.isSyn(evs[begin - 1])) : (begin -= 1) {}
+                        if (S.reverseSlots(evs, &n, tmp, begin, end)) reach.slot_rev += 1;
+                    }
+                },
+            };
+        }
+
+        const tp_cfg: touchpad.Config = .{
+            .tap = rnd.boolean(),
+            .tap_button_map = if (rnd.boolean()) .lrm else .lmr,
+            .tap_drag = rnd.boolean(),
+            .drag_lock = switch (rnd.uintLessThan(u8, 3)) {
+                0 => .off,
+                1 => .timeout,
+                else => .sticky,
+            },
+            .dwt = true,
+            .three_finger_drag = rnd.boolean(),
+            .natural_scroll = rnd.boolean(),
+            .scroll_speed = 0.2 + rnd.float(f32) * 3.8,
+            .scroll_axis_lock = rnd.boolean(),
+        };
+        const speed = rnd.float(f32);
+
+        var mgr: evdev.EvdevManager = .{};
+        defer mgr.deinit();
+        var dev: evdev.EvdevDevice = .{
+            .kind = .touchpad,
+            .cal_x = .{ .min = tr.hdr.cal_x_min, .max = tr.hdr.cal_x_max, .res_per_mm = tr.hdr.cal_x_res },
+            .cal_y = .{ .min = tr.hdr.cal_y_min, .max = tr.hdr.cal_y_max, .res_per_mm = tr.hdr.cal_y_res },
+            .cal_major_res = tr.hdr.cal_major_res,
+            .cal_minor_res = tr.hdr.cal_minor_res,
+        };
+        dev.tp.width_mm = dev.cal_x.spanMm();
+        dev.tp.height_mm = dev.cal_y.spanMm();
+        const tp = mgr.addVirtualDevice(dev, "virtual:corpus").?;
+
+        // Largest gain (accel-gain's 30 px/mm times its 2.2 speed cap; scroll-gain's
+        // 23.8 px/mm times the top scroll speed, 4) over the pad's diagonal.
+        const diag_mm = std.math.hypot(dev.tp.width_mm, dev.tp.height_mm);
+        const bound: f32 = @max(30.0 * 2.2, 23.8 * 4.0) * diag_mm;
+
+        var held: [16]u32 = undefined;
+        var n_held: usize = 0;
+        var scrolling = false;
+        var holding = false;
+        var gesturing = false;
+        const Check = struct {
+            fn one(ev: evdev.EmittedEvent, b: f32, hd: *[16]u32, nh: *usize, sc: *bool, ho: *bool, ge: *bool, r: anytype) !void {
+                switch (ev) {
+                    .pointer_motion => |m| {
+                        r.motion += 1;
+                        try std.testing.expect(S.finite(m.dx) and S.finite(m.dy) and @abs(m.dx) <= b and @abs(m.dy) <= b);
+                    },
+                    .scroll => |s| {
+                        r.scroll += 1;
+                        try std.testing.expect(S.finite(s.dx) and S.finite(s.dy) and @abs(s.dx) <= b and @abs(s.dy) <= b);
+                        if (s.source == .finger and (s.dx != 0 or s.dy != 0)) sc.* = true;
+                    },
+                    .scroll_stop => sc.* = false,
+                    .hold_begin => {
+                        r.hold += 1;
+                        ho.* = true;
+                    },
+                    .hold_end => ho.* = false,
+                    .pinch => |p| {
+                        r.pinch += 1;
+                        try std.testing.expect(S.finite(p.scale_delta) and p.scale_delta > 0 and S.finite(p.dx_mm) and S.finite(p.dy_mm) and S.finite(p.rotation_deg));
+                        ge.* = true;
+                    },
+                    .swipe => |s| {
+                        r.swipe += 1;
+                        try std.testing.expect(S.finite(s.dx_mm) and S.finite(s.dy_mm));
+                        ge.* = true;
+                    },
+                    .gesture_end => ge.* = false,
+                    .pointer_button => |pb| {
+                        r.button += 1;
+                        const i = std.mem.indexOfScalar(u32, hd[0..nh.*], pb.button);
+                        if (pb.pressed) {
+                            // No double press of a held button.
+                            try std.testing.expect(i == null);
+                            hd[nh.*] = pb.button;
+                            nh.* += 1;
+                        } else {
+                            // No release of a button that is not down.
+                            const at = i orelse return error.ReleaseWithoutPress;
+                            hd[at] = hd[nh.* - 1];
+                            nh.* -= 1;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        };
+
+        var t_end: i64 = 0;
+        for (evs[0..n]) |ie| {
+            const now = ie.timeMs();
+            const nd = mgr.tickDeadlines(now, &out);
+            for (out[0..nd]) |ev| try Check.one(ev, bound, &held, &n_held, &scrolling, &holding, &gesturing, &reach);
+            const k = mgr.feedDeviceEvents(tp, &[1]evdev.InputEvent{ie}, tp_cfg, speed, tp_cfg.natural_scroll, &out);
+            for (out[0..k]) |ev| try Check.one(ev, bound, &held, &n_held, &scrolling, &holding, &gesturing, &reach);
+            t_end = @max(t_end, now);
+        }
+        // Every finger and button is up (touch_corpus.bb ends each trace so); let timers run out.
+        for ([_]i64{ 50, 400, 1500, 5000 }) |dt| {
+            const nd = mgr.tickDeadlines(t_end + dt, &out);
+            for (out[0..nd]) |ev| try Check.one(ev, bound, &held, &n_held, &scrolling, &holding, &gesturing, &reach);
+        }
+        if (n_held != 0) {
+            std.debug.print("corpus trace {d}: buttons still down: {any}\n", .{ ti, held[0..n_held] });
+            return error.ButtonStuckDown;
+        }
+        if (scrolling) return error.ScrollNeverStopped;
+        if (holding) return error.HoldNeverEnded;
+        if (gesturing) return error.GestureNeverEnded;
+
+        // reset: one finger slides 20 mm right (or left) in the pad's middle.
+        const dir_x: i32 = if (rnd.boolean()) 1 else -1;
+        const t0 = t_end + 6000;
+        const cx = @divTrunc(dev.cal_x.min + dev.cal_x.max, 2);
+        const cy = @divTrunc(dev.cal_y.min + dev.cal_y.max, 2);
+        var sum_dx: f32 = 0;
+        var sum_dy: f32 = 0;
+        for (0..22) |i| {
+            const t = t0 + @as(i64, @intCast(i)) * 10;
+            const sec = @divTrunc(t, 1000);
+            const usec = @mod(t, 1000) * 1000;
+            const lift = i == 21;
+            const x = cx + dir_x * @as(i32, @intCast(@min(i, 20))) * 95;
+            var raw: [9]evdev.InputEvent = undefined;
+            var m: usize = 0;
+            raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_SLOT, .value = 0 };
+            m += 1;
+            raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TRACKING_ID, .value = if (lift) -1 else 9000 };
+            m += 1;
+            if (!lift) {
+                raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_X, .value = x };
+                m += 1;
+                raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_POSITION_Y, .value = cy };
+                m += 1;
+                raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MAJOR, .value = 700 };
+                m += 1;
+                raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_ABS, .code = evdev.ABS_MT_TOUCH_MINOR, .value = 600 };
+                m += 1;
+            }
+            raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_KEY, .code = evdev.BTN_TOUCH, .value = if (lift) 0 else 1 };
+            m += 1;
+            raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_KEY, .code = evdev.BTN_TOOL_FINGER, .value = if (lift) 0 else 1 };
+            m += 1;
+            raw[m] = .{ .tv_sec = sec, .tv_usec = usec, .type = evdev.EV_SYN, .code = 0, .value = 0 };
+            m += 1;
+            const nd = mgr.tickDeadlines(t, &out);
+            const k = mgr.feedDeviceEvents(tp, raw[0..m], tp_cfg, speed, tp_cfg.natural_scroll, out[nd..]);
+            for (out[0 .. nd + k]) |ev| switch (ev) {
+                .pointer_motion => |mo| {
+                    sum_dx += mo.dx;
+                    sum_dy += mo.dy;
+                },
+                else => {
+                    std.debug.print("corpus trace {d}: a plain slide afterwards emitted {any}\n", .{ ti, ev });
+                    return error.StateLeakedPastLift;
+                },
+            };
+        }
+        // The pointer went the finger's way, mostly sideways.
+        if (!(sum_dx * @as(f32, @floatFromInt(dir_x)) > 20.0 and @abs(sum_dy) < @abs(sum_dx) * 0.25)) {
+            std.debug.print("corpus trace {d}: slide {d} moved ({d:.1},{d:.1})\n", .{ ti, dir_x, sum_dx, sum_dy });
+            return error.SlideAfterLiftWrong;
+        }
+    }
+    // Reach: the corpus exercised every output kind and every mutation.
+    if (sys.getenv("SEGEL_CORPUS_REPORT") != null) std.debug.print("touchpad corpus reach: {any}\n", .{reach});
+    try std.testing.expect(reach.motion > 0 and reach.scroll > 0 and reach.pinch > 0 and reach.swipe > 0 and reach.hold > 0 and reach.button > 0);
+    try std.testing.expect(reach.warp > 0 and reach.jitter > 0 and reach.syn_drop > 0 and reach.syn_dup > 0 and reach.slot_rev > 0);
+}

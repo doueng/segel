@@ -231,6 +231,9 @@ pub fn build(b: *std.Build) void {
     tmod.addOptions("native_options", test_native_opts);
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
+    // The touchpad corpus test reads SEGEL_TOUCH_CORPUS, which the cache does not
+    // hash: with it set, always run, so a cached skip never stands in for it.
+    if (b.graph.environ_map.get("SEGEL_TOUCH_CORPUS") != null) run_tests.has_side_effects = true;
     const test_step = b.step("test", "Zig unit and invariant tests, and that segel reaches into no other project");
     test_step.dependOn(&run_tests.step);
     // deps/snabb and deps/virke until pinned packages are pushed.

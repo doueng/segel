@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # segel verification gates:
-#   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI),
+#   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI,
+#      60 real ChromiumOS touchpad logs on the M1 pad, as recorded and mutated: bounded
+#      deltas, every button released, scrolls and gestures closed, a clean slide after),
 #      then that each checked-in Malm module (src/**/*_malm.zig) is what malm emit-module
 #      makes of its .malm, then the microbenchmarks' allocation check (bench/main.zig)
 #   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
@@ -185,7 +187,13 @@ if [ "${1:-}" = guix ]; then
 fi
 
 echo "== 1. Zig unit & invariant tests"
+# The touchpad corpus PBT replays real ChromiumOS touchpad logs (test/corpus)
+# rescaled to the M1 pad; test/touch_corpus.bb builds them into .evtrace files.
+SEGEL_TOUCH_CORPUS=$(mktemp -d /tmp/segel-touch-corpus-XXXXXX)
+export SEGEL_TOUCH_CORPUS
+snabb test/touch_corpus.bb build "$SEGEL_TOUCH_CORPUS"
 run_in_env zig build test
+rm -rf "$SEGEL_TOUCH_CORPUS"
 
 # build.zig's malm_modules: each generated module against a fresh malm
 # emit-module of its source (T503). malm is $MALM, else on PATH, else
