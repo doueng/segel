@@ -473,7 +473,7 @@ pub const OutputRenderer = struct {
         if (self.locked) {
             self.list.reset(self.width, self.height, lock_clear);
             const full: dl.Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(self.width), .h = @floatFromInt(self.height) };
-            if (wl.lockSurfaceIdx()) |sidx| self.list.addSurface(sidx, full, true, 0);
+            if (wl.lockSurfaceIdx()) |sidx| self.list.addSurface(sidx, full, if (wl.surfaceViewOf(sidx)) |v| v.uv() else .{ 0, 0, 1, 1 }, true, 0);
             return;
         }
         self.list.reset(self.width, self.height, self.clear);
@@ -516,7 +516,7 @@ pub const OutputRenderer = struct {
             const f = surfaceFrame(rect, view, s);
             var tree: [48]wl_server.TreeSurface = undefined;
             const tn = wl.surfaceTree(sidx, &tree);
-            for (tree[0..tn]) |t| if (!t.popup) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .has_alpha = true, .clip = rect });
+            for (tree[0..tn]) |t| if (!t.popup) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .uv = t.uv, .has_alpha = true, .clip = rect });
         }
         // Popups (menus, dropdowns) above every window, clipped to the output.
         for (wins) |w| {
@@ -528,7 +528,7 @@ pub const OutputRenderer = struct {
             const f = surfaceFrame(rect, wl_server.windowView(surf.current, surf.buf_w, surf.buf_h), s);
             var tree: [48]wl_server.TreeSurface = undefined;
             const tn = wl.surfaceTree(sidx, &tree);
-            for (tree[0..tn]) |t| if (t.popup) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .has_alpha = true, .clip = self.list.output() });
+            for (tree[0..tn]) |t| if (t.popup) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .uv = t.uv, .has_alpha = true, .clip = self.list.output() });
         }
         self.list.ui_shift = glass.ui_shift;
         if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas, glass.cards);

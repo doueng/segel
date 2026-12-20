@@ -290,6 +290,13 @@ chrome_click_rc=$?
 set -e
 if [ "$chrome_click_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_click_rc" -ne 0 ]; then exit "$chrome_click_rc"; fi
 
+echo "== 2f. Real Chrome omnibox dropdown (a subsurface showing a box of a taller buffer) is drawn at the size Chrome asks for"
+set +e
+run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/chrome_omnibox_e2e.bb
+chrome_omnibox_rc=$?
+set -e
+if [ "$chrome_omnibox_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_omnibox_rc" -ne 0 ]; then exit "$chrome_omnibox_rc"; fi
+
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
 run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
 

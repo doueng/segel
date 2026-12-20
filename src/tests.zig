@@ -4635,7 +4635,7 @@ test "native render: DrawList clipping, capacity and SoftRaster coverage" {
 
     // A texture command whose texture is missing is skipped, not drawn.
     list.reset(8, 8, .{ .a = 1 });
-    list.addSurface(3, .{ .w = 8, .h = 8 }, false, 0);
+    list.addSurface(3, .{ .w = 8, .h = 8 }, .{ 0, 0, 1, 1 }, false, 0);
     try std.testing.expectEqual(@as(usize, 1), dl.rasterize(&list, &t, .{}, null).skipped);
 }
 
@@ -8615,6 +8615,216 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
     try std.testing.expect(offset_cases > cfg.cases / 10);
     try std.testing.expect(viewport_cases > cfg.cases / 10);
     try std.testing.expect(source_cases > cfg.cases / 20);
+}
+
+test "every subsurface and popup shows its viewport source box, at its destination size, wherever it hangs" {
+    // Chrome's omnibox dropdown is a subsurface that shows a box of a taller
+    // buffer (wp_viewport set_source) while its list grows and shrinks; a
+    // draw path that ignores the box squeezes the whole buffer into the
+    // destination. Oracle: a model of wp_viewport and wl_surface.set_buffer_scale
+    // (not wl_server.surfaceView): each surface's pixels encode which surface
+    // and which buffer pixel they are, OutputRenderer.composeWith draws a
+    // toplevel with a random tree of subsurfaces and popups, and every pixel
+    // sampled inside a child's box must decode to that child (or one drawn
+    // above it) at the buffer pixel the model maps the point to.
+    const wl_server = @import("native/wl_server.zig");
+    const dl = @import("native/draw_list.zig");
+    const native_comp = @import("hal/native_compositor.zig");
+    const sgtg2_pool = @import("render/sgtg2_pool.zig");
+    const cfg = TestCfg.init("tree-viewport", "SEGEL_TREE_VIEWPORT_SEED", 647, "SEGEL_TREE_VIEWPORT_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const gpa = std.testing.allocator;
+    const wl = try gpa.create(wl_server.NativeWaylandServer);
+    defer gpa.destroy(wl);
+    wl.* = .{};
+    const pool = try gpa.create(sgtg2_pool.Sgtg2Pool);
+    defer gpa.destroy(pool);
+    pool.* = .{};
+    const r = try gpa.create(native_comp.OutputRenderer);
+    defer gpa.destroy(r);
+    r.* = .{};
+    const OUT = 320;
+    var cmds: [24]dl.Cmd = undefined;
+    const out_px = try gpa.alloc(u32, OUT * OUT);
+    defer gpa.free(out_px);
+    const MAXC = 4;
+    const MAXB = 400;
+    var bufs: [MAXC + 1][]u32 = undefined;
+    for (&bufs) |*b| b.* = try gpa.alloc(u32, MAXB * MAXB);
+    defer for (bufs) |b| gpa.free(b);
+    const Mode = enum { whole, viewport, source_box, source_only };
+    // The model's child: its box in the toplevel surface (logical), and how
+    // a point dx, dy into it maps to its buffer: u = u0 + dx * ku.
+    const Child = struct { x: i32, y: i32, w: i32, h: i32, popup: bool, parent: u16, mode: Mode, u0: f32, v0: f32, ku: f32, kv: f32, bw: i32, bh: i32 };
+    const scales = [_]f32{ 1.0, 1.25, 1.5, 1.6, 2.0 };
+    var reach: struct { checked: [4]usize = .{ 0, 0, 0, 0 }, popup: usize = 0, nested: usize = 0 } = .{};
+    const TL: u16 = MAXC; // the toplevel's surface slot
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        for (wl.surfaces[0 .. MAXC + 1]) |*s| s.* = .{};
+        for (wl.subsurfaces[0..MAXC]) |*s| s.* = .{};
+        for (wl.popups[0..MAXC]) |*p| p.* = .{};
+        wl.toplevels[0] = .{ .used = true, .surface_idx = TL };
+        const s = scales[rnd.uintLessThan(usize, scales.len)];
+        const lout: i32 = @intFromFloat(@floor(@as(f32, OUT) / s));
+        // The toplevel: a window inside its surface (a shadow inset, as Chrome's 10).
+        const insets = [_]i32{ 0, 0, 1, 10 };
+        const gx = insets[rnd.uintLessThan(usize, insets.len)];
+        const gy = insets[rnd.uintLessThan(usize, insets.len)];
+        const slot_x = rnd.intRangeAtMost(i32, 0, 10);
+        const slot_y = rnd.intRangeAtMost(i32, 0, 10);
+        const gw = rnd.intRangeAtMost(i32, 30, @min(lout - slot_x - 1, MAXB - 2 * gx));
+        const gh = rnd.intRangeAtMost(i32, 30, @min(lout - slot_y - 1, MAXB - 2 * gy));
+        const tw = gw + 2 * gx;
+        const th = gh + 2 * gy;
+        wl.surfaces[TL] = .{ .used = true, .buf_w = tw, .buf_h = th, .current = .{ .has_window_geom = true, .window_geom = .{ .x = gx, .y = gy, .w = gw, .h = gh } } };
+        for (0..@intCast(tw * th)) |i| bufs[TL][i] = 0xFF000000 | (@as(u32, TL) << 21);
+        // Children: subsurfaces of the toplevel or of each other, and popups
+        // of the toplevel or of a popup, each inside the window.
+        const n = rnd.intRangeAtMost(usize, 1, MAXC);
+        var kids: [MAXC]Child = undefined;
+        for (0..n) |ci| {
+            const cw = rnd.intRangeAtMost(i32, 4, @min(80, gw));
+            const ch = rnd.intRangeAtMost(i32, 4, @min(80, gh));
+            const ax = gx + rnd.intRangeAtMost(i32, 0, gw - cw);
+            const ay = gy + rnd.intRangeAtMost(i32, 0, gh - ch);
+            const popup = rnd.uintLessThan(u8, 3) == 0;
+            // A parent among earlier children of the same kind, else the toplevel.
+            var parent: u16 = TL;
+            if (ci > 0 and rnd.boolean()) {
+                const pi = rnd.uintLessThan(usize, ci);
+                if (kids[pi].popup == popup) parent = @intCast(pi);
+            }
+            if (parent != TL) reach.nested += 1;
+            if (popup) reach.popup += 1;
+            const mode = rnd.enumValue(Mode);
+            var st: wl_server.SurfaceState = .{};
+            var c: Child = .{ .x = ax, .y = ay, .w = cw, .h = ch, .popup = popup, .parent = parent, .mode = mode, .u0 = 0, .v0 = 0, .ku = 1, .kv = 1, .bw = cw, .bh = ch };
+            switch (mode) {
+                .whole => {
+                    st.buffer_scale = rnd.intRangeAtMost(i32, 1, 2);
+                    c.bw = cw * st.buffer_scale;
+                    c.bh = ch * st.buffer_scale;
+                    c.ku = @floatFromInt(st.buffer_scale);
+                    c.kv = c.ku;
+                },
+                .viewport, .source_box => {
+                    // Buffer pixels at the output's scale, as Chrome draws.
+                    const sw: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(cw)) * s));
+                    const sh: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(ch)) * s));
+                    st.viewport_dst_w = cw;
+                    st.viewport_dst_h = ch;
+                    c.ku = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(cw));
+                    c.kv = @as(f32, @floatFromInt(sh)) / @as(f32, @floatFromInt(ch));
+                    c.bw = sw;
+                    c.bh = sh;
+                    if (mode == .source_box) {
+                        // A box of a larger buffer, from its corner or inside it (24.8 fixed: quarters).
+                        const qx = if (rnd.boolean()) 0 else rnd.intRangeAtMost(i32, 1, 40);
+                        const qy = if (rnd.boolean()) 0 else rnd.intRangeAtMost(i32, 1, 40);
+                        c.u0 = @as(f32, @floatFromInt(qx)) / 4.0;
+                        c.v0 = @as(f32, @floatFromInt(qy)) / 4.0;
+                        c.bw = sw + @divTrunc(qx + 3, 4) + rnd.intRangeAtMost(i32, 0, sw);
+                        c.bh = sh + @divTrunc(qy + 3, 4) + rnd.intRangeAtMost(i32, 0, sh);
+                        st.viewport_src = .{ qx * 64, qy * 64, sw * 256, sh * 256 };
+                    }
+                },
+                .source_only => {
+                    // No destination: the surface is the source box's size.
+                    const qx = rnd.intRangeAtMost(i32, 0, 40);
+                    const qy = rnd.intRangeAtMost(i32, 0, 40);
+                    c.u0 = @as(f32, @floatFromInt(qx)) / 4.0;
+                    c.v0 = @as(f32, @floatFromInt(qy)) / 4.0;
+                    c.bw = cw + @divTrunc(qx + 3, 4) + rnd.intRangeAtMost(i32, 0, cw);
+                    c.bh = ch + @divTrunc(qy + 3, 4) + rnd.intRangeAtMost(i32, 0, ch);
+                    st.viewport_src = .{ qx * 64, qy * 64, cw * 256, ch * 256 };
+                },
+            }
+            if (c.bw > MAXB or c.bh > MAXB) {
+                // Too big for the pixel code: draw it whole instead.
+                st = .{};
+                c = .{ .x = ax, .y = ay, .w = cw, .h = ch, .popup = popup, .parent = parent, .mode = .whole, .u0 = 0, .v0 = 0, .ku = 1, .kv = 1, .bw = cw, .bh = ch };
+            }
+            kids[ci] = c;
+            const idx: u16 = @intCast(ci);
+            wl.surfaces[idx] = .{ .used = true, .buf_w = c.bw, .buf_h = c.bh, .current = st };
+            const ubw: u32 = @intCast(c.bw);
+            for (0..@intCast(c.bh)) |y| for (0..ubw) |x| {
+                bufs[idx][y * ubw + x] = 0xFF000000 | (@as(u32, idx) << 21) | (@as(u32, @intCast(y)) << 10) | @as(u32, @intCast(x));
+            };
+            // The protocol's offsets: a subsurface from its parent surface's
+            // corner; a popup from its parent's window geometry (the toplevel's).
+            const px: i32 = if (parent == TL) (if (popup) gx else 0) else kids[parent].x;
+            const py: i32 = if (parent == TL) (if (popup) gy else 0) else kids[parent].y;
+            if (popup) {
+                wl.popups[ci] = .{ .used = true, .configured = true, .surface_idx = idx, .parent_surface_idx = parent, .x = ax - px, .y = ay - py };
+            } else {
+                wl.subsurfaces[ci] = .{ .used = true, .surface_idx = idx, .parent_surface_idx = parent, .x = ax - px, .y = ay - py };
+            }
+        }
+        r.width = OUT;
+        r.height = OUT;
+        r.list = dl.DrawList.init(&cmds, OUT, OUT, .{ .a = 1 });
+        const win: scene_mod.PlacedWindow = .{ .win_id = 1, .x = slot_x, .y = slot_y, .w = gw, .h = gh };
+        r.composeWith(wl, pool, &.{win}, s, 0, .{}, null, .{});
+        const Ctx = struct {
+            bufs: *const [MAXC + 1][]u32,
+            wl: *const wl_server.NativeWaylandServer,
+            fn lookup(ctx: ?*anyopaque, src: dl.TexSource) ?dl.SoftImage {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                const idx = switch (src) {
+                    .surface => |i| i,
+                    else => return null,
+                };
+                if (idx > MAXC) return null;
+                const sf = self.wl.surfaces[idx];
+                const w: u32 = @intCast(sf.buf_w);
+                const h: u32 = @intCast(sf.buf_h);
+                return .{ .pixels = self.bufs[idx][0 .. w * h], .width = w, .height = h, .stride_px = w, .has_alpha = false };
+            }
+        };
+        var ctx: Ctx = .{ .bufs = &bufs, .wl = wl };
+        const target: dl.SoftTarget = .{ .pixels = out_px, .width = OUT, .height = OUT, .stride_px = OUT };
+        _ = dl.rasterize(&r.list, &target, .{ .ctx = @ptrCast(&ctx), .lookup = Ctx.lookup }, null);
+        // The toplevel surface's corner on the output, logical.
+        const ox: f32 = @floatFromInt(slot_x - gx);
+        const oy: f32 = @floatFromInt(slot_y - gy);
+        for (kids[0..n], 0..) |c, ci| {
+            const x0 = (ox + @as(f32, @floatFromInt(c.x))) * s;
+            const y0 = (oy + @as(f32, @floatFromInt(c.y))) * s;
+            const pw = @as(f32, @floatFromInt(c.w)) * s;
+            const ph = @as(f32, @floatFromInt(c.h)) * s;
+            if (pw < 3 or ph < 3) continue;
+            for (0..8) |_| {
+                const qx: u32 = @intFromFloat(@floor(x0 + 1 + rnd.float(f32) * (pw - 2)));
+                const qy: u32 = @intFromFloat(@floor(y0 + 1 + rnd.float(f32) * (ph - 2)));
+                if (qx >= OUT or qy >= OUT) continue;
+                const got = target.at(qx, qy);
+                const sid = (got >> 21) & 7;
+                // A child is drawn over its toplevel: never the toplevel inside its box.
+                try std.testing.expect(sid != TL);
+                if (sid != ci) continue; // another child drawn above it
+                const bx: f32 = @floatFromInt(got & 0x3FF);
+                const by: f32 = @floatFromInt((got >> 10) & 0x7FF);
+                // The model: the pixel's centre, logical from the child's corner, to the buffer.
+                const dx = (@as(f32, @floatFromInt(qx)) + 0.5) / s - ox - @as(f32, @floatFromInt(c.x));
+                const dy = (@as(f32, @floatFromInt(qy)) + 0.5) / s - oy - @as(f32, @floatFromInt(c.y));
+                const u = c.u0 + dx * c.ku;
+                const v = c.v0 + dy * c.kv;
+                if (@abs(bx + 0.5 - u) > 1.01 or @abs(by + 0.5 - v) > 1.01) {
+                    std.debug.print("case {d} child {d} {s} popup={} scale {d}: pixel ({d},{d}) shows buffer ({d},{d}), model ({d:.2},{d:.2})\n", .{ case, ci, @tagName(c.mode), c.popup, s, qx, qy, bx, by, u, v });
+                    return error.TestUnexpectedResult;
+                }
+                reach.checked[@intFromEnum(c.mode)] += 1;
+            }
+        }
+    }
+    // Reach: every way a surface sizes its buffer was checked, a box of a
+    // larger buffer (Chrome's dropdown) most of all, in popups and nested trees.
+    for (reach.checked) |k| try std.testing.expect(k > cfg.cases);
+    try std.testing.expect(reach.popup > cfg.cases / 4);
+    try std.testing.expect(reach.nested > cfg.cases / 4);
 }
 
 test "xdg popup placement: slide keeps a fitting menu on the output, flip mirrors it about its anchor, no adjustment keeps the asked box" {

@@ -400,6 +400,8 @@ pub const TreeSurface = struct {
     popup: bool,
     /// Its popup's index (popups only).
     popup_idx: u16 = 0,
+    /// The part of its buffer it shows (surfaceView's texture coordinates).
+    uv: [4]f32 = .{ 0, 0, 1, 1 },
 };
 
 pub const SurfaceState = struct {
@@ -460,15 +462,17 @@ pub const WindowView = struct {
     }
 };
 
-/// The WindowView of a surface whose current state is ST with a BUF_W x
-/// BUF_H buffer, or null before it has one.
-pub fn windowView(st: SurfaceState, buf_w: i32, buf_h: i32) ?WindowView {
+/// What a surface whose current state is ST shows of its BUF_W x BUF_H
+/// buffer, as a view of the whole surface: its logical size and its
+/// wp_viewport source box as texture coordinates. Null before it has a
+/// buffer. Every draw of a surface goes through this: Chrome shows a box of
+/// a larger buffer while it resizes (it keeps the old one), and its omnibox
+/// dropdown is a subsurface that does so as its list grows and shrinks.
+pub fn surfaceView(st: SurfaceState, buf_w: i32, buf_h: i32) ?WindowView {
     if (buf_w <= 0 or buf_h <= 0) return null;
     const bs: f32 = @floatFromInt(@max(st.buffer_scale, 1));
     // The buffer in surface units before the viewport (wp_viewport: the
     // source box is in these), and the source box, or all of it when unset.
-    // Chrome shows a box of a larger buffer while it resizes (it keeps the
-    // old one); drawing the whole buffer squeezed the page under the pointer.
     const lw = @as(f32, @floatFromInt(buf_w)) / bs;
     const lh = @as(f32, @floatFromInt(buf_h)) / bs;
     const has_src = st.viewport_src[2] > 0 and st.viewport_src[3] > 0 and st.viewport_src[0] >= 0 and st.viewport_src[1] >= 0;
@@ -480,10 +484,19 @@ pub fn windowView(st: SurfaceState, buf_w: i32, buf_h: i32) ?WindowView {
     // No destination size: the surface is the source box's size.
     const sw: f32 = if (st.viewport_dst_w > 0) @floatFromInt(st.viewport_dst_w) else src_w;
     const sh: f32 = if (st.viewport_dst_h > 0) @floatFromInt(st.viewport_dst_h) else src_h;
-    const full: WindowView = .{ .x = 0, .y = 0, .w = sw, .h = sh, .sw = sw, .sh = sh, .u0 = src_x / lw, .v0 = src_y / lh, .du = src_w / lw, .dv = src_h / lh };
+    return .{ .x = 0, .y = 0, .w = sw, .h = sh, .sw = sw, .sh = sh, .u0 = src_x / lw, .v0 = src_y / lh, .du = src_w / lw, .dv = src_h / lh };
+}
+
+/// The WindowView of a surface whose current state is ST with a BUF_W x
+/// BUF_H buffer (its window geometry's part of surfaceView), or null before
+/// it has one.
+pub fn windowView(st: SurfaceState, buf_w: i32, buf_h: i32) ?WindowView {
+    const full = surfaceView(st, buf_w, buf_h) orelse return null;
     if (!st.has_window_geom or st.window_geom.w <= 0 or st.window_geom.h <= 0) return full;
     // The geometry is clipped to the surface (xdg-shell: it is the window's
     // part of the surface; a larger one says nothing more).
+    const sw = full.sw;
+    const sh = full.sh;
     const x0 = std.math.clamp(@as(f32, @floatFromInt(st.window_geom.x)), 0, sw);
     const y0 = std.math.clamp(@as(f32, @floatFromInt(st.window_geom.y)), 0, sh);
     const x1 = std.math.clamp(@as(f32, @floatFromInt(st.window_geom.x + st.window_geom.w)), 0, sw);
@@ -1964,14 +1977,18 @@ pub const NativeWaylandServer = struct {
         _ = cl.flushTx();
     }
 
-    /// Surface `idx`'s size, logical: its viewport, else its buffer over its scale.
-    pub fn surfaceLogicalSize(self: *const NativeWaylandServer, idx: u16) [2]i32 {
-        if (idx >= self.surfaces.len or !self.surfaces[idx].used) return .{ 0, 0 };
+    /// Surface `idx`'s surfaceView: null when it has no buffer.
+    pub fn surfaceViewOf(self: *const NativeWaylandServer, idx: u16) ?WindowView {
+        if (idx >= self.surfaces.len or !self.surfaces[idx].used) return null;
         const s = &self.surfaces[idx];
-        const sc = @max(s.current.buffer_scale, 1);
-        const w = if (s.current.viewport_dst_w > 0) s.current.viewport_dst_w else @divTrunc(s.buf_w, sc);
-        const h = if (s.current.viewport_dst_h > 0) s.current.viewport_dst_h else @divTrunc(s.buf_h, sc);
-        return .{ w, h };
+        return surfaceView(s.current, s.buf_w, s.buf_h);
+    }
+
+    /// Surface `idx`'s size, logical: its viewport's destination, else its
+    /// source box, else its buffer over its scale.
+    pub fn surfaceLogicalSize(self: *const NativeWaylandServer, idx: u16) [2]i32 {
+        const v = self.surfaceViewOf(idx) orelse return .{ 0, 0 };
+        return .{ @intFromFloat(@floor(v.sw)), @intFromFloat(@floor(v.sh)) };
     }
 
     /// Surface `idx`'s xdg window geometry origin (0,0 when it set none).
@@ -2037,7 +2054,8 @@ pub const NativeWaylandServer = struct {
                 if (n >= out.len) return n;
                 const sz = self.surfaceLogicalSize(pp.surface_idx);
                 if (sz[0] <= 0 or sz[1] <= 0) continue;
-                out[n] = .{ .surface_idx = pp.surface_idx, .x = off.x, .y = off.y, .w = sz[0], .h = sz[1], .popup = true, .popup_idx = @intCast(pi) };
+                const uv = self.surfaceViewOf(pp.surface_idx).?.uv();
+                out[n] = .{ .surface_idx = pp.surface_idx, .x = off.x, .y = off.y, .w = sz[0], .h = sz[1], .popup = true, .popup_idx = @intCast(pi), .uv = uv };
                 n += 1;
                 n = self.appendSubsurfaces(pp.surface_idx, root, true, @intCast(pi), out, n, 0);
             }
@@ -2066,7 +2084,8 @@ pub const NativeWaylandServer = struct {
             if (off.root != root) continue;
             const sz = self.surfaceLogicalSize(ss.surface_idx);
             if (sz[0] > 0 and sz[1] > 0) {
-                out[n] = .{ .surface_idx = ss.surface_idx, .x = off.x, .y = off.y, .w = sz[0], .h = sz[1], .popup = popup, .popup_idx = popup_idx };
+                const uv = self.surfaceViewOf(ss.surface_idx).?.uv();
+                out[n] = .{ .surface_idx = ss.surface_idx, .x = off.x, .y = off.y, .w = sz[0], .h = sz[1], .popup = popup, .popup_idx = popup_idx, .uv = uv };
                 n += 1;
             }
             n = self.appendSubsurfaces(ss.surface_idx, root, popup, popup_idx, out, n, depth + 1);
@@ -2216,6 +2235,8 @@ pub const NativeWaylandServer = struct {
             hotspot_y: i32,
             logical_w: f32,
             logical_h: f32,
+            /// The part of its buffer it shows (surfaceView).
+            uv: [4]f32 = .{ 0, 0, 1, 1 },
             commit_count: u64,
         },
     };
@@ -2232,26 +2253,16 @@ pub const NativeWaylandServer = struct {
         if (self.cursorHiddenBy(c)) return .hidden;
         if (self.cursor_mode == .surface and self.cursor_surface_client != null and self.cursor_surface_client.? == c) {
             if (self.cursor_surface_idx) |sidx| {
-                if (sidx < self.surfaces.len and self.surfaces[sidx].used) {
-                    const s = &self.surfaces[sidx];
-                    if (s.buf_w > 0 and s.buf_h > 0) {
-                        const lw: f32 = if (s.current.viewport_dst_w > 0)
-                            @floatFromInt(s.current.viewport_dst_w)
-                        else
-                            @as(f32, @floatFromInt(s.buf_w)) / @as(f32, @floatFromInt(@max(s.current.buffer_scale, 1)));
-                        const lh: f32 = if (s.current.viewport_dst_h > 0)
-                            @floatFromInt(s.current.viewport_dst_h)
-                        else
-                            @as(f32, @floatFromInt(s.buf_h)) / @as(f32, @floatFromInt(@max(s.current.buffer_scale, 1)));
-                        return .{ .surface = .{
-                            .surface_idx = sidx,
-                            .hotspot_x = self.cursor_hotspot_x,
-                            .hotspot_y = self.cursor_hotspot_y,
-                            .logical_w = lw,
-                            .logical_h = lh,
-                            .commit_count = s.commit_count,
-                        } };
-                    }
+                if (self.surfaceViewOf(sidx)) |v| {
+                    return .{ .surface = .{
+                        .surface_idx = sidx,
+                        .hotspot_x = self.cursor_hotspot_x,
+                        .hotspot_y = self.cursor_hotspot_y,
+                        .logical_w = v.sw,
+                        .logical_h = v.sh,
+                        .uv = v.uv(),
+                        .commit_count = self.surfaces[sidx].commit_count,
+                    } };
                 }
             }
         }

@@ -1157,7 +1157,7 @@ pub const Compositor = struct {
                 const y = @round((self.nc.cursor_y - @as(f32, @floatFromInt(cs.hotspot_y))) * scale);
                 const w = @max(1.0, @round(cs.logical_w * scale));
                 const h = @max(1.0, @round(cs.logical_h * scale));
-                list.addCursorSurface(cs.surface_idx, .{ .x = x, .y = y, .w = w, .h = h });
+                list.addCursorSurface(cs.surface_idx, .{ .x = x, .y = y, .w = w, .h = h }, cs.uv);
             },
         }
     }

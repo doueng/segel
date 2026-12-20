@@ -309,9 +309,10 @@ pub const DrawList = struct {
         self.push(.{ .glass = g });
     }
 
-    /// A mapped Wayland surface's last committed buffer, scaled into `win`.
-    pub fn addSurface(self: *DrawList, surface_idx: u16, win: Rect, has_alpha: bool, radius: f32) void {
-        self.addTexture(.{ .src = .{ .surface = surface_idx }, .rect = win, .has_alpha = has_alpha, .radius = radius, .clip = win });
+    /// The part `uv` of a mapped Wayland surface's last committed buffer
+    /// (wl_server.surfaceView), scaled into `win`.
+    pub fn addSurface(self: *DrawList, surface_idx: u16, win: Rect, uv: [4]f32, has_alpha: bool, radius: f32) void {
+        self.addTexture(.{ .src = .{ .surface = surface_idx }, .rect = win, .uv = uv, .has_alpha = has_alpha, .radius = radius, .clip = win });
     }
 
     /// Built-in macOS Retina cursor shape (`wp_cursor_shape_v1` 1..34) centered on
@@ -329,11 +330,13 @@ pub const DrawList = struct {
     }
 
     /// Client-supplied cursor surface (`wl_pointer.set_cursor`), already positioned
-    /// in physical pixels with its hotspot aligned to the pointer.
-    pub fn addCursorSurface(self: *DrawList, surface_idx: u16, rect: Rect) void {
+    /// in physical pixels with its hotspot aligned to the pointer, showing
+    /// part `uv` of its buffer (wl_server.surfaceView).
+    pub fn addCursorSurface(self: *DrawList, surface_idx: u16, rect: Rect, uv: [4]f32) void {
         self.addTexture(.{
             .src = .{ .surface = surface_idx },
             .rect = rect,
+            .uv = uv,
             .has_alpha = true,
             .clip = self.output(),
         });
