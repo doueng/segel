@@ -5946,6 +5946,140 @@ test "wl_server: xdg-output gives grim and slurp the output's logical box before
     try std.testing.expect(reach.old_output > 0);
 }
 
+test "wl_server: every event speaks its object's bound version (slurp aborted on wl_seat.name, so Cmd+Shift+I did nothing)" {
+    // Promise: a client only gets the events that exist at the version it
+    // bound (libwayland-client aborts the whole client on any other:
+    // slurp binds wl_seat v1 and died on wl_seat.name, from v2), and a
+    // child object speaks its parent's version (wl_surface its
+    // wl_compositor's, xdg_toplevel its xdg_wm_base's). Oracle: each
+    // interface's event `since` list, copied from the protocol XML.
+    // Swarm per case: the bound versions of wl_seat, wl_compositor,
+    // xdg_wm_base and wl_output, then a random run of keyboard and pointer
+    // traffic (enter, keys, modifiers, motion, buttons, axis bundles and
+    // stops, frames); and one queueTx batch of random events to those
+    // objects, which must come out as exactly the speakable ones in order.
+    const G = WlT.wl_server.GlobalId;
+    const W = WlT.W;
+    const cfg = TestCfg.init("event-since", "SEGEL_SINCE_SEED", 0x646a, "SEGEL_SINCE_CASES", 200);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const r = prng.random();
+    // Event `since` per opcode (wayland.xml 1.23, xdg-shell.xml 6).
+    const seat_since = [_]u32{ 1, 2 };
+    const pointer_since = [_]u32{ 1, 1, 1, 1, 1, 5, 5, 5, 5, 8, 9 };
+    const keyboard_since = [_]u32{ 1, 1, 1, 1, 1, 4 };
+    const surface_since = [_]u32{ 1, 1, 6, 6 };
+    const output_since = [_]u32{ 1, 1, 2, 2, 4, 4 };
+    const toplevel_since = [_]u32{ 1, 1, 4, 5 };
+    const xdg_surface_since = [_]u32{1};
+    const Obj = struct { id: u32, ver: u32, since: []const u32 };
+    var reach = struct { name_sent: usize = 0, name_withheld: usize = 0, dropped_live: usize = 0, frames_v5: usize = 0, batch_dropped: usize = 0 }{};
+    var msgs: [256]WlT.Msg = undefined;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var t = try WlT.init();
+        defer t.deinit();
+        const sv = r.intRangeAtMost(u32, 1, 9);
+        const cv = r.intRangeAtMost(u32, 1, 6);
+        const wv = r.intRangeAtMost(u32, 1, 6);
+        const ov = r.intRangeAtMost(u32, 1, 4);
+        errdefer std.debug.print("event-since case {d}: seat v{d} compositor v{d} wm_base v{d} output v{d}\n", .{ case, sv, cv, wv, ov });
+        const a = try t.connect();
+        const ci = t.cis[a];
+        t.bind(a, G.seat, "wl_seat", sv, 4);
+        t.bind(a, G.compositor, "wl_compositor", cv, 5);
+        t.bind(a, G.xdg_wm_base, "xdg_wm_base", wv, 6);
+        t.bind(a, G.output, "wl_output", ov, 7);
+        t.req(a, 4, 0, &.{8}); // get_pointer
+        t.req(a, 4, 1, &.{9}); // get_keyboard
+        t.req(a, 5, 0, &.{10}); // create_surface
+        t.req(a, 6, 2, &.{ 11, 10 }); // get_xdg_surface
+        t.req(a, 11, 1, &.{12}); // get_toplevel
+        t.req(a, 10, 6, &.{}); // commit
+        t.step();
+        const objs = [_]Obj{
+            .{ .id = 4, .ver = sv, .since = &seat_since },
+            .{ .id = 7, .ver = ov, .since = &output_since },
+            .{ .id = 8, .ver = sv, .since = &pointer_since },
+            .{ .id = 9, .ver = sv, .since = &keyboard_since },
+            .{ .id = 10, .ver = cv, .since = &surface_since },
+            .{ .id = 11, .ver = wv, .since = &xdg_surface_since },
+            .{ .id = 12, .ver = wv, .since = &toplevel_since },
+        };
+        // Children speak their parent's version.
+        const cl = &t.srv.clients[ci];
+        for (objs) |o| try std.testing.expectEqual(o.ver, (cl.findObj(o.id) orelse return error.NoObject).version);
+        const n = t.drain(a, &msgs);
+        if (WlT.find(msgs[0..n], 4, 1) != null) reach.name_sent += 1 else reach.name_withheld += 1;
+        try std.testing.expectEqual(sv >= 2, WlT.find(msgs[0..n], 4, 1) != null);
+        // Random input traffic to the surface.
+        var total = n;
+        for (0..r.intRangeAtMost(usize, 1, 24)) |_| {
+            const tm = r.int(u32);
+            switch (r.uintLessThan(u8, 8)) {
+                0 => t.srv.sendKeyboardEnter(ci, 10, &.{}),
+                1 => t.srv.sendKeyboardKey(ci, tm, r.intRangeAtMost(u32, 1, 120), r.boolean()),
+                2 => t.srv.sendKeyboardModifiers(ci, r.int(u4), 0, r.int(u2), 0),
+                3 => t.srv.sendPointerEnter(ci, 10, 5, 5),
+                4 => t.srv.sendPointerMotion(ci, tm, r.float(f32) * 100, r.float(f32) * 100),
+                5 => t.srv.sendPointerButton(ci, tm, 0x110 + r.uintLessThan(u32, 3), r.boolean()),
+                6 => t.srv.sendPointerAxisBundle(ci, tm, r.uintLessThan(u32, 4), r.boolean(), r.float(f32) * 10 - 5, r.float(f32) * 10 - 5, r.intRangeAtMost(i32, -240, 240), r.intRangeAtMost(i32, -240, 240)),
+                else => {
+                    t.srv.sendPointerAxisStopBundle(ci, tm, r.uintLessThan(u32, 4), r.boolean(), r.boolean());
+                    t.srv.sendPointerFrame(ci);
+                },
+            }
+            _ = cl.flushTx();
+            total += t.drain(a, msgs[total..]);
+            if (total > msgs.len - 64) {
+                for (msgs[0..total]) |*m| try speaks(&objs, m);
+                WlT.closeFds(msgs[0..total]);
+                total = 0;
+            }
+        }
+        for (msgs[0..total]) |*m| try speaks(&objs, m);
+        WlT.closeFds(msgs[0..total]);
+        if (sv >= 5) reach.frames_v5 += 1;
+        // One batch of random events through queueTx.
+        var batch: [4096]u8 = undefined;
+        var want: [4096]u8 = undefined;
+        var blen: usize = 0;
+        var wlen: usize = 0;
+        for (0..r.intRangeAtMost(usize, 1, 40)) |_| {
+            const o = objs[r.uintLessThan(usize, objs.len)];
+            const op: u16 = @intCast(r.uintLessThan(usize, o.since.len));
+            var w: W = .{};
+            for (0..r.uintLessThan(usize, 4)) |_| w.putU32(r.int(u32));
+            const bytes = w.finish(o.id, op);
+            @memcpy(batch[blen .. blen + bytes.len], bytes);
+            blen += bytes.len;
+            if (o.ver >= o.since[op]) {
+                @memcpy(want[wlen .. wlen + bytes.len], bytes);
+                wlen += bytes.len;
+            } else reach.batch_dropped += 1;
+        }
+        _ = cl.flushTx();
+        const before = cl.tx_len;
+        cl.queueTx(batch[0..blen]);
+        try std.testing.expectEqualSlices(u8, want[0..wlen], cl.tx_buf[before..cl.tx_len]);
+        if (sv < 5) reach.dropped_live += 1;
+    }
+    errdefer std.debug.print("event-since reach: {any}\n", .{reach});
+    try std.testing.expect(reach.name_sent > 0);
+    try std.testing.expect(reach.name_withheld > 0);
+    try std.testing.expect(reach.frames_v5 > 0);
+    try std.testing.expect(reach.dropped_live > 0);
+    try std.testing.expect(reach.batch_dropped > 0);
+}
+
+fn speaks(objs: anytype, m: *const WlT.Msg) !void {
+    for (objs) |o| if (o.id == m.obj) {
+        if (m.op >= o.since.len or o.ver < o.since[m.op]) {
+            std.debug.print("event {d}.{d} sent to a v{d} object\n", .{ m.obj, m.op, o.ver });
+            return error.EventNewerThanBoundVersion;
+        }
+    };
+}
+
 test "wl_server: session lock locks, refuses a second locker, survives the locker's death, unlocks" {
     var t = try WlT.init();
     defer t.deinit();
@@ -7247,6 +7381,19 @@ test "wl_server: a hidden window's frame callbacks wait until it shows, unless i
     t.step();
     n = t.drain(a, &msgs);
     try std.testing.expect(WlT.find(msgs[0..n], 52, 0) != null);
+    // A callback held before a new size comes is released by that configure:
+    // the client waits on it to draw, so a size given ahead (Cmd+I's stashed
+    // popup) was drawn only once the window showed, a frame late.
+    t.req(a, 11, 4, &.{t.srv.toplevels[tl_idx].last_configure_serial}); // ack
+    t.req(a, 10, 3, &.{53});
+    t.req(a, 10, 6, &.{});
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 53, 0) == null); // drawn its size: held
+    _ = t.srv.configureToplevel(tl_idx, 400, 250);
+    t.step();
+    n = t.drain(a, &msgs);
+    try std.testing.expect(WlT.find(msgs[0..n], 53, 0) != null);
 }
 
 test "NativeCompositor: evdev O_NONBLOCK, startup scan, netlink add/remove hotplug, and elogind ResumeDevice fd swap" {

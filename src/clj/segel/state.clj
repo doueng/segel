@@ -28,6 +28,8 @@
     :ws-rex-tabs {}      ;; ws -> {:tabs [w ...] :layouts {w {:tiled [...] :below ...}}} for atomic tab switches
     :ws-tab-labels {}    ;; ws -> {w label}: the Rex tab bar's labels, from the reconcile that set its tabs
     :awaiting {}         ;; win id -> ms it mapped: held hidden until a reconcile places it (:await-place)
+    :pending-tags {}     ;; win id -> tag announced before the window maps
+    :stashed {}          ;; win id -> window a :stash rule keeps off every workspace until unstash
     :ws-focus {}         ;; ws -> last focused win id
     :focus-history {}    ;; ws -> win ids in the order they had focus, most recent last
     :ws-fullscreen {}    ;; ws -> win id or nil
@@ -296,6 +298,11 @@
         (into base extra))
       (placements-with-tabs solved))))
 
+(defn stashed
+  "The stashed windows, oldest first."
+  [st]
+  (vec (sort-by :id (vals (:stashed st)))))
+
 (defn hidden-placements
   "Rects for every window that does not show now but will once its workspace
   or tab does, so segel can size it ahead and a switch shows it at once."
@@ -307,18 +314,25 @@
                      r (ws-all-placements st ws)
                      :when (not (and (= ws active) (contains? shown (:id r))))]
                  (select-keys r [:id :w :h :fullscreen])))
-          ;; Drop-down windows out of sight, at the size they come down at.
-          (let [{:keys [w h]} (layout/dropdown-rect (:output st) (:opts st))]
-            (for [id (get-in st [:dropdown :ids])
-                  :when (not (contains? shown id))]
-              {:id id :w w :h h :fullscreen false})))))
+          (concat
+           ;; Drop-down windows out of sight, at the size they come down at.
+           (let [{:keys [w h]} (layout/dropdown-rect (:output st) (:opts st))]
+             (for [id (get-in st [:dropdown :ids])
+                   :when (not (contains? shown id))]
+               {:id id :w w :h h :fullscreen false}))
+           ;; A stashed float at the size it will show at: no resize then.
+           (for [w (stashed st)
+                 :when (:floating w)
+                 r (:windows (layout/solve-workspace [:dwindle []] [w] nil (:output st) (:opts st)))]
+             (select-keys r [:id :w :h :fullscreen]))))))
 
 (defn layout-key
   "What hidden-placements depends on (titles excluded: they change often)."
   [st]
   [(:output st) (:opts st) (:ws-order st) (:ws-trees st) (:ws-hidden st) (:ws-rex-tabs st) (:ws-fullscreen st)
    (select-keys (:dropdown st) [:ids :shown :leaving])
-   (into {} (map (fn [[id w]] [id (select-keys w [:ws :floating :w :h :center])])) (:windows st))])
+   (into {} (map (fn [[id w]] [id (select-keys w [:ws :floating :w :h :center])])) (:windows st))
+   (set (keys (:stashed st)))])
 
 (defn- pick-focus
   "Select a valid focus target on workspace WS after a window closes or moves:
@@ -405,9 +419,12 @@
   show: tiled beside the tab group for a frame first, it would flicker. One a
   rule says to :fullscreen (a tiled window) covers its workspace's output from
   its first frame, with no gaps, border or glass. One a rule says to
-  :dropdown goes to the drop-down (map-dropdown)."
-  [st {:keys [id class title tag at] :as w}]
-  (if (or (contains? (:windows st) id) (dropdown? st id))
+  :dropdown goes to the drop-down (map-dropdown). One a rule says to :stash
+  (Cmd+I's popup, started ahead so it shows at once) maps on no
+  workspace, unseen and without the focus, until unstash shows it; :show
+  maps it now instead."
+  [st {:keys [id class title tag at show] :as w}]
+  (if (or (contains? (:windows st) id) (dropdown? st id) (contains? (:stashed st) id))
     st
     (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
           rule (match-rule (:rules st) {:class class :title title :tag tag})]
@@ -416,7 +433,7 @@
         (map-workspace-window st w)))))
 
 (defn- map-workspace-window
-  [st {:keys [id class title tag at]}]
+  [st {:keys [id class title tag at show]}]
   (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
           st (update st :pending-tags dissoc id)
           [slot restore] (take-restore (:restore st) (or class "") (or title ""))
@@ -438,29 +455,41 @@
                ;; true, false or a map of this window's own glass parameters.
                :glass (:glass rule false)
                :urgent false}
-          await? (and (:await-place rule) (not floating?))
-          st (cond-> (-> st
-                         (assoc-in [:windows id] win)
-                         (update-in [:ws-order ws] (fnil conj []) id))
-               await? (-> (update-in [:ws-hidden ws] (fnil conj #{}) id)
-                          (assoc-in [:awaiting id] (or at 0))))]
-      (let [st (cond
-                 await? st
-                 (and (= ws (:active-ws st)) (not (:no-focus rule)))
-                 ;; A tiled window opened over a fullscreen one would take the keys
-                 ;; unseen: the fullscreen ends, as when focusing a window under it.
-                 ;; A float shows above the fullscreen, which stays (Cmd+I's popup
-                 ;; over the YouTube workspace, T588).
-                 (cond-> (-> st
-                             (assoc :focused id)
-                             (note-focus ws id))
-                   (not floating?) (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
-                 (and (= ws (:active-ws st)) (nil? (:focused st)))
-                 (-> st (assoc :focused id) (note-focus ws id))
-                 :else st)]
-        (if (and (:fullscreen rule) (not floating?) (not await?))
-          (-> st (assoc-in [:ws-fullscreen ws] id) (focus-fullscreen id))
-          st))))
+          await? (and (:await-place rule) (not floating?))]
+      (if (and (:stash rule) (not slot) (not show))
+        (assoc-in st [:stashed id] (dissoc win :ws))
+        (let [st (cond-> (-> st
+                             (assoc-in [:windows id] win)
+                             (update-in [:ws-order ws] (fnil conj []) id))
+                   await? (-> (update-in [:ws-hidden ws] (fnil conj #{}) id)
+                              (assoc-in [:awaiting id] (or at 0))))
+              st (cond
+                   await? st
+                   (and (= ws (:active-ws st)) (not (:no-focus rule)))
+                   ;; A tiled window opened over a fullscreen one would take the keys
+                   ;; unseen: the fullscreen ends, as when focusing a window under it.
+                   ;; A float shows above the fullscreen, which stays (Cmd+I's popup
+                   ;; over the YouTube workspace, T588).
+                   (cond-> (-> st
+                               (assoc :focused id)
+                               (note-focus ws id))
+                     (not floating?) (update :ws-fullscreen #(if (get % ws) (dissoc % ws) %)))
+                   (and (= ws (:active-ws st)) (nil? (:focused st)))
+                   (-> st (assoc :focused id) (note-focus ws id))
+                   :else st)]
+          (if (and (:fullscreen rule) (not floating?) (not await?))
+            (-> st (assoc-in [:ws-fullscreen ws] id) (focus-fullscreen id))
+            st)))))
+
+(defn unstash
+  "Show stashed window ID on the active workspace with the focus, placed by
+  its rules as if it mapped now. Anything else: ST as it is."
+  [st id]
+  (if-let [w (get-in st [:stashed id])]
+    (-> st
+        (update :stashed dissoc id)
+        (map-window {:id id :class (:class w) :title (:title w) :tag (:tag w) :show true}))
+    st))
 
 (defn heir
   "The tab that shows once ACTIVE goes from OLD, the tab order it was in,
@@ -525,7 +554,10 @@
       (-> st
           (assoc :focused new-focus)
           (cond-> new-focus (note-focus (:active-ws st) new-focus))))
-    (if (dropdown? st id) (unmap-dropdown st id) st)))
+    (cond
+      (dropdown? st id) (unmap-dropdown st id)
+      (contains? (:stashed st) id) (-> st (update :stashed dissoc id) (update :pending-tags dissoc id))
+      :else st)))
 
 (declare focus-window)
 
@@ -734,7 +766,14 @@
   (if-let [w (get-in st [:windows id])]
     (if (contains? (get-in st [:ws-hidden (:ws w)] #{}) id)
       st
-      (update-in st [:windows id :floating] not))
+      (let [ws (:ws w)
+            st (update-in st [:windows id :floating] not)]
+        ;; The focused float that tiles under another's fullscreen would keep
+        ;; the keys unseen: they go to the fullscreen window it now hides under.
+        (let [fs (get-in st [:ws-fullscreen ws])]
+          (if (and (:floating w) (= id (:focused st)) (some? fs) (not= id fs))
+            (-> st (assoc :focused fs) (note-focus ws fs))
+            st))))
     st))
 
 (defn- focus-fullscreen

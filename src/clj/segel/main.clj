@@ -153,6 +153,24 @@
   (when-let [id (:focused @wm)]
     (move-window-to-workspace! id ws)))
 
+(defn stashed
+  "The windows a :stash rule holds unseen, as {:id :class :title ...}."
+  []
+  (state/stashed @wm))
+
+(defn unstash!
+  "Show stashed window ID on the active workspace with the focus (Cmd+I's
+  popup, started ahead). Nil when ID is not stashed."
+  [id]
+  (when (get-in @wm [:stashed id])
+    (let [prev (:focused @wm)]
+      (swap! wm state/unstash id)
+      (sync-scene!)
+      (let [{:keys [class title tag]} (get-in @wm [:windows id])]
+        (core/ipc-broadcast! (str (pr-str {:event :window-map :id id :class class :title title :tag tag}) "\n")))
+      (broadcast-focus-if-changed! prev)
+      id)))
+
 (defn set-rule!
   "Add or replace a named window rule (accepting regex or pattern string)."
   [rule]
@@ -941,7 +959,8 @@
       (let [prev (:focused @wm)]
         (swap! wm state/map-window {:id id :class text :title extra :at (System/currentTimeMillis)})
         (sync-scene!)
-        (let [tag (get-in @wm [:windows id :tag] "")]
+        ;; A stashed window maps for the world when unstash! shows it.
+        (when-let [{:keys [tag]} (get-in @wm [:windows id])]
           (core/ipc-broadcast! (str (pr-str {:event :window-map :id id :class text :title extra :tag tag}) "\n")))
         (broadcast-focus-if-changed! prev))
 

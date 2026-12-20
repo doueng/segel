@@ -66,13 +66,18 @@
                   gen/boolean gen/boolean gen/boolean gen-px)]
     [1 (gen/tuple (gen/return :set-3elem-split) gen-ws (gen/elements [:hsplit :vsplit]) gen-id gen-id)]
     [1 (gen/tuple (gen/return :release-awaiting) (gen/elements [500 2000]))]
-    [1 (gen/tuple (gen/return :title) gen-id gen/string-alphanumeric)]]))
+    [1 (gen/tuple (gen/return :title) gen-id gen/string-alphanumeric)]
+    ;; Cmd+I's popup started ahead: it maps stashed, and Cmd+I shows it.
+    [2 (gen/tuple (gen/return :map-warm) gen-id)]
+    [2 (gen/tuple (gen/return :unstash) gen-id)]]))
 
 (defn make-initial [output opts]
   (-> (fx/rules-state output)
       (update :opts merge opts)
       (state/set-rule {:name "brygga-await" :class #"^dev\.engstrand\.RexPane$"
-                       :title #"^brygga-slot " :await-place true})))
+                       :title #"^brygga-slot " :await-place true})
+      (state/set-rule {:name "popup-warm" :class #"^dev\.engstrand\.VarvPopup$"
+                       :title #"^varv: warm" :stash true})))
 
 (defn apply-cmd [st [op a b c d e f g h]]
   (case op
@@ -120,7 +125,9 @@
                              (update :ws-rex-tabs dissoc ws))
                          st))
     :release-awaiting (state/release-awaiting st (+ 1000 a) 1500)
-    :title (state/update-title st a b)))
+    :title (state/update-title st a b)
+    :map-warm (state/map-window st {:id a :class "dev.engstrand.VarvPopup" :title "varv: warm popup" :at 1000})
+    :unstash (state/unstash st a)))
 
 (defn run-cmds [output opts cmds]
   (reductions apply-cmd (make-initial output opts) cmds))
@@ -190,6 +197,11 @@
       ;; Explicitly hidden windows never show (unless fullscreen).
       (some #(and (not (:fullscreen %)) (contains? hidden-ws (:id %))) shown)
       (conj [:hidden-window-shown hidden-ws shown-ids])
+      ;; A stashed window is on no workspace: not a window, never shown or focused.
+      (some #(contains? wins %) (keys (:stashed st)))
+      (conj [:stashed-and-mapped (keys (:stashed st))])
+      (some #(contains? (:stashed st) %) (concat shown-ids [f] (mapcat val orders) (mapcat val (:focus-history st))))
+      (conj [:stashed-window-in-use (keys (:stashed st)) shown-ids f])
       ;; Fullscreen belongs to a window of that workspace.
       (some (fn [[w id]] (and id (not= w (get-in wins [id :ws])))) (:ws-fullscreen st))
       (conj [:stale-fullscreen (:ws-fullscreen st)])
@@ -233,7 +245,7 @@
 
 (def reach (atom {:fullscreen 0 :floating 0 :tabs 0 :tab-layouts 0 :below 0
                   :awaiting 0 :hidden 0 :portrait 0 :small-out 0 :smart-gaps 0
-                  :workspaces #{} :split3 0}))
+                  :workspaces #{} :split3 0 :stashed 0 :stashed-over-fullscreen 0}))
 
 (defn note-reach! [st]
   (let [[vw vh] (:output st)
@@ -251,6 +263,8 @@
                (< vw vh) (update :portrait inc)
                (<= vw 320) (update :small-out inc)
                (get-in st [:opts :smart-gaps]) (update :smart-gaps inc)
+               (seq (:stashed st)) (update :stashed inc)
+               (and (seq (:stashed st)) (get-in st [:ws-fullscreen ws])) (update :stashed-over-fullscreen inc)
                (some #(and (vector? %) (#{:hsplit :vsplit} (first %)) (= 3 (count %))) (vals (:ws-trees st))) (update :split3 inc)
                true (update :workspaces conj ws))))))
 
@@ -282,7 +296,7 @@
    ;; Duplicate map-window ID is a safe no-op (never duplicates in :ws-order).
    :duplicate-map-is-noop
    (law (fn [st] (every? (fn [id] (= st (state/map-window st {:id id :class "foot" :title "dup"})))
-                         (keys (:windows st)))))
+                         (concat (keys (:windows st)) (keys (:stashed st))))))
    ;; Switching away and back shows the same layout with the same focus.
    :switch-and-back
    (law (fn [st] (let [ws (:active-ws st)
@@ -331,9 +345,10 @@
                    (= (select-keys p [:w :h]) (select-keys r [:w :h])))))
    ;; Non-vacuous hidden-placement oracle: every window in hidden-placements MUST
    ;; actually show when focused, with the exact [w h] predicted!
+   ;; A stashed window shows by unstash, the rest by focus.
    :hidden-placement-is-final
    (law (fn [st] (every? (fn [{:keys [id w h]}]
-                           (let [st' (state/focus-window st id)
+                           (let [st' (if (contains? (:stashed st) id) (state/unstash st id) (state/focus-window st id))
                                  r (some #(when (= id (:id %)) %) (:windows (state/solve-active st')))]
                              (and (some? r) (= [w h] [(:w r) (:h r)]))))
                          (state/hidden-placements st))))
@@ -357,6 +372,27 @@
                    (let [r (first windows)]
                      (and (= 0 (:x r)) (= 0 (:y r)) (= vw (:w r)) (= vh (:h r)) (= 0 (:radius r))))
                    true)))))
+   ;; Cmd+I: a stashed popup shows at once on the workspace that shows,
+   ;; above all else and with the keys, even over a fullscreen window, and
+   ;; closing it gives the focus back to the window it opened over.
+   :unstash-shows-focused-then-returns-focus
+   (law (fn [st] (every? (fn [{:keys [id]}]
+                           (let [st' (state/unstash st id)
+                                 shown (:windows (state/solve-active st'))]
+                             (and (= id (:focused st'))
+                                  (= id (:id (last shown)))
+                                  (= (:active-ws st) (get-in st' [:windows id :ws]))
+                                  ;; The rest still show (where smart gaps allow; the focused float drew on top).
+                                  (= (set (map :id (layout-of st))) (set (map :id (remove #(= id (:id %)) (layout-of st')))))
+                                  (= (:focused st) (:focused (state/unmap-window st' id))))))
+                         (state/stashed st))))
+   ;; Starting the popup ahead changes nothing that shows; closing it unseen neither.
+   :stash-is-unseen
+   (law (fn [st] (let [st' (state/map-window st {:id fresh-id :class "dev.engstrand.VarvPopup" :title "varv: warm popup"})]
+                   (and (contains? (:stashed st') fresh-id)
+                        (= (layout-of st) (layout-of st'))
+                        (= (:focused st) (:focused st'))
+                        (= st (state/unmap-window st' fresh-id))))))
    ;; snapshot / take-restore round-trip preserves workspace and floating flags.
    :snapshot-restore-roundtrip
    (law (fn [st]
@@ -502,7 +538,8 @@
       reach-ok (and (pos? (:fullscreen r)) (pos? (:floating r)) (pos? (:tabs r))
                     (pos? (:tab-layouts r)) (pos? (:below r)) (pos? (:awaiting r))
                     (pos? (:hidden r)) (pos? (:portrait r)) (pos? (:small-out r))
-                    (pos? (:smart-gaps r)) (pos? (:split3 r)) (>= (count (:workspaces r)) 5))
+                    (pos? (:smart-gaps r)) (pos? (:split3 r)) (>= (count (:workspaces r)) 5)
+                    (pos? (:stashed r)) (pos? (:stashed-over-fullscreen r)))
       bad (remove :pass? results)]
   (println "  reach:" (update r :workspaces count))
   (when-not reach-ok
