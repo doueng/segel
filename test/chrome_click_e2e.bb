@@ -22,6 +22,9 @@
 (def segel-bin (str (fs/absolutize (or (System/getenv "SEGEL_BIN") "build-nf/segel"))))
 (def scenario (str (fs/absolutize "test/chrome_click_e2e.clj")))
 (def dir (str (fs/create-temp-dir {:prefix "segel-chrome-click-"})))
+(def run-dir (str dir "/rt")) ; own XDG_RUNTIME_DIR: segel must not claim wayland-N in the person's
+(fs/create-dir run-dir)
+(fs/set-posix-file-permissions run-dir "rwx------")
 (def profile-root (str (fs/home) "/.var/app/com.google.Chrome"))
 (def seed (or (some-> (first *command-line-args*) parse-long) (rand-int 1000000)))
 
@@ -59,7 +62,7 @@
       _ (println "seed" seed "targets" ts)
       r (p/shell {:out :string :err :string :continue true
                   :extra-env {"WAYLAND_DISPLAY" "" "SEGEL_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
-                              "XDG_CONFIG_HOME" (str dir "/cfg")
+                              "XDG_RUNTIME_DIR" run-dir "XDG_CONFIG_HOME" (str dir "/cfg")
                               "XDG_STATE_HOME" (str dir "/state")
                               "RODER_SOCKET" (str dir "/roder.sock")
                               "CLICK_TARGETS" (pr-str ts)

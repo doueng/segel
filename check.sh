@@ -327,7 +327,9 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/wl_client.c build/xdg-shell-client-protocol.c build/xdg-decoration-unstable-v1-client-protocol.c $WL -o build/wl_client
   zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
   zig cc -O2 test/ctl_rtt.c -o build/ctl_rtt
-  SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval "(load-file \"test/headless_e2e.clj\")"
+  HL_RT=$(mktemp -d /tmp/segel-headless-rt-XXXXXX) # own XDG_RUNTIME_DIR (0700): no wayland-N claimed in the session dir
+  XDG_RUNTIME_DIR=$HL_RT SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval "(load-file \"test/headless_e2e.clj\")"
+  rm -rf "$HL_RT"
 '
 
 echo "== 5b. Resize glides (test/glide_e2e.clj): with :resize-ms a resized window is drawn on the way"
