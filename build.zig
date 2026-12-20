@@ -119,6 +119,8 @@ pub fn build(b: *std.Build) void {
         mod.addImport("trace", snabb.import_table.get("trace").?);
         mod.addImport("snabb", snabb);
         mod.addImport("sys", snabb.import_table.get("sys").?);
+        // virke.facts' ring, which native_adapter.zig reports frame times into.
+        mod.addImport("facts", snabb.import_table.get("facts").?);
         mod.addImport("sgtg2", sgtg2);
         mod.addOptions("backend_options", backend_opts);
         mod.addOptions("native_options", native_opts);

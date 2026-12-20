@@ -23,6 +23,8 @@ const audit_mod = @import("../render/audit.zig");
 const font = @import("../render/font.zig");
 const image = @import("../render/image.zig");
 const roder_mod = @import("roder.zig");
+const frame_facts = @import("frame_facts.zig");
+const facts = @import("facts");
 const ipc_mod = @import("../bridge/ipc.zig");
 const dbus_mod = @import("../bridge/dbus.zig");
 const greetd_mod = @import("../bridge/greetd.zig");
@@ -219,6 +221,13 @@ pub const Compositor = struct {
     /// last); the lock is reported.
     sw_cursors_locked: bool = false,
 
+    /// :segel/frame-draw-us and :segel/frame-miss? into segel's virke.facts
+    /// ring (hal/frame_facts.zig); opened on the first sample, never in
+    /// headless or sim segels, so tests leave the user's ring alone.
+    frame_sampler: frame_facts.FrameSampler = .{},
+    facts_ring: ?facts.SpscRing = null,
+    facts_off: bool = false,
+
     next_win_id: u64 = 1,
     focused_win_id: u64 = 0,
     cursor_last_move_ms: i64 = 0,
@@ -348,6 +357,7 @@ pub const Compositor = struct {
         self.* = .{};
         self.greeter = greeter;
         self.mode = mode;
+        self.facts_off = greeter or mode == .headless or mode == .sim or sys.getenv("VIRKE_FACTS_DISABLE") != null;
         self.scale = if (scale > 0) scale else limits.m1_scale;
         self.scene.full_damage = true;
         self.scene.blur_enabled = true;
@@ -442,6 +452,8 @@ pub const Compositor = struct {
         self.greetdClose();
         self.nc.policy = null;
         self.nc.out.atlas = null;
+        if (self.facts_ring) |*r| r.close();
+        self.facts_ring = null;
         self.nc.deinit();
         self.wl_claim.release();
         self.gpu.atlas.deinit();
@@ -1455,6 +1467,7 @@ pub const Compositor = struct {
     fn afterFrame(self: *Compositor, rep: nc_mod.FrameReport) void {
         const dt: i64 = nowUs() - self.frame_start_us;
         self.scene.perf.recordFrame(@intCast(std.math.clamp(dt, 0, std.math.maxInt(u32))), false);
+        self.emitFrameFact(@intCast(std.math.clamp(dt, 0, std.math.maxInt(u32))));
         const p = &self.scene.perf;
         if (rep.partial) p.partial_damage_frames += 1 else p.full_damage_frames += 1;
         p.repaint_px += rep.repaint_px;
@@ -1477,6 +1490,23 @@ pub const Compositor = struct {
         }
         self.scene.clearDamage();
         if (self.gpu.shot_len > 0 or self.gpu.audit.enabled) self.gpu.capture(&self.nc.out);
+    }
+
+    fn emitFrameFact(self: *Compositor, draw_us: u32) void {
+        if (self.facts_off) return;
+        const vrefresh: u32 = if (self.nc.out.pipe) |pipe| pipe.mode.vrefresh else 0;
+        const s = self.frame_sampler.observe(nowUs(), draw_us, frame_facts.budgetUs(vrefresh)) orelse return;
+        if (self.facts_ring == null) {
+            var pbuf: [256]u8 = undefined;
+            const path = facts.wire.defaultRingPath(&pbuf, "segel") catch return;
+            // No runtime dir yet (or no factd): the next sample retries.
+            self.facts_ring = facts.SpscRing.openOrCreate(path, .segel) catch return;
+        }
+        const r = &(self.facts_ring orelse return);
+        const tx_ns: i64 = @intCast(sys.nanoTimestamp());
+        const eid = facts.entityId("segel/frame", "main");
+        _ = r.pushInt(tx_ns, eid, "segel", "frame-draw-us", s.draw_us, .assert);
+        _ = r.pushBool(tx_ns, eid, "segel", "frame-miss?", s.miss, .assert);
     }
 
     /// Compose and draw a frame now (headless tests and screenshots).

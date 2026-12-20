@@ -10,6 +10,7 @@ test {
     _ = @import("render/plane.zig");
     _ = @import("hotswap.zig");
     _ = @import("hal/sched_focus.zig");
+    _ = @import("hal/frame_facts.zig");
     _ = @import("hal/roder.zig");
     _ = @import("native/session.zig");
     _ = @import("native/drm_dcp.zig");
@@ -228,6 +229,65 @@ test "the tab spring goes a little past its end and settles there (T440)" {
     // A bubble: over by a few percent, never a wobble.
     try std.testing.expect(peak > 1.02 and peak < 1.09);
     try std.testing.expect(@abs(motion_mod.spring(0.95) - 1) < 0.01);
+}
+
+test "frame facts: every overrun frame is reported, other frames at most once a second, and no stretch of frames goes a second unreported" {
+    const frame_facts = @import("hal/frame_facts.zig");
+    const cfg = TestCfg.init("frame-facts", "SEGEL_FRAME_FACTS_SEED", 0x685, "SEGEL_FRAME_FACTS_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const period = frame_facts.sample_period_us;
+    // Reach: overruns, frames exactly at the budget, stalls past a second, and quiet frames held back.
+    var misses: usize = 0;
+    var at_budget: usize = 0;
+    var stalls: usize = 0;
+    var held: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const budget = frame_facts.budgetUs(([_]u32{ 0, 30, 60, 120, 144 })[rnd.uintLessThan(usize, 5)]);
+        // Swarm: per case, how often frames overrun and how often the loop stalls.
+        const miss_pct = ([_]u32{ 0, 2, 20, 90 })[rnd.uintLessThan(usize, 4)];
+        const stall_pct = ([_]u32{ 0, 1, 10 })[rnd.uintLessThan(usize, 3)];
+        var s = frame_facts.FrameSampler{};
+        var now: i64 = rnd.intRangeAtMost(i64, 0, 5 * period);
+        var last_report: ?i64 = null;
+        var last_quiet_report: ?i64 = null;
+        const n = ([_]usize{ 1, 10, 200, 3000 })[rnd.uintLessThan(usize, 4)];
+        for (0..n) |_| {
+            const gap: i64 = if (rnd.uintLessThan(u32, 100) < stall_pct)
+                rnd.intRangeAtMost(i64, period - 1, 3 * period)
+            else
+                rnd.intRangeAtMost(i64, 0, @as(i64, budget) * 2);
+            now += gap;
+            const draw: u32 = if (rnd.uintLessThan(u32, 100) < miss_pct)
+                budget + ([_]u32{ 1, 2, budget, 100_000 })[rnd.uintLessThan(usize, 4)]
+            else
+                ([_]u32{ 0, 1, budget - 1, budget, rnd.uintAtMost(u32, budget) })[rnd.uintLessThan(usize, 5)];
+            if (draw == budget) at_budget += 1;
+            const out = s.observe(now, draw, budget);
+            if (draw > budget) {
+                misses += 1;
+                const got = out orelse return error.MissNotReported;
+                try std.testing.expect(got.miss);
+                try std.testing.expectEqual(draw, got.draw_us);
+            } else if (out) |got| {
+                try std.testing.expect(!got.miss);
+                try std.testing.expectEqual(draw, got.draw_us);
+                // Rate bound: quiet reports come at least a second apart.
+                if (last_quiet_report) |t| try std.testing.expect(now - t >= period);
+                last_quiet_report = now;
+            } else held += 1;
+            // Liveness: a frame a second or more after the last report is reported.
+            if (last_report) |t| {
+                if (now - t >= period) {
+                    stalls += 1;
+                    try std.testing.expect(out != null);
+                }
+            } else try std.testing.expect(out != null);
+            if (out != null) last_report = now;
+        }
+    }
+    try std.testing.expect(misses > 0 and at_budget > 0 and stalls > 0 and held > 0);
 }
 
 /// What the drop-down property saw, so a run that never reached a case fails.

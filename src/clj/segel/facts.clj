@@ -66,18 +66,8 @@
      :windows windows
      :ts-ms (System/currentTimeMillis)}))
 
-(defn emit-frame!
-  "Emit frame draw timing to segel.ring (called 1/s or immediately on >16.6ms miss)."
-  [draw-us direct-scanout?]
-  (when-let [rh (ensure-ring!)]
-    (when-let [push! (fvar 'ring-push!)]
-      (let [eid ((fvar 'entity-id) "segel/frame" "main")
-            miss? (> (long draw-us) 16600)]
-        (try
-          (push! rh eid :segel/frame-draw-us (long draw-us))
-          (push! rh eid :segel/frame-miss? miss?)
-          (push! rh eid :segel/direct-scanout? (boolean direct-scanout?))
-          (catch Throwable _ nil))))))
+;; :segel/frame-draw-us and :segel/frame-miss? come from the render loop
+;; itself (src/hal/frame_facts.zig, pushed by native_adapter.zig).
 
 (defn emit-state-checkpoint!
   "Emit active workspace, focus class, and full stable-slot keyframe to virke.facts."
