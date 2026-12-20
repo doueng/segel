@@ -5720,6 +5720,129 @@ test "wl_server: screencopy speaks the bound version and copies the composed pix
     try std.testing.expect(reach.scaled > 0);
 }
 
+test "wl_server: xdg-output gives grim and slurp the output's logical box before their roundtrip ends (T617: grim wrote a 0x0 PNG)" {
+    // Promise: zxdg_output_manager_v1 is on every registry, and a client that
+    // asks for an output's xdg_output then syncs (grim's and slurp's start)
+    // has, before the callback, a nonzero logical size equal to what a
+    // layer surface on that output is configured to (slurp draws there and
+    // grim crops in that space), at 0,0; the name at v2+; and the batch
+    // closed by wl_output.done at v3 (xdg_output.done before), with only
+    // the events the bound versions have. Swarm per case: primary size and
+    // integer scale, an optional hotplugged output picked instead, the
+    // wl_output version 1..4 and the manager version 1..3.
+    const G = WlT.wl_server.GlobalId;
+    const W = WlT.W;
+    const cfg = TestCfg.init("xdg-output-model", "SEGEL_XO_SEED", 0x617d, "SEGEL_XO_CASES", 120);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const r = prng.random();
+    var reach = struct { v1: usize = 0, v3: usize = 0, hotplug: usize = 0, scaled: usize = 0, old_output: usize = 0 }{};
+    var msgs: [96]WlT.Msg = undefined;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var t = try WlT.init();
+        defer t.deinit();
+        t.srv.output_w = r.intRangeAtMost(i32, 1, 4000);
+        t.srv.output_h = r.intRangeAtMost(i32, 1, 3000);
+        t.srv.output_scale = r.intRangeAtMost(i32, 1, 3);
+        const hot = r.boolean();
+        var hw: i32 = 0;
+        var hh: i32 = 0;
+        var hs: i32 = 0;
+        if (hot) {
+            hw = r.intRangeAtMost(i32, 1, 4000);
+            hh = r.intRangeAtMost(i32, 1, 3000);
+            hs = r.intRangeAtMost(i32, 1, 3);
+            _ = t.srv.addOutput(hw, hh, hs, "HEADLESS-2").?;
+        }
+        const a = try t.connect();
+        // A second registry: what a fresh client sees.
+        t.req(a, 1, 1, &.{3});
+        t.srv.step();
+        var n = t.drain(a, &msgs);
+        var announced: u32 = 0;
+        var head_name: u32 = G.output;
+        for (msgs[0..n]) |*m| if (m.obj == 3 and m.op == 0) {
+            const iface = WlT.str(m, 4);
+            if (std.mem.eql(u8, iface, "zxdg_output_manager_v1")) {
+                try std.testing.expectEqual(G.xdg_output_manager, WlT.u32At(m, 0));
+                announced = WlT.u32At(m, (8 + ((iface.len + 1 + 3) & ~@as(usize, 3))) / 4);
+            }
+            if (std.mem.eql(u8, iface, "wl_output") and WlT.u32At(m, 0) != G.output) head_name = WlT.u32At(m, 0);
+        };
+        try std.testing.expect(announced >= 3);
+        const pick_hot = hot and r.boolean();
+        const name = if (pick_hot) head_name else G.output;
+        const pw: i32 = if (pick_hot) hw else t.srv.output_w;
+        const ph: i32 = if (pick_hot) hh else t.srv.output_h;
+        const ps: i32 = if (pick_hot) hs else t.srv.output_scale;
+        const want_w: u32 = @intCast(@max(@divTrunc(pw, ps), 1));
+        const want_h: u32 = @intCast(@max(@divTrunc(ph, ps), 1));
+        const ov = r.intRangeAtMost(u32, 1, 4);
+        const mv = r.intRangeAtMost(u32, 1, 3);
+        errdefer std.debug.print("xdg-output case {d}: out {d}x{d}@{d} hot={} wl_output v{d} manager v{d}\n", .{ case, pw, ph, ps, pick_hot, ov, mv });
+        // grim: bind, get_xdg_output, roundtrip.
+        t.bind(a, name, "wl_output", ov, 10);
+        t.bind(a, G.xdg_output_manager, "zxdg_output_manager_v1", mv, 11);
+        t.req(a, 11, 1, &.{ 12, 10 });
+        t.req(a, 1, 0, &.{13}); // wl_display.sync
+        t.srv.step();
+        n = t.drain(a, &msgs);
+        var cb_at: ?usize = null;
+        for (msgs[0..n], 0..) |m, i| if (m.obj == 13 and m.op == 0) {
+            cb_at = i;
+        };
+        const before = msgs[0..(cb_at orelse return error.NoSyncDone)];
+        const pos = WlT.find(before, 12, 0) orelse return error.NoLogicalPosition;
+        try std.testing.expectEqual(@as(u32, 0), WlT.u32At(pos, 0));
+        try std.testing.expectEqual(@as(u32, 0), WlT.u32At(pos, 1));
+        const size = WlT.find(before, 12, 1) orelse return error.NoLogicalSize;
+        try std.testing.expectEqual(want_w, WlT.u32At(size, 0));
+        try std.testing.expectEqual(want_h, WlT.u32At(size, 1));
+        // Only events the versions have: xdg_output name/description from v2,
+        // done (2) only below v3; wl_output.done (2) from wl_output v2.
+        for (before) |m| if (m.obj == 12) try std.testing.expect(m.op <= 2 or (mv >= 2 and m.op <= 4));
+        try std.testing.expectEqual(@as(usize, @intFromBool(mv < 3)), WlT.count(before, 12, 2));
+        if (mv >= 2) try std.testing.expectEqualStrings(if (pick_hot) "HEADLESS-2" else "HEADLESS-1", WlT.str(WlT.find(before, 12, 3).?, 0));
+        // wl_output.done: one from the bind (v2+), one more closing the xdg batch at v3.
+        const want_done: usize = if (ov >= 2) 1 + @as(usize, @intFromBool(mv >= 3)) else 0;
+        try std.testing.expectEqual(want_done, WlT.count(before, 10, 2));
+        // slurp's space: a layer surface on that output is configured to the same box.
+        t.bind(a, G.compositor, "wl_compositor", 6, 20);
+        t.bind(a, G.layer_shell, "zwlr_layer_shell_v1", 4, 21);
+        t.req(a, 20, 0, &.{22});
+        var lw: W = .{};
+        lw.putU32(23);
+        lw.putU32(22);
+        lw.putU32(10);
+        lw.putU32(3);
+        lw.putString("selection");
+        t.send(a, lw.finish(21, 0));
+        t.req(a, 22, 6, &.{});
+        t.srv.step();
+        n = t.drain(a, &msgs);
+        const conf = WlT.find(msgs[0..n], 23, 0) orelse return error.NoLayerConfigure;
+        try std.testing.expectEqual(want_w, WlT.u32At(conf, 1));
+        try std.testing.expectEqual(want_h, WlT.u32At(conf, 2));
+        // destroy both; the server forgets them.
+        t.req(a, 12, 0, &.{});
+        t.req(a, 11, 0, &.{});
+        t.srv.step();
+        try std.testing.expect(t.srv.clients[t.cis[a]].findObj(12) == null);
+        try std.testing.expect(t.srv.clients[t.cis[a]].findObj(11) == null);
+        if (mv == 1) reach.v1 += 1;
+        if (mv == 3) reach.v3 += 1;
+        if (pick_hot) reach.hotplug += 1;
+        if (ps > 1) reach.scaled += 1;
+        if (ov == 1) reach.old_output += 1;
+    }
+    errdefer std.debug.print("xdg-output reach: {any}\n", .{reach});
+    try std.testing.expect(reach.v1 > 0);
+    try std.testing.expect(reach.v3 > 0);
+    try std.testing.expect(reach.hotplug > 0);
+    try std.testing.expect(reach.scaled > 0);
+    try std.testing.expect(reach.old_output > 0);
+}
+
 test "wl_server: session lock locks, refuses a second locker, survives the locker's death, unlocks" {
     var t = try WlT.init();
     defer t.deinit();

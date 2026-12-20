@@ -145,6 +145,9 @@ pub const ObjKind = enum(u8) {
     ftl_handle,
     ext_ftl_list,
     ext_ftl_handle,
+    // xdg-output-unstable-v1
+    xdg_output_manager,
+    xdg_output,
 };
 
 pub const ObjEntry = struct {
@@ -1053,6 +1056,7 @@ pub const GlobalId = struct {
     pub const system_bell: u32 = 32;
     pub const ftl_manager: u32 = 33;
     pub const ext_ftl_list: u32 = 34;
+    pub const xdg_output_manager: u32 = 35;
 };
 
 pub const Client = struct {
@@ -1717,6 +1721,40 @@ pub const NativeWaylandServer = struct {
         if (ver >= 2) {
             var dw: WlWriter = .{};
             cl.queueTx(dw.finish(obj_id, 2)); // wl_output.done
+        }
+    }
+
+    /// zxdg_output_v1's description of output `slot`: the logical box
+    /// (every output mirrors the one layout at 0,0) and its name, closed by
+    /// wl_output.done at v3 (xdg_output.done before). A gone output sends nothing.
+    fn sendXdgOutputInfo(self: *const NativeWaylandServer, cl: *Client, xid: u32, ver: u32, out_id: u32, out_ver: u32, slot: u16) void {
+        if (slot == OUTPUT_GONE or !self.outputActive(slot)) return;
+        const lg = self.outputLogical(slot);
+        var pw: WlWriter = .{};
+        pw.putI32(0);
+        pw.putI32(0);
+        cl.queueTx(pw.finish(xid, 0)); // logical_position
+        var sw: WlWriter = .{};
+        sw.putI32(lg[0]);
+        sw.putI32(lg[1]);
+        cl.queueTx(sw.finish(xid, 1)); // logical_size
+        if (ver >= 2) {
+            const label = if (slot == 0) self.primary_label else self.heads[slot].label();
+            var nw: WlWriter = .{};
+            nw.putString(label);
+            cl.queueTx(nw.finish(xid, 3)); // name
+            var dw: WlWriter = .{};
+            dw.putString(label);
+            cl.queueTx(dw.finish(xid, 4)); // description
+        }
+        if (ver >= 3) {
+            if (out_ver >= 2) {
+                var ow: WlWriter = .{};
+                cl.queueTx(ow.finish(out_id, 2)); // wl_output.done
+            }
+        } else {
+            var xw: WlWriter = .{};
+            cl.queueTx(xw.finish(xid, 2)); // xdg_output.done
         }
     }
 
@@ -3527,6 +3565,8 @@ pub const NativeWaylandServer = struct {
                     sendRegistryGlobal(cl, reg_id, GlobalId.system_bell, "xdg_system_bell_v1", 1);
                     sendRegistryGlobal(cl, reg_id, GlobalId.ftl_manager, "zwlr_foreign_toplevel_manager_v1", 3);
                     sendRegistryGlobal(cl, reg_id, GlobalId.ext_ftl_list, "ext_foreign_toplevel_list_v1", 1);
+                    // grim and slurp read the output layout from xdg-output; without it they guess before wl_output's events arrive (0x0).
+                    sendRegistryGlobal(cl, reg_id, GlobalId.xdg_output_manager, "zxdg_output_manager_v1", 3);
                 },
                 else => {},
             },
@@ -3611,6 +3651,7 @@ pub const NativeWaylandServer = struct {
                         GlobalId.ext_ftl_list => if (cl.addObj(new_id, .ext_ftl_list, 1, 0)) {
                             for (&self.toplevels, 0..) |*tl, ti| if (tl.used and tl.ftl_listed) self.ftlAnnounceTo(ci, new_id, .ext_ftl_handle, @intCast(ti));
                         },
+                        GlobalId.xdg_output_manager => _ = cl.addObj(new_id, .xdg_output_manager, @min(ver, 3), 0),
                         else => if (self.outputSlotOfName(gname)) |slot| {
                             self.bindOutput(ci, new_id, slot, ver);
                         } else if (gname >= 64) {
@@ -4070,6 +4111,27 @@ pub const NativeWaylandServer = struct {
             },
             .output => {
                 if (opcode == 0) destroyObj(cl, obj_id); // release
+            },
+            .xdg_output_manager => switch (opcode) {
+                0 => destroyObj(cl, obj_id),
+                1 => { // get_xdg_output(id, output)
+                    const xid = readU32(body, &pos) orelse return;
+                    const out_id = readU32(body, &pos) orelse return;
+                    const out = cl.findObj(out_id) orelse return;
+                    if (out.kind != .output) return;
+                    const slot = out.slot_idx;
+                    const out_ver = out.version;
+                    const ver = self_ver: {
+                        const m = cl.findObj(obj_id) orelse return;
+                        break :self_ver m.version;
+                    };
+                    if (!cl.addObj(xid, .xdg_output, ver, slot)) return;
+                    self.sendXdgOutputInfo(cl, xid, ver, out_id, out_ver, slot);
+                },
+                else => {},
+            },
+            .xdg_output => {
+                if (opcode == 0) destroyObj(cl, obj_id);
             },
             .viewporter => switch (opcode) {
                 0 => destroyObj(cl, obj_id),
