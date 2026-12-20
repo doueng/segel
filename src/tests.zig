@@ -8379,7 +8379,7 @@ test "pbt: touchpad scroll onset, decaying signed rail, finger transitions, atom
     try std.testing.expect(reach.slow_tremor > 0 and reach.natural_false > 0 and reach.rail_breakout > 0 and reach.finger_drop > 0 and reach.dwt_2f > 0 and reach.trace_roundtrip > 0);
 }
 
-test "a click lands on the surface pixel drawn under the pointer (xdg geometry, viewport, fractional scale)" {
+test "a click lands on the surface pixel drawn under the pointer (xdg geometry, viewport source and size, fractional scale)" {
     // T615: windowed Chrome's clicks landed up to 10 px up-left of what it
     // drew, since segel-native stretched its whole buffer (shadow too) into
     // the tile and mapped the pointer to the buffer's corner. Oracle: the
@@ -8404,6 +8404,7 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
     var cmds: [4]dl.Cmd = undefined;
     var offset_cases: usize = 0;
     var viewport_cases: usize = 0;
+    var source_cases: usize = 0;
     for (0..cfg.cases) |case| {
         errdefer cfg.noteFail(case);
         const out_scale = scales[rnd.uintLessThan(usize, scales.len)];
@@ -8418,6 +8419,13 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
         var st: wl_server.SurfaceState = .{};
         var bw: i32 = undefined;
         var bh: i32 = undefined;
+        // The buffer box the surface shows (wp_viewport source), buffer px:
+        // all of it, or (viewport) a box of a larger buffer, as Chrome
+        // rounds its buffer up and keeps the old one while it resizes.
+        var src_x: f32 = 0;
+        var src_y: f32 = 0;
+        var src_w: f32 = undefined;
+        var src_h: f32 = undefined;
         if (rnd.boolean()) {
             st.buffer_scale = rnd.intRangeAtMost(i32, 1, 2);
             bw = sw * st.buffer_scale;
@@ -8428,6 +8436,20 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
             bw = @intFromFloat(@round(@as(f32, @floatFromInt(sw)) * out_scale));
             bh = @intFromFloat(@round(@as(f32, @floatFromInt(sh)) * out_scale));
             viewport_cases += 1;
+            if (rnd.boolean()) {
+                // A source box (24.8 fixed, so exact in quarters) in a larger buffer.
+                src_x = @as(f32, @floatFromInt(rnd.intRangeAtMost(i32, 0, 12))) / 4.0;
+                src_y = @as(f32, @floatFromInt(rnd.intRangeAtMost(i32, 0, 12))) / 4.0;
+                src_w = @floatFromInt(bw);
+                src_h = @floatFromInt(bh);
+                bw += @as(i32, @intFromFloat(@ceil(src_x))) + rnd.intRangeAtMost(i32, 0, @divTrunc(bw, 2));
+                bh += @as(i32, @intFromFloat(@ceil(src_y))) + rnd.intRangeAtMost(i32, 0, @divTrunc(bh, 2));
+                st.viewport_src = .{ @intFromFloat(src_x * 256), @intFromFloat(src_y * 256), @intFromFloat(src_w * 256), @intFromFloat(src_h * 256) };
+            }
+        }
+        if (st.viewport_src[2] < 0) {
+            src_w = @floatFromInt(bw);
+            src_h = @floatFromInt(bh);
         }
         if (bw > 256 or bh > 256) continue;
         const geom = rnd.uintLessThan(u8, 5) != 0;
@@ -8449,6 +8471,7 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
         const slot_y: f32 = @floatFromInt(rnd.intRangeAtMost(i32, 0, 20));
         const rect: dl.Rect = .{ .x = slot_x * out_scale, .y = slot_y * out_scale, .w = slot_w * out_scale, .h = slot_h * out_scale };
         if (rect.x + rect.w > 320 or rect.y + rect.h > 320) continue;
+        if (st.viewport_src[2] > 0) source_cases += 1;
         var list = dl.DrawList.init(&cmds, 320, 320, .{ .r = 0, .g = 0, .b = 0, .a = 1 });
         list.addTexture(.{ .src = .{ .surface = 1 }, .rect = rect, .uv = view.uv(), .has_alpha = false, .clip = rect });
         const Ctx = struct {
@@ -8463,8 +8486,8 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
         const target: dl.SoftTarget = .{ .pixels = &out_px, .width = 320, .height = 320, .stride_px = 320 };
         _ = dl.rasterize(&list, &target, .{ .ctx = @ptrCast(&ctx), .lookup = Ctx.lookup }, null);
         // One buffer pixel, logical: the sampling grain either side may land on.
-        const grain_x = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(bw));
-        const grain_y = @as(f32, @floatFromInt(sh)) / @as(f32, @floatFromInt(bh));
+        const grain_x = @as(f32, @floatFromInt(sw)) / src_w;
+        const grain_y = @as(f32, @floatFromInt(sh)) / src_h;
         for (0..12) |_| {
             const px: u32 = @intFromFloat(@floor(rect.x + 1 + rnd.float(f32) * (rect.w - 2)));
             const py: u32 = @intFromFloat(@floor(rect.y + 1 + rnd.float(f32) * (rect.h - 2)));
@@ -8475,18 +8498,20 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
             const dx = (@as(f32, @floatFromInt(px)) + 0.5) / out_scale - slot_x;
             const dy = (@as(f32, @floatFromInt(py)) + 0.5) / out_scale - slot_y;
             const s = view.toSurface(dx, dy, slot_w, slot_h);
-            // Drawn: buffer pixel bx spans [bx, bx+1) x grain logical in the surface.
-            try std.testing.expect(s[0] >= bx * grain_x - 0.01 and s[0] <= (bx + 1) * grain_x + 0.01);
-            try std.testing.expect(s[1] >= by * grain_y - 0.01 and s[1] <= (by + 1) * grain_y + 0.01);
+            // Drawn: buffer pixel bx spans [bx, bx+1) - src_x, x grain, logical in the surface.
+            try std.testing.expect(s[0] >= (bx - src_x) * grain_x - 0.01 and s[0] <= (bx + 1 - src_x) * grain_x + 0.01);
+            try std.testing.expect(s[1] >= (by - src_y) * grain_y - 0.01 and s[1] <= (by + 1 - src_y) * grain_y + 0.01);
             // And back: fromSurface undoes toSurface.
             const back = view.fromSurface(s[0], s[1], slot_w, slot_h);
             try std.testing.expectApproxEqAbs(dx, back[0], 0.01);
             try std.testing.expectApproxEqAbs(dy, back[1], 0.01);
         }
     }
-    // Reach: insets (Chrome's shadow) and viewports (fractional scale) both ran.
+    // Reach: insets (Chrome's shadow), viewports (fractional scale) and
+    // source boxes in a larger buffer (Chrome mid-resize) all ran.
     try std.testing.expect(offset_cases > cfg.cases / 10);
     try std.testing.expect(viewport_cases > cfg.cases / 10);
+    try std.testing.expect(source_cases > cfg.cases / 20);
 }
 
 test "xdg popup placement: slide keeps a fitting menu on the output, flip mirrors it about its anchor, no adjustment keeps the asked box" {
