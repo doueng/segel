@@ -90,7 +90,8 @@
 (when win
   (let [{:keys [x y w]} win]
     ;; The three-dot menu: right end of the toolbar.
-    (move! (+ x w -24) (+ y 53))
+    ;; Under segel-native Chrome draws its own caption row above the toolbar.
+    (move! (+ x w -24) (+ y 72))
     (click! 272)
     (pump! 1000)
     (record! :menu true)

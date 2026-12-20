@@ -251,6 +251,14 @@ pub const Compositor = struct {
     ptr_client: ?usize = null,
     ptr_surface: u32 = 0,
     ptr_win: u64 = 0,
+    /// Where the pointer surface's top-left is, logical (a popup or subsurface
+    /// sits off its window's).
+    ptr_ox: f32 = 0,
+    ptr_oy: f32 = 0,
+    /// Buttons whose press dismissed popups: their release goes nowhere.
+    dismiss_buttons: u8 = 0,
+    /// wl.popup_gen at the last frame: a popup came, moved or went.
+    popup_gen_seen: u32 = 0,
     /// Modifiers last sent with a key, for sendSyntheticKey to restore.
     mods_depressed: u32 = 0,
     mods_locked: u32 = 0,
@@ -380,6 +388,7 @@ pub const Compositor = struct {
         if (self.gpu.atlas.isReady()) self.nc.out.atlas = &self.gpu.atlas;
         self.nc.wl.defer_initial_configure = true;
         self.nc.wl.presence_managed = true;
+        self.nc.wl.popup_bounds = .{ .ctx = @ptrCast(self), .func = popupBounds };
         self.nc.policy = .{ .ctx = @ptrCast(self), .input = onInput, .compose = onCompose };
         self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
@@ -1208,6 +1217,10 @@ pub const Compositor = struct {
     /// other surface (layer shells, popups, the lock screen, cursors).
     fn damageCommits(self: *Compositor) void {
         const wl = &self.nc.wl;
+        if (wl.popup_gen != self.popup_gen_seen) {
+            self.popup_gen_seen = wl.popup_gen;
+            self.scene.markFullDamage();
+        }
         for (&wl.surfaces, 0..) |*s, i| {
             if (!s.used) {
                 if (self.surf_commit_seen[i] != 0) {
@@ -1233,6 +1246,92 @@ pub const Compositor = struct {
             const slot = physRect(.{ .x = @as(f32, @floatFromInt(pw.x)) * s_, .y = @as(f32, @floatFromInt(pw.y)) * s_, .w = @as(f32, @floatFromInt(pw.w)) * s_, .h = @as(f32, @floatFromInt(pw.h)) * s_ }, 2);
             if (pw.glass) self.scene.addOwnDamage(w.id, slot) else self.scene.addDamage(slot);
         }
+    }
+
+    /// The output's box in toplevel surface `root`'s coordinates, for popups.
+    fn popupBounds(ctx: ?*anyopaque, root: u16) ?wl_server.PopupBox {
+        const self: *Compositor = @ptrCast(@alignCast(ctx orelse return null));
+        const w = self.windowOfSurface(root) orelse return null;
+        const pw = self.scene.placed(w.id) orelse return null;
+        const f = self.surfaceFrame(w, pw);
+        return .{ .x = -@as(i32, @intFromFloat(@round(f[0]))), .y = -@as(i32, @intFromFloat(@round(f[1]))), .w = @intCast(self.logicalW()), .h = @intCast(self.logicalH()) };
+    }
+
+    /// A surface under the pointer: its top-left (ox, oy) logical, and
+    /// (kx, ky) logical per surface unit (1 but for a window drawn at another size).
+    const SurfaceHit = struct { client: usize, sid: u32, win: u64, ox: f32, oy: f32, kx: f32 = 1, ky: f32 = 1 };
+
+    /// The client surface at (x, y) logical: a popup (or what is on it) of
+    /// any window first, as they draw above all, then the window there, a
+    /// subsurface of it before itself.
+    fn surfaceAt(self: *Compositor, x: f32, y: f32) ?SurfaceHit {
+        const wl = &self.nc.wl;
+        var tree: [48]wl_server.TreeSurface = undefined;
+        for (&self.windows) |*w| {
+            if (!w.used or !w.mapped) continue;
+            const tl = self.toplevelOf(w) orelse continue;
+            const pw = self.scene.placed(w.id) orelse continue;
+            const n = wl.surfaceTree(tl.surface_idx, &tree);
+            var i = n;
+            while (i > 0) {
+                i -= 1;
+                const t = tree[i];
+                if (!t.popup) continue;
+                const f = self.surfaceFrame(w, pw);
+                if (hitTree(f, t, x, y)) |o| return .{ .client = w.client_idx, .sid = wl.surfaces[t.surface_idx].obj_id, .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
+            }
+        }
+        const pw = self.scene.windowAt(x, y) orelse return null;
+        const w = self.getWindowById(pw.win_id) orelse return null;
+        if (!w.mapped) return null;
+        const tl = self.toplevelOf(w) orelse return null;
+        const f = self.surfaceFrame(w, pw);
+        const n = wl.surfaceTree(tl.surface_idx, &tree);
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            const t = tree[i];
+            if (t.popup) continue;
+            if (hitTree(f, t, x, y)) |o| return .{ .client = w.client_idx, .sid = wl.surfaces[t.surface_idx].obj_id, .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
+        }
+        const sid = self.surfaceObjId(w);
+        if (sid == 0) return null;
+        return .{ .client = w.client_idx, .sid = sid, .win = w.id, .ox = f[0], .oy = f[1], .kx = f[2], .ky = f[3] };
+    }
+
+    /// Where window W's toplevel surface's top-left is drawn (logical; left
+    /// and up of the slot by the shadow its window geometry leaves out), and
+    /// the logical size of one surface unit across and down (surfacePoint).
+    fn surfaceFrame(self: *Compositor, w: *const Window, pw: scene_mod.PlacedWindow) [4]f32 {
+        const o = self.layoutPoint(w, pw, 0, 0);
+        const v = self.windowView(w) orelse return .{ o[0], o[1], 1, 1 };
+        const kx: f32 = if (v.w > 0 and pw.w > 0) @as(f32, @floatFromInt(pw.w)) / v.w else 1;
+        const ky: f32 = if (v.h > 0 and pw.h > 0) @as(f32, @floatFromInt(pw.h)) / v.h else 1;
+        return .{ o[0], o[1], kx, ky };
+    }
+
+    /// Tree surface `t` of a window whose surface frame is F holds (x, y): its top-left.
+    fn hitTree(f: [4]f32, t: wl_server.TreeSurface, x: f32, y: f32) ?[2]f32 {
+        const ox = f[0] + @as(f32, @floatFromInt(t.x)) * f[2];
+        const oy = f[1] + @as(f32, @floatFromInt(t.y)) * f[3];
+        if (x < ox or y < oy or x >= ox + @as(f32, @floatFromInt(t.w)) * f[2] or y >= oy + @as(f32, @floatFromInt(t.h)) * f[3]) return null;
+        return .{ ox, oy };
+    }
+
+    /// Surface `sid` of client `ci` is a popup or on one.
+    fn onPopup(self: *Compositor, ci: usize, sid: u32) bool {
+        const wl = &self.nc.wl;
+        var idx = wl.surfaceIdxFor(ci, sid) orelse return false;
+        var d: u8 = 0;
+        while (d < 16) : (d += 1) {
+            if (wl.popupOfSurface(idx) != null) return true;
+            var parent: ?u16 = null;
+            for (wl.subsurfaces) |ss| if (ss.used and ss.surface_idx == idx and ss.parent_surface_idx != idx) {
+                parent = ss.parent_surface_idx;
+            };
+            idx = parent orelse return false;
+        }
+        return false;
     }
 
     fn windowOfSurface(self: *Compositor, sidx: u16) ?*Window {
@@ -1604,27 +1703,36 @@ pub const Compositor = struct {
         var win: u64 = 0;
         var sx: f32 = 0;
         var sy: f32 = 0;
+        var ox: f32 = 0;
+        var oy: f32 = 0;
         // Held buttons keep the pointer where they were pressed (implicit grab).
         if (self.ptr_buttons != 0 and self.ptr_client != null and self.ptr_win != 0) {
-            if (self.getWindowById(self.ptr_win)) |w| if (w.mapped) {
+            if (self.getWindowById(self.ptr_win)) |w| if (w.mapped and wl.surfaceIdxFor(self.ptr_client.?, self.ptr_surface) != null) {
                 if (self.scene.placed(w.id)) |pw| {
-                    client = w.client_idx;
-                    sid = self.surfaceObjId(w);
+                    const f = self.surfaceFrame(w, pw);
+                    client = self.ptr_client;
+                    sid = self.ptr_surface;
                     win = w.id;
-                    sx, sy = self.surfacePoint(w, pw, x, y);
+                    ox = self.ptr_ox;
+                    oy = self.ptr_oy;
+                    sx = (x - ox) / f[2];
+                    sy = (y - oy) / f[3];
                 }
             };
         }
         if (sid == 0) {
-            if (self.scene.windowAt(x, y)) |pw| {
-                if (self.getWindowById(pw.win_id)) |w| if (w.mapped) {
-                    client = w.client_idx;
-                    sid = self.surfaceObjId(w);
-                    win = w.id;
-                    sx, sy = self.surfacePoint(w, pw, x, y);
-                };
+            if (self.surfaceAt(x, y)) |h| {
+                client = h.client;
+                sid = h.sid;
+                win = h.win;
+                ox = h.ox;
+                oy = h.oy;
+                sx = (x - ox) / h.kx;
+                sy = (y - oy) / h.ky;
             }
         }
+        self.ptr_ox = ox;
+        self.ptr_oy = oy;
         if (sid == 0) client = null;
         if (client != self.ptr_client or sid != self.ptr_surface) {
             if (self.ptr_client) |old| {
@@ -1759,6 +1867,23 @@ pub const Compositor = struct {
             self.ui_buttons &= ~bit;
             return;
         }
+        if (!pressed and (self.dismiss_buttons & bit) != 0) {
+            self.dismiss_buttons &= ~bit;
+            return;
+        }
+        // A popup grab: a press anywhere but on its client's popups closes
+        // them all and goes no further (as wlroots' xdg popup grab).
+        if (pressed and self.ptr_buttons == 0) if (self.nc.wl.grabbedPopup()) |gi| {
+            const gci: usize = self.nc.wl.popups[gi].client_idx;
+            self.updatePointerFocus(time_ms);
+            const inside = if (self.ptr_client) |ci| ci == gci and self.onPopup(ci, self.ptr_surface) else false;
+            if (!inside) {
+                self.nc.wl.dismissPopups(gci);
+                self.dismiss_buttons |= bit;
+                self.scheduleAllOutputs();
+                return;
+            }
+        };
         if (pressed) {
             if (self.scene.ui_tree.hitTest(self.nc.cursor_x, self.nc.cursor_y)) |click_id| {
                 self.ui_buttons |= bit;
@@ -1766,13 +1891,15 @@ pub const Compositor = struct {
                 return;
             }
             if (self.ptr_buttons == 0) {
-                if (self.scene.windowAt(self.nc.cursor_x, self.nc.cursor_y)) |pw| {
-                    if (pw.win_id != self.focused_win_id) {
-                        self.focusWindow(pw.win_id);
-                        self.events.push(.{ .kind = .window_focus, .id = pw.win_id });
-                    }
-                }
+                // The window whose surface is under the pointer (a popup's
+                // window for a click on its menu) takes the keyboard.
                 self.updatePointerFocus(time_ms);
+                if (self.ptr_client != null and self.ptr_win != 0 and self.ptr_win != self.focused_win_id and !self.onPopup(self.ptr_client.?, self.ptr_surface)) {
+                    const wid = self.ptr_win;
+                    self.focusWindow(wid);
+                    self.events.push(.{ .kind = .window_focus, .id = wid });
+                    self.updatePointerFocus(time_ms);
+                }
             }
             self.ptr_buttons |= bit;
         } else {
@@ -2033,6 +2160,6 @@ pub const Compositor = struct {
         for (self.nc.wl.popups) |p| {
             if (p.used) n += 1;
         }
-        return .{ .mapped = n, .grab = false };
+        return .{ .mapped = n, .grab = self.nc.wl.grabbedPopup() != null };
     }
 };

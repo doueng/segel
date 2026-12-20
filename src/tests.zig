@@ -4088,7 +4088,9 @@ test "E2E NativeCompositor: Wayland SHM/xdg/popup/layer/clipboard/dmabuf/screenc
 
     _ = comp.stepOnce(0);
     try std.testing.expect(comp.wl.popups[0].used and comp.wl.popups[0].configured);
-    try std.testing.expectEqual(@as(i32, 15), comp.wl.popups[0].x);
+    // No anchor or gravity: centred on the anchor rect's middle (10 + 40/2 = 30),
+    // 220 wide (30 - 110 = -80), then the offset 5.
+    try std.testing.expectEqual(@as(i32, -75), comp.wl.popups[0].x);
     try std.testing.expectEqual(@as(i32, 220), comp.wl.popups[0].width);
     try std.testing.expect(comp.wl.layer_surfaces[0].used and comp.wl.layer_surfaces[0].configured);
     try std.testing.expectEqualStrings("segel-bar", comp.wl.layer_surfaces[0].namespace());
@@ -8362,4 +8364,77 @@ test "a click lands on the surface pixel drawn under the pointer (xdg geometry, 
     // Reach: insets (Chrome's shadow) and viewports (fractional scale) both ran.
     try std.testing.expect(offset_cases > cfg.cases / 10);
     try std.testing.expect(viewport_cases > cfg.cases / 10);
+}
+
+test "xdg popup placement: slide keeps a fitting menu on the output, flip mirrors it about its anchor, no adjustment keeps the asked box" {
+    const wl_server = @import("native/wl_server.zig");
+    // Swarm: random anchor rects, sizes, anchors, gravities, offsets and
+    // adjustments against random output boxes. SEGEL_POPUP_SEED (or
+    // SEGEL_TEST_SEED) replays a failure; SEGEL_POPUP_CASES sets the count.
+    const cfg = TestCfg.init("popup-place", "SEGEL_POPUP_SEED", 610, "SEGEL_POPUP_CASES", 12800);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const r = prng.random();
+    var reach: struct { slid: usize = 0, flipped: usize = 0, flip_refused: usize = 0, resized: usize = 0 } = .{};
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        const bw = r.intRangeAtMost(i32, 200, 3000);
+        const bh = r.intRangeAtMost(i32, 200, 2000);
+        const bounds: wl_server.PopupBox = .{ .x = r.intRangeAtMost(i32, -2000, 500), .y = r.intRangeAtMost(i32, -2000, 500), .w = bw, .h = bh };
+        const ps: wl_server.XdgPositioner = .{
+            .width = r.intRangeAtMost(i32, 1, bw),
+            .height = r.intRangeAtMost(i32, 1, bh),
+            .anchor_x = r.intRangeAtMost(i32, -3000, 3000),
+            .anchor_y = r.intRangeAtMost(i32, -3000, 3000),
+            .anchor_w = r.intRangeAtMost(i32, 0, 400),
+            .anchor_h = r.intRangeAtMost(i32, 0, 400),
+            .anchor = r.intRangeAtMost(u32, 0, 8),
+            .gravity = r.intRangeAtMost(u32, 0, 8),
+            .constraint_adjustment = r.intRangeAtMost(u32, 0, 63),
+            .offset_x = r.intRangeAtMost(i32, -50, 50),
+            .offset_y = r.intRangeAtMost(i32, -50, 50),
+        };
+        const adj = ps.constraint_adjustment;
+        const free = wl_server.placePopup(ps, null);
+        const b = wl_server.placePopup(ps, bounds);
+        // Without bounds or adjustments the asked box stands.
+        var none = ps;
+        none.constraint_adjustment = 0;
+        try std.testing.expectEqual(free, wl_server.placePopup(none, bounds));
+        // Size changes only by resize, and never grows.
+        if (adj & 16 == 0) try std.testing.expectEqual(free.w, b.w);
+        if (adj & 32 == 0) try std.testing.expectEqual(free.h, b.h);
+        try std.testing.expect(b.w <= free.w and b.h <= free.h);
+        if (b.w < free.w or b.h < free.h) reach.resized += 1;
+        // Slide puts a menu that fits on the output wholly on it.
+        if (adj & 1 != 0) try std.testing.expect(b.x >= bounds.x and b.x + b.w <= bounds.x + bounds.w);
+        if (adj & 2 != 0) try std.testing.expect(b.y >= bounds.y and b.y + b.h <= bounds.y + bounds.h);
+        if (adj & 3 != 0 and adj & 12 == 0 and (b.x != free.x or b.y != free.y)) reach.slid += 1;
+        // A box already on the output is never moved.
+        const in_x = free.x >= bounds.x and free.x + free.w <= bounds.x + bounds.w;
+        const in_y = free.y >= bounds.y and free.y + free.h <= bounds.y + bounds.h;
+        if (in_x) try std.testing.expectEqual(free.x, b.x);
+        if (in_y) try std.testing.expectEqual(free.y, b.y);
+        // Flip alone (x): an overflowing box goes to its mirror image about
+        // the anchor rect's centre line when that fits (within the 1 px a
+        // centred gravity's halving can shift it), and stays put when not.
+        if (adj & (1 | 4 | 16) == 4 and !in_x) {
+            const mirror = 2 * ps.anchor_x + ps.anchor_w - (free.x + free.w);
+            if (mirror >= bounds.x + 1 and mirror + free.w <= bounds.x + bounds.w - 1) {
+                try std.testing.expect(@abs(b.x - mirror) <= 1);
+                reach.flipped += 1;
+            } else if (mirror < bounds.x - 1 or mirror + free.w > bounds.x + bounds.w + 1) {
+                try std.testing.expectEqual(free.x, b.x);
+                reach.flip_refused += 1;
+            }
+        }
+    }
+    // Reach: every adjustment acted, and flip both took and refused a mirror.
+    try std.testing.expect(reach.slid > cfg.cases / 50);
+    try std.testing.expect(reach.flipped > cfg.cases / 200);
+    try std.testing.expect(reach.flip_refused > cfg.cases / 200);
+    try std.testing.expect(reach.resized > cfg.cases / 50);
+    // A menu anchored at the bottom-right corner flips up and left (Chrome's corner case).
+    const corner: wl_server.XdgPositioner = .{ .width = 300, .height = 400, .anchor_x = 1590, .anchor_y = 990, .anchor_w = 1, .anchor_h = 1, .anchor = 8, .gravity = 8, .constraint_adjustment = 4 | 8 | 1 | 2 };
+    const cb = wl_server.placePopup(corner, .{ .x = 0, .y = 0, .w = 1600, .h = 1000 });
+    try std.testing.expectEqual(wl_server.PopupBox{ .x = 1290, .y = 590, .w = 300, .h = 400 }, cb);
 }

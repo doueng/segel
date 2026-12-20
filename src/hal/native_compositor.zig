@@ -512,9 +512,41 @@ pub const OutputRenderer = struct {
             const surf = &wl.surfaces[sidx];
             const view = wl_server.windowView(surf.current, surf.buf_w, surf.buf_h);
             self.list.addTexture(.{ .src = .{ .surface = sidx }, .rect = rect, .uv = if (view) |v| v.uv() else .{ 0, 0, 1, 1 }, .has_alpha = true, .radius = r, .clip = rect });
+            // Its subsurfaces (video, Chrome's bubbles), inside its box.
+            const f = surfaceFrame(rect, view, s);
+            var tree: [48]wl_server.TreeSurface = undefined;
+            const tn = wl.surfaceTree(sidx, &tree);
+            for (tree[0..tn]) |t| if (!t.popup) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .has_alpha = true, .clip = rect });
+        }
+        // Popups (menus, dropdowns) above every window, clipped to the output.
+        for (wins) |w| {
+            if (pool.snapshotFor(w.win_id) != null) continue;
+            const sidx = surface_of.get(wl, w.win_id) orelse continue;
+            if (sidx >= wl.surfaces.len or !wl.surfaces[sidx].used) continue;
+            const rect: dl.Rect = .{ .x = @as(f32, @floatFromInt(w.x)) * s, .y = @as(f32, @floatFromInt(w.y)) * s, .w = @as(f32, @floatFromInt(w.w)) * s, .h = @as(f32, @floatFromInt(w.h)) * s };
+            const surf = &wl.surfaces[sidx];
+            const f = surfaceFrame(rect, wl_server.windowView(surf.current, surf.buf_w, surf.buf_h), s);
+            var tree: [48]wl_server.TreeSurface = undefined;
+            const tn = wl.surfaceTree(sidx, &tree);
+            for (tree[0..tn]) |t| if (t.popup) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .has_alpha = true, .clip = self.list.output() });
         }
         self.list.ui_shift = glass.ui_shift;
         if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas, glass.cards);
+    }
+
+    /// Where the toplevel surface of a window drawn in slot RECT (VIEW of it
+    /// shown) has its top-left, physical px, and the px per surface unit
+    /// across and down: the shadow the view leaves out lies left and up.
+    fn surfaceFrame(rect: dl.Rect, view: ?wl_server.WindowView, s: f32) [4]f32 {
+        const v = view orelse return .{ rect.x, rect.y, s, s };
+        const kx = if (v.w > 0) rect.w / v.w else s;
+        const ky = if (v.h > 0) rect.h / v.h else s;
+        return .{ rect.x - v.x * kx, rect.y - v.y * ky, kx, ky };
+    }
+
+    /// Where tree surface `t` goes, physical px, given its toplevel's surfaceFrame F.
+    fn treeRect(f: [4]f32, t: wl_server.TreeSurface) dl.Rect {
+        return .{ .x = f[0] + @as(f32, @floatFromInt(t.x)) * f[2], .y = f[1] + @as(f32, @floatFromInt(t.y)) * f[3], .w = @as(f32, @floatFromInt(t.w)) * f[2], .h = @as(f32, @floatFromInt(t.h)) * f[3] };
     }
 
     /// Render the Secure Attention Overlay in the final top-most compositor pass

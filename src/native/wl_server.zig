@@ -262,6 +262,143 @@ pub const CommitHook = struct {
     }
 };
 
+/// Where popups may go: the output's box (logical) in the coordinates of
+/// toplevel surface `root_surface_idx` (its buffer's top-left is 0,0), or
+/// null when the compositor does not know (no constraint then).
+pub const PopupBoundsHook = struct {
+    ctx: ?*anyopaque = null,
+    func: ?*const fn (ctx: ?*anyopaque, root_surface_idx: u16) ?PopupBox = null,
+
+    fn call(self: PopupBoundsHook, root_surface_idx: u16) ?PopupBox {
+        const f = self.func orelse return null;
+        return f(self.ctx, root_surface_idx);
+    }
+};
+
+/// A popup's box, logical, relative to its parent's window geometry.
+pub const PopupBox = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
+
+// xdg_positioner.anchor and .gravity share these values.
+fn edgeLeft(e: u32) bool {
+    return e == 3 or e == 5 or e == 6;
+}
+fn edgeRight(e: u32) bool {
+    return e == 4 or e == 7 or e == 8;
+}
+fn edgeTop(e: u32) bool {
+    return e == 1 or e == 5 or e == 7;
+}
+fn edgeBottom(e: u32) bool {
+    return e == 2 or e == 6 or e == 8;
+}
+fn flipEdgeX(e: u32) u32 {
+    return switch (e) {
+        3 => 4,
+        4 => 3,
+        5 => 7,
+        7 => 5,
+        6 => 8,
+        8 => 6,
+        else => e,
+    };
+}
+fn flipEdgeY(e: u32) u32 {
+    return switch (e) {
+        1 => 2,
+        2 => 1,
+        5 => 6,
+        6 => 5,
+        7 => 8,
+        8 => 7,
+        else => e,
+    };
+}
+
+/// The popup box positioner `ps` asks for before any constraint.
+fn positionerBox(ps: XdgPositioner) PopupBox {
+    const w = @max(ps.width, 1);
+    const h = @max(ps.height, 1);
+    const ax = if (edgeLeft(ps.anchor)) ps.anchor_x else if (edgeRight(ps.anchor)) ps.anchor_x + ps.anchor_w else ps.anchor_x + @divTrunc(ps.anchor_w, 2);
+    const ay = if (edgeTop(ps.anchor)) ps.anchor_y else if (edgeBottom(ps.anchor)) ps.anchor_y + ps.anchor_h else ps.anchor_y + @divTrunc(ps.anchor_h, 2);
+    const x = if (edgeLeft(ps.gravity)) ax - w else if (edgeRight(ps.gravity)) ax else ax - @divTrunc(w, 2);
+    const y = if (edgeTop(ps.gravity)) ay - h else if (edgeBottom(ps.gravity)) ay else ay - @divTrunc(h, 2);
+    return .{ .x = x + ps.offset_x, .y = y + ps.offset_y, .w = w, .h = h };
+}
+
+/// xdg_positioner placement (as wlroots' unconstrain): the box `ps` asks
+/// for, then per axis, while it leaves `bounds`, its constraint
+/// adjustments in order: flip (when the flipped box fits), slide, resize.
+pub fn placePopup(ps: XdgPositioner, bounds: ?PopupBox) PopupBox {
+    var b = positionerBox(ps);
+    const o = bounds orelse return b;
+    if (o.w <= 0 or o.h <= 0) return b;
+    const slide_x = ps.constraint_adjustment & 1 != 0;
+    const slide_y = ps.constraint_adjustment & 2 != 0;
+    const flip_x = ps.constraint_adjustment & 4 != 0;
+    const flip_y = ps.constraint_adjustment & 8 != 0;
+    const resize_x = ps.constraint_adjustment & 16 != 0;
+    const resize_y = ps.constraint_adjustment & 32 != 0;
+    if (b.x < o.x or b.x + b.w > o.x + o.w) {
+        if (flip_x) {
+            var f = ps;
+            f.anchor = flipEdgeX(ps.anchor);
+            f.gravity = flipEdgeX(ps.gravity);
+            f.offset_x = -ps.offset_x;
+            const fb = positionerBox(f);
+            if (fb.x >= o.x and fb.x + fb.w <= o.x + o.w) b.x = fb.x;
+        }
+        if (slide_x and (b.x < o.x or b.x + b.w > o.x + o.w)) {
+            if (b.x + b.w > o.x + o.w) b.x = o.x + o.w - b.w;
+            if (b.x < o.x) b.x = o.x;
+        }
+        if (resize_x and (b.x < o.x or b.x + b.w > o.x + o.w)) {
+            const x0 = @max(b.x, o.x);
+            const x1 = @min(b.x + b.w, o.x + o.w);
+            if (x1 > x0) {
+                b.x = x0;
+                b.w = x1 - x0;
+            }
+        }
+    }
+    if (b.y < o.y or b.y + b.h > o.y + o.h) {
+        if (flip_y) {
+            var f = ps;
+            f.anchor = flipEdgeY(ps.anchor);
+            f.gravity = flipEdgeY(ps.gravity);
+            f.offset_y = -ps.offset_y;
+            const fb = positionerBox(f);
+            if (fb.y >= o.y and fb.y + fb.h <= o.y + o.h) b.y = fb.y;
+        }
+        if (slide_y and (b.y < o.y or b.y + b.h > o.y + o.h)) {
+            if (b.y + b.h > o.y + o.h) b.y = o.y + o.h - b.h;
+            if (b.y < o.y) b.y = o.y;
+        }
+        if (resize_y and (b.y < o.y or b.y + b.h > o.y + o.h)) {
+            const y0 = @max(b.y, o.y);
+            const y1 = @min(b.y + b.h, o.y + o.h);
+            if (y1 > y0) {
+                b.y = y0;
+                b.h = y1 - y0;
+            }
+        }
+    }
+    return b;
+}
+
+/// A surface drawn with a toplevel: a subsurface or popup (and theirs),
+/// at (x, y) logical from the toplevel surface's top-left, w x h logical.
+pub const TreeSurface = struct {
+    surface_idx: u16,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    /// A popup or inside one: drawn above every window.
+    popup: bool,
+    /// Its popup's index (popups only).
+    popup_idx: u16 = 0,
+};
+
 pub const SurfaceState = struct {
     buffer_obj_id: u32 = 0,
     frame_cb_id: u32 = 0,
@@ -1189,6 +1326,10 @@ pub const NativeWaylandServer = struct {
     repeat_delay: i32 = 250,
     layout: keymap.Layout = .us,
     commit_hook: CommitHook = .{},
+    /// Where popups may go (the compositor's output box per toplevel).
+    popup_bounds: PopupBoundsHook = .{},
+    /// Bumped whenever a popup appears, moves or goes (the frame repaints).
+    popup_gen: u32 = 0,
     /// A window manager answers a toplevel's first commit (full segel's
     /// initial-configure!, native_adapter.zig): the server then marks it
     /// `initial_committed` instead of configuring it to the whole output.
@@ -1381,6 +1522,7 @@ pub const NativeWaylandServer = struct {
         };
         for (&self.popups) |*pp| if (pp.used and pp.client_idx == ci16) {
             pp.* = .{};
+            self.popup_gen +%= 1;
         };
         for (&self.positioners) |*ps| if (ps.used and ps.client_idx == ci16) {
             ps.* = .{};
@@ -1657,6 +1799,11 @@ pub const NativeWaylandServer = struct {
                 return self.applyPresence(idx);
             }
         }
+        // A popup shows where its toplevel does.
+        if (self.popupOfSurface(idx) != null) if (self.offsetInRoot(idx)) |off| {
+            s.out_mask = self.surfaces[off.root].out_mask;
+            if (s.out_mask != 0) return self.applyPresence(idx);
+        };
         const lock = if (self.lockSurfaceIdx()) |li| li == idx else false;
         if (self.presence_managed and !lock) return;
         s.out_mask = 0xff;
@@ -1748,6 +1895,182 @@ pub const NativeWaylandServer = struct {
         _ = cl.flushTx();
     }
 
+    /// Surface `idx`'s size, logical: its viewport, else its buffer over its scale.
+    pub fn surfaceLogicalSize(self: *const NativeWaylandServer, idx: u16) [2]i32 {
+        if (idx >= self.surfaces.len or !self.surfaces[idx].used) return .{ 0, 0 };
+        const s = &self.surfaces[idx];
+        const sc = @max(s.current.buffer_scale, 1);
+        const w = if (s.current.viewport_dst_w > 0) s.current.viewport_dst_w else @divTrunc(s.buf_w, sc);
+        const h = if (s.current.viewport_dst_h > 0) s.current.viewport_dst_h else @divTrunc(s.buf_h, sc);
+        return .{ w, h };
+    }
+
+    /// Surface `idx`'s xdg window geometry origin (0,0 when it set none).
+    fn geomOrigin(self: *const NativeWaylandServer, idx: u16) [2]i32 {
+        if (idx >= self.surfaces.len) return .{ 0, 0 };
+        const cur = &self.surfaces[idx].current;
+        return if (cur.has_window_geom) .{ cur.window_geom.x, cur.window_geom.y } else .{ 0, 0 };
+    }
+
+    /// The popup (index) whose surface is `idx`.
+    pub fn popupOfSurface(self: *const NativeWaylandServer, idx: u16) ?usize {
+        for (self.popups, 0..) |pp, i| if (pp.used and pp.surface_idx == idx) return i;
+        return null;
+    }
+
+    fn subsurfaceOf(self: *const NativeWaylandServer, idx: u16) ?usize {
+        for (self.subsurfaces, 0..) |ss, i| if (ss.used and ss.surface_idx == idx and ss.parent_surface_idx != idx) return i;
+        return null;
+    }
+
+    /// Where surface `idx` sits from the top-left of the toplevel surface it
+    /// hangs off (through popups and subsurfaces), and that surface: null when
+    /// the chain is broken or too deep.
+    pub fn offsetInRoot(self: *const NativeWaylandServer, idx: u16) ?struct { root: u16, x: i32, y: i32 } {
+        var cur = idx;
+        var x: i32 = 0;
+        var y: i32 = 0;
+        var depth: u8 = 0;
+        while (depth < 16) : (depth += 1) {
+            if (cur >= self.surfaces.len or !self.surfaces[cur].used) return null;
+            if (self.popupOfSurface(cur)) |pi| {
+                const pp = &self.popups[pi];
+                const own = self.geomOrigin(cur);
+                const par = self.geomOrigin(pp.parent_surface_idx);
+                x += par[0] + pp.x - own[0];
+                y += par[1] + pp.y - own[1];
+                if (pp.parent_surface_idx == cur) return null;
+                cur = pp.parent_surface_idx;
+            } else if (self.subsurfaceOf(cur)) |si| {
+                const ss = &self.subsurfaces[si];
+                x += ss.x;
+                y += ss.y;
+                cur = ss.parent_surface_idx;
+            } else return .{ .root = cur, .x = x, .y = y };
+        }
+        return null;
+    }
+
+    /// Everything drawn with toplevel surface `root` besides itself, in draw
+    /// order, into `out`: its subsurfaces (and theirs), then its popups, each
+    /// followed by its subsurfaces. Only surfaces with a buffer, and popups
+    /// once configured.
+    pub fn surfaceTree(self: *const NativeWaylandServer, root: u16, out: []TreeSurface) usize {
+        var n: usize = 0;
+        n = self.appendSubsurfaces(root, root, false, 0, out, n, 0);
+        // Popups in nesting order: a child popup after its parent.
+        var depth: u8 = 0;
+        while (depth < 8) : (depth += 1) {
+            for (self.popups, 0..) |pp, pi| {
+                if (!pp.used or !pp.configured) continue;
+                const off = self.offsetInRoot(pp.surface_idx) orelse continue;
+                if (off.root != root or self.popupDepth(pp.surface_idx) != depth + 1) continue;
+                if (n >= out.len) return n;
+                const sz = self.surfaceLogicalSize(pp.surface_idx);
+                if (sz[0] <= 0 or sz[1] <= 0) continue;
+                out[n] = .{ .surface_idx = pp.surface_idx, .x = off.x, .y = off.y, .w = sz[0], .h = sz[1], .popup = true, .popup_idx = @intCast(pi) };
+                n += 1;
+                n = self.appendSubsurfaces(pp.surface_idx, root, true, @intCast(pi), out, n, 0);
+            }
+        }
+        return n;
+    }
+
+    fn popupDepth(self: *const NativeWaylandServer, idx: u16) u8 {
+        var cur = idx;
+        var d: u8 = 0;
+        while (d < 16) {
+            const pi = self.popupOfSurface(cur) orelse return d;
+            d += 1;
+            cur = self.popups[pi].parent_surface_idx;
+        }
+        return d;
+    }
+
+    fn appendSubsurfaces(self: *const NativeWaylandServer, parent: u16, root: u16, popup: bool, popup_idx: u16, out: []TreeSurface, n_in: usize, depth: u8) usize {
+        var n = n_in;
+        if (depth > 4) return n;
+        for (self.subsurfaces) |ss| {
+            if (!ss.used or ss.parent_surface_idx != parent or ss.surface_idx == parent) continue;
+            if (n >= out.len) return n;
+            const off = self.offsetInRoot(ss.surface_idx) orelse continue;
+            if (off.root != root) continue;
+            const sz = self.surfaceLogicalSize(ss.surface_idx);
+            if (sz[0] > 0 and sz[1] > 0) {
+                out[n] = .{ .surface_idx = ss.surface_idx, .x = off.x, .y = off.y, .w = sz[0], .h = sz[1], .popup = popup, .popup_idx = popup_idx };
+                n += 1;
+            }
+            n = self.appendSubsurfaces(ss.surface_idx, root, popup, popup_idx, out, n, depth + 1);
+        }
+        return n;
+    }
+
+    /// Place popup `pp` by positioner `ps` against the compositor's bounds.
+    fn placePopupSlot(self: *NativeWaylandServer, pp: *XdgPopup, ps: XdgPositioner) void {
+        var bounds: ?PopupBox = null;
+        if (self.offsetInRoot(pp.parent_surface_idx)) |off| {
+            if (self.popup_bounds.call(off.root)) |rb| {
+                const g = self.geomOrigin(pp.parent_surface_idx);
+                bounds = .{ .x = rb.x - off.x - g[0], .y = rb.y - off.y - g[1], .w = rb.w, .h = rb.h };
+            }
+        }
+        const b = placePopup(ps, bounds);
+        pp.x = b.x;
+        pp.y = b.y;
+        pp.width = b.w;
+        pp.height = b.h;
+        self.popup_gen +%= 1;
+    }
+
+    /// The popup a grab ended on: keyboard focus goes back to its parent
+    /// when the popup had it.
+    fn popupGone(self: *NativeWaylandServer, ci: usize, pp: XdgPopup) void {
+        self.popup_gen +%= 1;
+        if (!pp.grabbed) return;
+        if (pp.surface_idx >= self.surfaces.len) return;
+        const sid = self.surfaces[pp.surface_idx].obj_id;
+        if (self.focused_client == null or self.focused_client.? != ci or self.focused_surface_id != sid) return;
+        if (pp.parent_surface_idx >= self.surfaces.len or !self.surfaces[pp.parent_surface_idx].used) return;
+        self.sendKeyboardLeave(ci, sid);
+        self.sendKeyboardEnter(ci, self.surfaces[pp.parent_surface_idx].obj_id, &.{});
+    }
+
+    /// xdg_popup.grab: the popup takes the keyboard from its client's surface.
+    fn popupGrab(self: *NativeWaylandServer, ci: usize, pp: *XdgPopup) void {
+        pp.grabbed = true;
+        if (self.focused_client == null or self.focused_client.? != ci) return;
+        if (pp.surface_idx >= self.surfaces.len) return;
+        const sid = self.surfaces[pp.surface_idx].obj_id;
+        if (self.focused_surface_id == sid) return;
+        self.sendKeyboardLeave(ci, self.focused_surface_id);
+        self.sendKeyboardEnter(ci, sid, &.{});
+    }
+
+    /// The topmost grabbing popup, if any.
+    pub fn grabbedPopup(self: *const NativeWaylandServer) ?usize {
+        var best: ?usize = null;
+        var best_d: u8 = 0;
+        for (self.popups, 0..) |pp, i| {
+            if (!pp.used or !pp.grabbed) continue;
+            const d = self.popupDepth(pp.surface_idx);
+            if (best == null or d > best_d) {
+                best = i;
+                best_d = d;
+            }
+        }
+        return best;
+    }
+
+    /// Dismiss every popup of client `ci`, the most nested first.
+    pub fn dismissPopups(self: *NativeWaylandServer, ci: usize) void {
+        var d: u8 = 16;
+        while (d > 0) : (d -= 1) {
+            for (self.popups, 0..) |pp, i| {
+                if (pp.used and pp.client_idx == ci and self.popupDepth(pp.surface_idx) == d) self.sendPopupDone(i);
+            }
+        }
+    }
+
     pub fn sendPopupDone(self: *NativeWaylandServer, popup_idx: usize) void {
         if (popup_idx >= MAX_POPUPS or !self.popups[popup_idx].used) return;
         const pp = &self.popups[popup_idx];
@@ -1786,14 +2109,16 @@ pub const NativeWaylandServer = struct {
         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
         const cl = &self.clients[ci];
         const kbd_id = cl.findFirstObjOfKind(.keyboard) orelse return;
-        var w: WlWriter = .{};
-        w.putU32(self.nextSerial());
-        w.putU32(surface_obj_id);
-        cl.queueTx(w.finish(kbd_id, 2)); // wl_keyboard.leave = opcode 2
         if (self.focused_client == ci) {
             self.focused_client = null;
             self.focused_surface_id = 0;
         }
+        // No leave for a surface the client already destroyed.
+        if (self.surfaceIdxOf(cl, surface_obj_id) == null) return;
+        var w: WlWriter = .{};
+        w.putU32(self.nextSerial());
+        w.putU32(surface_obj_id);
+        cl.queueTx(w.finish(kbd_id, 2)); // wl_keyboard.leave = opcode 2
         _ = cl.flushTx();
     }
 
@@ -1895,6 +2220,9 @@ pub const NativeWaylandServer = struct {
         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return;
         const cl = &self.clients[ci];
         const ptr_id = cl.findFirstObjOfKind(.pointer) orelse return;
+        // A surface the client destroyed (a closed menu under the pointer)
+        // gets no leave: naming a dead object is fatal to the client.
+        if (self.surfaceIdxOf(cl, surface_obj_id) == null) return;
         var w: WlWriter = .{};
         w.putU32(self.nextSerial());
         w.putU32(surface_obj_id);
@@ -3584,11 +3912,8 @@ pub const NativeWaylandServer = struct {
                                 .parent_surface_idx = parent_surf_idx,
                                 .xdg_surface_id = obj_id,
                                 .popup_id = ppid,
-                                .x = ps.anchor_x + ps.offset_x,
-                                .y = ps.anchor_y + ps.offset_y,
-                                .width = if (ps.width > 0) ps.width else 200,
-                                .height = if (ps.height > 0) ps.height else 120,
                             };
+                            self.placePopupSlot(pp, ps.*);
                             _ = cl.addObj(ppid, .xdg_popup, 6, @intCast(pi));
                             break;
                         }
@@ -3663,10 +3988,23 @@ pub const NativeWaylandServer = struct {
                 const pp = &self.popups[slot_idx];
                 switch (opcode) {
                     0 => { // destroy
+                        const old = pp.*;
                         pp.* = .{};
                         destroyObj(cl, obj_id);
+                        self.popupGone(ci, old);
                     },
-                    1 => pp.grabbed = true, // grab(seat, serial)
+                    1 => self.popupGrab(ci, pp), // grab(seat, serial)
+                    2 => { // reposition(positioner, token)
+                        const pos_id = readU32(body, &pos) orelse return;
+                        const token = readU32(body, &pos) orelse return;
+                        const pos_obj = cl.findObj(pos_id) orelse return;
+                        if (pos_obj.kind != .xdg_positioner or pos_obj.slot_idx >= self.positioners.len) return;
+                        self.placePopupSlot(pp, self.positioners[pos_obj.slot_idx]);
+                        var rw: WlWriter = .{};
+                        rw.putU32(token);
+                        cl.queueTx(rw.finish(pp.popup_id, 2)); // xdg_popup.repositioned = 2
+                        self.sendPopupConfigure(cl, pp);
+                    },
                     else => {},
                 }
             },
