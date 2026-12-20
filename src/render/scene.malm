@@ -6,10 +6,12 @@
 ;; render/scene_ref.zig keeps the hand Zig this replaced, the oracle of
 ;; tests.zig's differential test. Each formula keeps the hand Zig's operand
 ;; order, so results agree to the bit, and its traps (an i32 sum that
-;; overflows, a float too big for i32) come at the same steps.
+;; overflows) come at the same steps; a float too big for i32, or NaN,
+;; saturates (clip/sat-i32) where the hand Zig trapped.
 
 ;; The scene's geometry, glass parameters and telemetry, in Malm.
 (use "../limits.malm" :as limits :zig "../limits.zig")
+(use "clip.malm" :as clip :zig "clip_malm.zig")
 
 ;; A damage rect in physical pixels.
 (defstruct Rect [^i32 x ^i32 y ^i32 w ^i32 h]
@@ -46,9 +48,10 @@
         (Rect (as i32 x1) (as i32 y1) (as i32 w) (as i32 h))))))
 
 ;; Snap a logical coordinate to exact physical pixels for M1's 1.6x (8/5)
-;; scale: halves away from zero.
-(defn ^i32 to-physical [^f32 logical ^f32 scale]
-  (as i32 (round (* logical scale))))
+;; scale: halves away from zero. NaN or a product past i32 saturates
+;; (clip/sat-i32) where the hand Zig trapped.
+(defn ^:total ^i32 to-physical [^f32 logical ^f32 scale]
+  (clip/sat-i32 (round (* logical scale))))
 
 (defstruct FRect [^f32 x ^f32 y ^f32 w ^f32 h])
 
@@ -61,12 +64,13 @@
 ;; geometry is smaller than the slot (the client has not drawn its new size).
 (defstruct Placement [^f32 x ^f32 y ^f32 w ^f32 h ^bool clip ^bool backdrop])
 
-;; D is -1, 0 or 1: the hand Zig's @abs(d) <= 1, which no i32 overflows.
-(defn- ^:total ^bool within-one [^i32 d]
-  (and (<= d 1) (>= d -1)))
+;; D is -1, 0 or 1: the hand Zig's @abs(d) <= 1. D is an i64 difference
+;; of two i32s, so it never overflows where the hand Zig's i32 one trapped.
+(defn- ^:total ^bool within-one [^i64 d]
+  (and (<= d 1i64) (>= d -1i64)))
 
-(defn ^Placement place-buffer [^i32 sw ^i32 sh ^i32 gx ^i32 gy ^i32 gw ^i32 gh ^i32 slot-w ^i32 slot-h
-                               ^f32 px ^f32 py ^f32 pw ^f32 ph ^f32 scale]
+(defn ^:total ^Placement place-buffer [^i32 sw ^i32 sh ^i32 gx ^i32 gy ^i32 gw ^i32 gh ^i32 slot-w ^i32 slot-h
+                                       ^f32 px ^f32 py ^f32 pw ^f32 ph ^f32 scale]
   (let [none (Placement px py pw ph false false)]
     (if (or (<= sw 0) (<= sh 0))
       none
@@ -74,7 +78,8 @@
             geo-h (if (> gh 0) gh sh)
             off-x (if (> gw 0) gx 0)
             off-y (if (> gh 0) gy 0)]
-        (if (and (and (and (within-one (- geo-w slot-w)) (within-one (- geo-h slot-h)))
+        (if (and (and (and (within-one (- (as i64 geo-w) (as i64 slot-w)))
+                           (within-one (- (as i64 geo-h) (as i64 slot-h))))
                       (and (= off-x 0) (= off-y 0)))
                  (and (= sw geo-w) (= sh geo-h)))
           none
@@ -83,7 +88,8 @@
                      (as f32 (to-physical (as f32 sw) scale))
                      (as f32 (to-physical (as f32 sh) scale))
                      true
-                     (or (< geo-w (- slot-w 1)) (< geo-h (- slot-h 1)))))))))
+                     (or (< (as i64 geo-w) (- (as i64 slot-w) 1i64))
+                         (< (as i64 geo-h) (- (as i64 slot-h) 1i64)))))))))
 
 ;; Where a popup surface (a right-click menu, a dropdown) goes, in physical
 ;; px: SX,SY is its offset from its window's buffer origin and SW x SH its

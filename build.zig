@@ -304,7 +304,8 @@ pub fn build(b: *std.Build) void {
     // The Malm modules (T503): malm emit-module compiles each .malm to the
     // Zig module beside it, which stays checked in so a build (Guix's too)
     // needs no malm. zig build malm regenerates them, with malm on PATH or
-    // -Dmalm=path/to/malm; check.sh gate 1a fails when one is stale.
+    // -Dmalm=path/to/malm; check.sh gate 1a fails when one is stale, and
+    // gate 1b runs zig build malm-verify.
     const malm_bin = b.option([]const u8, "malm", "the malm command (default: malm on PATH)") orelse "malm";
     const proved_elide = b.option(bool, "proved-elide", "elide ReleaseSafe runtime checks inside unconditionally Z3-proved Malm functions") orelse false;
     const malm_step = b.step("malm", "Regenerate the Zig modules of segel's Malm sources");
@@ -327,7 +328,8 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// Core pure/verified Malm modules gated by `zig build malm-verify` (0 counterexamples).
+/// Core pure/verified Malm modules gated by `zig build malm-verify` (0 counterexamples;
+/// check.sh gate 1b runs it).
 pub const verified_malm_modules = [_][]const u8{
     "src/input/touchpad.malm",
     "src/input/keymap.malm",
@@ -344,6 +346,9 @@ pub const verified_malm_modules = [_][]const u8{
     "src/native/wl_wire.malm",
     "src/native/sao_core.malm",
     "src/native/draw_list_math.malm",
+    "src/render/clip.malm",
+    "src/render/scene.malm",
+    "src/render/glass.malm",
 };
 
 /// Each Malm source and the Zig module malm emit-module makes of it.

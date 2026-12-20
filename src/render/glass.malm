@@ -241,8 +241,8 @@
 (defstruct Source [^u32 blur ^Vec4 blur-rect ^u32 sharp ^Vec4 sharp-rect ^bool has-sharp])
 
 ;; Pure geometry helpers for glass edge band width and backdrop reach.
-(defn ^i32 bandWidth [^scene/GlassParams prm ^f32 scale ^f32 radius]
-  (as i32 (ceil (+ (max (* (. prm :bezel) scale) radius) 2.0f32))))
+(defn ^:total ^i32 bandWidth [^scene/GlassParams prm ^f32 scale ^f32 radius]
+  (clip/sat-i32 (ceil (+ (max (* (. prm :bezel) scale) radius) 2.0f32))))
 
 (defn ^f32 reach [^scene/GlassParams prm ^f32 scale]
   (+ (* (min (. prm :refraction) (* 0.45f32 (. prm :bezel))) scale) 8.0f32))

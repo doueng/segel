@@ -4,7 +4,8 @@
 #      60 real ChromiumOS touchpad logs on the M1 pad, as recorded and mutated: bounded
 #      deltas, every button released, scrolls and gestures closed, a clean slide after),
 #      then that each checked-in Malm module (src/**/*_malm.zig) is what malm emit-module
-#      makes of its .malm, then the microbenchmarks' allocation check (bench/main.zig)
+#      makes of its .malm, that Z3 finds no counterexample in the verified ones (zig
+#      build malm-verify), then the microbenchmarks' allocation check (bench/main.zig)
 #   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
 #      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
 #      SQLite and zlib, wlroots with libliftoff, sources as guix.scm selects them, the
@@ -206,6 +207,7 @@ rm -rf "$SEGEL_TOUCH_CORPUS"
 echo "== 1a. Malm modules match their sources (malm emit-module)"
 malm_cmd=${MALM:-$(command -v malm || true)}
 [ -z "$malm_cmd" ] && [ -x ../malm/bin/malm ] && malm_cmd=$PWD/../malm/bin/malm
+[ -z "$malm_cmd" ] && [ -x "$HOME/projects/malm/bin/malm" ] && malm_cmd=$HOME/projects/malm/bin/malm
 if [ -n "$malm_cmd" ]; then
   sed -n 's/^ *\.{ "\(src\/[^"]*\.malm\)", "\(src\/[^"]*\.zig\)" },$/\1 \2/p' build.zig |
     while read -r src gen; do
@@ -219,6 +221,10 @@ if [ -n "$malm_cmd" ]; then
       rm -f "$fresh"
       echo "$gen matches $src"
     done
+  # build.zig's verified_malm_modules: malm verify fails on a counterexample
+  # (an :ensures Z3 refutes, or a cast or overflow trap it can reach).
+  echo "== 1b. Malm proofs hold (zig build malm-verify)"
+  run_in_env zig build malm-verify -Dmalm="$malm_cmd"
 else
   echo "SKIPPED: no malm (set MALM, or put projects/malm beside segel)"
 fi

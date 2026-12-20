@@ -47,13 +47,24 @@
            (and (>= (+ (as i64 (. a :x)) (as i64 (. a :w))) (+ (as i64 (. b :x)) (as i64 (. b :w))))
                 (>= (+ (as i64 (. a :y)) (as i64 (. a :h))) (+ (as i64 (. b :y)) (as i64 (. b :h))))))))
 
-;; The whole pixels a float rect touches.
+;; V as i32, total: NaN is 0 and a value past i32 saturates at its end,
+;; where (as i32 v) would trap. 2147483648.0 is 2^31, the first f32 too big;
+;; NaN fails every comparison, so it lands on the last branch.
+(defn ^:total ^i32 sat-i32 [^f32 v]
+  (if (< v 2147483648.0f32)
+    (if (>= v -2147483648.0f32) (as i32 v) -2147483648i32)
+    (if (> v 0.0f32) 2147483647i32 0i32)))
+
+;; The whole pixels a float rect touches. NaN or huge edges saturate
+;; (sat-i32) instead of trapping.
 (defn ^:total ^Box box-around [^f32 x ^f32 y ^f32 w ^f32 h]
-  (let [x0 (as i32 (floor x))
-        y0 (as i32 (floor y))
-        x1 (as i32 (ceil (+ x w)))
-        y1 (as i32 (ceil (+ y h)))]
-    (Box x0 y0 (max 0 (- x1 x0)) (max 0 (- y1 y0)))))
+  (let [x0 (sat-i32 (floor x))
+        y0 (sat-i32 (floor y))
+        x1 (sat-i32 (ceil (+ x w)))
+        y1 (sat-i32 (ceil (+ y h)))]
+    (Box x0 y0
+         (as i32 (min (max 0i64 (- (as i64 x1) (as i64 x0))) 2147483647i64))
+         (as i32 (min (max 0i64 (- (as i64 y1) (as i64 y0))) 2147483647i64)))))
 
 ;; A region as disjoint boxes: what is left of a box after cutting others
 ;; out of it (the wallpaper not hidden under opaque glass). Past its capacity
