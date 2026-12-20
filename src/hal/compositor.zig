@@ -2,7 +2,7 @@
 //!
 //! Supports three modes:
 //!   - .auto     : bare-metal Apple Silicon DRM/KMS (card1 AGX + card2 DCP) or Wayland if WAYLAND_DISPLAY set
-//!   - .nested   : explicit nested Wayland backend (develop/dogfood inside Hyprland)
+//!   - .nested   : explicit nested Wayland backend (develop inside another compositor, such as a segel or sway session)
 //!   - .headless : deterministic 2560x1600@1.6 headless backend for fast CI & screenshot tests
 //!
 //! Crucial invariant: C wlroots callbacks NEVER invoke snabb directly!
