@@ -9452,7 +9452,7 @@ test "pbt: touchpad corpus — real ChromiumOS touchpad logs on the M1 pad, muta
     try std.testing.expect(reach.warp > 0 and reach.jitter > 0 and reach.syn_drop > 0 and reach.syn_dup > 0 and reach.slot_rev > 0);
 }
 
-const WlSockReach = struct { reused_dead: usize = 0, skipped_live: usize = 0, skipped_locked: usize = 0, exhausted: usize = 0, second_claims: usize = 0 };
+const WlSockReach = struct { reused_dead: usize = 0, skipped_live: usize = 0, skipped_locked: usize = 0, exhausted: usize = 0, second_claims: usize = 0, preferred_taken: usize = 0, preferred_busy: usize = 0, preferred_bogus: usize = 0, records_kept: usize = 0, records_refused: usize = 0 };
 
 test "wayland-N claim: dead sockets and stale locks are reused, live or locked names never taken (real fs PBT)" {
     // Regression: killed test segels left 61 dead wayland-N sockets in
@@ -9559,12 +9559,29 @@ test "wayland-N claim: dead sockets and stale locks are reused, live or locked n
             if (expected == null and std.mem.indexOfScalar(State, &free_states, st) != null) expected = n;
         }
 
+        // A restarted segel asks for its predecessor's name: it gets that name while it
+        // is free, else the same name a fresh claim would.
+        var pref_buf: [16]u8 = undefined;
+        const pref_n = rnd.intRangeLessThan(u32, ws.first, ws.limit);
+        const pick = rnd.uintLessThan(u32, 3);
+        const pref: ?[]const u8 = switch (pick) {
+            0 => null,
+            1 => try std.fmt.bufPrint(&pref_buf, "wayland-{d}", .{pref_n}),
+            else => ([_][]const u8{ "wayland-", "wayland-x", "wayland-999", "../wayland-1" })[rnd.uintLessThan(usize, 4)],
+        };
+        const pref_valid = pick == 1;
+        const pref_free = pref_valid and std.mem.indexOfScalar(State, &free_states, states[pref_n]) != null;
+        if (pref_free) expected = pref_n;
+        if (pref != null) {
+            if (!pref_valid) reach.preferred_bogus += 1 else if (pref_free) reach.preferred_taken += 1 else reach.preferred_busy += 1;
+        }
+
         const want = expected orelse {
-            try std.testing.expectError(error.NoFreeSocket, ws.claim(dir));
+            try std.testing.expectError(error.NoFreeSocket, ws.claimPreferring(dir, pref));
             reach.exhausted += 1;
             continue;
         };
-        var c = try ws.claim(dir);
+        var c = try ws.claimPreferring(dir, pref);
         defer c.release();
         try std.testing.expectEqual(want, c.n);
         var name_buf: [16]u8 = undefined;
@@ -9582,9 +9599,9 @@ test "wayland-N claim: dead sockets and stale locks are reused, live or locked n
         // No live display was touched.
         for (ws.first..ws.limit) |i| if (sock_fds[i] >= 0) try std.testing.expect(P.accepts(P.at(&pb, dir, @intCast(i), false)));
 
-        // A second segel while the first holds its name gets the next free one.
+        // A second segel while the first holds its name gets the lowest other free one.
         var next: ?u32 = null;
-        for (want + 1..ws.limit) |i| if (std.mem.indexOfScalar(State, &free_states, states[i]) != null) {
+        for (ws.first..ws.limit) |i| if (i != want and std.mem.indexOfScalar(State, &free_states, states[i]) != null) {
             next = @intCast(i);
             break;
         };
@@ -9599,13 +9616,45 @@ test "wayland-N claim: dead sockets and stale locks are reused, live or locked n
         c.release();
         try std.testing.expect(!P.exists(P.at(&pb, dir, want, false)));
         try std.testing.expect(!P.exists(P.at(&lb, dir, want, true)));
-        var again = try ws.claim(dir);
+        var again = try ws.claimPreferring(dir, pref);
         try std.testing.expectEqual(want, again.n);
         again.release();
+    }
+
+    // The record a segel leaves for its successor reads back only as a bare name.
+    for (0..cfg.cases) |_| {
+        var name_buf: [40]u8 = undefined;
+        const n = rnd.uintLessThan(usize, name_buf.len);
+        const alphabet = "wayland-0123456789_./ \n";
+        for (name_buf[0..n]) |*ch| ch.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+        const name = std.mem.trimEnd(u8, name_buf[0..n], "\n");
+        ws.record(dir, "test", name_buf[0..n]);
+        var out: [64]u8 = undefined;
+        const bare = name.len > 0 and for (name) |ch| {
+            if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) break false;
+        } else true;
+        if (ws.recorded(dir, "test", &out)) |got| {
+            try std.testing.expect(bare);
+            try std.testing.expectEqualStrings(name, got);
+            reach.records_kept += 1;
+        } else {
+            try std.testing.expect(!bare);
+            reach.records_refused += 1;
+        }
+    }
+    {
+        var pb2: [108]u8 = @splat(0);
+        _ = std.fmt.bufPrint(pb2[0..107], "{s}/segel-test.display", .{dir}) catch unreachable;
+        _ = linux.unlink(@ptrCast(&pb2));
     }
     try std.testing.expect(reach.reused_dead > 0);
     try std.testing.expect(reach.skipped_live > 0);
     try std.testing.expect(reach.skipped_locked > 0);
     try std.testing.expect(reach.exhausted > 0);
     try std.testing.expect(reach.second_claims > 0);
+    try std.testing.expect(reach.preferred_taken > 0);
+    try std.testing.expect(reach.preferred_busy > 0);
+    try std.testing.expect(reach.preferred_bogus > 0);
+    try std.testing.expect(reach.records_kept > 0);
+    try std.testing.expect(reach.records_refused > 0);
 }

@@ -14,6 +14,7 @@ const sys = @import("sys");
 const posix = std.posix;
 const c = @import("../c.zig").c;
 const limits = @import("../limits.zig");
+const wayland_socket = @import("../native/wayland_socket.zig");
 const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
@@ -672,9 +673,20 @@ pub const Compositor = struct {
         addListener(&backend.*.events.new_output, &self.l_new_output, onNewOutput);
         addListener(&backend.*.events.new_input, &self.l_new_input, onNewInput);
 
-        // Open Wayland display socket before starting backend
-        const sock_c = c.wl_display_add_socket_auto(display) orelse return error.SocketFailed;
+        // Open Wayland display socket before starting backend. A segel that segel-session
+        // started again takes back its predecessor's name while it is free: Kaj, the shells
+        // in it and every program started since carry that WAYLAND_DISPLAY and reconnect to
+        // it, where the first free name could be another one.
+        const display_kind: []const u8 = if (mode == .auto and !had_outer_wayland) "session" else @tagName(mode);
+        const xdg_rt = sys.getenv("XDG_RUNTIME_DIR");
+        var prev_buf: [64]u8 = @splat(0);
+        const prev: ?[:0]const u8 = if (xdg_rt != null and sys.getenv("SEGEL_RESTARTED") != null) wayland_socket.recorded(xdg_rt.?, display_kind, &prev_buf) else null;
+        const sock_c: [*:0]const u8 = if (prev != null and c.wl_display_add_socket(display, prev.?.ptr) == 0)
+            prev.?.ptr
+        else
+            c.wl_display_add_socket_auto(display) orelse return error.SocketFailed;
         const sock_s = std.mem.span(sock_c);
+        if (xdg_rt) |d| wayland_socket.record(d, display_kind, sock_s);
         const sn = @min(sock_s.len, self.socket_name_buf.len - 1);
         @memcpy(self.socket_name_buf[0..sn], sock_s[0..sn]);
         self.socket_name_buf[sn] = 0;

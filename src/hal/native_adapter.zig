@@ -316,9 +316,21 @@ pub const Compositor = struct {
         return self.socket_name_buf[0..self.socket_name_len];
     }
 
-    /// Claims the first free $XDG_RUNTIME_DIR/wayland-N (native/wayland_socket.zig).
+    /// Claims the first free $XDG_RUNTIME_DIR/wayland-N (native/wayland_socket.zig), or,
+    /// for a segel that segel-session started again, its predecessor's name while that is
+    /// free: Kaj and the programs started before the restart reconnect only to that name.
     fn pickSocket(self: *Compositor) ![]const u8 {
-        self.wl_claim = try wayland_socket.claim(sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp");
+        const dir = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
+        const kind: []const u8 = switch (self.mode) {
+            .headless => "headless",
+            .sim => "sim",
+            .nested => "nested",
+            .auto => "session",
+        };
+        var prev_buf: [64]u8 = @splat(0);
+        const prev = if (sys.getenv("SEGEL_RESTARTED") != null) wayland_socket.recorded(dir, kind, &prev_buf) else null;
+        self.wl_claim = try wayland_socket.claimPreferring(dir, prev);
+        wayland_socket.record(dir, kind, self.wl_claim.name());
         const name = self.wl_claim.name();
         @memcpy(self.socket_name_buf[0..name.len], name);
         self.socket_name_len = name.len;

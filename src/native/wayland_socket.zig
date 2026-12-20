@@ -51,25 +51,81 @@ pub const Claim = struct {
 /// The first wayland-N in dir that is free or holds only a dead socket. The
 /// returned Claim holds the lock and its socket path no longer exists.
 pub fn claim(dir: []const u8) !Claim {
+    return claimPreferring(dir, null);
+}
+
+/// As claim, but `preferred` (a "wayland-N" name) first while it is free. A restarted
+/// segel passes its predecessor's name: Kaj and every program started before the
+/// restart carry that WAYLAND_DISPLAY and can only reconnect to it.
+pub fn claimPreferring(dir: []const u8, preferred: ?[]const u8) !Claim {
+    if (preferred) |name| if (parseName(name)) |n| {
+        if (try tryAt(dir, n)) |c| return c;
+    };
     var n: u32 = first;
     while (n < limit) : (n += 1) {
-        var c: Claim = .{ .n = n };
-        const p = std.fmt.bufPrint(c.path_buf[0 .. c.path_buf.len - 1], "{s}/wayland-{d}", .{ dir, n }) catch return error.NameTooLong;
-        c.path_len = p.len;
-        c.name_off = p.len - std.fmt.count("wayland-{d}", .{n});
-        _ = std.fmt.bufPrint(c.lock_buf[0 .. c.lock_buf.len - 1], "{s}.lock", .{p}) catch return error.NameTooLong;
-        const rc = linux.open(@ptrCast(&c.lock_buf), .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o660);
-        if (linux.errno(rc) != .SUCCESS) continue;
-        const fd: i32 = @intCast(rc);
-        if (linux.errno(linux.flock(fd, LOCK_EX | LOCK_NB)) != .SUCCESS or accepting(&c.path_buf)) {
-            _ = linux.close(fd);
-            continue;
-        }
-        _ = linux.unlink(@ptrCast(&c.path_buf));
-        c.lock_fd = fd;
-        return c;
+        if (try tryAt(dir, n)) |c| return c;
     }
     return error.NoFreeSocket;
+}
+
+fn parseName(name: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, name, "wayland-")) return null;
+    const n = std.fmt.parseInt(u32, name["wayland-".len..], 10) catch return null;
+    return if (n < limit) n else null;
+}
+
+fn tryAt(dir: []const u8, n: u32) !?Claim {
+    var c: Claim = .{ .n = n };
+    const p = std.fmt.bufPrint(c.path_buf[0 .. c.path_buf.len - 1], "{s}/wayland-{d}", .{ dir, n }) catch return error.NameTooLong;
+    c.path_len = p.len;
+    c.name_off = p.len - std.fmt.count("wayland-{d}", .{n});
+    _ = std.fmt.bufPrint(c.lock_buf[0 .. c.lock_buf.len - 1], "{s}.lock", .{p}) catch return error.NameTooLong;
+    const rc = linux.open(@ptrCast(&c.lock_buf), .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o660);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    if (linux.errno(linux.flock(fd, LOCK_EX | LOCK_NB)) != .SUCCESS or accepting(&c.path_buf)) {
+        _ = linux.close(fd);
+        return null;
+    }
+    _ = linux.unlink(@ptrCast(&c.path_buf));
+    c.lock_fd = fd;
+    return c;
+}
+
+/// `<dir>/segel-<kind>.display` names the display the last segel of this kind listened
+/// on. Kinds keep a headless or nested test segel from overwriting the session's.
+fn recordPath(dir: []const u8, kind: []const u8, buf: *[300]u8) ?[*:0]const u8 {
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/segel-{s}.display", .{ dir, kind }) catch return null;
+    buf[s.len] = 0;
+    return @ptrCast(buf);
+}
+
+/// The name the last segel of `kind` recorded, if it is a bare socket name.
+pub fn recorded(dir: []const u8, kind: []const u8, out: *[64]u8) ?[:0]const u8 {
+    var path_buf: [300]u8 = undefined;
+    const path = recordPath(dir, kind, &path_buf) orelse return null;
+    const rc = linux.open(path, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const n_rc = linux.read(fd, out, out.len - 1);
+    if (linux.errno(n_rc) != .SUCCESS or n_rc == 0) return null;
+    const name = std.mem.trimEnd(u8, out[0..n_rc], "\n");
+    // Only a bare name: the record lives in a directory other processes can write.
+    if (name.len == 0) return null;
+    for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return null;
+    out[name.len] = 0;
+    return out[0..name.len :0];
+}
+
+pub fn record(dir: []const u8, kind: []const u8, name: []const u8) void {
+    var path_buf: [300]u8 = undefined;
+    const path = recordPath(dir, kind, &path_buf) orelse return;
+    const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    _ = linux.write(fd, name.ptr, name.len);
 }
 
 /// Whether a server is listening on the socket at path. A dead socket refuses

@@ -63,6 +63,9 @@
   (fs/create-dirs (str dir "/config/segel"))
   (spit (str dir "/config/segel/init.clj")
         (pr-str `(segel.main/relaunch-on-restart! {"one" [~client-bin "one" "one" "f38ba8"]})))
+  ;; Locks on the first two names push this segel to wayland-2. They are gone before the
+  ;; restart, so a restarted segel that took the first free name would land below it.
+  (def blockers (mapv #(p/process ["flock" (str dir "/wayland-" % ".lock") "sleep" "600"]) [0 1]))
   (def segel (p/process [segel-bin "--headless"] {:env env :out (str dir "/segel.out") :err (str dir "/segel.err")}))
   (def wd (wait-until #(some->> (slurp (str dir "/segel.err")) (re-find #"WAYLAND_DISPLAY=(\S+)") second) 10000))
   (gate! wd "headless segel started")
@@ -108,6 +111,7 @@
   (def ws-by-class #(ctl '(into {} (map (fn [[_ w]] [(:class w) (:ws w)])) (:windows @segel.main/wm))))
   (ctl (list 'segel.main/move-window-to-workspace! (some #(when (= "two" (:class %)) (:id %)) (ctl '(segel.core/windows-raw))) 5))
   (gate! (= {"one" 1 "two" 5} (ws-by-class)) "before: one on workspace 1, two on 5, workspace 3 active")
+  (run! p/destroy-tree blockers)
   (segel! "restart")
   (let [code (deref (future (:exit @segel)) 5000 :timeout)]
     (gate! (= 75 code) (str "segel ends with status 75 for segel-session to restart it (got " code ")")))
@@ -116,6 +120,7 @@
                                                    :out (str dir "/segel2.out") :err (str dir "/segel2.err")}))
   (def wd2 (wait-until #(some->> (slurp (str dir "/segel2.err")) (re-find #"WAYLAND_DISPLAY=(\S+)") second) 10000))
   (gate! wd2 "the restarted segel is up")
+  (gate! (= wd wd2) (str "it took back its display, " wd ", though a lower name was free (got " wd2 ")"))
   (swap! clients conj (p/process [client-bin "two" "two" "89b4fa"] {:env (assoc env "WAYLAND_DISPLAY" wd2) :out :discard :err :discard}))
   (gate! (wait-until #(= {"one" 1 "two" 5} (ws-by-class)) 5000)
          (str "one (relaunched by segel) is back on workspace 1, two on 5: " (ws-by-class)))
@@ -123,6 +128,7 @@
   (gate! (empty? (ctl '(:restore @segel.main/wm))) "no window is still expected")
   (finally
     (doseq [c @clients] (p/destroy-tree c))
+    (when-let [b (resolve 'blockers)] (run! p/destroy-tree @b))
     (when-let [s (resolve 'segel)] (when (p/alive? @s) (p/destroy-tree @s)))
     (when (seq @failures) (println (slurp (str dir "/segel.err"))))
     (fs/delete-tree dir)))

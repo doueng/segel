@@ -90,7 +90,8 @@
 #      segel.* namespaces into a headless segel with live clients, which stay, as do
 #      windows and workspace; a namespace that fails to compile is named and changes
 #      nothing it did not reach; segel restart ends segel with status 75, which
-#      segel-session takes as start-again (docs/upgrade.html)
+#      segel-session takes as start-again, and the restarted segel takes back its display
+#      name; run on both the wlroots and the native_full build (docs/upgrade.html)
 #  24. Outputs and idle (T399): test/presence_props.clj drives real clients
 #      (test/presence_client.c) through random windows, workspaces, output
 #      hotplug and the lid; every surface (and its subsurface) has entered
@@ -481,8 +482,10 @@ greeter_rc=$?
 set -e
 if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$greeter_rc" -ne 0 ]; then exit "$greeter_rc"; fi
 
-echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
+echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients), on the wlroots and the native_full build"
 run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client snabb test/reload_e2e.bb
+# The session runs native_full, which claims its display name in its own code.
+run_in_env env -u WAYLAND_DISPLAY SEGEL_BIN="$NF_DIR/gpu-false/segel" SEGEL_TEST_CLIENT=build/wl_client snabb test/reload_e2e.bb
 
 echo "== 24. Outputs, idle and input protocols (T399): enter/leave, idle-notify and xdg-activation vs their Quint models, pointer locks, shortcut inhibitors, bell, DPMS, foreign toplevels"
 run_in_env sh -c '
