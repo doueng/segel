@@ -733,6 +733,100 @@ fn layerAxis(lo: bool, hi: bool, size: f32, m_lo: f32, m_hi: f32, extent: f32) [
     return .{ (extent - size) / 2, size };
 }
 
+/// The output edge a layer surface anchored to ANCHOR reserves its exclusive
+/// zone along (0 top, 1 right, 2 bottom, 3 left), as zwlr-layer-shell defines
+/// it: anchored to that edge alone, or to it and both perpendicular edges.
+pub fn exclusiveEdge(anchor: u32) ?u2 {
+    const t = layer_anchor_top;
+    const b = layer_anchor_bottom;
+    const l = layer_anchor_left;
+    const r = layer_anchor_right;
+    const a = anchor & (t | b | l | r);
+    if (a == t or a == t | l | r) return 0;
+    if (a == r or a == r | t | b) return 1;
+    if (a == b or a == b | l | r) return 2;
+    if (a == l or a == l | t | b) return 3;
+    return null;
+}
+
+/// Where each layer surface goes and what is left for windows, as wlroots
+/// (sway) arranges them on an output BW x BH logical: every surface with an
+/// exclusive zone first, overlay to background, each placed in what the ones
+/// before it left (`usable`) and taking its zone plus its margin on its edge
+/// from it; then the rest, in what is left (a zone of -1: the whole output).
+/// Boxes are {x, y, w, h} logical, indexed as LAYERS; unused or unconfigured
+/// slots get none.
+pub const LayerArrangement = struct {
+    boxes: [MAX_LAYER_SURFACES]?[4]f32 = @splat(null),
+    /// {x, y, w, h} logical.
+    usable: [4]f32,
+
+    /// What exclusive zones take off each edge: {top, right, bottom, left}.
+    pub fn reserved(self: LayerArrangement, bw: f32, bh: f32) [4]f32 {
+        const u = self.usable;
+        return .{ u[1], bw - u[0] - u[2], bh - u[1] - u[3], u[0] };
+    }
+};
+
+pub fn arrangeLayers(layers: []const LayerSurface, bw: f32, bh: f32) LayerArrangement {
+    var arr: LayerArrangement = .{ .usable = .{ 0, 0, bw, bh } };
+    for ([_]bool{ true, false }) |exclusive| {
+        var layer: u32 = 4;
+        while (layer > 0) {
+            layer -= 1;
+            for (layers[0..@min(layers.len, MAX_LAYER_SURFACES)], 0..) |ls, i| {
+                if (!ls.used or !ls.configured or @min(ls.layer, 3) != layer) continue;
+                if ((ls.exclusive_zone > 0) != exclusive) continue;
+                const area = if (ls.exclusive_zone < 0) [4]f32{ 0, 0, bw, bh } else arr.usable;
+                const b = layerBox(ls, area[2], area[3]);
+                arr.boxes[i] = .{ area[0] + b[0], area[1] + b[1], b[2], b[3] };
+                if (!exclusive) continue;
+                const edge = exclusiveEdge(ls.anchor) orelse continue;
+                const margin: i32 = switch (edge) {
+                    0 => ls.margin_top,
+                    1 => ls.margin_right,
+                    2 => ls.margin_bottom,
+                    3 => ls.margin_left,
+                };
+                const u = &arr.usable;
+                const take = std.math.clamp(@as(f32, @floatFromInt(ls.exclusive_zone + margin)), 0, if (edge % 2 == 0) u[3] else u[2]);
+                switch (edge) {
+                    0 => {
+                        u[1] += take;
+                        u[3] -= take;
+                    },
+                    1 => u[2] -= take,
+                    2 => u[3] -= take,
+                    3 => {
+                        u[0] += take;
+                        u[2] -= take;
+                    },
+                }
+            }
+        }
+    }
+    return arr;
+}
+
+/// The layer surface drawn on top at (X, Y) logical among LAYERS placed as
+/// ARR, drawn SIZES ({w, h} logical; null while it has no buffer), of the
+/// layers BANDS in that order (3 overlay, 2 top, 1 bottom and background,
+/// which draw together), each in slot order as they draw, the last on top.
+pub fn layerAt(layers: []const LayerSurface, arr: LayerArrangement, sizes: []const ?[2]f32, x: f32, y: f32, bands: []const u32) ?usize {
+    for (bands) |band| {
+        var i = @min(layers.len, sizes.len, MAX_LAYER_SURFACES);
+        while (i > 0) {
+            i -= 1;
+            const ls = layers[i];
+            if (if (band == 1) ls.layer > 1 else ls.layer != band) continue;
+            const b = arr.boxes[i] orelse continue;
+            const sz = sizes[i] orelse continue;
+            if (x >= b[0] and y >= b[1] and x < b[0] + sz[0] and y < b[1] + sz[1]) return i;
+        }
+    }
+    return null;
+}
+
 pub const DataSource = struct {
     used: bool = false,
     client_idx: u16 = 0,
@@ -1823,9 +1917,16 @@ pub const NativeWaylandServer = struct {
         return .{ hd.w, hd.h, hd.scale };
     }
 
-    /// Logical size of output `slot` (what layer and lock surfaces fill).
+    /// Logical size of output `slot` (what layer and lock surfaces fill):
+    /// the primary at its fractional scale (output_scale_120, as segel lays
+    /// out and draws it), others at their integer one.
     pub fn outputLogical(self: *const NativeWaylandServer, slot: usize) [2]i32 {
-        const g = self.outputGeom(if (self.outputActive(slot)) slot else 0);
+        const sl = if (self.outputActive(slot)) slot else 0;
+        const g = self.outputGeom(sl);
+        if (sl == 0 or sl >= MAX_OUTPUTS) {
+            const s120: i64 = @max(self.output_scale_120, 120);
+            return .{ @intCast(@max(@divTrunc(@as(i64, g[0]) * 120 + @divTrunc(s120, 2), s120), 1)), @intCast(@max(@divTrunc(@as(i64, g[1]) * 120 + @divTrunc(s120, 2), s120), 1)) };
+        }
         const s = @max(g[2], 1);
         return .{ @max(@divTrunc(g[0], s), 1), @max(@divTrunc(g[1], s), 1) };
     }
@@ -3654,11 +3755,14 @@ pub const NativeWaylandServer = struct {
 
     fn sendLayerConfigure(self: *NativeWaylandServer, cl: *Client, ls: *LayerSurface) void {
         const log = self.outputLogical(ls.output_slot);
-        const lw: u32 = if (ls.width > 0) ls.width else @intCast(log[0]);
-        const lh: u32 = if (ls.height > 0) ls.height else @intCast(log[1]);
         const ser = self.nextSerial();
         ls.last_configure_serial = ser;
         ls.configured = true;
+        // A size of 0 spans what the arrangement gives it (between its
+        // margins, inside the other surfaces' exclusive zones).
+        const box = arrangeLayers(&self.layer_surfaces, @floatFromInt(log[0]), @floatFromInt(log[1])).boxes[(@intFromPtr(ls) - @intFromPtr(&self.layer_surfaces)) / @sizeOf(LayerSurface)];
+        const lw: u32 = if (ls.width > 0) ls.width else if (box) |b| @intFromFloat(@max(b[2], 1)) else @intCast(log[0]);
+        const lh: u32 = if (ls.height > 0) ls.height else if (box) |b| @intFromFloat(@max(b[3], 1)) else @intCast(log[1]);
         var w: WlWriter = .{};
         w.putU32(ser);
         w.putU32(lw);

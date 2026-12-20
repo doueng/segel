@@ -53,7 +53,8 @@
 #      release and no popup grab outlives its menu
 #  16. Layer-shell surfaces (test/layer_e2e.bb): slurp's full-screen overlay is
 #      configured, drawn over the screen and gone after, and a drag reaches it,
-#      so it prints the region (SKIPPED without slurp)
+#      so it prints the region (SKIPPED without slurp); 2g runs it on native_full,
+#      where Escape must also reach slurp, which holds the keyboard
 #  17. Unified memory (test/unified_mem_e2e.clj): smart-gaps direct scanout, partial
 #      damage tracking, suspended hidden windows and wallpaper CPU buffer cleanup
 #  18. Real KMS on vkms (test/vkms_e2e.bb): a fullscreen dma-buf client gets scanout
@@ -298,6 +299,9 @@ chrome_omnibox_rc=$?
 set -e
 if [ "$chrome_omnibox_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_omnibox_rc" -ne 0 ]; then exit "$chrome_omnibox_rc"; fi
 
+echo "== 2g. Layer-shell surfaces on native_full: slurp's overlay draws, a drag and Escape reach it (test/layer_e2e.bb)"
+run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/layer_e2e.bb
+
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
 run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
 
@@ -433,7 +437,7 @@ run_in_env sh -c '
 '
 
 echo "== 16. Layer-shell surfaces: slurp's region picker (test/layer_e2e.bb)"
-SEGEL_BIN=build/segel snabb test/layer_e2e.bb
+LAYER_KEYS=0 SEGEL_BIN=build/segel snabb test/layer_e2e.bb
 
 echo "== 17. Unified memory: smart-gaps scanout, partial damage, suspend & wallpaper cleanup"
 run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/unified_mem_e2e.clj")'

@@ -52,6 +52,21 @@
 (def r (deref proc 2000 nil))
 (pump! 300)
 (def after (shot! "after"))
+;; slurp asks for the keyboard exclusively: Escape, sent with no click, must
+;; reach it and cancel the selection.
+(def esc-proc (p/process [slurp-bin] {:in "" :out :string :err :string
+                                      :extra-env {"WAYLAND_DISPLAY" (core/socket-name)}}))
+(pump! 800)
+(core/inject-key! 0 1 true)
+(pump! 40)
+(core/inject-key! 0 1 false)
+(let [deadline (+ (System/currentTimeMillis) 3000)]
+  (while (and (p/alive? esc-proc) (< (System/currentTimeMillis) deadline)) (pump! 50)))
+(def esc-alive (p/alive? esc-proc))
+(when esc-alive (p/destroy esc-proc))
+(def esc (deref esc-proc 2000 nil))
+(pump! 200)
 (spit (str out-dir "/facts.edn")
       (pr-str {:before before :during during :after after :exit (:exit r) :out (:out r) :err (:err r)
+               :esc-alive esc-alive :esc-exit (:exit esc) :esc-err (:err esc)
                :output (core/output-size)}))

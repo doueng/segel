@@ -2018,6 +2018,13 @@ pub const Compositor = struct {
         };
     }
 
+    /// What layer surfaces' exclusive zones keep from the layout: nothing on
+    /// this backend, whose layout keeps the whole output (LayerSlot).
+    pub fn layerReserved(self: *const Compositor) [4]i32 {
+        _ = self;
+        return .{ 0, 0, 0, 0 };
+    }
+
     /// The output the layout is sized for: the panel while it is on, else
     /// the first monitor that is on.
     pub fn primarySlot(self: *Compositor) ?*OutputSlot {

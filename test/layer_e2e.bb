@@ -7,7 +7,9 @@
 ;; it, so it prints the region dragged.
 ;;
 ;; Usage: bb test/layer_e2e.bb  (SEGEL_BIN, default build/segel; SLURP, else
-;; slurp on PATH, else the system's; without one it says SKIPPED)
+;; slurp on PATH, else the system's; without one it says SKIPPED; LAYER_KEYS=0
+;; leaves out the Escape gate, for the wlroots build, whose headless seat has
+;; no keyboard for injected keys to go through)
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[clojure.edn :as edn]
@@ -18,6 +20,7 @@
                    (let [s "/run/current-system/profile/bin/slurp"] (when (fs/executable? s) s))))
 (def scenario (str (fs/absolutize "test/layer_e2e.clj")))
 (def dir (str (fs/create-temp-dir {:prefix "segel-layer-"})))
+(def keys? (not= "0" (System/getenv "LAYER_KEYS")))
 
 (when-not slurp-bin
   (println "SKIPPED: no slurp (set SLURP)")
@@ -60,16 +63,22 @@
   (when-not (fs/exists? facts-file)
     (println (:out r) (:err r))
     (System/exit 1))
-  (let [{:keys [before during after exit out err]} (edn/read-string (slurp facts-file))
+  (let [{:keys [before during after exit out err esc-alive esc-exit esc-err]} (edn/read-string (slurp facts-file))
         [b d a] (map read-ppm [before during after])
-        ;; A point in the middle of the screen, away from the drag.
-        at (fn [img] (rgb img (quot (:w img) 2) (quot (:h img) 2)))]
+        ;; A point seven eighths down and across, away from the drag and
+        ;; from the cursor (which segel-native draws into screenshots) at the
+        ;; centre; outside the output's top-left 1280x800 logical, so it also
+        ;; fails when the overlay is configured at the integer scale's size.
+        at (fn [img] (rgb img (quot (* 7 (:w img)) 8) (quot (* 7 (:h img)) 8)))]
     (println "  slurp:" (pr-str out) "exit" exit (str/trim (str err)))
-    (println "  centre pixel before" (at b) "during" (at d) "after" (at a))
+    (println "  pixel before" (at b) "during" (at d) "after" (at a))
     (gate! (not= (at b) (at d)) "slurp's overlay is drawn over the screen")
     (gate! (= (at b) (at a)) "and is gone once slurp exits")
     (gate! (= 0 exit) "slurp got a selection, not a timeout")
-    (gate! (some? (re-matches #"100,100 20[01]x11[01]\s*" (str out))) "the drag reaches slurp: it prints the region dragged"))
+    (gate! (some? (re-matches #"100,100 20[01]x11[01]\s*" (str out))) "the drag reaches slurp: it prints the region dragged")
+    (when keys?
+      (println "  escape: exit" esc-exit (str/trim (str esc-err)))
+      (gate! (and (not esc-alive) (= 1 esc-exit)) "slurp holds the keyboard: Escape cancels it")))
   (if (empty? @failures)
     (do (println "layer e2e passed") (fs/delete-tree dir))
     (do (println "layer e2e FAILED; kept" dir) (System/exit 1))))

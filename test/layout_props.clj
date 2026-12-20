@@ -38,7 +38,11 @@
    :gaps-in (gen/elements [0 2 5 10])
    :gaps-out (gen/elements [0 4 9 16])
    :smart-gaps gen/boolean
-   :tab-bar-height (gen/elements [12 18 28])))
+   :tab-bar-height (gen/elements [12 18 28])
+   ;; What layer surfaces' exclusive zones keep, [top right bottom left]: none,
+   ;; a top or bottom bar, side docks, or all four.
+   :reserved (gen/frequency [[4 (gen/return [0 0 0 0])]
+                             [1 (gen/elements [[30 0 0 0] [0 0 40 0] [0 24 0 16] [12 8 20 4]])]])))
 
 (def gen-output
   (gen/elements [[1600 1000] [2560 1440] [1280 800] [640 400]
@@ -171,9 +175,12 @@
         solo-scanout? (and (get-in st [:opts :smart-gaps]) (nil? fs)
                            (empty? (filter :floating shown)) (empty? (:tab-bars solved))
                            (= 1 (count tiled)))
+        ;; Windows tile in what exclusive zones leave.
+        [rt rr rb rl] (get-in st [:opts :reserved] [0 0 0 0])
+        area {:x rl :y rt :w (- vw rl rr) :h (- vh rt rb)}
         inner (if solo-scanout?
-                {:x 0 :y 0 :w vw :h vh}
-                {:x out :y out :w (- vw (* 2 out)) :h (- vh (* 2 out))})]
+                area
+                {:x (+ rl out) :y (+ rt out) :w (- (:w area) (* 2 out)) :h (- (:h area) (* 2 out))})]
     (cond-> []
       ;; Workspace bounds: active-ws and every window's :ws in 1..10.
       (not (<= 1 ws 10))
@@ -244,7 +251,7 @@
 ;; ------------------------------------------------------------------ reach tracking
 
 (def reach (atom {:fullscreen 0 :floating 0 :tabs 0 :tab-layouts 0 :below 0
-                  :awaiting 0 :hidden 0 :portrait 0 :small-out 0 :smart-gaps 0
+                  :awaiting 0 :hidden 0 :portrait 0 :small-out 0 :smart-gaps 0 :reserved 0
                   :workspaces #{} :split3 0 :stashed 0 :stashed-over-fullscreen 0}))
 
 (defn note-reach! [st]
@@ -263,6 +270,7 @@
                (< vw vh) (update :portrait inc)
                (<= vw 320) (update :small-out inc)
                (get-in st [:opts :smart-gaps]) (update :smart-gaps inc)
+               (some pos? (get-in st [:opts :reserved])) (update :reserved inc)
                (seq (:stashed st)) (update :stashed inc)
                (and (seq (:stashed st)) (get-in st [:ws-fullscreen ws])) (update :stashed-over-fullscreen inc)
                (some #(and (vector? %) (#{:hsplit :vsplit} (first %)) (= 3 (count %))) (vals (:ws-trees st))) (update :split3 inc)
@@ -369,8 +377,9 @@
                                 (<= (+ x w) vw) (<= (+ y h) vh)))
                          windows)
                  (if (and (nil? fs) (empty? floats) (empty? tab-bars) (= 1 (count windows)))
-                   (let [r (first windows)]
-                     (and (= 0 (:x r)) (= 0 (:y r)) (= vw (:w r)) (= vh (:h r)) (= 0 (:radius r))))
+                   (let [r (first windows)
+                         [rt rr rb rl] (get-in st' [:opts :reserved] [0 0 0 0])]
+                     (and (= rl (:x r)) (= rt (:y r)) (= (- vw rl rr) (:w r)) (= (- vh rt rb) (:h r)) (= 0 (:radius r))))
                    true)))))
    ;; Cmd+I: a stashed popup shows at once on the workspace that shows,
    ;; above all else and with the keys, even over a fullscreen window, and
@@ -538,7 +547,7 @@
       reach-ok (and (pos? (:fullscreen r)) (pos? (:floating r)) (pos? (:tabs r))
                     (pos? (:tab-layouts r)) (pos? (:below r)) (pos? (:awaiting r))
                     (pos? (:hidden r)) (pos? (:portrait r)) (pos? (:small-out r))
-                    (pos? (:smart-gaps r)) (pos? (:split3 r)) (>= (count (:workspaces r)) 5)
+                    (pos? (:smart-gaps r)) (pos? (:reserved r)) (pos? (:split3 r)) (>= (count (:workspaces r)) 5)
                     (pos? (:stashed r)) (pos? (:stashed-over-fullscreen r)))
       bad (remove :pass? results)]
   (println "  reach:" (update r :workspaces count))

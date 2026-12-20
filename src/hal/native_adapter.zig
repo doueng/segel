@@ -252,6 +252,12 @@ pub const Compositor = struct {
     /// sits off its window's).
     ptr_ox: f32 = 0,
     ptr_oy: f32 = 0,
+    /// The layer surface holding the keyboard (client << 32 | wl_surface id; 0 none).
+    kb_layer: u64 = 0,
+    /// The on-demand layer surface clicked last, until a window is clicked.
+    kb_layer_click: ?struct { client: usize, sid: u32 } = null,
+    /// What layer surfaces' exclusive zones keep from the layout: top, right, bottom, left.
+    layer_reserved: [4]i32 = .{ 0, 0, 0, 0 },
     /// Buttons whose press dismissed popups: their release goes nowhere.
     dismiss_buttons: u8 = 0,
     /// wl.popup_gen at the last frame: a popup came, moved or went.
@@ -467,6 +473,8 @@ pub const Compositor = struct {
         self.ipcWatch();
         const stats = self.nc.stepOnce(wait);
         self.syncSaoFocus();
+        self.syncLayerKeyboard();
+        self.syncLayerReserved();
         if (stats.frame.rendered) self.afterFrame(stats.frame);
         self.syncWindows();
         self.syncPresence();
@@ -830,9 +838,26 @@ pub const Compositor = struct {
             self.has_staged_focus = false;
             self.applyVisualActivation(win_id);
         }
+        self.focusKeyboard();
+    }
+
+    /// The keyboard to the layer surface that holds it (keyboardLayer), else
+    /// to the focused window.
+    fn focusKeyboard(self: *Compositor) void {
         const wl = &self.nc.wl;
         if (wl.session_locked or self.nc.sao.blocksUntrustedIo()) return;
-        const w = self.getWindowById(win_id) orelse {
+        if (self.keyboardLayer()) |i| {
+            const ls = wl.layer_surfaces[i];
+            const sid = wl.surfaces[ls.surface_idx].obj_id;
+            if (wl.focused_client) |fc| {
+                if (fc == ls.client_idx and wl.focused_surface_id == sid) return;
+                wl.sendKeyboardLeave(fc, wl.focused_surface_id);
+            }
+            wl.sendKeyboardEnter(ls.client_idx, sid, &.{});
+            wl.sendKeyboardModifiers(ls.client_idx, self.mods_depressed, 0, self.mods_locked, 0);
+            return;
+        }
+        const w = self.getWindowById(self.focused_win_id) orelse {
             if (wl.focused_client) |old| wl.sendKeyboardLeave(old, wl.focused_surface_id);
             self.roder.pushFocus("");
             return;
@@ -1265,11 +1290,13 @@ pub const Compositor = struct {
     /// (kx, ky) logical per surface unit (1 but for a window drawn at another size).
     const SurfaceHit = struct { client: usize, sid: u32, win: u64, ox: f32, oy: f32, kx: f32 = 1, ky: f32 = 1 };
 
-    /// The client surface at (x, y) logical: a popup (or what is on it) of
-    /// any window first, as they draw above all, then the window there, a
-    /// subsurface of it before itself.
+    /// The client surface at (x, y) logical, in the order they draw from
+    /// the top: an overlay or top layer surface, a popup (or what is on it)
+    /// of any window, the window there (a subsurface of it before itself),
+    /// then a bottom or background layer surface.
     fn surfaceAt(self: *Compositor, x: f32, y: f32) ?SurfaceHit {
         const wl = &self.nc.wl;
+        if (self.layerSurfaceAt(x, y, &.{ 3, 2 })) |h| return h;
         var tree: [48]wl_server.TreeSurface = undefined;
         for (&self.windows) |*w| {
             if (!w.used or !w.mapped) continue;
@@ -1285,7 +1312,7 @@ pub const Compositor = struct {
                 if (hitTree(f, t, x, y)) |o| return .{ .client = w.client_idx, .sid = wl.surfaces[t.surface_idx].obj_id, .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
             }
         }
-        const pw = self.scene.windowAt(x, y) orelse return null;
+        const pw = self.scene.windowAt(x, y) orelse return self.layerSurfaceAt(x, y, &.{1});
         const w = self.getWindowById(pw.win_id) orelse return null;
         if (!w.mapped) return null;
         const tl = self.toplevelOf(w) orelse return null;
@@ -1301,6 +1328,84 @@ pub const Compositor = struct {
         const sid = self.surfaceObjId(w);
         if (sid == 0) return null;
         return .{ .client = w.client_idx, .sid = sid, .win = w.id, .ox = f[0], .oy = f[1], .kx = f[2], .ky = f[3] };
+    }
+
+    /// The layer surfaces placed on the primary output (logical), as drawn.
+    fn layerArrangement(self: *const Compositor) wl_server.LayerArrangement {
+        return wl_server.arrangeLayers(&self.nc.wl.layer_surfaces, @floatFromInt(self.logicalW()), @floatFromInt(self.logicalH()));
+    }
+
+    /// The layer surface of layers BANDS (wl_server.layerAt) drawn on top at
+    /// (x, y) logical.
+    fn layerSurfaceAt(self: *Compositor, x: f32, y: f32, bands: []const u32) ?SurfaceHit {
+        const wl = &self.nc.wl;
+        var sizes: [wl_server.MAX_LAYER_SURFACES]?[2]f32 = @splat(null);
+        for (wl.layer_surfaces, 0..) |ls, i| if (ls.used) if (wl.surfaceViewOf(ls.surface_idx)) |v| {
+            sizes[i] = .{ v.sw, v.sh };
+        };
+        const arr = self.layerArrangement();
+        const i = wl_server.layerAt(&wl.layer_surfaces, arr, &sizes, x, y, bands) orelse return null;
+        const ls = wl.layer_surfaces[i];
+        const sid = wl.surfaces[ls.surface_idx].obj_id;
+        if (sid == 0) return null;
+        const b = arr.boxes[i].?;
+        return .{ .client = ls.client_idx, .sid = sid, .win = 0, .ox = b[0], .oy = b[1] };
+    }
+
+    /// The slot of the mapped layer surface of client CI whose wl_surface is SID.
+    fn layerOf(self: *const Compositor, ci: usize, sid: u32) ?usize {
+        const wl = &self.nc.wl;
+        for (wl.layer_surfaces, 0..) |ls, i| {
+            if (!ls.used or !ls.configured or ls.client_idx != ci) continue;
+            if (wl.surfaces[ls.surface_idx].used and wl.surfaces[ls.surface_idx].obj_id == sid) return i;
+        }
+        return null;
+    }
+
+    /// The layer surface that holds the keyboard: the top one of the overlay
+    /// and top layers that asks for it exclusively and has a buffer, else
+    /// the one with on-demand interactivity last clicked (kb_layer_click).
+    fn keyboardLayer(self: *const Compositor) ?usize {
+        const wl = &self.nc.wl;
+        for ([_]u32{ 3, 2 }) |band| {
+            var i: usize = wl.layer_surfaces.len;
+            while (i > 0) {
+                i -= 1;
+                const ls = wl.layer_surfaces[i];
+                if (!ls.used or !ls.configured or ls.layer != band or ls.keyboard_interactivity != 1) continue;
+                if (wl.surfaceViewOf(ls.surface_idx) != null) return i;
+            }
+        }
+        const k = self.kb_layer_click orelse return null;
+        const i = self.layerOf(k.client, k.sid) orelse return null;
+        return if (wl.layer_surfaces[i].keyboard_interactivity == 2) i else null;
+    }
+
+    /// When layer surfaces' exclusive zones change what they keep from the
+    /// layout, an output_change, so it re-reads (layer-reserved).
+    fn syncLayerReserved(self: *Compositor) void {
+        const r = self.layerArrangement().reserved(@floatFromInt(self.logicalW()), @floatFromInt(self.logicalH()));
+        var now: [4]i32 = undefined;
+        for (r, 0..) |v, i| now[i] = @intFromFloat(@round(v));
+        if (std.mem.eql(i32, &now, &self.layer_reserved)) return;
+        self.layer_reserved = now;
+        self.events.push(.{ .kind = .output_change });
+    }
+
+    /// What layer surfaces' exclusive zones keep from the layout, logical px
+    /// off the primary output's top, right, bottom and left.
+    pub fn layerReserved(self: *const Compositor) [4]i32 {
+        return self.layer_reserved;
+    }
+
+    /// Give the keyboard to the layer surface that holds it (keyboardLayer)
+    /// when that changed, and back to the focused window when it lets go.
+    fn syncLayerKeyboard(self: *Compositor) void {
+        const wl = &self.nc.wl;
+        const want: u64 = if (self.keyboardLayer()) |i| (@as(u64, wl.layer_surfaces[i].client_idx) << 32) | wl.surfaces[wl.layer_surfaces[i].surface_idx].obj_id else 0;
+        if (want == self.kb_layer) return;
+        self.kb_layer = want;
+        self.focusKeyboard();
     }
 
     /// Where window W's toplevel surface's top-left is drawn (logical; left
@@ -1714,6 +1819,14 @@ pub const Compositor = struct {
         var ox: f32 = 0;
         var oy: f32 = 0;
         // Held buttons keep the pointer where they were pressed (implicit grab).
+        if (self.ptr_buttons != 0 and self.ptr_client != null and self.ptr_win == 0 and self.layerOf(self.ptr_client.?, self.ptr_surface) != null) {
+            client = self.ptr_client;
+            sid = self.ptr_surface;
+            ox = self.ptr_ox;
+            oy = self.ptr_oy;
+            sx = x - ox;
+            sy = y - oy;
+        }
         if (self.ptr_buttons != 0 and self.ptr_client != null and self.ptr_win != 0) {
             if (self.getWindowById(self.ptr_win)) |w| if (w.mapped and wl.surfaceIdxFor(self.ptr_client.?, self.ptr_surface) != null) {
                 if (self.scene.placed(w.id)) |pw| {
@@ -1893,15 +2006,26 @@ pub const Compositor = struct {
             }
         };
         if (pressed) {
-            if (self.scene.ui_tree.hitTest(self.nc.cursor_x, self.nc.cursor_y)) |click_id| {
+            // Overlay layer surfaces draw over segel's UI, so they take the click first.
+            const over_ui = self.layerSurfaceAt(self.nc.cursor_x, self.nc.cursor_y, &.{3}) != null;
+            if (!over_ui) if (self.scene.ui_tree.hitTest(self.nc.cursor_x, self.nc.cursor_y)) |click_id| {
                 self.ui_buttons |= bit;
                 self.events.push(.{ .kind = .ui_click, .id = click_id, .a = button });
                 return;
-            }
+            };
             if (self.ptr_buttons == 0) {
                 // The window whose surface is under the pointer (a popup's
                 // window for a click on its menu) takes the keyboard.
                 self.updatePointerFocus(time_ms);
+                // A click on a layer surface with on-demand keyboard
+                // interactivity gives it the keyboard; one on a window takes it back.
+                if (self.ptr_client) |ci| {
+                    const on_demand = if (self.ptr_win == 0) if (self.layerOf(ci, self.ptr_surface)) |li| self.nc.wl.layer_surfaces[li].keyboard_interactivity == 2 else false else false;
+                    if (on_demand) {
+                        self.kb_layer_click = .{ .client = ci, .sid = self.ptr_surface };
+                    } else if (self.ptr_win != 0) self.kb_layer_click = null;
+                    self.syncLayerKeyboard();
+                }
                 if (self.ptr_client != null and self.ptr_win != 0 and self.ptr_win != self.focused_win_id and !self.onPopup(self.ptr_client.?, self.ptr_surface)) {
                     const wid = self.ptr_win;
                     self.focusWindow(wid);

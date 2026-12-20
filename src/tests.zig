@@ -588,6 +588,161 @@ test "a layer surface sits where zwlr-layer-shell says: at an anchored side's ma
     for (reach) |n| try std.testing.expect(n * 20 > cfg.cases);
 }
 
+test "layer surfaces' exclusive zones take their zone plus margin off their edge, and the rest place in what is left" {
+    const wl_server = @import("native/wl_server.zig");
+    const cfg = TestCfg.init("layer-zones", "SEGEL_LAYER_SEED", 0x662, "SEGEL_LAYER_CASES", 2000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const t = wl_server.layer_anchor_top;
+    const b = wl_server.layer_anchor_bottom;
+    const l = wl_server.layer_anchor_left;
+    const r = wl_server.layer_anchor_right;
+    // Anchors that name an edge (its zone counts) and ones that do not.
+    const edge_anchors = [_]struct { a: u32, e: usize }{
+        .{ .a = t, .e = 0 },     .{ .a = t | l | r, .e = 0 }, .{ .a = r, .e = 1 },     .{ .a = r | t | b, .e = 1 },
+        .{ .a = b, .e = 2 },     .{ .a = b | l | r, .e = 2 }, .{ .a = l, .e = 3 },     .{ .a = l | t | b, .e = 3 },
+    };
+    const other_anchors = [_]u32{ 0, t | b, l | r, t | l, b | r, t | b | l | r };
+    // Edges a zone was reserved on; surfaces of zone -1, of zone 0 placed in
+    // a shrunk area, and of a zone with no edge to take it from.
+    var reach: [7]usize = @splat(0);
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        // Big enough that no edge's zones run out of room (no clamping).
+        const out = [2]f32{ @floatFromInt(rnd.intRangeAtMost(u32, 1800, 3840)), @floatFromInt(rnd.intRangeAtMost(u32, 1800, 2400)) };
+        var layers: [wl_server.MAX_LAYER_SURFACES]wl_server.LayerSurface = @splat(.{});
+        const n = rnd.intRangeAtMost(usize, 1, 4);
+        var want = [4]f32{ 0, 0, 0, 0 };
+        var edge_of: [wl_server.MAX_LAYER_SURFACES]?usize = @splat(null);
+        for (layers[0..n], 0..) |*ls, i| {
+            const on_edge = rnd.boolean();
+            const ea = edge_anchors[rnd.uintLessThan(usize, edge_anchors.len)];
+            ls.* = .{
+                .used = true,
+                .configured = rnd.uintLessThan(u8, 8) != 0,
+                .layer = rnd.uintLessThan(u32, 4),
+                .anchor = if (on_edge) ea.a else other_anchors[rnd.uintLessThan(usize, other_anchors.len)],
+                .exclusive_zone = switch (rnd.uintLessThan(u8, 4)) {
+                    0 => -1,
+                    1 => 0,
+                    else => rnd.intRangeAtMost(i32, 1, 150),
+                },
+                .width = rnd.intRangeAtMost(u32, 0, 300),
+                .height = rnd.intRangeAtMost(u32, 0, 300),
+                .margin_top = rnd.intRangeAtMost(i32, -20, 60),
+                .margin_right = rnd.intRangeAtMost(i32, -20, 60),
+                .margin_bottom = rnd.intRangeAtMost(i32, -20, 60),
+                .margin_left = rnd.intRangeAtMost(i32, -20, 60),
+            };
+            if (!ls.configured or ls.exclusive_zone <= 0) continue;
+            if (!on_edge) {
+                reach[6] += 1;
+                continue;
+            }
+            const margin = switch (ea.e) {
+                0 => ls.margin_top,
+                1 => ls.margin_right,
+                2 => ls.margin_bottom,
+                else => ls.margin_left,
+            };
+            want[ea.e] += @floatFromInt(@max(0, ls.exclusive_zone + margin));
+            edge_of[i] = ea.e;
+            if (ls.exclusive_zone + margin > 0) reach[ea.e] += 1;
+        }
+        const arr = wl_server.arrangeLayers(&layers, out[0], out[1]);
+        try std.testing.expectEqual(want, arr.reserved(out[0], out[1]));
+        const u = arr.usable;
+        try std.testing.expectEqual([4]f32{ want[3], want[0], out[0] - want[1] - want[3], out[1] - want[0] - want[2] }, u);
+        for (layers[0..n], 0..) |ls, i| {
+            if (!ls.configured) {
+                try std.testing.expect(arr.boxes[i] == null);
+                continue;
+            }
+            const box = arr.boxes[i].?;
+            if (ls.exclusive_zone < 0) {
+                // -1: the whole output, bars or not.
+                reach[4] += 1;
+                try std.testing.expectEqual(wl_server.layerBox(ls, out[0], out[1]), box);
+            } else if (ls.exclusive_zone == 0) {
+                // 0: within what every zone left.
+                if (want[0] + want[1] + want[2] + want[3] > 0) reach[5] += 1;
+                const lb = wl_server.layerBox(ls, u[2], u[3]);
+                try std.testing.expectEqual([4]f32{ u[0] + lb[0], u[1] + lb[1], lb[2], lb[3] }, box);
+            } else if (edge_of[i] == null) {
+                // A zone with no edge reserves nothing but still places in
+                // what zones before it left: inside the output.
+                try std.testing.expect(box[2] >= 0 and box[3] >= 0);
+            }
+        }
+    }
+    for (reach) |k| try std.testing.expect(k * 50 > cfg.cases);
+}
+
+test "the layer surface hit at a point is the one drawn on top there, of the layers asked" {
+    const wl_server = @import("native/wl_server.zig");
+    const cfg = TestCfg.init("layer-hit", "SEGEL_LAYER_SEED", 0x663, "SEGEL_LAYER_CASES", 4000);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const out = [2]f32{ 400, 300 };
+    // Hits per layer, a miss, and a hit where a later slot of a lower layer
+    // overlapped (draw order across layers, not slot order, decides).
+    var reach: [6]usize = @splat(0);
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var layers: [wl_server.MAX_LAYER_SURFACES]wl_server.LayerSurface = @splat(.{});
+        var sizes: [wl_server.MAX_LAYER_SURFACES]?[2]f32 = @splat(null);
+        const n = rnd.intRangeAtMost(usize, 1, @min(6, wl_server.MAX_LAYER_SURFACES));
+        for (layers[0..n], 0..) |*ls, i| {
+            ls.* = .{
+                .used = rnd.uintLessThan(u8, 10) != 0,
+                .configured = rnd.uintLessThan(u8, 10) != 0,
+                .layer = rnd.uintLessThan(u32, 4),
+                .anchor = rnd.int(u4),
+                .width = rnd.intRangeAtMost(u32, 1, 300),
+                .height = rnd.intRangeAtMost(u32, 1, 250),
+                .margin_top = rnd.intRangeAtMost(i32, 0, 40),
+                .margin_left = rnd.intRangeAtMost(i32, 0, 40),
+                .margin_right = rnd.intRangeAtMost(i32, 0, 40),
+                .margin_bottom = rnd.intRangeAtMost(i32, 0, 40),
+            };
+            if (rnd.uintLessThan(u8, 8) != 0) sizes[i] = .{ @floatFromInt(ls.width), @floatFromInt(ls.height) };
+        }
+        const arr = wl_server.arrangeLayers(&layers, out[0], out[1]);
+        // Integral points, so box edges (inclusive start, exclusive end) come up.
+        const x: f32 = @floatFromInt(rnd.uintLessThan(u32, 400));
+        const y: f32 = @floatFromInt(rnd.uintLessThan(u32, 300));
+        // The oracle: walk the surfaces in the order addLayers draws them
+        // (background and bottom together, then top, then overlay; slot
+        // order within each) and keep the last one covering the point.
+        const draws = [_][]const u32{ &.{ 0, 1 }, &.{2}, &.{3} };
+        var top_hi: ?usize = null;
+        var top_lo: ?usize = null;
+        for (draws) |band| for (0..n) |i| {
+            const ls = layers[i];
+            if (std.mem.indexOfScalar(u32, band, ls.layer) == null) continue;
+            const box = arr.boxes[i] orelse continue;
+            const sz = sizes[i] orelse continue;
+            if (x < box[0] or y < box[1] or x >= box[0] + sz[0] or y >= box[1] + sz[1]) continue;
+            if (ls.layer >= 2) top_hi = i else top_lo = i;
+        };
+        const hi = wl_server.layerAt(&layers, arr, &sizes, x, y, &.{ 3, 2 });
+        const lo = wl_server.layerAt(&layers, arr, &sizes, x, y, &.{1});
+        try std.testing.expectEqual(top_hi, hi);
+        try std.testing.expectEqual(top_lo, lo);
+        if (hi) |i| reach[layers[i].layer] += 1;
+        if (lo) |i| reach[layers[i].layer] += 1;
+        if (hi == null and lo == null) reach[4] += 1;
+        if (hi) |i| if (layers[i].layer == 3) for (i + 1..n) |j| {
+            if (layers[j].layer == 2 and arr.boxes[j] != null and sizes[j] != null) {
+                const bj = arr.boxes[j].?;
+                const sj = sizes[j].?;
+                if (x >= bj[0] and y >= bj[1] and x < bj[0] + sj[0] and y < bj[1] + sj[1]) reach[5] += 1;
+            }
+        };
+    }
+    for (reach) |k| try std.testing.expect(k * 200 > cfg.cases);
+}
+
 test "a layout that opens a window drops the waits and shows at once" {
     var sc = scene_mod.Scene{};
     const w_old = [_]scene_mod.PlacedWindow{.{ .win_id = 1, .w = 1582, .h = 982 }};
@@ -5883,14 +6038,14 @@ test "wl_server: xdg-output gives grim and slurp the output's logical box before
     // grim crops in that space), at 0,0; the name at v2+; and the batch
     // closed by wl_output.done at v3 (xdg_output.done before), with only
     // the events the bound versions have. Swarm per case: primary size and
-    // integer scale, an optional hotplugged output picked instead, the
+    // scale (integer or fractional, in 120ths), an optional hotplugged output picked instead, the
     // wl_output version 1..4 and the manager version 1..3.
     const G = WlT.wl_server.GlobalId;
     const W = WlT.W;
     const cfg = TestCfg.init("xdg-output-model", "SEGEL_XO_SEED", 0x617d, "SEGEL_XO_CASES", 120);
     var prng = std.Random.DefaultPrng.init(cfg.seed);
     const r = prng.random();
-    var reach = struct { v1: usize = 0, v3: usize = 0, hotplug: usize = 0, scaled: usize = 0, old_output: usize = 0 }{};
+    var reach = struct { v1: usize = 0, v3: usize = 0, hotplug: usize = 0, scaled: usize = 0, fractional: usize = 0, old_output: usize = 0 }{};
     var msgs: [96]WlT.Msg = undefined;
     for (0..cfg.cases) |case| {
         errdefer cfg.noteFail(case);
@@ -5898,7 +6053,11 @@ test "wl_server: xdg-output gives grim and slurp the output's logical box before
         defer t.deinit();
         t.srv.output_w = r.intRangeAtMost(i32, 1, 4000);
         t.srv.output_h = r.intRangeAtMost(i32, 1, 3000);
-        t.srv.output_scale = r.intRangeAtMost(i32, 1, 3);
+        // The primary's scale as segel sets it: fractional (1.6 on the M1
+        // Air) in 120ths, wl_output's integer one its ceiling.
+        const s120: u32 = if (r.boolean()) 120 * r.intRangeAtMost(u32, 1, 3) else r.intRangeAtMost(u32, 121, 359);
+        t.srv.output_scale_120 = s120;
+        t.srv.output_scale = @intCast((s120 + 119) / 120);
         const hot = r.boolean();
         var hw: i32 = 0;
         var hh: i32 = 0;
@@ -5930,8 +6089,9 @@ test "wl_server: xdg-output gives grim and slurp the output's logical box before
         const pw: i32 = if (pick_hot) hw else t.srv.output_w;
         const ph: i32 = if (pick_hot) hh else t.srv.output_h;
         const ps: i32 = if (pick_hot) hs else t.srv.output_scale;
-        const want_w: u32 = @intCast(@max(@divTrunc(pw, ps), 1));
-        const want_h: u32 = @intCast(@max(@divTrunc(ph, ps), 1));
+        // The primary's logical box is at its fractional scale, rounded.
+        const want_w: u32 = if (pick_hot) @intCast(@max(@divTrunc(pw, ps), 1)) else @max(@as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(pw)) * 120 / @as(f64, @floatFromInt(s120))))), 1);
+        const want_h: u32 = if (pick_hot) @intCast(@max(@divTrunc(ph, ps), 1)) else @max(@as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(ph)) * 120 / @as(f64, @floatFromInt(s120))))), 1);
         const ov = r.intRangeAtMost(u32, 1, 4);
         const mv = r.intRangeAtMost(u32, 1, 3);
         errdefer std.debug.print("xdg-output case {d}: out {d}x{d}@{d} hot={} wl_output v{d} manager v{d}\n", .{ case, pw, ph, ps, pick_hot, ov, mv });
@@ -5988,6 +6148,7 @@ test "wl_server: xdg-output gives grim and slurp the output's logical box before
         if (mv == 3) reach.v3 += 1;
         if (pick_hot) reach.hotplug += 1;
         if (ps > 1) reach.scaled += 1;
+        if (!pick_hot and s120 % 120 != 0) reach.fractional += 1;
         if (ov == 1) reach.old_output += 1;
     }
     errdefer std.debug.print("xdg-output reach: {any}\n", .{reach});
@@ -5995,6 +6156,7 @@ test "wl_server: xdg-output gives grim and slurp the output's logical box before
     try std.testing.expect(reach.v3 > 0);
     try std.testing.expect(reach.hotplug > 0);
     try std.testing.expect(reach.scaled > 0);
+    try std.testing.expect(reach.fractional > 0);
     try std.testing.expect(reach.old_output > 0);
 }
 

@@ -161,6 +161,14 @@ fn outputSizeF(args: []Value) E!Value {
     });
 }
 
+/// (layer-reserved): [top right bottom left], what layer surfaces' exclusive
+/// zones keep from the layout, logical px.
+fn layerReservedF(args: []Value) E!Value {
+    try arity(args, 0, "layer-reserved");
+    const r = comp.layerReserved();
+    return api.coll.vectorFrom(&.{ Value.makeFix(r[0]), Value.makeFix(r[1]), Value.makeFix(r[2]), Value.makeFix(r[3]) });
+}
+
 /// (outputs): [{:name :enabled :internal :primary :w :h :scale} ...].
 fn outputsF(args: []Value) E!Value {
     try arity(args, 0, "outputs");
@@ -1371,6 +1379,7 @@ pub fn define() !void {
     try defN(n, "socket-name", socketNameF);
     try defN(n, "ipc-path", ipcPathF);
     try defN(n, "output-size", outputSizeF);
+    try defN(n, "layer-reserved", layerReservedF);
     try defN(n, "render-now!", renderNowF);
     try defN(n, "set-damage-check!", setDamageCheckF);
     try defN(n, "set-frame-audit!", setFrameAuditF);

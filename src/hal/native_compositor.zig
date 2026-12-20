@@ -541,14 +541,14 @@ pub const OutputRenderer = struct {
 
     /// Draw the configured layer surfaces of zwlr layer LAYER (0 background,
     /// 1 bottom, 2 top, 3 overlay; LAYER 1 takes 0 and 1) that have a
-    /// buffer, where wl_server.layerBox places them, at scale S.
+    /// buffer, where wl_server.arrangeLayers places them, at scale S.
     fn addLayers(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, s: f32, layer: u32) void {
         const out = self.list.output();
-        for (wl.layer_surfaces) |ls| {
-            if (!ls.used or !ls.configured) continue;
+        const arr = wl_server.arrangeLayers(&wl.layer_surfaces, out.w / s, out.h / s);
+        for (wl.layer_surfaces, 0..) |ls, i| {
             if (if (layer == 1) ls.layer > 1 else ls.layer != layer) continue;
             const v = wl.surfaceViewOf(ls.surface_idx) orelse continue;
-            const b = wl_server.layerBox(ls, out.w / s, out.h / s);
+            const b = arr.boxes[i] orelse continue;
             const rect: dl.Rect = .{ .x = b[0] * s, .y = b[1] * s, .w = v.sw * s, .h = v.sh * s };
             self.list.addTexture(.{ .src = .{ .surface = ls.surface_idx }, .rect = rect, .uv = v.uv(), .has_alpha = true, .clip = out });
         }

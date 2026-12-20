@@ -948,11 +948,15 @@
                                  (boolean (:fullscreen r))))
 
       (:output-change :lid-toggle)
-      (let [[w h] (core/output-size)]
+      (let [[w h] (core/output-size)
+            reserved (vec (core/layer-reserved))]
         ;; The layout follows the primary output: the panel, or the monitor
-        ;; when the lid is closed.
+        ;; when the lid is closed, less what layer surfaces' exclusive zones
+        ;; (a bar) keep.
         (when (not= [w h] (:output @wm))
           (swap! wm assoc :output [w h]))
+        (when (not= reserved (get-in @wm [:opts :reserved] [0 0 0 0]))
+          (swap! wm assoc-in [:opts :reserved] reserved))
         (resync!))
 
       :window-map

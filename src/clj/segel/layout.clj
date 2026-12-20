@@ -28,6 +28,16 @@
    :drop-height 0.5
    :drop-ms 360})
 
+(defn work-area
+  "The part {:x :y :w :h} of a [VW VH] output windows tile in: all of it but
+  what layer-shell exclusive zones (:reserved [top right bottom left] in
+  OPTS, a bar's height say) keep, at least 1x1."
+  [[vw vh] opts]
+  (let [[t r b l] (or (:reserved opts) [0 0 0 0])
+        x (max 0 (min l (dec vw)))
+        y (max 0 (min t (dec vh)))]
+    {:x x :y y :w (max 1 (- vw x (max 0 r))) :h (max 1 (- vh y (max 0 b)))}))
+
 (defn snap-coord
   "Snap a logical coordinate so (logical * scale) lands near a physical pixel."
   [v]
@@ -226,7 +236,8 @@
                       (float-rects (remove #(= fullscreen-id (:id %)) floats)))
        :tab-bars []}
       (let [out (:gaps-out opts 9)
-            inner {:x out :y out :w (- vw (* 2 out)) :h (- vh (* 2 out))}
+            area (work-area [vw vh] opts)
+            inner {:x (+ (:x area) out) :y (+ (:y area) out) :w (- (:w area) (* 2 out)) :h (- (:h area) (* 2 out))}
             tiled (solve-node tree inner opts)
             solo-scanout? (and (:smart-gaps opts false)
                                (empty? floats)
@@ -234,7 +245,7 @@
                                (= 1 (count (:windows tiled))))
             tiled (if solo-scanout?
                     {:windows [(assoc (first (:windows tiled))
-                                      :x 0 :y 0 :w (max 1 (snap-coord vw)) :h (max 1 (snap-coord vh))
+                                      :x (:x area) :y (:y area) :w (max 1 (snap-coord (:w area))) :h (max 1 (snap-coord (:h area)))
                                       :radius 0 :border-w 0)]
                      :tab-bars []}
                     tiled)]
