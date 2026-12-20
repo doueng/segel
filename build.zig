@@ -271,6 +271,11 @@ pub fn build(b: *std.Build) void {
     sim_tmod.addImport("alloc", virke_sim.module("alloc"));
     sim_tmod.addImport("trace", virke_sim.module("trace"));
     sim_tmod.addImport("sgtg2", virke_sim.module("sgtg2"));
+    // -Dsim-perf also runs the timing budget tests, which ./check.sh perf
+    // turns on and the gate leaves out (T436).
+    const sim_opts = b.addOptions();
+    sim_opts.addOption(bool, "perf", b.option(bool, "sim-perf", "Also run the sim-test timing budgets (./check.sh perf)") orelse false);
+    sim_tmod.addOptions("sim_options", sim_opts);
     const sim_tests = b.addTest(.{ .root_module = sim_tmod });
     const run_sim_tests = b.addRunArtifact(sim_tests);
     const sim_test_step = b.step("sim-test", "Stage 2 deterministic simulation tests (10k seeds, mutants, double-run hash)");

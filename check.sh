@@ -131,7 +131,7 @@
 # Timing budgets do not gate ./check.sh: a machine loaded by other work misses them
 # (T436), so gates 5, 7, 11, 22 and 25 print a miss instead of failing. ./check.sh perf,
 # by hand on a quiet machine, runs every gate with SEGEL_PERF=1, which makes them fail:
-# the microbenchmarks against bench/baseline.json (zig build perf), Command Palette
+# gate 1's 10,000 sim seeds in 15 s (zig build test -Dsim-perf), the microbenchmarks against bench/baseline.json (zig build perf), Command Palette
 # open (5 ms median) and 2560x1600 render p99 (3 ms) in gate 5, late frames and
 # layouts that waited out the barrier in gate 7, map-to-tiled and close-to-retiled
 # budgets and layout timeouts in gate 11, the greeter's keypress-to-frame median
@@ -196,7 +196,8 @@ echo "== 1. Zig unit & invariant tests"
 SEGEL_TOUCH_CORPUS=$(mktemp -d /tmp/segel-touch-corpus-XXXXXX)
 export SEGEL_TOUCH_CORPUS
 snabb test/touch_corpus.bb build "$SEGEL_TOUCH_CORPUS"
-run_in_env zig build test
+# With perf, -Dsim-perf adds the sim harness's 10,000-seed time budget.
+run_in_env zig build test ${SEGEL_PERF:+-Dsim-perf}
 rm -rf "$SEGEL_TOUCH_CORPUS"
 
 # build.zig's malm_modules: each generated module against a fresh malm

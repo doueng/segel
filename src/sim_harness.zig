@@ -20,6 +20,9 @@ const presence = @import("hal/presence.zig");
 const roder_mod = @import("hal/roder.zig");
 const ipc_mod = @import("bridge/ipc.zig");
 const types = @import("hal/types.zig");
+// perf is set by zig build sim-test -Dsim-perf (./check.sh perf): timing
+// budgets fail on a machine loaded by other work, so only it runs them (T436).
+const sim_options = @import("sim_options");
 
 pub const max_sim_clients: usize = 64;
 pub const max_workspaces: u8 = 4;
@@ -490,27 +493,35 @@ fn runCleanForDeterminism(gpa: std.mem.Allocator, seed: u64, profile: sim.FaultP
 
 // ---- Stage 2 Hard-Gate Tests ----
 
-test "Stage 2: 10,000 segel sim seeds pass in < 15 s with full reach coverage" {
-    const t0 = sys.monotonicNs();
-    var reach: ReachCounts = .{};
+fn runTenThousandSeeds(reach: *ReachCounts) !void {
     var prof_rng = sim.RngTree.init(0x5e6e1);
-
     for (0..10_000) |i| {
         const seed: u64 = 1 + i;
         const prof = sim.FaultProfile.swarmDraw(&prof_rng);
         var viol: SimViolation = .none;
-        var summary = try runOneSeed(std.testing.allocator, seed, prof, 24, .{ .record_checkpoints = false }, .none, &reach, &viol);
+        var summary = try runOneSeed(std.testing.allocator, seed, prof, 24, .{ .record_checkpoints = false }, .none, reach, &viol);
         summary.deinit(std.testing.allocator);
         try std.testing.expectEqual(SimViolation.none, viol);
     }
+}
 
-    const elapsed_ms = (sys.monotonicNs() - t0) / std.time.ns_per_ms;
-    try std.testing.expect(elapsed_ms < 15_000);
+test "Stage 2: 10,000 segel sim seeds pass with full reach coverage" {
+    var reach: ReachCounts = .{};
+    try runTenThousandSeeds(&reach);
     // Mandatory reach coverage across the 10,000 seeds.
     try std.testing.expect(reach.subsurface_confined > 0);
     try std.testing.expect(reach.mid_barrier_destroy > 0);
     try std.testing.expect(reach.barrier_commit > 0);
     try std.testing.expect(reach.barrier_timeout > 0);
+}
+
+test "perf: 10,000 segel sim seeds run in < 15 s" {
+    if (!sim_options.perf) return error.SkipZigTest;
+    var reach: ReachCounts = .{};
+    const t0 = sys.monotonicNs();
+    try runTenThousandSeeds(&reach);
+    const elapsed_ms = (sys.monotonicNs() - t0) / std.time.ns_per_ms;
+    try std.testing.expect(elapsed_ms < 15_000);
 }
 
 test "Stage 2: reproduces T487 constraintFocus subsurface escape mutant" {
