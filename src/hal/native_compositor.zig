@@ -1120,7 +1120,14 @@ pub const NativeCompositor = struct {
     pub fn openInputDevice(self: *NativeCompositor, path: []const u8) bool {
         if (self.seat.fd() < 0) return false;
         if (self.evdev_mgr.findByPath(path) != null) return false;
-        const opened = self.seat.openDevice(path) catch return false;
+        const opened = self.seat.openDevice(path) catch |err| {
+            // Silent, this left a restarted roder's keyboard unattached with nothing in the log.
+            var lbuf: [256]u8 = undefined;
+            if (std.fmt.bufPrint(&lbuf, "segel: input: cannot open {s}: {s}\n", .{ path, @errorName(err) })) |line| {
+                _ = linux.write(2, line.ptr, line.len);
+            } else |_| {}
+            return false;
+        };
         var dev = evdev.EvdevDevice.initFromFd(opened.fd);
         if (dev.is_evdev and dev.kind == .unknown) {
             dev.close();

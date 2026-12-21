@@ -637,6 +637,12 @@ pub const ElogindClient = struct {
     /// A DRM PauseDevice("pause") waits for `ackPause` (PauseDeviceComplete)
     /// until the compositor has stopped touching the card.
     drm_pause_pending: ?[2]u32 = null,
+    /// Devices we released whose PauseDevice("gone") has not come yet. logind
+    /// names devices by major:minor, which a recreated node reuses (a restarted
+    /// roder's uinput keyboard is 13:68 again), so that late "gone" would
+    /// otherwise detach the device opened in its place.
+    released: [16]u32 = @splat(0),
+    released_count: usize = 0,
 
     pub const Reply = struct {
         is_error: bool = false,
@@ -1058,7 +1064,29 @@ pub const ElogindClient = struct {
         w.putU32(minor);
         // Fire-and-forget, as releaseControl.
         _ = self.send(dbus_flag_no_reply_expected, self.sessionPath(), login1_session_iface, "ReleaseDevice", login1_dest, "uu", w.written()) catch return false;
+        if (self.released_count == self.released.len) {
+            std.mem.copyForwards(u32, self.released[0 .. self.released.len - 1], self.released[1..]);
+            self.released_count -= 1;
+        }
+        self.released[self.released_count] = devKey(major, minor);
+        self.released_count += 1;
         return true;
+    }
+
+    fn devKey(major: u32, minor: u32) u32 {
+        return (major << 20) | (minor & 0xfffff);
+    }
+
+    /// True (and forgotten) when a "gone" for major:minor answers our own ReleaseDevice.
+    pub fn consumeReleased(self: *ElogindClient, major: u32, minor: u32) bool {
+        const key = devKey(major, minor);
+        for (self.released[0..self.released_count], 0..) |k, i| {
+            if (k != key) continue;
+            std.mem.copyForwards(u32, self.released[i .. self.released_count - 1], self.released[i + 1 .. self.released_count]);
+            self.released_count -= 1;
+            return true;
+        }
+        return false;
     }
 
     /// Tell logind we stopped using a paused device (no reply expected).
@@ -1174,6 +1202,7 @@ pub const Session = union(SessionKind) {
                 while (e.pollSignal()) |sig| switch (sig) {
                     .pause_device => |p| {
                         if (p.major == DRM_MAJOR) return .disable_seat;
+                        if (p.kind == .gone and e.consumeReleased(p.major, p.minor)) continue;
                         return .{ .device_paused = .{
                             .device_id = encodeLogindDevId(p.major, p.minor),
                             .gone = p.kind == .gone,
@@ -1337,10 +1366,29 @@ pub const Uevent = struct {
     }
 };
 
-/// Parse a NUL-separated Linux kobject uevent datagram (`ACTION=...\0SUBSYSTEM=...\0DEVNAME=...\0`).
+/// udevd's monitor datagrams: "libudev\0", magic 0xfeedcafe (big-endian), then
+/// header_size, properties_off and properties_len (host order) before the
+/// NUL-separated properties.
+const udev_monitor_magic: u32 = 0xfeedcafe;
+
+/// The NUL-separated `KEY=value` part of a uevent datagram: a kernel one
+/// (`add@/devpath\0ACTION=...`) as it is, a udevd one from its properties offset;
+/// empty for a udevd datagram whose header does not check out.
+fn ueventProperties(pkt: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, pkt, "libudev\x00")) return pkt;
+    if (pkt.len < 24) return pkt[0..0];
+    if (std.mem.readInt(u32, pkt[8..12], .big) != udev_monitor_magic) return pkt[0..0];
+    const off = std.mem.readInt(u32, pkt[16..20], .native);
+    const len = std.mem.readInt(u32, pkt[20..24], .native);
+    if (off < 24 or off > pkt.len or len > pkt.len - off) return pkt[0..0];
+    return pkt[off .. off + len];
+}
+
+/// Parse a kernel or udevd uevent datagram (`ACTION=...\0SUBSYSTEM=...\0DEVNAME=...\0`).
+/// DEVNAME comes out relative to /dev (`input/event4`) for both: udevd sends it absolute.
 pub fn parseUevent(pkt: []const u8) Uevent {
     var ev: Uevent = .{};
-    var it = std.mem.splitScalar(u8, pkt, 0);
+    var it = std.mem.splitScalar(u8, ueventProperties(pkt), 0);
     while (it.next()) |kv| {
         if (std.mem.startsWith(u8, kv, "ACTION=")) {
             const v = kv["ACTION=".len..];
@@ -1353,7 +1401,8 @@ pub fn parseUevent(pkt: []const u8) Uevent {
             @memcpy(ev.subsystem_buf[0..n], v[0..n]);
             ev.subsystem_len = n;
         } else if (std.mem.startsWith(u8, kv, "DEVNAME=")) {
-            const v = kv["DEVNAME=".len..];
+            const raw = kv["DEVNAME=".len..];
+            const v = if (std.mem.startsWith(u8, raw, "/dev/")) raw["/dev/".len..] else raw;
             const n = @min(v.len, ev.devname_buf.len);
             @memcpy(ev.devname_buf[0..n], v[0..n]);
             ev.devname_len = n;
@@ -1373,7 +1422,10 @@ pub const HotplugMonitor = struct {
         var addr: linux.sockaddr.nl = .{
             .family = linux.AF.NETLINK,
             .pid = 0,
-            .groups = 1, // kernel uevents multicast group
+            // udevd's group, not the kernel's (1): the kernel announces a node before
+            // udevd has tagged it for the seat, and logind's TakeDevice refuses an
+            // untagged device, so an open on the kernel event can fail for good.
+            .groups = 2,
         };
         if (@as(isize, @bitCast(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)))) < 0) {
             _ = linux.close(fd);
@@ -1866,6 +1918,77 @@ test "elogind ResumeDevice for input hands live fd to caller without closing it"
         },
         else => return error.UnexpectedSeatEvent,
     }
+}
+
+test "elogind: the gone answering our ReleaseDevice spares the device reopened under the same major:minor" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv));
+    defer _ = linux.close(sv[1]);
+    var bus: MockBus = .{ .fd = sv[1] };
+    const session_path = "/org/freedesktop/login1/session/c2";
+    var sess: Session = .{ .elogind = ElogindClient.initFromFd(sv[0]) };
+    defer sess.close();
+    try sess.elogind.setSessionPath(session_path);
+
+    // roder restarts: its keyboard 13:68 goes, and its successor is 13:68 again.
+    // segel releases the old one and takes the new one in the same step; logind
+    // answers ReleaseDevice with PauseDevice("gone") before the TakeDevice reply.
+    try std.testing.expect(sess.closeDevice(encodeLogindDevId(INPUT_MAJOR, 68)));
+    var gb: [32]u8 = undefined;
+    var gw: DbusWriter = .{ .buf = &gb };
+    gw.putU32(INPUT_MAJOR);
+    gw.putU32(68);
+    gw.putString("gone");
+    try bus.signal(session_path, "PauseDevice", "uus", gw.written(), null);
+    var pfd: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&pfd, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pfd[1]);
+    var tb: [16]u8 = undefined;
+    var tw: DbusWriter = .{ .buf = &tb };
+    tw.putU32(0);
+    tw.putBool(false);
+    try bus.reply(2, "hb", tw.written(), pfd[0]);
+    _ = linux.close(pfd[0]);
+    const dev = try sess.elogind.takeDevice(INPUT_MAJOR, 68);
+    defer _ = linux.close(dev.fd);
+    try std.testing.expectEqual(@as(?SeatEvent, null), sess.pollEvent());
+
+    // A gone logind sends unasked (the held device was unplugged) still reaches the compositor.
+    try bus.signal(session_path, "PauseDevice", "uus", gw.written(), null);
+    try std.testing.expectEqual(
+        SeatEvent{ .device_paused = .{ .device_id = encodeLogindDevId(INPUT_MAJOR, 68), .gone = true } },
+        sess.pollEvent().?,
+    );
+    var rq: [512]u8 = undefined;
+    try expectCall(try bus.request(&rq), 1, "ReleaseDevice", "uu");
+    try expectCall(try bus.request(&rq), 2, "TakeDevice", "uu");
+}
+
+test "parseUevent reads udevd monitor datagrams like kernel ones, DEVNAME relative to /dev" {
+    const props = "ACTION=add\x00DEVPATH=/devices/virtual/input/input103/event4\x00SUBSYSTEM=input\x00DEVNAME=/dev/input/event4\x00SEQNUM=7\x00";
+    var pkt: [40 + props.len]u8 = @splat(0);
+    @memcpy(pkt[0..8], "libudev\x00");
+    std.mem.writeInt(u32, pkt[8..12], 0xfeedcafe, .big);
+    std.mem.writeInt(u32, pkt[12..16], 40, .native);
+    std.mem.writeInt(u32, pkt[16..20], 40, .native);
+    std.mem.writeInt(u32, pkt[20..24], props.len, .native);
+    @memcpy(pkt[40..], props);
+    const kernel = parseUevent("add@/devices/virtual/input/input103/event4\x00ACTION=add\x00SUBSYSTEM=input\x00DEVNAME=input/event4\x00");
+    const udev = parseUevent(&pkt);
+    try std.testing.expectEqual(UeventAction.add, udev.action);
+    try std.testing.expectEqualStrings("input", udev.subsystem());
+    try std.testing.expectEqualStrings("input/event4", udev.devname());
+    try std.testing.expectEqual(kernel.action, udev.action);
+    try std.testing.expectEqualStrings(kernel.subsystem(), udev.subsystem());
+    try std.testing.expectEqualStrings(kernel.devname(), udev.devname());
+    // A wrong magic or a properties range past the datagram is no event, not a misparse.
+    var bad = pkt;
+    std.mem.writeInt(u32, bad[8..12], 0xcafefeed, .big);
+    try std.testing.expectEqual(UeventAction.unknown, parseUevent(&bad).action);
+    bad = pkt;
+    std.mem.writeInt(u32, bad[20..24], props.len + 1, .native);
+    try std.testing.expectEqual(UeventAction.unknown, parseUevent(&bad).action);
+    try std.testing.expectEqual(UeventAction.unknown, parseUevent(pkt[0..20]).action);
 }
 
 test "listInputEventNodes filters eventN names and sorts ascending" {
