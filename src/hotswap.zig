@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const ui_motion_malm = @import("render/ui_motion_malm.zig");
+const ui_motion_ease = @import("render/ui_motion_ease.zig");
 
 pub const MalmModuleHeader = ui_motion_malm.MalmModuleHeader;
 pub const UiMotionVTable = ui_motion_malm.UiMotionVTable;
@@ -348,6 +349,8 @@ pub fn initDefaults() void {
         @sizeOf(UiMotionVTable),
         @ptrCast(&ui_motion_malm.UiMotionVTable_default),
     );
+    // UiMotion.apply eases through this hook on every frame a pill moves.
+    ui_motion_ease.ease = &uiMotionEaseHook;
     initialized_defaults = true;
 }
 
@@ -493,10 +496,17 @@ pub fn callGuarded(
     return false;
 }
 
-/// Guarded dispatch for UiMotion spring/ease (automatically rolls back to
-/// `prev_vtable` on panic or SIGSEGV and re-runs safely inside the same frame).
+fn uiMotionEaseHook(kind: u8, t: f32) f32 {
+    return uiMotionEase(@enumFromInt(kind), t);
+}
+
+/// UiMotion's ease, through the ui-motion slot. The static ease runs
+/// unguarded; a swapped-in .so runs under the trap guard, and a panic or
+/// signal rolls back to `prev_vtable` and reruns it in the same frame.
 pub fn uiMotionEase(kind: ui_motion_malm.Kind, t: f32) f32 {
     initDefaults();
+    if (hot_slots[slot_ui_motion].active_vtable == hot_slots[slot_ui_motion].static_vtable)
+        return ui_motion_malm.ease(kind, t);
     const Ctx = struct {
         vt: *const UiMotionVTable,
         kind: ui_motion_malm.Kind,
@@ -614,12 +624,6 @@ test "hotswap HotGuard catches panic unwind and SIGSEGV with same-frame POD roll
     try std.testing.expectEqual(@as(i32, 25), st.val); // 15 restored + 10 from good_vt!
     try std.testing.expectEqual(@as(u32, 2), hot_slots[test_slot].rollback_count);
     try std.testing.expectEqualStrings("SIGSEGV", hot_slots[test_slot].lastFaultSlice());
-}
-
-test "hotswap uiMotionEase dispatches through static HotSlot cleanly" {
-    initDefaults();
-    const v = uiMotionEase(.move, 0.5);
-    try std.testing.expect(v > 0.5 and v < 1.2);
 }
 
 test "hotswap pure-Zig /proc/self/maps scanner finds mapped regions and rejects absent paths" {

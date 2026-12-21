@@ -10,6 +10,9 @@
 ;; Imports ui.malm for Quad, TextRun, Group and UiTree.
 (use "ui.malm" :as ui)
 (use "../limits.malm" :as limits :zig "../limits.zig")
+;; motion-apply eases through ui_motion_ease.zig's hook, which hotswap.zig
+;; points at its ui-motion slot, so a pill's easing swaps live.
+(zig-import "ui_motion_ease.zig" :as ease_hook)
 
 ;; A pill's rect in logical pixels. :methods make Rect.lerp(a, b, k) and
 ;; friends Zig methods.
@@ -237,7 +240,7 @@
                 (let [t (if (= (. e :start-ms) 0i64)
                           0.0f32
                           (clamp01-m (/ (as f32 (as f64 (- now-ms (. e :start-ms)))) dur)))
-                      k (ease (. e :kind) t)
+                      k (zig-expr f32 "if (ease_hook.ease) |f| f(@intFromEnum($0), $1) else ease($0, $1)" (. e :kind) t)
                       r0 (rect-lerp (. e :from) (. e :to) k)
                       r (if (= (. e :kind) :move)
                           (clamp-to-track r0 (. e :min-x) (. e :max-x))

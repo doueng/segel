@@ -508,6 +508,141 @@ test "tab pills spring to their new places, a new one grows in, a closed one shr
     try std.testing.expect(!m.active());
 }
 
+var motion_tree_b: ui_mod.UiTree = .{};
+var motion_tree_c: ui_mod.UiTree = .{};
+
+test "tab pills ease through the ui-motion HotSlot: a swapped-in ease moves them, a faulting one is the static ease in the same frame (T693)" {
+    // Promise: UiMotion.apply, the frame path, takes its ease from the
+    // ui-motion slot. Three bars see the same tab changes and frames: A with
+    // the static ease, B with a swapped-in ease that jumps (always 1), C with
+    // a swapped-in ease that panics or segfaults on a drawn kind. B's pills
+    // sit on their new places from the first frame (static would still show
+    // the old ones); C's frames equal A's, its slot rolls back once.
+    const hotswap = @import("hotswap.zig");
+    const um = @import("render/ui_motion_malm.zig");
+    const cfg = TestCfg.init("ui-motion-hotslot", "SEGEL_MOTION_SEED", 0x693e, "SEGEL_MOTION_CASES", 150);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    hotswap.initDefaults();
+    const slot = &hotswap.hot_slots[hotswap.slot_ui_motion];
+    const saved = slot.*;
+    defer slot.* = saved;
+    const Eases = struct {
+        fn jump(_: um.Kind, _: f32) callconv(.c) f32 {
+            return 1;
+        }
+        fn panics(kind: um.Kind, t: f32) callconv(.c) f32 {
+            if (kind != .exit) {
+                const m = "planted ease trap";
+                hotswap.malmHostTrapUnwind(m.ptr, m.len);
+            }
+            return um.ease(kind, t);
+        }
+        fn segv(kind: um.Kind, t: f32) callconv(.c) f32 {
+            if (kind != .exit) {
+                const bad: *volatile u8 = @ptrFromInt(0x10);
+                bad.* = 1;
+            }
+            return um.ease(kind, t);
+        }
+    };
+    var jump_vt = um.UiMotionVTable_default;
+    jump_vt.ease = &Eases.jump;
+    var fault_vts = [2]um.UiMotionVTable{ um.UiMotionVTable_default, um.UiMotionVTable_default };
+    fault_vts[0].ease = &Eases.panics;
+    fault_vts[1].ease = &Eases.segv;
+    const Bar = struct {
+        m: motion_mod.UiMotion = .{ .ms = 200 },
+        t: *ui_mod.UiTree,
+        vt: *const anyopaque,
+        fn use(b: *@This(), s: *hotswap.HotSlot) void {
+            s.active_vtable = b.vt;
+            s.prev_vtable = s.static_vtable;
+        }
+    };
+    var reach: [3]u32 = @splat(0); // jumped a moved pill, rolled back a panic, rolled back a SIGSEGV
+    var case: usize = 0;
+    while (case < cfg.cases) : (case += 1) {
+        errdefer cfg.noteFail(case);
+        const fault = rnd.uintLessThan(usize, 2);
+        var a = Bar{ .t = &motion_tree, .vt = slot.static_vtable.? };
+        var b = Bar{ .t = &motion_tree_b, .vt = @ptrCast(&jump_vt) };
+        var c = Bar{ .t = &motion_tree_c, .vt = @ptrCast(&fault_vts[fault]) };
+        const bars = [_]*Bar{ &a, &b, &c };
+        // Before and after: 1..5 pills from ids 1..6, laid out left to right.
+        var before: [5][3]f32 = undefined;
+        var after: [5][3]f32 = undefined;
+        const Layout = struct {
+            fn draw(r: std.Random, out: *[5][3]f32) usize {
+                var n: usize = 0;
+                var x: f32 = 8;
+                for (1..7) |id| {
+                    if (n == out.len or r.uintLessThan(u8, 3) == 0) continue;
+                    const w = 40 + r.float(f32) * 300;
+                    out[n] = .{ @floatFromInt(id), x, w };
+                    x += w + 6;
+                    n += 1;
+                }
+                if (n == 0) {
+                    out[0] = .{ 1, 8, 200 };
+                    n = 1;
+                }
+                return n;
+            }
+        };
+        const nb = Layout.draw(rnd, &before);
+        const na = Layout.draw(rnd, &after);
+        for (bars) |bar| {
+            setPills(bar.t, before[0..nb]);
+            bar.m.capture(bar.t);
+            bar.m.start(bar.t);
+            bar.m.capture(bar.t);
+            setPills(bar.t, after[0..na]);
+            bar.m.start(bar.t);
+        }
+        const rollbacks = slot.rollback_count;
+        var now: i64 = 1000 + rnd.intRangeAtMost(i64, 0, 50);
+        var frame: usize = 0;
+        while (frame < 12 and a.m.active()) : (frame += 1) {
+            var got: [3]?motion_mod.Rect = undefined;
+            for (bars, 0..) |bar, i| {
+                bar.use(slot);
+                got[i] = bar.m.apply(bar.t, now);
+            }
+            if (frame == 0) {
+                // B: every pill in the new bar is drawn where it goes.
+                for (after[0..na], 0..) |p, g| {
+                    const q = b.t.quads[b.t.groups[g].q0 + b.m.shift];
+                    try std.testing.expectApproxEqAbs(p[1], q.x, 0.01);
+                    try std.testing.expectApproxEqAbs(p[2], q.w, 0.01);
+                    const qa = a.t.quads[a.t.groups[g].q0 + a.m.shift];
+                    if (@abs(qa.x - p[1]) > 0.5 or @abs(qa.w - p[2]) > 0.5) reach[0] += 1;
+                }
+            }
+            // C draws exactly what A draws.
+            try std.testing.expectEqual(a.t.quads_len, c.t.quads_len);
+            try std.testing.expectEqual(a.t.runs_len, c.t.runs_len);
+            for (a.t.quads[0..a.t.quads_len], c.t.quads[0..c.t.quads_len]) |qa, qc| {
+                try std.testing.expectEqual([4]f32{ qa.x, qa.y, qa.w, qa.h }, [4]f32{ qc.x, qc.y, qc.w, qc.h });
+            }
+            for (a.t.runs[0..a.t.runs_len], c.t.runs[0..c.t.runs_len]) |ra, rc| {
+                try std.testing.expectEqual([5]f32{ ra.x, ra.y, ra.w, ra.h, ra.color.a }, [5]f32{ rc.x, rc.y, rc.w, rc.h, rc.color.a });
+            }
+            try std.testing.expectEqual(got[0], got[2]);
+            now += rnd.intRangeAtMost(i64, 1, 40);
+        }
+        // Each faulting call rolls back; a frame never shows its garbage.
+        if (slot.rollback_count > rollbacks) {
+            reach[1 + fault] += 1;
+            try std.testing.expectEqualStrings(if (fault == 0) "planted ease trap" else "SIGSEGV", slot.lastFaultSlice());
+        }
+    }
+    for (reach, 0..) |n, i| {
+        if (n == 0) std.debug.print("ui-motion hotslot: reach {d} never taken (seed {x})\n", .{ i, cfg.seed });
+        try std.testing.expect(n > 0);
+    }
+}
+
 test "tab pills do not move with :tab-ms 0 or when the bar is another (T440)" {
     var m = motion_mod.UiMotion{ .ms = 0 };
     const t = &motion_tree;

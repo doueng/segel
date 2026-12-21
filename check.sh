@@ -358,6 +358,25 @@ echo "== 5c. Tab pills spring (test/tabmotion_e2e.clj, T440): with :tab-ms a tab
 echo "   they were to their new rects, a little past and back, then stop drawing; :tab-ms 0 at once"
 run_in_env sh -c './build/segel --headless-eval "(load-file \"test/tabmotion_e2e.clj\")"'
 
+echo "== 5c'. Live hot-swap (test/hotswap_e2e.clj, T693): malm swap builds .so files of ui_motion.malm with"
+echo "   a changed :move ease; loaded into the running segel, the pills move by it; one that faults rolls back"
+if [ -n "$malm_cmd" ]; then
+  hs=$(mktemp -d -t segel-hotswap.XXXXXX)
+  for kind in jump fault; do mkdir -p "$hs/$kind" && cp -r src "$hs/$kind/src"; done
+  sed -i 's/^    :move (spring t)$/    :move 1.0f32/' "$hs/jump/src/render/ui_motion.malm"
+  sed -i -e 's/^(defn ^:total ^f32 ease /(defn ^f32 ease /' \
+    -e 's/^    :move (spring t)$/    :move (zig-expr f32 "@as(*const volatile f32, @ptrFromInt(0x10)).*")/' "$hs/fault/src/render/ui_motion.malm"
+  grep -q ':move 1.0f32' "$hs/jump/src/render/ui_motion.malm" && grep -q 'ptrFromInt(0x10)' "$hs/fault/src/render/ui_motion.malm" ||
+    { echo 'FAIL: the ease to change is no longer ":move (spring t)" in ui_motion.malm'; exit 1; }
+  run_in_env "$malm_cmd" swap "$hs/jump/src/render/ui_motion.malm" -o "$hs/jump.so"
+  # The faulting ease reads a bad address on purpose: no proof would pass it.
+  run_in_env "$malm_cmd" swap "$hs/fault/src/render/ui_motion.malm" -o "$hs/fault.so" --skip-verify
+  run_in_env env HOTSWAP_JUMP_SO="$hs/jump.so" HOTSWAP_FAULT_SO="$hs/fault.so" ./build/segel --headless-eval '(load-file "test/hotswap_e2e.clj")'
+  rm -rf "$hs"
+else
+  echo 'SKIPPED: no malm (set MALM, or put projects/malm beside segel)'
+fi
+
 echo "== 5d. Drop-down terminal (test/dropdown_e2e.clj): the toggle launches its program once, it"
 echo "   springs down top-aligned at half height over a fullscreen window, focused, and back up out of sight"
 run_in_env sh -c 'SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval "(load-file \"test/dropdown_e2e.clj\")"'
