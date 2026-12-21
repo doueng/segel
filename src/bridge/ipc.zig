@@ -213,7 +213,7 @@ pub const IpcServer = struct {
 
     fn listenReadable(self: *IpcServer) bool {
         var pfd = [_]posix.pollfd{.{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 }};
-        const n = posix.poll(&pfd, 0) catch return false;
+        const n = sys.poll(&pfd, 0) catch return false;
         return n > 0 and (pfd[0].revents & posix.POLL.IN) != 0;
     }
 
@@ -337,7 +337,7 @@ pub const IpcServer = struct {
                     cl.closing = true;
                     break :serve;
                 }
-                const n = posix.read(cl.fd, cl.buf[cl.len..]) catch |e| switch (e) {
+                const n = sys.read(cl.fd, cl.buf[cl.len..]) catch |e| switch (e) {
                     error.WouldBlock => break :serve,
                     else => {
                         self.closeClient(cl);
@@ -408,7 +408,7 @@ pub fn runCtlClient(sock_path: []const u8, expr: []const u8) !void {
 
     var buf: [4096]u8 = undefined;
     while (true) {
-        const n = try posix.read(fd, &buf);
+        const n = try sys.read(fd, &buf);
         if (n == 0) break;
         try writeAll(posix.STDOUT_FILENO, buf[0..n]);
     }
@@ -427,7 +427,7 @@ pub fn ctlRequest(sock_path: []const u8, expr: []const u8, out: []u8) ![]const u
     try sys.shutdown(fd, .send);
     var n: usize = 0;
     while (n < out.len) {
-        const k = try posix.read(fd, out[n..]);
+        const k = try sys.read(fd, out[n..]);
         if (k == 0) break;
         n += k;
     }
