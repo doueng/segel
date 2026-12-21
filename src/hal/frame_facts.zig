@@ -29,3 +29,28 @@ pub const FrameSampler = struct {
         return .{ .draw_us = draw_us, .miss = miss };
     }
 };
+
+/// Damage-to-present latency (perf :lat-p50-us, :lat-p99-us): from the step
+/// that first saw damage since the last commit to the flip that showed it.
+/// Damage that waits for a busy flip joins the next commit and keeps its
+/// earliest time; a commit with no damage behind it is not timed.
+pub const PresentClock = struct {
+    pending_ns: ?u64 = null,
+    inflight_ns: ?u64 = null,
+
+    pub fn damaged(self: *PresentClock, now_ns: u64) void {
+        if (self.pending_ns == null) self.pending_ns = now_ns;
+    }
+
+    pub fn committed(self: *PresentClock) void {
+        self.inflight_ns = self.pending_ns;
+        self.pending_ns = null;
+    }
+
+    /// The latency in us of the frame shown at NOW_NS, once per commit.
+    pub fn presented(self: *PresentClock, now_ns: u64) ?u32 {
+        const t = self.inflight_ns orelse return null;
+        self.inflight_ns = null;
+        return @intCast(@min((now_ns -| t) / 1000, std.math.maxInt(u32)));
+    }
+};

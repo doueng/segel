@@ -213,12 +213,15 @@
                       ^u64 barriers-committed ^u64 barriers-timed-out ^u32 last-render-us
                       ^u64 mismatch-frames ^u64 gap-frames ^u64 layouts-opened-now
                       ^PerfI64Ring frame-start-us ^usize frame-ts-idx
-                      ^i64 last-flip-wait-us ^i64 staged-at-us]
+                      ^i64 last-flip-wait-us ^i64 staged-at-us
+                      ^PerfU32Ring lat-us ^usize lat-idx ^usize lat-count]
   {:invariant [(< ring-idx limits/perf-ring-max)
                (<= ring-count limits/perf-ring-max)
                (< gpu-idx limits/perf-ring-max)
                (<= gpu-count limits/perf-ring-max)
-               (< frame-ts-idx limits/perf-ring-max)]
+               (< frame-ts-idx limits/perf-ring-max)
+               (< lat-idx limits/perf-ring-max)
+               (<= lat-count limits/perf-ring-max)]
    :defaults {:frame-us (array-repeat PerfU32Ring 0u32) :ring-idx 0usize :ring-count 0usize
               :frames-total 0u64 :direct-scanout-frames 0u64 :dmabuf-feedback-sent 0u64
               :acquire-waits 0u64 :overlay-frames 0u64 :video-plane-frames 0u64
@@ -231,11 +234,14 @@
               :barriers-committed 0u64 :barriers-timed-out 0u64 :last-render-us 0u32
               :mismatch-frames 0u64 :gap-frames 0u64 :layouts-opened-now 0u64
               :frame-start-us (array-repeat PerfI64Ring 0i64) :frame-ts-idx 0usize
-              :last-flip-wait-us 0i64 :staged-at-us 0i64}
+              :last-flip-wait-us 0i64 :staged-at-us 0i64
+              :lat-us (array-repeat PerfU32Ring 0u32) :lat-idx 0usize :lat-count 0usize}
    :methods {:recordFrameStart perf-record-frame-start
              :recordFrame perf-record-frame
              :recordGpu perf-record-gpu
              :gpuPercentileUs perf-gpu-percentile-us
+             :recordLatency perf-record-latency
+             :latencyPercentileUs perf-latency-percentile-us
              :recordDamageKind perf-record-damage-kind
              :percentileUs perf-percentile-us}})
 
@@ -272,6 +278,15 @@
   (set! (. self :gpu-frames) (+% (. self :gpu-frames) 1u64))
   false)
 
+(defn- ^:total ^void perf-record-latency [^(&mut PerfStats) self ^u32 us]
+  {:ensures {:count-mono (>= (. self :lat-count) (. (old self) :lat-count))}}
+  (set! (aget (. self :lat-us) (. self :lat-idx)) us)
+  (set! (. self :lat-idx) (rem (+ (. self :lat-idx) 1usize) limits/perf-ring-max))
+  (if (< (. self :lat-count) limits/perf-ring-max)
+    (set! (. self :lat-count) (+ (. self :lat-count) 1usize))
+    0usize)
+  false)
+
 (defn- ^:opaque ^u32 perf-percentile-of [^(& PerfU32Ring) ring ^usize n ^usize pct]
   {:requires {:n-bounded (<= n limits/perf-ring-max)}}
   (if (= n 0usize)
@@ -281,6 +296,9 @@
 
 (defn- ^u32 perf-gpu-percentile-us [^(& PerfStats) self ^usize pct]
   (perf-percentile-of (. self :gpu-us) (. self :gpu-count) pct))
+
+(defn- ^u32 perf-latency-percentile-us [^(& PerfStats) self ^usize pct]
+  (perf-percentile-of (. self :lat-us) (. self :lat-count) pct))
 
 (defn- ^:total ^void perf-record-damage-kind [^(&mut PerfStats) self ^bool partial]
   {:ensures {:partial-exact (if partial (= (. self :partial-damage-frames) (+% (. (old self) :partial-damage-frames) 1u64))

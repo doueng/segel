@@ -29,6 +29,7 @@ const dl = @import("../native/draw_list.zig");
 const font = @import("../render/font.zig");
 const ui = @import("../render/ui.zig");
 const sao_mod = @import("../native/sao.zig");
+const frame_facts = @import("frame_facts.zig");
 
 pub const Config = struct {
     output_w: i32 = 2560,
@@ -62,6 +63,8 @@ pub const StepStats = struct {
     active_toplevels: usize = 0,
     frame_number: u64 = 0,
     frame: FrameReport = .{},
+    /// A flip this step showed a damaged frame, this long after the damage.
+    present_lat_us: ?u32 = null,
 };
 
 pub const EpollFdWatcher = struct {
@@ -141,6 +144,9 @@ pub const FrameReport = struct {
     in_fence: bool = false,
     /// The kernel returned an OUT_FENCE_PTR sync_file for the committed frame.
     out_fence: bool = false,
+    /// Draw plus glFinish, in us, on a sampled frame (GL_TIME_ELAPSED is
+    /// wrong on AGX, T405): perf's :gpu-p50-us and :gpu-p99-us.
+    gpu_us: ?u32 = null,
 };
 
 /// Composes one output: builds a DrawList from mapped surfaces and SGTG v2
@@ -156,6 +162,9 @@ pub const OutputRenderer = struct {
     list: dl.DrawList = .{ .width = 0, .height = 0, .clear = .{}, .cmds = &.{} },
     dirty: bool = true,
     frames: u64 = 0,
+    /// When renderScanout next times a frame with glFinish (once a second,
+    /// so the CPU waits for the GPU on one frame in 60).
+    gpu_sample_ns: u64 = 0,
 
     // soft
     soft_fb: []u32 = &.{},
@@ -610,8 +619,10 @@ pub const OutputRenderer = struct {
                     _ = g.gpu.readPixels(&self.check_target, self.check_fb);
                 }
                 self.limitList(self.damage, &rep);
+                const t0 = monoNs();
                 const st = g.gpu.drawCached(&self.list, &self.offscreen, self.atlas, self.cache_glass);
                 g.gpu.finish();
+                rep.gpu_us = elapsedUs(t0);
                 rep.skipped = st.skipped;
                 rep.bg_built = st.bg_built;
                 rep.rendered = true;
@@ -698,7 +709,13 @@ pub const OutputRenderer = struct {
         self.limitList(if (self.slot_full[slot]) null else self.slot_damage[slot], &rep);
         self.slot_full[slot] = false;
         self.slot_damage[slot] = .{};
+        const t0 = monoNs();
         const st = self.gpu.drawCached(&self.list, &self.scanout[slot].target, self.atlas, self.cache_glass);
+        if (t0 >= self.gpu_sample_ns) {
+            self.gpu.finish();
+            rep.gpu_us = elapsedUs(t0);
+            self.gpu_sample_ns = t0 + std.time.ns_per_s;
+        }
         rep.skipped = st.skipped;
         rep.bg_built = st.bg_built;
         rep.rendered = true;
@@ -913,6 +930,7 @@ pub const NativeCompositor = struct {
     cursor_y: f32 = 400.0,
     frame_count: u64 = 0,
     last_page_flip_seq: u32 = 0,
+    present: frame_facts.PresentClock = .{},
     last_power_mode: u32 = 1,
     last_locked: bool = false,
     gestures: GestureTracker = .{},
@@ -1601,6 +1619,8 @@ pub const NativeCompositor = struct {
                 stats.epoll_events = @intCast(rc);
             }
         }
+        // Damage found this step arrived by now (input, a commit, a wake).
+        const woke_ns = monoNs();
 
         // 0. Secure Attention Overlay (biogate /run/biogate/sao.sock) before input/compose
         self.tickSao(monoMs());
@@ -1701,6 +1721,7 @@ pub const NativeCompositor = struct {
                 .flip_complete => |fc| {
                     self.last_page_flip_seq = fc.sequence;
                     _ = self.out.state.flipComplete(fc.sequence);
+                    if (self.present.presented(monoNs())) |us| stats.present_lat_us = us;
                     // VSYNC | HW_COMPLETION: shown at this flip (our clock, not the hardware's).
                     _ = self.wl.presentFeedback(monoNs(), 16_666_666, fc.sequence, 0x1 | 0x4);
                 },
@@ -1722,15 +1743,23 @@ pub const NativeCompositor = struct {
                 self.sgtg2_dirty = true;
             }
             if (self.out.dirty) {
+                self.present.damaged(woke_ns);
                 self.sgtg2.uploadPendingImages();
                 if (self.policy) |p| p.compose(p.ctx) else {
                     self.out.compose(&self.wl, &self.sgtg2, self.placed[0..self.placed_count], self.wl.output_scale);
                     self.out.composeSao(&self.sao, @floatFromInt(@max(self.wl.output_scale, 1)), null);
                 }
                 stats.frame = self.out.render(if (self.drm.fd >= 0) &self.drm else null);
+                if (stats.frame.committed) self.present.committed();
                 if (stats.frame.rendered) self.renderMirrors();
                 // Without a KMS flip to wait for, the frame is shown once rendered.
-                if (self.drm.fd < 0) _ = self.wl.presentFeedback(monoNs(), 0, self.frame_count, 0);
+                if (self.drm.fd < 0) {
+                    _ = self.wl.presentFeedback(monoNs(), 0, self.frame_count, 0);
+                    if (stats.frame.rendered) {
+                        self.present.committed();
+                        stats.present_lat_us = self.present.presented(monoNs());
+                    }
+                }
             }
         }
         _ = self.wl.tickIdle(monoMs());
@@ -1740,6 +1769,10 @@ pub const NativeCompositor = struct {
         return stats;
     }
 };
+
+fn elapsedUs(t0_ns: u64) u32 {
+    return @intCast(@min((monoNs() -| t0_ns) / std.time.ns_per_us, std.math.maxInt(u32)));
+}
 
 fn monoNs() u64 {
     var ts: linux.timespec = undefined;

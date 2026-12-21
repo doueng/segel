@@ -290,6 +290,62 @@ test "frame facts: every overrun frame is reported, other frames at most once a 
     try std.testing.expect(misses > 0 and at_budget > 0 and stalls > 0 and held > 0);
 }
 
+test "present clock: each flip reports its frame's latency from the earliest damage it carries, once, and never for a commit without damage" {
+    const frame_facts = @import("hal/frame_facts.zig");
+    const cfg = TestCfg.init("present-clock", "SEGEL_PRESENT_CLOCK_SEED", 0x681, "SEGEL_PRESENT_CLOCK_CASES", 300);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    // Reach: damage held over a busy flip, several damages in one frame, an undamaged commit, a reported latency.
+    var held_over_flip: usize = 0;
+    var merged: usize = 0;
+    var undamaged: usize = 0;
+    var reported: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        // Swarm: per case, how often steps see damage, commit and flip.
+        const damage_pct = ([_]u32{ 5, 50, 100 })[rnd.uintLessThan(usize, 3)];
+        const commit_pct = ([_]u32{ 10, 60, 100 })[rnd.uintLessThan(usize, 3)];
+        const flip_pct = ([_]u32{ 20, 90 })[rnd.uintLessThan(usize, 2)];
+        var clock = frame_facts.PresentClock{};
+        var now: u64 = rnd.intRangeAtMost(u64, 1, 1 << 40);
+        // The model: every damage time since the last commit, and the earliest one the flip in flight carries.
+        var damages: [64]u64 = undefined;
+        var n_dmg: usize = 0;
+        var carried: ?u64 = null;
+        var flip_busy = false;
+        const steps = ([_]usize{ 1, 20, 500 })[rnd.uintLessThan(usize, 3)];
+        for (0..steps) |_| {
+            now += ([_]u64{ 0, 1, 999, 1000, rnd.uintAtMost(u64, 20_000_000), rnd.uintAtMost(u64, 5_000_000_000) })[rnd.uintLessThan(usize, 6)];
+            if (rnd.uintLessThan(u32, 100) < damage_pct and n_dmg < damages.len) {
+                if (flip_busy) held_over_flip += 1;
+                damages[n_dmg] = now;
+                n_dmg += 1;
+                clock.damaged(now);
+            }
+            if (!flip_busy and rnd.uintLessThan(u32, 100) < commit_pct) {
+                clock.committed();
+                if (n_dmg > 1) merged += 1;
+                if (n_dmg == 0) undamaged += 1;
+                carried = if (n_dmg == 0) null else std.mem.min(u64, damages[0..n_dmg]);
+                n_dmg = 0;
+                flip_busy = true;
+            } else if (flip_busy and rnd.uintLessThan(u32, 100) < flip_pct) {
+                const got = clock.presented(now);
+                if (carried) |t| {
+                    reported += 1;
+                    const want: u32 = @intCast(@min((now - t) / 1000, std.math.maxInt(u32)));
+                    try std.testing.expectEqual(@as(?u32, want), got);
+                } else try std.testing.expectEqual(@as(?u32, null), got);
+                // One report per commit: a second flip without a commit reports nothing.
+                try std.testing.expectEqual(@as(?u32, null), clock.presented(now));
+                carried = null;
+                flip_busy = false;
+            }
+        }
+    }
+    try std.testing.expect(held_over_flip > 0 and merged > 0 and undamaged > 0 and reported > 0);
+}
+
 /// What the drop-down property saw, so a run that never reached a case fails.
 const DropReach = struct {
     downs_settled: usize = 0,

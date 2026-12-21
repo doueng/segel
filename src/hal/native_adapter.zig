@@ -510,6 +510,7 @@ pub const Compositor = struct {
         self.syncLayerKeyboard();
         self.syncLayerReserved();
         if (stats.frame.rendered) self.afterFrame(stats.frame);
+        if (stats.present_lat_us) |us| self.scene.perf.recordLatency(us);
         self.syncWindows();
         self.syncPresence();
         self.applyClientRequests();
@@ -1499,6 +1500,7 @@ pub const Compositor = struct {
         if (rep.partial) p.partial_damage_frames += 1 else p.full_damage_frames += 1;
         p.repaint_px += rep.repaint_px;
         if (rep.bg_built) p.glass_bg_builds += 1;
+        if (rep.gpu_us) |us| p.recordGpu(us);
         for (self.nc.out.list.items()) |cmd| switch (cmd) {
             .glass => |gc| if (!gc.rim and !gc.bg and gc.key != 0) {
                 const card = gc.key & dl.card_key != 0;
