@@ -13,7 +13,7 @@ fn mneg(m__v: anytype) bool {
 }
 /// Malm's rem is total apart from a zero divisor: a signed divisor of -1
 /// gives 0. Zig's @rem(MIN, -1) is LLVM srem's undefined case, which
-/// ReleaseSafe does not check (T500: it printed garbage or hung).
+/// ReleaseSafe does not check: the result is garbage or a hang.
 fn mrem(m__a: anytype, m__b: @TypeOf(m__a)) @TypeOf(m__a) {
     if (comptime @typeInfo(@TypeOf(m__a)).int.signedness == .signed) {
         if (m__b == -1) return 0;
