@@ -1,578 +1,938 @@
-//! Stage 2 Deterministic Simulation Harness for segel + roder focus + IPC
-//! (docs/deterministic-sim-design.html).
+//! Stage 2 deterministic simulation of segel (docs/deterministic-sim-design.html).
 //!
-//! Runs zero-GPU, zero-wlroots, single-process deterministic simulation over:
-//!   - segel's real SceneTransaction atomic configure-serial barrier (render/scene.zig)
-//!   - segel's real Router keybindings / holds / leader trie (input/router.zig)
-//!   - segel's real Malm presence rules (hal/presence.zig)
-//!   - segel's real Malm RoderClient focus socket (hal/roder.zig -> virke.sys -> SimTransport)
-//!   - segel's real IPC server OutBuf + :overflow recovery (bridge/ipc.zig -> virke.sys -> SimTransport)
-//!   - Synthetic Wayland client automata (slow ack_configure, premature mid-barrier destroy,
-//!     subsurface pointer confinement exercising T487 constraintFocus, rapid workspace moves,
-//!     257th window cap).
+//! Drives segel's real native compositor: native_adapter.Compositor and the
+//! NativeWaylandServer under it, stepped as segel steps them, with synthetic
+//! Wayland wire clients whose bytes cross virke.sim SimTransport. Each seed
+//! is a swarm of clients (toplevels, Kaj-style 1x1 SGTG windows, slurp-style
+//! layer pickers that reconnect into the slot they left, bars with exclusive
+//! zones, popups, a session locker, virtual keyboards, old protocol
+//! versions) against overlay grabs, SAO prompts and lock. Invariants are
+//! judged on the wire the server actually wrote; reach counts real server
+//! transitions. test/sim_mutate.sh proves the oracle catches regressions in
+//! surface-slot reuse, virtual keys under a grab, SGTG pointer mapping and
+//! idle-wake repaint by reverting landed fixes in production source.
+//!
+//! Also here: segel's IPC OutBuf backpressure and roder focus socket over
+//! SimTransport, in their own tests: the compositor DST cannot carry an IPC
+//! client, since ipc.zig reads with posix.read, which virke's sys does not
+//! route to SimTransport.
+
 const std = @import("std");
 const sim = @import("sim");
 const sys = @import("sys");
 const limits = @import("limits.zig");
 const scene_mod = @import("render/scene.zig");
-const router_mod = @import("input/router.zig");
-const presence = @import("hal/presence.zig");
 const roder_mod = @import("hal/roder.zig");
 const ipc_mod = @import("bridge/ipc.zig");
-const types = @import("hal/types.zig");
-// perf is set by zig build sim-test -Dsim-perf (./check.sh perf): timing
-// budgets fail on a machine loaded by other work, so only it runs them (T436).
 const sim_options = @import("sim_options");
 
-pub const max_sim_clients: usize = 64;
-pub const max_workspaces: u8 = 4;
-pub const out_w: i32 = 1600;
-pub const out_h: i32 = 1000;
+const na = @import("hal/native_adapter.zig");
+const wls = @import("native/wl_server.zig");
+const wire = @import("native/wl_wire_malm.zig");
+const sgtg2 = @import("sgtg2");
+const linux = std.os.linux;
 
-pub const Mutant = enum {
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+pub const out_lw: i32 = 320;
+pub const out_lh: i32 = 200;
+const max_wc: usize = 8;
+
+pub const Violation = enum {
     none,
-    /// T487 (seed 399) reverted mutant: when pointer moves over a child
-    /// subsurface of a confined window, constraintFocus checks only the exact
-    /// surface id instead of the root window surface, dropping confinement and
-    /// letting the pointer escape root bounds.
-    constraint_focus_subsurface_escape,
-    /// Reverted mutant: destroying a client mid-SceneTransaction barrier fails
-    /// to clear/cancel its barrier wait, stalling the atomic flip until timeout.
-    mid_barrier_destroy_stuck,
+    motion_without_enter,
+    button_without_enter,
+    key_without_enter,
+    double_enter,
+    orphan_leave,
+    event_above_bound_version,
+    key_during_grab,
+    pointer_mapped_wrong,
+    full_repaint_on_idle_wake,
+    repaint_while_hidden_wake,
+    exclusive_zone_ignored,
+    barrier_stuck,
 };
 
-pub const SimClient = struct {
-    alive: bool = false,
-    id: u64 = 0,
-    workspace: u8 = 0,
-    x: i32 = 0,
-    y: i32 = 0,
-    w: i32 = 800,
-    h: i32 = 1000,
-    ack_delay_ms: u32 = 16,
-    pending_serial: u32 = 0,
-    acked_serial: u32 = 0,
-    ack_due_ns: u64 = 0,
-    has_subsurface: bool = false,
-    sub_id: u64 = 0,
-    sub_x: i32 = 0,
-    sub_y: i32 = 0,
-    sub_w: i32 = 120,
-    sub_h: i32 = 80,
-    confined: bool = false,
-    entered_outputs: presence.Mask = 0,
-    app_id: [16]u8 = @splat(0),
-    app_id_len: usize = 0,
-
-    pub fn appIdSlice(self: *const SimClient) []const u8 {
-        return self.app_id[0..self.app_id_len];
-    }
-};
-
-pub const SimViolation = enum {
-    none,
-    hidden_surface_on_output,
-    confined_pointer_escaped,
-    barrier_stalled_after_destroy,
-    ipc_outbuf_exceeded_cap,
-    ipc_overflow_missing,
-    roder_focus_diverged,
-};
-
-pub const ReachCounts = struct {
-    subsurface_confined: u64 = 0,
-    mid_barrier_destroy: u64 = 0,
-    ipc_overflow: u64 = 0,
-    roder_epipe: u64 = 0,
-    window_cap_hit: u64 = 0,
+/// Real server state transitions the seeds must reach (counted from the
+/// wire the server emits and the adapter's own counters, not from the harness).
+pub const Reach = struct {
+    slot_reused_surface_id: u64 = 0,
+    old_seat_bind: u64 = 0,
+    layer_overlay_entered: u64 = 0,
+    layer_kb_exclusive_enter: u64 = 0,
+    exclusive_zone_reserved: u64 = 0,
+    popup_configured: u64 = 0,
+    sgtg_ready_motion: u64 = 0,
+    sgtg_idle_wake_frame: u64 = 0,
+    vkbd_key_blocked: u64 = 0,
+    vkbd_key_delivered: u64 = 0,
+    lock_locked: u64 = 0,
+    sao_blocked_step: u64 = 0,
     barrier_commit: u64 = 0,
     barrier_timeout: u64 = 0,
-};
+    mid_barrier_destroy: u64 = 0,
 
-pub const SimCompositor = struct {
-    mode: types.BackendMode = .sim,
-    scene: scene_mod.Scene = .{},
-    router: router_mod.Router = .{},
-    clients: [max_sim_clients]SimClient = @splat(.{}),
-    active_workspace: u8 = 0,
-    next_win_id: u64 = 1,
-    next_serial: u32 = 1,
-    focused_win: u64 = 0,
-    focused_surface: u64 = 0,
-    active_constraint_win: u64 = 0,
-    cursor_x: f64 = 400.0,
-    cursor_y: f64 = 400.0,
-    mutant: Mutant = .none,
-    violation: SimViolation = .none,
-    frame_count: u64 = 0,
-    reach: ReachCounts = .{},
-
-    pub fn init(mutant: Mutant) SimCompositor {
-        var c: SimCompositor = .{ .mutant = mutant };
-        c.scene.resetVisuals();
-        c.scene.barrier_timeout_ms = limits.barrier_timeout_ms;
-        return c;
-    }
-
-    pub fn outputBoxes() [limits.outputs_max]?presence.Box {
-        var boxes: [limits.outputs_max]?presence.Box = @splat(null);
-        boxes[0] = .{ .x = 0, .y = 0, .w = out_w, .h = out_h };
-        return boxes;
-    }
-
-    pub fn findClient(self: *SimCompositor, id: u64) ?*SimClient {
-        for (&self.clients) |*cl| {
-            if (cl.alive and cl.id == id) return cl;
-        }
-        return null;
-    }
-
-    pub fn aliveCount(self: *const SimCompositor) usize {
-        var n: usize = 0;
-        for (self.clients) |cl| if (cl.alive) {
-            n += 1;
-        };
-        return n;
-    }
-
-    pub fn spawnClient(self: *SimCompositor, rng: *sim.RngTree, now_ns: u64) ?u64 {
-        for (&self.clients) |*slot| {
-            if (!slot.alive) {
-                const id = self.next_win_id;
-                self.next_win_id += 1;
-                const ws: u8 = @intCast(rng.range(0, max_workspaces));
-                const delay_ms: u32 = @intCast(rng.range(5, 350));
-                const has_sub = rng.range(0, 2) == 0;
-                const confined = rng.range(0, 3) == 0;
-                slot.* = .{
-                    .alive = true,
-                    .id = id,
-                    .workspace = ws,
-                    .ack_delay_ms = delay_ms,
-                    .has_subsurface = has_sub,
-                    .sub_id = id * 1000 + 1,
-                    .sub_x = 40,
-                    .sub_y = 40,
-                    .sub_w = 120,
-                    .sub_h = 80,
-                    .confined = confined,
-                };
-                const apps = [_][]const u8{ "ghostty", "chrome", "tern", "emacs" };
-                const app = apps[@intCast(rng.range(0, apps.len))];
-                @memcpy(slot.app_id[0..app.len], app);
-                slot.app_id_len = app.len;
-                self.stageWorkspaceLayout(now_ns);
-                return id;
-            }
-        }
-        self.reach.window_cap_hit += 1;
-        return null;
-    }
-
-    /// Recomputes tiled slots for `active_workspace`, sends synthetic xdg
-    /// configures, stages a SceneTransaction barrier, and syncs Malm presence.
-    pub fn stageWorkspaceLayout(self: *SimCompositor, now_ns: u64) void {
-        var placed: [max_sim_clients]scene_mod.PlacedWindow = undefined;
-        var barriers: [max_sim_clients]scene_mod.BarrierEntry = undefined;
-        var p_len: usize = 0;
-        var b_len: usize = 0;
-
-        var visible_count: usize = 0;
-        for (self.clients) |cl| {
-            if (cl.alive and cl.workspace == self.active_workspace) visible_count += 1;
-        }
-        const slot_w: i32 = if (visible_count > 0) @divTrunc(out_w, @as(i32, @intCast(visible_count))) else out_w;
-        var idx: i32 = 0;
-        const boxes = outputBoxes();
-
-        for (&self.clients) |*cl| {
-            if (!cl.alive) continue;
-            if (cl.workspace == self.active_workspace) {
-                const nx = idx * slot_w;
-                const nw = @max(100, slot_w);
-                const size_changed = (cl.w != nw or cl.h != out_h or cl.acked_serial == 0);
-                cl.x = nx;
-                cl.y = 0;
-                cl.w = nw;
-                cl.h = out_h;
-                placed[p_len] = .{
-                    .win_id = cl.id,
-                    .x = nx,
-                    .y = 0,
-                    .w = nw,
-                    .h = out_h,
-                };
-                p_len += 1;
-                if (size_changed) {
-                    const serial = self.next_serial;
-                    self.next_serial += 1;
-                    cl.pending_serial = serial;
-                    cl.ack_due_ns = now_ns + @as(u64, cl.ack_delay_ms) * std.time.ns_per_ms;
-                    barriers[b_len] = .{ .win_id = cl.id, .serial = serial };
-                    b_len += 1;
-                }
-                const want = presence.outputsOf(.{ .x = cl.x, .y = cl.y, .w = cl.w, .h = cl.h }, &boxes);
-                cl.entered_outputs = want;
-                idx += 1;
-            } else {
-                // Hidden workspace windows must have 0 surfaces on any output.
-                cl.entered_outputs = presence.outputsOf(null, &boxes);
-            }
-        }
-
-        const now_ms: i64 = @intCast(now_ns / std.time.ns_per_ms);
-        self.scene.stageLayout(placed[0..p_len], barriers[0..b_len], now_ms);
-
-        // Focus first visible window if current focus left workspace or died.
-        if (self.findClient(self.focused_win)) |f| {
-            if (f.workspace != self.active_workspace) self.focused_win = 0;
-        } else {
-            self.focused_win = 0;
-        }
-        if (self.focused_win == 0 and p_len > 0) {
-            self.focused_win = placed[0].win_id;
-            self.focused_surface = self.focused_win;
-        }
-        // Always re-sync pointer confinement after a layout/slot resize!
-        self.syncConstraintFocus();
-    }
-
-    pub fn destroyClient(self: *SimCompositor, id: u64, now_ns: u64) void {
-        const cl = self.findClient(id) orelse return;
-        const was_in_barrier = self.scene.has_pending and cl.pending_serial != 0;
-        cl.alive = false;
-        cl.entered_outputs = 0;
-        if (self.active_constraint_win == id) self.active_constraint_win = 0;
-        if (self.focused_win == id) {
-            self.focused_win = 0;
-            self.focused_surface = 0;
-        }
-        if (was_in_barrier) {
-            self.reach.mid_barrier_destroy += 1;
-            if (self.mutant == .mid_barrier_destroy_stuck) {
-                // Buggy mutant: forgets to restage/clear barrier entry for destroyed window.
-                return;
-            }
-        }
-        self.stageWorkspaceLayout(now_ns);
-    }
-
-    /// Resolves constraint focus from focused_surface to its root toplevel window.
-    /// Fixed code maps child subsurfaces to their parent root window (T487 fix);
-    /// the reverted mutant checks only exact surface id equality.
-    pub fn syncConstraintFocus(self: *SimCompositor) void {
-        if (self.focused_win == 0) {
-            self.active_constraint_win = 0;
-            return;
-        }
-        const cl = self.findClient(self.focused_win) orelse {
-            self.active_constraint_win = 0;
-            return;
-        };
-        if (cl.workspace != self.active_workspace or !cl.confined) {
-            self.active_constraint_win = 0;
-            return;
-        }
-        const on_subsurface = cl.has_subsurface and self.focused_surface == cl.sub_id;
-        if (on_subsurface) {
-            self.reach.subsurface_confined += 1;
-            if (self.mutant == .constraint_focus_subsurface_escape) {
-                // Reverted T487 bug: subsurface has no constraint of its own, so
-                // constraint deactivates and next pointer motion escapes root bounds!
-                self.active_constraint_win = 0;
-                return;
-            }
-        }
-        // Root window owns the constraint for both root and child subsurfaces.
-        self.active_constraint_win = cl.id;
-        // Clamp pointer inside root window bounds upon activation.
-        const min_x: f64 = @floatFromInt(cl.x);
-        const max_x: f64 = @floatFromInt(cl.x + cl.w - 1);
-        const min_y: f64 = @floatFromInt(cl.y);
-        const max_y: f64 = @floatFromInt(cl.y + cl.h - 1);
-        self.cursor_x = std.math.clamp(self.cursor_x, min_x, max_x);
-        self.cursor_y = std.math.clamp(self.cursor_y, min_y, max_y);
-    }
-
-    /// Moves pointer by (dx, dy) and optionally hovers a child subsurface.
-    pub fn movePointer(self: *SimCompositor, dx: f64, dy: f64, hover_subsurface: bool) void {
-        if (self.findClient(self.focused_win)) |cl| {
-            if (cl.workspace == self.active_workspace) {
-                self.focused_surface = if (hover_subsurface and cl.has_subsurface) cl.sub_id else cl.id;
-                self.syncConstraintFocus();
-            }
-        }
-        var nx = self.cursor_x + dx;
-        var ny = self.cursor_y + dy;
-        if (self.active_constraint_win != 0) {
-            if (self.findClient(self.active_constraint_win)) |cl| {
-                const min_x: f64 = @floatFromInt(cl.x);
-                const max_x: f64 = @floatFromInt(cl.x + cl.w - 1);
-                const min_y: f64 = @floatFromInt(cl.y);
-                const max_y: f64 = @floatFromInt(cl.y + cl.h - 1);
-                nx = std.math.clamp(nx, min_x, max_x);
-                ny = std.math.clamp(ny, min_y, max_y);
-            }
-        }
-        self.cursor_x = std.math.clamp(nx, 0.0, @as(f64, @floatFromInt(out_w)));
-        self.cursor_y = std.math.clamp(ny, 0.0, @as(f64, @floatFromInt(out_h)));
-    }
-
-    pub fn step(self: *SimCompositor, now_ns: u64) void {
-        // Process synthetic Wayland client ack_configure commits due at <= now_ns.
-        for (&self.clients) |*cl| {
-            if (!cl.alive or cl.pending_serial == 0) continue;
-            if (now_ns >= cl.ack_due_ns) {
-                const ser = cl.pending_serial;
-                cl.acked_serial = ser;
-                cl.pending_serial = 0;
-                if (self.scene.onClientCommit(cl.id, ser)) {
-                    self.reach.barrier_commit += 1;
-                }
-            }
-        }
-        // Check SceneTransaction barrier timeout.
-        const now_ms: i64 = @intCast(now_ns / std.time.ns_per_ms);
-        if (self.scene.checkBarrierTimeout(now_ms)) {
-            self.reach.barrier_timeout += 1;
-        }
-        self.frame_count += 1;
-        self.checkInvariants();
-    }
-
-    pub fn checkInvariants(self: *SimCompositor) void {
-        if (self.violation != .none) return;
-        // 1. Hidden workspace windows must have 0 surfaces on any output.
-        for (self.clients) |cl| {
-            if (cl.alive and cl.workspace != self.active_workspace and cl.entered_outputs != 0) {
-                self.violation = .hidden_surface_on_output;
-                return;
-            }
-        }
-        // 2. Confined pointer must remain strictly inside root window bounds
-        //    even when focused_surface is a child subsurface (T487 invariant).
-        if (self.findClient(self.focused_win)) |cl| {
-            if (cl.workspace == self.active_workspace and cl.confined) {
-                const min_x: f64 = @floatFromInt(cl.x);
-                const max_x: f64 = @floatFromInt(cl.x + cl.w);
-                const min_y: f64 = @floatFromInt(cl.y);
-                const max_y: f64 = @floatFromInt(cl.y + cl.h);
-                if (self.cursor_x < min_x or self.cursor_x > max_x or self.cursor_y < min_y or self.cursor_y > max_y) {
-                    self.violation = .confined_pointer_escaped;
-                    return;
-                }
-            }
-        }
-        // 3. No pending barrier may reference a dead window.
-        if (self.scene.has_pending) {
-            for (self.scene.barrier[0..self.scene.barrier_len]) |b| {
-                if (!b.acked and self.findClient(b.win_id) == null) {
-                    self.violation = .barrier_stalled_after_destroy;
-                    return;
-                }
-            }
-        }
-    }
-
-    pub fn foldHash(self: *const SimCompositor, hasher: *sim.StateHasher) void {
-        hasher.updateU64(self.active_workspace);
-        hasher.updateU64(self.focused_win);
-        hasher.updateU64(self.active_constraint_win);
-        hasher.updateU64(self.scene.active_len);
-        hasher.updateU64(@intFromBool(self.scene.has_pending));
-        // Quantize float cursor to 1e-4 logical px for cross-arch portability.
-        const qx: i64 = @intFromFloat(@round(self.cursor_x * 10000.0));
-        const qy: i64 = @intFromFloat(@round(self.cursor_y * 10000.0));
-        hasher.updateU64(@bitCast(qx));
-        hasher.updateU64(@bitCast(qy));
+    fn add(self: *Reach, o: Reach) void {
+        inline for (@typeInfo(Reach).@"struct".field_names) |n| @field(self, n) += @field(o, n);
     }
 };
 
-fn runOneSeed(
-    gpa: std.mem.Allocator,
-    seed: u64,
-    profile: sim.FaultProfile,
-    steps: u32,
-    opts: sim.RunOptions,
-    mutant: Mutant,
-    reach_out: ?*ReachCounts,
-    violation_out: ?*SimViolation,
-) !sim.RunSummary {
-    const k = try sim.SimKernel.init(gpa, .{
-        .root_seed = seed,
-        .profile = profile,
-        .trace_capacity = 512,
-        .pad_allocs = opts.pad_allocs,
-        .fault_mask = opts.fault_mask,
-    });
-    defer k.deinit();
+const Role = enum { toplevel, sgtg, layer, locker };
 
-    var comp = SimCompositor.init(mutant);
-    var rng = k.forkRng("segel-sim");
+const Obj = struct { id: u32 = 0, kind: wls.ObjKind = .none, ver: u32 = 0 };
 
-    // Seed initial 2 clients so barriers & confinement activate quickly.
-    _ = comp.spawnClient(&rng, k.clock.now_ns);
-    _ = comp.spawnClient(&rng, k.clock.now_ns);
+/// One synthetic Wayland client and its relay.
+const Wc = struct {
+    used: bool = false,
+    role: Role = .toplevel,
+    ci: usize = 0,
+    cli: sys.fd_t = -1,
+    rel: sys.fd_t = -1,
+    knl: i32 = -1,
+    next_id: u32 = 2,
+    objs: [32]Obj = @splat(.{}),
+    out: [8192]u8 = undefined,
+    out_len: usize = 0,
+    fds: [4]i32 = @splat(-1),
+    fd_n: usize = 0,
+    s2c: [65536]u8 = undefined,
+    s2c_len: usize = 0,
+    in: [65536]u8 = undefined,
+    in_len: usize = 0,
+    // Object ids.
+    surface: u32 = 0,
+    xdg: u32 = 0,
+    top: u32 = 0,
+    layer: u32 = 0,
+    pointer: u32 = 0,
+    keyboard: u32 = 0,
+    shm: u32 = 0,
+    pool: u32 = 0,
+    pool_fd: i32 = -1,
+    buffer: u32 = 0,
+    buf_w: i32 = 0,
+    buf_h: i32 = 0,
+    vk: u32 = 0,
+    lock: u32 = 0,
+    popup_surface: u32 = 0,
+    popup_xdg: u32 = 0,
+    // What the wire told this client (checked at emission).
+    ptr_focus: u32 = 0,
+    kb_focus: u32 = 0,
+    ack_serial: u32 = 0,
+    want_w: i32 = 0,
+    want_h: i32 = 0,
+    popup_ack: u32 = 0,
+    title: [16]u8 = @splat(0),
+    title_len: usize = 0,
+    bar: bool = false,
+    bar_ticks: u32 = 0,
+    // SGTG v2 producer.
+    sg_fd: i32 = -1,
+    sg_wake: i32 = -1,
+    sg_slab: ?*sgtg2.Sgtg2Slab = null,
+    sg_writer: ?sgtg2.SlabWriter = null,
 
-    var s: u32 = 0;
-    while (s < steps) : (s += 1) {
-        const dt_ms = rng.range(4, 90);
-        k.clock.advanceBy(dt_ms * std.time.ns_per_ms);
+    fn kindOf(self: *const Wc, id: u32) ?Obj {
+        for (self.objs) |o| if (o.id == id) return o;
+        return null;
+    }
 
-        switch (rng.range(0, 7)) {
-            0 => _ = comp.spawnClient(&rng, k.clock.now_ns),
+    fn newObj(self: *Wc, kind: wls.ObjKind, ver: u32) u32 {
+        const id = self.next_id;
+        self.next_id += 1;
+        for (&self.objs) |*o| if (o.id == 0) {
+            o.* = .{ .id = id, .kind = kind, .ver = ver };
+            break;
+        };
+        return id;
+    }
+
+    fn send(self: *Wc, bytes: []const u8) void {
+        if (self.out_len + bytes.len > self.out.len) return;
+        @memcpy(self.out[self.out_len..][0..bytes.len], bytes);
+        self.out_len += bytes.len;
+    }
+
+    fn sendFd(self: *Wc, bytes: []const u8, fd: i32) void {
+        if (self.fd_n < self.fds.len) {
+            self.fds[self.fd_n] = fd;
+            self.fd_n += 1;
+        }
+        self.send(bytes);
+    }
+
+    fn bind(self: *Wc, name: u32, iface: []const u8, ver: u32, kind: wls.ObjKind) u32 {
+        const id = self.newObj(kind, ver);
+        var w: wls.WlWriter = .{};
+        w.putU32(name);
+        w.putString(iface);
+        w.putU32(ver);
+        w.putU32(id);
+        self.send(w.finish(2, 0)); // wl_registry.bind
+        return id;
+    }
+
+    fn req(self: *Wc, obj: u32, op: u16, args: []const u32) void {
+        var w: wls.WlWriter = .{};
+        for (args) |a| w.putU32(a);
+        self.send(w.finish(obj, op));
+    }
+};
+
+fn memfd(size: usize) i32 {
+    const rc = linux.memfd_create("segel-sim", 0);
+    if (@as(isize, @bitCast(rc)) < 0) return -1;
+    const fd: i32 = @intCast(rc);
+    _ = linux.ftruncate(fd, @intCast(size));
+    return fd;
+}
+
+pub const Sim = struct {
+    k: *sim.SimKernel,
+    comp: *na.Compositor,
+    rng: sim.RngTree,
+    wcs: [max_wc]Wc = @splat(.{}),
+    violation: Violation = .none,
+    reach: Reach = .{},
+    blocked_ticks: u32 = 0,
+    /// True only while pumping what one pointer move sent: the layout and
+    /// cursor it was mapped against are still the ones the oracle reads.
+    map_live: bool = false,
+    wire_hash: u64 = 0,
+    focus_win: u64 = 0,
+    slot_ids: [wls.MAX_CLIENTS]u32 = @splat(0),
+
+    fn fail(self: *Sim, v: Violation) void {
+        if (self.violation == .none) self.violation = v;
+    }
+
+    fn nowMs(self: *Sim) i64 {
+        return @intCast(self.k.clock.now_ns / std.time.ns_per_ms);
+    }
+
+    fn blocked(self: *Sim) bool {
+        return self.comp.router.overlay_grab or self.comp.nc.wl.sao_active or self.comp.nc.wl.session_locked;
+    }
+
+
+    fn connect(self: *Sim, role: Role) ?*Wc {
+        const wc = for (&self.wcs) |*w| {
+            if (!w.used) break w;
+        } else return null;
+        var sv: [2]i32 = undefined;
+        if (linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &sv) != 0) return null;
+        const ci = self.comp.nc.wl.addClientFd(sv[0]) orelse {
+            _ = linux.close(sv[0]);
+            _ = linux.close(sv[1]);
+            return null;
+        };
+        const pair = self.k.transport.socketPair(@intCast(ci + 1), linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK) catch return null;
+        wc.* = .{ .used = true, .role = role, .ci = ci, .cli = pair[0], .rel = pair[1], .knl = sv[1] };
+        wc.objs[0] = .{ .id = 1, .kind = .display, .ver = 1 };
+        _ = wc.newObj(.registry, 1);
+        wc.req(1, 1, &.{2}); // wl_display.get_registry -> 2
+        const comp_ver: u32 = @intCast(self.rng.range(4, 7));
+        const c = wc.bind(wls.GlobalId.compositor, "wl_compositor", comp_ver, .compositor);
+        wc.shm = wc.bind(wls.GlobalId.shm, "wl_shm", 1, .shm);
+        // Old clients (slurp, Kaj on an old libwayland) bind below the server's version.
+        const seat_ver: u32 = @intCast(self.rng.range(1, 10));
+        if (seat_ver < 5) self.reach.old_seat_bind += 1;
+        const seat = wc.bind(wls.GlobalId.seat, "wl_seat", seat_ver, .seat);
+        wc.pointer = wc.newObj(.pointer, seat_ver);
+        wc.req(seat, 0, &.{wc.pointer});
+        wc.keyboard = wc.newObj(.keyboard, seat_ver);
+        wc.req(seat, 1, &.{wc.keyboard});
+        wc.surface = wc.newObj(.surface, comp_ver);
+        wc.req(c, 0, &.{wc.surface});
+        const pool_size: usize = @intCast(out_lw * out_lh * 4);
+        wc.pool_fd = memfd(pool_size);
+        wc.pool = wc.newObj(.shm_pool, 1);
+        {
+            var w: wls.WlWriter = .{};
+            w.putU32(wc.pool);
+            w.putU32(@intCast(pool_size));
+            wc.sendFd(w.finish(wc.shm, 0), wc.pool_fd); // wl_shm.create_pool(id, fd, size)
+        }
+        const n = self.rng.range(0, 1000);
+        const tl = std.fmt.bufPrint(&wc.title, "sim-{d}", .{n}) catch "sim";
+        wc.title_len = tl.len;
+        switch (role) {
+            .toplevel, .sgtg => {
+                const wm_ver: u32 = @intCast(self.rng.range(1, 7));
+                const wm = wc.bind(wls.GlobalId.xdg_wm_base, "xdg_wm_base", wm_ver, .xdg_wm_base);
+                wc.xdg = wc.newObj(.xdg_surface, wm_ver);
+                wc.req(wm, 2, &.{ wc.xdg, wc.surface });
+                wc.top = wc.newObj(.xdg_toplevel, wm_ver);
+                wc.req(wc.xdg, 1, &.{wc.top});
+                var w: wls.WlWriter = .{};
+                w.putString(wc.title[0..wc.title_len]);
+                wc.send(w.finish(wc.top, 2)); // set_title: the SGTG tag binds by it
+                wc.req(wc.surface, 6, &.{}); // initial commit
+            },
+            .layer => {
+                const ls_ver: u32 = @intCast(self.rng.range(1, 5));
+                const ls = wc.bind(wls.GlobalId.layer_shell, "zwlr_layer_shell_v1", ls_ver, .layer_shell);
+                wc.layer = wc.newObj(.layer_surface, ls_ver);
+                const layer: u32 = @intCast(self.rng.range(0, 4)); // background..overlay
+                var w: wls.WlWriter = .{};
+                w.putU32(wc.layer);
+                w.putU32(wc.surface);
+                w.putU32(0);
+                w.putU32(layer);
+                w.putString("slurp");
+                wc.send(w.finish(ls, 0));
+                const bar = self.rng.range(0, 2) == 0;
+                wc.bar = bar;
+                if (bar) {
+                    wc.req(wc.layer, 0, &.{ 0, 20 }); // set_size(0, 20)
+                    wc.req(wc.layer, 1, &.{1 | 4 | 8}); // anchor top|left|right
+                    wc.req(wc.layer, 2, &.{20}); // exclusive zone
+                } else {
+                    wc.req(wc.layer, 1, &.{15}); // anchored to all edges: slurp's full-screen picker
+                    wc.req(wc.layer, 2, &.{@bitCast(@as(i32, -1))});
+                }
+                if (ls_ver >= 3) wc.req(wc.layer, 4, &.{@intCast(self.rng.range(0, 3))}) else wc.req(wc.layer, 4, &.{@intCast(self.rng.range(0, 2))});
+                wc.req(wc.surface, 6, &.{});
+            },
+            .locker => {
+                _ = wc.bind(wls.GlobalId.output, "wl_output", 4, .output);
+                const lm = wc.bind(wls.GlobalId.session_lock_manager, "ext_session_lock_manager_v1", 1, .session_lock_manager);
+                wc.lock = wc.newObj(.session_lock, 1);
+                wc.req(lm, 1, &.{wc.lock});
+            },
+        }
+        if (self.slot_ids[ci] != 0 and self.slot_ids[ci] == wc.surface) self.reach.slot_reused_surface_id += 1;
+        self.slot_ids[ci] = wc.surface;
+        return wc;
+    }
+
+    fn disconnect(self: *Sim, wc: *Wc) void {
+        if (self.comp.scene.has_pending) self.reach.mid_barrier_destroy += 1;
+        self.k.transport.close(wc.cli);
+        self.k.transport.close(wc.rel);
+        _ = linux.close(wc.knl);
+        for (wc.fds[0..wc.fd_n]) |fd| _ = linux.close(fd);
+        if (wc.pool_fd >= 0) _ = linux.close(wc.pool_fd);
+        if (wc.sg_slab) |s| sgtg2.munmapSlab(s);
+        if (wc.sg_fd >= 0) _ = linux.close(wc.sg_fd);
+        if (wc.sg_wake >= 0) _ = linux.close(wc.sg_wake);
+        wc.* = .{};
+    }
+
+    /// Kaj's shape: a 1x1 buffer on the wl_surface, its pixels on SGTG v2.
+    fn startSgtg(self: *Sim, wc: *Wc) void {
+        if (wc.sg_fd >= 0) return;
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (@as(isize, @bitCast(rc)) < 0) return;
+        const fd: i32 = @intCast(rc);
+        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+        const path = std.fmt.bufPrint(&addr.path, "{s}/segel-sgtg2-{s}.sock", .{ sys.getenv("XDG_RUNTIME_DIR").?, self.comp.socketName() }) catch return;
+        _ = path;
+        if (@as(isize, @bitCast(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) < 0) {
+            _ = linux.close(fd);
+            return;
+        }
+        const slab_fd = sgtg2.createSealedMemfd("segel-sim", @sizeOf(sgtg2.Sgtg2Slab)) catch return;
+        defer _ = linux.close(slab_fd);
+        const wake = sgtg2.createWakeEventfd() catch return;
+        const slab = sgtg2.mmapSlabReadWrite(slab_fd) catch return;
+        var att: sgtg2.AttachSurfacePayload = .{ .surface_id = @intCast(0x5100 + wc.ci), .wl_surface_id = 0, .flags = 0 };
+        @memcpy(att.tag[0..wc.title_len], wc.title[0..wc.title_len]);
+        sgtg2.sendMsgWithFds(fd, .{ .opcode = @intFromEnum(sgtg2.KajOp.attach_surface), .req_id = 1 }, std.mem.asBytes(&att), &.{ slab_fd, wake }) catch return;
+        slab.hdr.phys_w = @intCast(out_lw);
+        slab.hdr.phys_h = @intCast(out_lh);
+        slab.hdr.base_font_px = 12;
+        slab.hdr.cell_w = 8;
+        slab.hdr.cell_h = 16;
+        wc.sg_fd = fd;
+        wc.sg_wake = wake;
+        wc.sg_slab = slab;
+        wc.sg_writer = sgtg2.SlabWriter.init(slab, att.surface_id);
+        self.sgtgFrame(wc, true);
+    }
+
+    fn sgtgFrame(_: *Sim, wc: *Wc, full: bool) void {
+        var wr = &(wc.sg_writer orelse return);
+        if (full) {
+            const slot = wr.beginFrame();
+            slot.meta = .{
+                .flags = sgtg2.FLAG_READY | sgtg2.FLAG_OPAQUE | sgtg2.FLAG_FULL_DAMAGE,
+                .cols = 0,
+                .rows = 0,
+                .bg_rgba = 0xFF141820,
+                .fg_rgba = 0xFFE5E9F0,
+            };
+            _ = wr.commitFrame();
+            wc.sg_writer = wr.*;
+        }
+        // Unchanged content: Kaj's cursor blink or a redundant publish wakes
+        // the compositor with nothing new to draw.
+        sgtg2.signalWake(wc.sg_wake);
+    }
+
+
+    fn pumpC2s(self: *Sim) void {
+        for (&self.wcs) |*wc| {
+            if (!wc.used) continue;
+            if (wc.out_len > 0) {
+                const n = self.k.transport.send(wc.cli, wc.out[0..wc.out_len]) catch 0;
+                std.mem.copyForwards(u8, wc.out[0 .. wc.out_len - n], wc.out[n..wc.out_len]);
+                wc.out_len -= n;
+            }
+        }
+        self.k.transport.deliverDue(self.k.clock.now_ns) catch {};
+        for (&self.wcs) |*wc| {
+            if (!wc.used) continue;
+            var buf: [8192]u8 = undefined;
+            const n = self.k.transport.recv(wc.rel, &buf) catch 0;
+            if (n == 0) continue;
+            // The fds ride with the first bytes that follow them, as SCM_RIGHTS would.
+            const CmsgHdr = extern struct { len: usize, level: i32, type: i32 };
+            const hdr_len = (@sizeOf(CmsgHdr) + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+            var ctrl: [128]u8 align(@alignOf(usize)) = @splat(0);
+            var clen: usize = 0;
+            if (wc.fd_n > 0) {
+                const chdr: *CmsgHdr = @ptrCast(&ctrl);
+                chdr.* = .{ .len = hdr_len + 4 * wc.fd_n, .level = linux.SOL.SOCKET, .type = 1 };
+                for (wc.fds[0..wc.fd_n], 0..) |fd, i| std.mem.writeInt(i32, ctrl[hdr_len + 4 * i ..][0..4], fd, .little);
+                clen = (chdr.len + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+            }
+            var iov = [_]std.posix.iovec_const{.{ .base = &buf, .len = n }};
+            const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = if (clen > 0) &ctrl else null, .controllen = @intCast(clen), .flags = 0 };
+            _ = linux.sendmsg(wc.knl, &msg, linux.MSG.NOSIGNAL);
+            for (wc.fds[0..wc.fd_n]) |fd| if (fd != wc.pool_fd) {
+                _ = linux.close(fd);
+            };
+            wc.fd_n = 0;
+        }
+    }
+
+    fn pumpS2c(self: *Sim, still_blocked: bool) void {
+        for (&self.wcs) |*wc| {
+            if (!wc.used) continue;
+            while (wc.s2c_len < wc.s2c.len) {
+                var ctrl: [256]u8 align(@alignOf(usize)) = undefined;
+                var iov = [_]std.posix.iovec{.{ .base = wc.s2c[wc.s2c_len..].ptr, .len = wc.s2c.len - wc.s2c_len }};
+                var msg: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &ctrl, .controllen = ctrl.len, .flags = 0 };
+                const rc = linux.recvmsg(wc.knl, &msg, linux.MSG.DONTWAIT | linux.MSG.CMSG_CLOEXEC);
+                if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                wc.s2c_len += rc;
+                // Keymap memfds: the client has no use for them.
+                if (msg.controllen >= 20) {
+                    var p: usize = 16;
+                    while (p + 4 <= msg.controllen) : (p += 4) _ = linux.close(std.mem.readInt(i32, ctrl[p..][0..4], .little));
+                }
+            }
+            var pos: usize = 0;
+            while (pos + 8 <= wc.s2c_len) {
+                const oid = std.mem.readInt(u32, wc.s2c[pos..][0..4], .little);
+                const sop = std.mem.readInt(u32, wc.s2c[pos + 4 ..][0..4], .little);
+                const hdr = wire.parse_header(oid, sop, wc.s2c_len - pos);
+                if (!hdr.valid or !hdr.complete) break;
+                self.onEmitted(wc, oid, hdr.opcode, wc.s2c[pos + 8 .. pos + hdr.msg_bytes], still_blocked);
+                pos += hdr.msg_bytes;
+            }
+            const sent = self.k.transport.send(wc.rel, wc.s2c[0..pos]) catch pos;
+            _ = sent;
+            std.mem.copyForwards(u8, wc.s2c[0 .. wc.s2c_len - pos], wc.s2c[pos..wc.s2c_len]);
+            wc.s2c_len -= pos;
+        }
+    }
+
+    fn arg(body: []const u8, i: usize) u32 {
+        if (body.len < 4 * (i + 1)) return 0;
+        return std.mem.readInt(u32, body[4 * i ..][0..4], .little);
+    }
+
+    fn fixed(body: []const u8, i: usize) f32 {
+        return @as(f32, @floatFromInt(@as(i32, @bitCast(arg(body, i))))) / 256.0;
+    }
+
+    /// The server's events as it sent them, judged against the state they left in.
+    fn onEmitted(self: *Sim, wc: *Wc, oid: u32, op: u16, body: []const u8, still_blocked: bool) void {
+        self.wire_hash = std.hash.Wyhash.hash(self.wire_hash ^ (@as(u64, wc.ci) << 48 | @as(u64, oid) << 16 | op), body);
+        const o = wc.kindOf(oid) orelse return;
+        if (wls.eventSince(o.kind, op) > o.ver) self.fail(.event_above_bound_version);
+        if (oid == wc.pointer) switch (op) {
+            0 => {
+                if (wc.ptr_focus != 0) self.fail(.double_enter);
+                wc.ptr_focus = arg(body, 1);
+                if (wc.role == .layer) self.reach.layer_overlay_entered += 1;
+                self.checkMapping(wc, arg(body, 1), fixed(body, 2), fixed(body, 3));
+            },
             1 => {
-                // Switch workspace
-                comp.active_workspace = @intCast(rng.range(0, max_workspaces));
-                comp.stageWorkspaceLayout(k.clock.now_ns);
+                if (wc.ptr_focus != arg(body, 1)) self.fail(.orphan_leave);
+                wc.ptr_focus = 0;
             },
             2 => {
-                // Destroy a random alive client (hits mid-barrier destroys)
-                for (comp.clients) |cl| {
-                    if (cl.alive and (comp.scene.has_pending or rng.range(0, 2) == 0)) {
-                        comp.destroyClient(cl.id, k.clock.now_ns);
-                        break;
-                    }
+                if (wc.ptr_focus == 0) self.fail(.motion_without_enter);
+                self.checkMapping(wc, wc.ptr_focus, fixed(body, 1), fixed(body, 2));
+            },
+            3 => if (wc.ptr_focus == 0) self.fail(.button_without_enter),
+            else => {},
+        };
+        if (oid == wc.keyboard) switch (op) {
+            1 => {
+                if (wc.kb_focus != 0) self.fail(.double_enter);
+                wc.kb_focus = arg(body, 1);
+                if (wc.role == .layer) self.reach.layer_kb_exclusive_enter += 1;
+            },
+            2 => {
+                if (wc.kb_focus != arg(body, 1)) self.fail(.orphan_leave);
+                wc.kb_focus = 0;
+            },
+            3 => {
+                if (wc.kb_focus == 0) self.fail(.key_without_enter);
+                if (still_blocked and wc.role != .locker) self.fail(.key_during_grab);
+                self.reach.vkbd_key_delivered += 1;
+            },
+            else => {},
+        };
+    }
+
+    /// Surface-local pointer coordinates are the cursor minus the window's
+    /// slot, whatever buffer the surface holds (Kaj attaches a 1x1 one).
+    fn checkMapping(self: *Sim, wc: *Wc, sid: u32, sx: f32, sy: f32) void {
+        if (sid != wc.surface or (wc.role != .toplevel and wc.role != .sgtg)) return;
+        const c = self.comp;
+        if (!self.map_live) return;
+        if (c.animating or c.gliding or c.was_gliding or c.scene.has_pending) return;
+        const cur = c.cursorPos() orelse return;
+        const win = for (c.windows) |w| {
+            if (w.used and w.client_idx == wc.ci) break w;
+        } else return;
+        const pw = for (c.scene.active_wins[0..c.scene.active_len]) |p| {
+            if (p.win_id == win.id) break p;
+        } else return;
+        if (wc.role == .sgtg and c.nc.sgtg2.hasReadySurface(win.id)) self.reach.sgtg_ready_motion += 1;
+        const dx: f32 = @as(f32, @floatCast(cur[0])) - @as(f32, @floatFromInt(pw.x));
+        const dy: f32 = @as(f32, @floatCast(cur[1])) - @as(f32, @floatFromInt(pw.y));
+        // An SGTG-drawn window is one surface unit per slot px (Kaj's 1x1
+        // buffer must not scale the pointer); any other surface shows its
+        // whole buffer stretched over the slot.
+        const grid = wc.role == .sgtg and c.nc.sgtg2.hasReadySurface(win.id);
+        if (!grid and (wc.buf_w <= 0 or pw.w <= 0 or pw.h <= 0)) return;
+        const ex: f32 = if (grid) dx else dx * @as(f32, @floatFromInt(wc.buf_w)) / @as(f32, @floatFromInt(pw.w));
+        const ey: f32 = if (grid) dy else dy * @as(f32, @floatFromInt(wc.buf_h)) / @as(f32, @floatFromInt(pw.h));
+        if (@abs(sx - ex) > 1.5 or @abs(sy - ey) > 1.5) {
+            self.fail(.pointer_mapped_wrong);
+        }
+    }
+
+
+    fn clientsReact(self: *Sim) void {
+        for (&self.wcs) |*wc| {
+            if (!wc.used) continue;
+            const n = self.k.transport.recv(wc.cli, wc.in[wc.in_len..]) catch 0;
+            wc.in_len += n;
+            var pos: usize = 0;
+            while (pos + 8 <= wc.in_len) {
+                const oid = std.mem.readInt(u32, wc.in[pos..][0..4], .little);
+                const sop = std.mem.readInt(u32, wc.in[pos + 4 ..][0..4], .little);
+                const hdr = wire.parse_header(oid, sop, wc.in_len - pos);
+                if (!hdr.valid or !hdr.complete) break;
+                self.react(wc, oid, hdr.opcode, wc.in[pos + 8 .. pos + hdr.msg_bytes]);
+                pos += hdr.msg_bytes;
+            }
+            std.mem.copyForwards(u8, wc.in[0 .. wc.in_len - pos], wc.in[pos..wc.in_len]);
+            wc.in_len -= pos;
+        }
+    }
+
+    fn react(self: *Sim, wc: *Wc, oid: u32, op: u16, body: []const u8) void {
+        const o = wc.kindOf(oid) orelse return;
+        switch (o.kind) {
+            .xdg_wm_base => if (op == 0) wc.req(oid, 3, &.{arg(body, 0)}),
+            .xdg_toplevel => if (op == 0) {
+                wc.want_w = @bitCast(arg(body, 0));
+                wc.want_h = @bitCast(arg(body, 1));
+            },
+            .xdg_popup => if (op == 0) {
+                self.reach.popup_configured += 1;
+            },
+            .xdg_surface => if (op == 0) {
+                wc.req(oid, 4, &.{arg(body, 0)}); // ack_configure
+                if (oid == wc.popup_xdg) {
+                    self.attach(wc, wc.popup_surface, 40, 30);
+                } else {
+                    const w: i32 = if (wc.role == .sgtg) 1 else if (wc.want_w > 0) wc.want_w else 100;
+                    const h: i32 = if (wc.role == .sgtg) 1 else if (wc.want_h > 0) wc.want_h else 80;
+                    self.attach(wc, wc.surface, w, h);
+                    wc.ack_serial = arg(body, 0);
+                    if (wc.role == .sgtg) self.startSgtg(wc);
                 }
             },
-            3, 4 => {
-                // Pointer motion (large delta to test confinement bounds + subsurface hover)
-                const dx: f64 = @as(f64, @floatFromInt(@as(i64, @intCast(rng.range(0, 2000))) - 1000));
-                const dy: f64 = @as(f64, @floatFromInt(@as(i64, @intCast(rng.range(0, 2000))) - 1000));
-                const hover_sub = rng.range(0, 2) == 0;
-                comp.movePointer(dx, dy, hover_sub);
+            .layer_surface => if (op == 0) {
+                wc.req(oid, 6, &.{arg(body, 0)});
+                const w: i32 = @max(1, @as(i32, @bitCast(arg(body, 1))));
+                const h: i32 = @max(1, @as(i32, @bitCast(arg(body, 2))));
+                self.attach(wc, wc.surface, @min(w, out_lw), @min(h, out_lh));
+                wc.ack_serial = arg(body, 0);
             },
-            5 => {
-                // Focus another visible client
-                for (comp.clients) |cl| {
-                    if (cl.alive and cl.workspace == comp.active_workspace and cl.id != comp.focused_win) {
-                        comp.focused_win = cl.id;
-                        comp.focused_surface = cl.id;
-                        comp.syncConstraintFocus();
-                        break;
-                    }
-                }
+            .session_lock => if (op == 0) {
+                self.reach.lock_locked += 1;
             },
             else => {},
         }
-
-        comp.step(k.clock.now_ns);
-        _ = k.recordEvent(2, 1, 0, @truncate(comp.focused_win), @truncate(comp.scene.active_len));
-        comp.foldHash(&k.hasher);
-        if (opts.record_checkpoints) try k.checkpoint(s);
-        if (comp.violation != .none) break;
     }
 
-    if (reach_out) |r| {
-        r.subsurface_confined += comp.reach.subsurface_confined;
-        r.mid_barrier_destroy += comp.reach.mid_barrier_destroy;
-        r.window_cap_hit += comp.reach.window_cap_hit;
-        r.barrier_commit += comp.reach.barrier_commit;
-        r.barrier_timeout += comp.reach.barrier_timeout;
+    fn attach(_: *Sim, wc: *Wc, surface: u32, w: i32, h: i32) void {
+        if (wc.buffer == 0 or wc.buf_w != w or wc.buf_h != h or surface != wc.surface) {
+            const b = wc.newObj(.buffer, 1);
+            wc.req(wc.pool, 0, &.{ b, 0, @bitCast(w), @bitCast(h), @bitCast(w * 4), 1 });
+            if (surface == wc.surface) {
+                wc.buffer = b;
+                wc.buf_w = w;
+                wc.buf_h = h;
+            }
+            wc.req(surface, 1, &.{ b, 0, 0 });
+        } else wc.req(surface, 1, &.{ wc.buffer, 0, 0 });
+        wc.req(surface, 2, &.{ 0, 0, @bitCast(w), @bitCast(h) });
+        wc.req(surface, 6, &.{});
     }
-    if (violation_out) |v| v.* = comp.violation;
 
-    const cps: []sim.Checkpoint = if (opts.record_checkpoints)
-        try gpa.dupe(sim.Checkpoint, k.hasher.checkpoints.items)
-    else
-        &.{};
-    return .{
-        .final_state_hash = k.stateHash(),
-        .event_count = k.trace.total_recorded,
-        .checkpoints = cps,
+    fn openPopup(_: *Sim, wc: *Wc) void {
+        if (wc.role != .toplevel or wc.ack_serial == 0 or wc.popup_xdg != 0) return;
+        const wm = for (wc.objs) |o| {
+            if (o.kind == .xdg_wm_base) break o;
+        } else return;
+        const c = for (wc.objs) |o| {
+            if (o.kind == .compositor) break o;
+        } else return;
+        const pos = wc.newObj(.xdg_positioner, wm.ver);
+        wc.req(wm.id, 1, &.{pos});
+        wc.req(pos, 1, &.{ 40, 30 });
+        wc.req(pos, 2, &.{ 10, 10, 1, 1 });
+        wc.popup_surface = wc.newObj(.surface, c.ver);
+        wc.req(c.id, 0, &.{wc.popup_surface});
+        wc.popup_xdg = wc.newObj(.xdg_surface, wm.ver);
+        wc.req(wm.id, 2, &.{ wc.popup_xdg, wc.popup_surface });
+        const pp = wc.newObj(.xdg_popup, wm.ver);
+        wc.req(wc.popup_xdg, 2, &.{ pp, wc.xdg, pos });
+        wc.req(wc.popup_surface, 6, &.{});
+    }
+
+    fn virtualKey(self: *Sim, wc: *Wc, key: u32) void {
+        if (wc.vk == 0) {
+            const mgr = wc.bind(wls.GlobalId.virtual_keyboard_manager, "zwp_virtual_keyboard_manager_v1", 1, .virtual_keyboard_manager);
+            const seat = for (wc.objs) |o| {
+                if (o.kind == .seat) break o.id;
+            } else return;
+            wc.vk = wc.newObj(.virtual_keyboard, 1);
+            wc.req(mgr, 0, &.{ seat, wc.vk });
+            const km = "xkb_keymap { xkb_keycodes \"evdev\" { }; };";
+            const fd = memfd(km.len + 1);
+            _ = linux.pwrite(fd, km, km.len + 1, 0);
+            var w: wls.WlWriter = .{};
+            w.putU32(1);
+            w.putU32(@intCast(km.len + 1));
+            wc.sendFd(w.finish(wc.vk, 0), fd);
+        }
+        const t: u32 = @truncate(@as(u64, @intCast(self.nowMs())));
+        wc.req(wc.vk, 1, &.{ t, key, 1 });
+        wc.req(wc.vk, 1, &.{ t, key, 0 });
+        if (self.blocked()) self.reach.vkbd_key_blocked += 1;
+    }
+
+
+    /// A tiling WM's answers to the adapter's events, as segel's Malm policy
+    /// gives them: configure new windows, tile mapped ones in the area the
+    /// layer shell leaves free, focus the newest.
+    fn policy(self: *Sim) void {
+        const c = self.comp;
+        var relayout = false;
+        while (c.events.pop()) |ev| switch (ev.kind) {
+            .window_new => c.initialConfigure(ev.id, @divTrunc(out_lw, 2), out_lh, true, false),
+            .window_map => {
+                relayout = true;
+                self.focus_win = ev.id;
+            },
+            .window_unmap, .window_destroy => relayout = true,
+            else => {},
+        };
+        if (!relayout) return;
+        const r = c.layerReserved();
+        const uw = @max(1, out_lw - r[1] - r[3]);
+        const uh = @max(1, out_lh - r[0] - r[2]);
+        var placed: [max_wc]scene_mod.PlacedWindow = undefined;
+        var n: usize = 0;
+        for (c.windows) |w| {
+            if (w.used and w.mapped and n < placed.len) {
+                placed[n] = .{ .win_id = w.id };
+                n += 1;
+            }
+        }
+        for (placed[0..n], 0..) |*p, i| {
+            const wi = @divTrunc(uw, @as(i32, @intCast(n)));
+            p.x = r[3] + wi * @as(i32, @intCast(i));
+            p.y = r[0];
+            p.w = wi;
+            p.h = uh;
+        }
+        c.commitLayout(placed[0..n]);
+        if (self.focus_win != 0 and c.getWindowById(self.focus_win) != null) c.focusWindow(self.focus_win);
+    }
+
+    fn tick(self: *Sim) void {
+        self.pumpC2s();
+        if (self.blocked()) self.blocked_ticks += 1 else self.blocked_ticks = 0;
+        self.comp.step(0);
+        self.policy();
+        // A key the server wrote before a grab began may still be in flight;
+        // one sent while the grab held across two whole steps may not.
+        self.pumpS2c(self.blocked_ticks >= 2 and self.blocked());
+        self.clientsReact();
+        self.checkLayers();
+        // A staged layout waits for acks only until its deadline; a step
+        // past it, the scene must have committed whatever acked or not.
+        // Read on the compositor's own clock (nanoTimestamp, not now_ns).
+        const comp_ms: i64 = @intCast(@divTrunc(sys.nanoTimestamp(), std.time.ns_per_ms));
+        if (self.comp.scene.has_pending and comp_ms > self.comp.scene.barrier_deadline_ms + 8) self.fail(.barrier_stuck);
+        self.k.clock.advanceBy(8 * std.time.ns_per_ms);
+    }
+
+    fn settle(self: *Sim, n: usize) void {
+        for (0..n) |_| self.tick();
+    }
+
+    /// A configured, committed bar's exclusive zone must reach the layout
+    /// within a few steps.
+    fn checkLayers(self: *Sim) void {
+        for (&self.wcs) |*wc| {
+            if (!wc.used or wc.role != .layer or !wc.bar or wc.ack_serial == 0 or wc.bar_ticks >= 1000) continue;
+            wc.bar_ticks += 1;
+            if (self.comp.layerReserved()[0] >= 20) {
+                self.reach.exclusive_zone_reserved += 1;
+                wc.bar_ticks = 1000;
+            } else if (wc.bar_ticks > 6) self.fail(.exclusive_zone_ignored);
+        }
+    }
+
+    fn pick(self: *Sim, role: ?Role) ?*Wc {
+        var cands: [max_wc]*Wc = undefined;
+        var n: usize = 0;
+        for (&self.wcs) |*wc| if (wc.used and (role == null or wc.role == role.?)) {
+            cands[n] = wc;
+            n += 1;
+        };
+        if (n == 0) return null;
+        return cands[self.rng.range(0, n)];
+    }
+
+    fn movePointer(self: *Sim) void {
+        const x: f64 = @floatFromInt(self.rng.range(0, @intCast(out_lw)));
+        const y: f64 = @floatFromInt(self.rng.range(0, @intCast(out_lh)));
+        self.comp.injectPointerMotion(x, y);
+        self.comp.flushClients();
+        self.map_live = true;
+        self.pumpS2c(self.blocked_ticks >= 2 and self.blocked());
+        self.map_live = false;
+    }
+
+    fn saoShow(self: *Sim) void {
+        self.comp.nc.sao.handleLineAt("SHOW 1 sudo high abcdef12 phrase s", self.nowMs());
+        self.comp.nc.syncSaoGuards();
+    }
+
+    fn saoEnd(self: *Sim) void {
+        self.comp.nc.sao.handleLineAt("RESULT 1 OK", self.nowMs());
+        self.comp.nc.syncSaoGuards();
+    }
+
+    /// SGTG's idle wake: the producer signals with nothing new; the frame
+    /// it causes (if any) must not repaint the whole output. Lock,
+    /// SAO and glides repaint everything by design, so the phase waits them out.
+    fn idleWake(self: *Sim) void {
+        const wc = self.pick(.sgtg) orelse return;
+        if (wc.sg_writer == null or self.blocked()) return;
+        self.settle(24);
+        const c = self.comp;
+        // A glide or drop-down ends on a full repaint (scene_state.malm), and a
+        // flip can start one before any frame has told the adapter it glides.
+        if (!wc.used or c.animating or c.gliding or c.was_gliding or c.scene.has_pending or c.scene.moving or c.scene.dropping) return;
+        const win = for (c.windows) |w| {
+            if (w.used and w.client_idx == wc.ci) break w;
+        } else return;
+        if (!c.nc.sgtg2.hasReadySurface(win.id) or c.scene.placed(win.id) == null) return;
+        // A surface destroyed with no frame since still owes damageCommits a
+        // full repaint, which the next frame pays whatever woke it; pay it
+        // here so the count below holds only what the wake itself costs.
+        c.nc.out.dirty = true;
+        c.step(0);
+        self.k.clock.advanceBy(8 * std.time.ns_per_ms);
+        if (c.animating or c.gliding or c.scene.moving or c.scene.has_pending) return;
+        const full0 = c.scene.perf.full_damage_frames;
+        self.sgtgFrame(wc, false);
+        for (0..6) |_| {
+            c.step(0);
+            self.k.clock.advanceBy(8 * std.time.ns_per_ms);
+        }
+        self.reach.sgtg_idle_wake_frame += 1;
+        if (c.scene.perf.full_damage_frames != full0) self.fail(.full_repaint_on_idle_wake);
+    }
+
+    fn act(self: *Sim) void {
+        switch (self.rng.range(0, 14)) {
+            0, 1 => _ = self.connect(.toplevel),
+            2 => _ = self.connect(.sgtg),
+            3 => _ = self.connect(.layer),
+            4 => if (self.pick(.locker) == null) {
+                _ = self.connect(.locker);
+            },
+            // slurp: a full-screen picker that comes and goes in one breath,
+            // its successor landing in the slot (and ids) it left.
+            5 => if (self.pick(.layer)) |wc| {
+                self.disconnect(wc);
+                self.settle(1);
+                _ = self.connect(.layer);
+            },
+            6 => if (self.pick(null)) |wc| self.disconnect(wc),
+            7, 8 => self.movePointer(),
+            9 => {
+                self.comp.injectPointerButton(0x110, true);
+                self.comp.injectPointerButton(0x110, false);
+            },
+            10 => if (self.pick(null)) |wc| self.virtualKey(wc, @intCast(self.rng.range(1, 60))),
+            11 => switch (self.rng.range(0, 3)) {
+                0 => self.comp.router.overlay_grab = !self.comp.router.overlay_grab,
+                1 => if (self.comp.nc.wl.sao_active) self.saoEnd() else self.saoShow(),
+                else => if (self.pick(.locker)) |wc| if (wc.lock != 0) {
+                    wc.req(wc.lock, 2, &.{}); // unlock_and_destroy
+                    wc.lock = 0;
+                },
+            },
+            12 => if (self.pick(.toplevel)) |wc| self.openPopup(wc),
+            else => self.idleWake(),
+        }
+        if (self.blocked()) self.reach.sao_blocked_step += 1;
+    }
+
+    pub fn init(self: *Sim, k: *sim.SimKernel, comp: *na.Compositor, seed: u64) !void {
+        self.* = .{ .k = k, .comp = comp, .rng = sim.RngTree.init(seed) };
+        try comp.init(.sim, out_lw, out_lh, 1.0);
+    }
+
+    pub fn deinit(self: *Sim) void {
+        for (&self.wcs) |*wc| if (wc.used) self.disconnect(wc);
+        self.comp.deinit();
+    }
+
+    pub fn run(self: *Sim, steps: u32) void {
+        self.settle(2);
+        for (0..steps) |_| {
+            self.act();
+            self.settle(@intCast(self.rng.range(1, 4)));
+            if (self.violation != .none) return;
+        }
+    }
+
+    /// What a replay must reproduce: every byte the server sent and the
+    /// compositor's damage history.
+    pub fn digest(self: *const Sim) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&self.reach));
+        h.update(std.mem.asBytes(&self.violation));
+        h.update(std.mem.asBytes(&self.comp.scene.perf.full_damage_frames));
+        h.update(std.mem.asBytes(&self.comp.scene.perf.partial_damage_frames));
+        h.update(std.mem.asBytes(&self.wire_hash));
+        return h.final();
+    }
+};
+
+
+/// The compositor claims a socket and its SGTG and IPC paths under
+/// XDG_RUNTIME_DIR: a private directory keeps a test from taking a live
+/// session's wayland-N.
+fn privateRuntimeDir() void {
+    const S = struct {
+        var done = false;
+        var buf: [64]u8 = undefined;
     };
+    if (S.done) return;
+    const len = (std.fmt.bufPrint(&S.buf, "/tmp/segel-sim-{d}", .{linux.getpid()}) catch unreachable).len;
+    S.buf[len] = 0;
+    const dir = S.buf[0..len :0];
+    _ = linux.mkdir(dir, 0o700);
+    _ = setenv("XDG_RUNTIME_DIR", dir, 1);
+    S.done = true;
 }
 
-fn runCleanForDeterminism(gpa: std.mem.Allocator, seed: u64, profile: sim.FaultProfile, max_steps: u32, opts: sim.RunOptions) !sim.RunSummary {
-    var viol: SimViolation = .none;
-    var summary = try runOneSeed(gpa, seed, profile, max_steps, opts, .none, null, &viol);
-    errdefer summary.deinit(gpa);
-    try std.testing.expectEqual(SimViolation.none, viol);
-    return summary;
+pub const SeedResult = struct { violation: Violation, reach: Reach, digest: u64 };
+
+pub fn runSeed(seed: u64, steps: u32) !SeedResult {
+    privateRuntimeDir();
+    const k = try sim.SimKernel.init(std.testing.allocator, .{ .root_seed = seed, .profile = sim.FaultProfile.clean(), .trace_capacity = 64 });
+    defer k.deinit();
+    k.bind();
+    defer k.unbind();
+    const comp = try std.heap.page_allocator.create(na.Compositor);
+    defer std.heap.page_allocator.destroy(comp);
+    comp.* = .{};
+    const s = try std.heap.page_allocator.create(Sim);
+    defer std.heap.page_allocator.destroy(s);
+    try s.init(k, comp, seed);
+    defer s.deinit();
+    s.run(steps);
+    const perf = comp.scene.perf;
+    s.reach.barrier_timeout = perf.barriers_timed_out;
+    s.reach.barrier_commit = perf.barriers_committed - perf.barriers_timed_out;
+    return .{ .violation = s.violation, .reach = s.reach, .digest = s.digest() };
 }
 
-// ---- Stage 2 Hard-Gate Tests ----
+// -Dsim-seeds (default 16) and -Dsim-seed-base choose the seeds, so guix's
+// sim-hunter sweeps fresh ones nightly and one flag pair replays a failure.
+// Each seed runs the whole compositor for 160 steps: the gate's 16 hit every
+// reach target and catch every test/sim_mutants regression.
+const dst_seed0: u64 = 0x5e6e1;
+const dst_steps: u32 = 160;
+/// Fewer seeds (a replay) cannot promise every transition.
+const dst_reach_min_seeds: u32 = 16;
+/// A seed costs seconds, so sim-hunter's -Dsim-seeds=200000 would outlive its
+/// 5400 s kill and report nothing: a sweep stops at this wall-clock budget
+/// instead, and the seeds it did run (each one deterministic) still replay.
+const dst_sweep_budget_ns: u64 = 3000 * std.time.ns_per_s;
 
-fn runTenThousandSeeds(reach: *ReachCounts) !void {
+test "real compositor DST: seeds hold every wire invariant and reach each server transition" {
+    var reach: Reach = .{};
     const base = sim_options.seed_base;
-    var prof_rng = sim.RngTree.init(0x5e6e1 +% base);
+    // Real time: runSeed binds the simulated clock only while a seed runs.
+    const t0 = sys.monotonicNs();
+    var ran: u32 = 0;
     for (0..sim_options.seeds) |i| {
-        const seed: u64 = 1 + base + i;
-        const prof = sim.FaultProfile.swarmDraw(&prof_rng);
-        var viol: SimViolation = .none;
-        var summary = runOneSeed(std.testing.allocator, seed, prof, 24, .{ .record_checkpoints = false }, .none, reach, &viol) catch |e| {
+        if (sys.monotonicNs() - t0 > dst_sweep_budget_ns) break;
+        ran += 1;
+        const seed: u64 = dst_seed0 + base + i;
+        // sim-hunter's parse-failure reads these two lines' shape.
+        const r = runSeed(seed, dst_steps) catch |e| {
             std.debug.print("sim-hunter: segel seed {d} (seed-base {d}) failed: {s}\n", .{ seed, base, @errorName(e) });
             return e;
         };
-        summary.deinit(std.testing.allocator);
-        if (viol != .none) std.debug.print("sim-hunter: segel seed {d} (seed-base {d}) violation {s}\n", .{ seed, base, @tagName(viol) });
-        try std.testing.expectEqual(SimViolation.none, viol);
+        if (r.violation != .none) {
+            std.debug.print("sim-hunter: segel seed {d} (seed-base {d}) violation {s}\n", .{ seed, base, @tagName(r.violation) });
+            std.debug.print("segel DST: seed {d} violated {s}; replay: zig build sim-test -Dsim-seed-base={d} -Dsim-seeds=1\n", .{ seed, @tagName(r.violation), base + i });
+            return error.InvariantViolated;
+        }
+        reach.add(r.reach);
     }
-}
-
-test "Stage 2: 10,000 segel sim seeds pass with full reach coverage" {
-    var reach: ReachCounts = .{};
-    try runTenThousandSeeds(&reach);
-    // Mandatory reach coverage across the 10,000 seeds.
-    try std.testing.expect(reach.subsurface_confined > 0);
-    try std.testing.expect(reach.mid_barrier_destroy > 0);
-    try std.testing.expect(reach.barrier_commit > 0);
-    try std.testing.expect(reach.barrier_timeout > 0);
-}
-
-test "perf: 10,000 segel sim seeds run in < 15 s" {
-    if (!sim_options.perf) return error.SkipZigTest;
-    var reach: ReachCounts = .{};
-    const t0 = sys.monotonicNs();
-    try runTenThousandSeeds(&reach);
-    const elapsed_ms = (sys.monotonicNs() - t0) / std.time.ns_per_ms;
-    try std.testing.expect(elapsed_ms < 15_000);
-}
-
-test "Stage 2: reproduces T487 constraintFocus subsurface escape mutant" {
-    var caught = false;
-    for (0..64) |i| {
-        var viol: SimViolation = .none;
-        var summary = try runOneSeed(
-            std.testing.allocator,
-            399 + i,
-            sim.FaultProfile.clean(),
-            40,
-            .{ .record_checkpoints = false },
-            .constraint_focus_subsurface_escape,
-            null,
-            &viol,
-        );
-        summary.deinit(std.testing.allocator);
-        if (viol == .confined_pointer_escaped) {
-            caught = true;
-            break;
+    std.debug.print("segel DST reach over {d} seeds: {any}\n", .{ ran, reach });
+    if (ran < dst_reach_min_seeds) return;
+    inline for (@typeInfo(Reach).@"struct".field_names) |n| {
+        if (@field(reach, n) == 0) {
+            std.debug.print("segel DST: unreached {s}\n", .{n});
+            return error.Unreached;
         }
     }
-    try std.testing.expect(caught);
 }
 
-test "Stage 2: reproduces SceneTransaction mid-barrier destroy mutant" {
-    var caught = false;
-    for (0..64) |i| {
-        var viol: SimViolation = .none;
-        var summary = try runOneSeed(
-            std.testing.allocator,
-            700 + i,
-            sim.FaultProfile.clean(),
-            40,
-            .{ .record_checkpoints = false },
-            .mid_barrier_destroy_stuck,
-            null,
-            &viol,
-        );
-        summary.deinit(std.testing.allocator);
-        if (viol == .barrier_stalled_after_destroy) {
-            caught = true;
-            break;
-        }
+test "real compositor DST: a seed replays to the same wire and damage digest" {
+    for (0..2) |i| {
+        const seed: u64 = 0xd1e7 + i;
+        const a = try runSeed(seed, 96);
+        const b = try runSeed(seed, 96);
+        try std.testing.expectEqual(a.digest, b.digest);
     }
-    try std.testing.expect(caught);
 }
 
 test "Stage 2: ipc.zig OutBuf backpressure & :overflow recovery over virke.sys SimTransport" {
@@ -703,14 +1063,4 @@ test "Stage 2: roder.malm focus socket handles EPIPE disconnect & reconnect via 
     k.clock.advanceBy(5 * std.time.ns_per_ms);
     const n4 = try k.transport.recv(acc4, &buf);
     try std.testing.expectEqualStrings("grab\n", buf[0..n4]);
-}
-
-test "Stage 2: 100% double-run determinism across Swarm seeds" {
-    var prof_rng = sim.RngTree.init(0xde7e2);
-    for (0..32) |i| {
-        const seed: u64 = 5000 + i;
-        const prof = sim.FaultProfile.swarmDraw(&prof_rng);
-        var report: sim.DeterminismReport = undefined;
-        try sim.verifyDeterminism(std.testing.allocator, seed, prof, 64, runCleanForDeterminism, &report);
-    }
 }

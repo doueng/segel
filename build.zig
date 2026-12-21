@@ -257,33 +257,56 @@ pub fn build(b: *std.Build) void {
     const native_test_step = b.step("native-test", "Pure Zig+Malm unit and E2E tests with link_libc = false (zero C libraries)");
     native_test_step.dependOn(&run_native_tests.step);
 
-    // Stage 2 DST harness: single-process deterministic simulation of segel's
-    // SceneTransaction barriers, synthetic Wayland clients, pointer confinement,
-    // presence, roder.malm focus socket, and ipc.zig OutBuf over virke.sim.
+    // Stage 2 DST harness: synthetic Wayland clients drive the real
+    // NativeWaylandServer and Compositor; roder.malm's focus socket and
+    // ipc.zig's OutBuf run over virke.sim's SimTransport.
     const sim_tmod = b.createModule(.{
         .root_source_file = b.path("src/sim_harness.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = false,
+        // native_adapter's event queue and environment use libc, and the
+        // harness drives that adapter itself, not a model of it.
+        .link_libc = true,
     });
     sim_tmod.addImport("sys", virke_sim.module("sys"));
     sim_tmod.addImport("sim", virke_sim.module("sim"));
     sim_tmod.addImport("alloc", virke_sim.module("alloc"));
     sim_tmod.addImport("trace", virke_sim.module("trace"));
     sim_tmod.addImport("sgtg2", virke_sim.module("sgtg2"));
-    // -Dsim-perf also runs the timing budget tests, which ./check.sh perf
-    // turns on and the gate leaves out (T436).
+    sim_tmod.addImport("facts", virke_sim.module("facts"));
+    sim_tmod.addOptions("native_options", test_native_opts);
     const sim_opts = b.addOptions();
-    sim_opts.addOption(bool, "perf", b.option(bool, "sim-perf", "Also run the sim-test timing budgets (./check.sh perf)") orelse false);
     // guix's sim-hunter nightly sweeps fresh seeds: -Dsim-seed-base=<dated offset> -Dsim-seeds=N.
-    sim_opts.addOption(u64, "seed_base", b.option(u64, "sim-seed-base", "Offset added to the 10k-seed sweep's seeds (default 0)") orelse 0);
-    sim_opts.addOption(u32, "seeds", b.option(u32, "sim-seeds", "Seeds in the sweep (default 10000)") orelse 10_000);
+    sim_opts.addOption(u64, "seed_base", b.option(u64, "sim-seed-base", "Offset added to the compositor DST's seeds (default 0)") orelse 0);
+    sim_opts.addOption(u32, "seeds", b.option(u32, "sim-seeds", "Seeds in the compositor DST (default 16, the gate's; a sweep stops after 3000 s)") orelse 16);
     sim_tmod.addOptions("sim_options", sim_opts);
     const sim_tests = b.addTest(.{ .root_module = sim_tmod });
     const run_sim_tests = b.addRunArtifact(sim_tests);
-    const sim_test_step = b.step("sim-test", "Stage 2 deterministic simulation tests (10k seeds, mutants, double-run hash)");
+    const sim_test_step = b.step("sim-test", "Stage 2 deterministic simulation tests (real compositor DST, double-run digest)");
     sim_test_step.dependOn(&run_sim_tests.step);
     test_step.dependOn(&run_sim_tests.step);
+
+    // zig build glsl-check: glslangValidator compiles every GLSL ES string the
+    // Malm modules emit, so a shader that the driver would reject fails here
+    // instead of at segel's first frame on the AGX. The strings come
+    // from the modules themselves (comptime imports), so none can be missed.
+    const glsl_step = b.step("glsl-check", "Compile every emitted GLSL ES shader offline with glslangValidator");
+    const glsl_bin = b.option([]const u8, "glslang", "the glslangValidator command (default: on PATH)") orelse "glslangValidator";
+    const glsl_files = b.addWriteFiles();
+    inline for (glsl_modules) |gm| {
+        inline for (comptime std.meta.declarations(gm[1])) |name| {
+            const v = @field(gm[1], name);
+            if (@TypeOf(v) == [:0]const u8) {
+                const stage = comptime if (std.mem.endsWith(u8, name, "_vert")) "vert" else if (std.mem.endsWith(u8, name, "_frag")) "frag" else @compileError("GLSL string without a _vert or _frag suffix: " ++ name);
+                const file = glsl_files.add(gm[0] ++ "/" ++ name ++ "." ++ stage, v);
+                const run = b.addSystemCommand(&.{ glsl_bin, "--quiet" });
+                run.addFileArg(file);
+                run.setName("glslangValidator " ++ gm[0] ++ "." ++ name);
+                run.expectExitCode(0);
+                glsl_step.dependOn(&run.step);
+            }
+        }
+    }
 
     // The benchmarks (bench/main.zig) on the scene's frame path as segel
     // ships it: zig build bench, perf, check-allocations and profile
@@ -330,6 +353,12 @@ pub fn build(b: *std.Build) void {
         malm_verify_step.dependOn(&v.step);
     }
 }
+
+/// The Malm modules that emit GLSL, checked by zig build glsl-check.
+const glsl_modules = .{
+    .{ "shaders", @import("src/render/shaders_malm.zig") },
+    .{ "glass", @import("src/render/glass_malm.zig") },
+};
 
 /// Core pure/verified Malm modules gated by `zig build malm-verify` (0 counterexamples;
 /// check.sh gate 1b runs it).

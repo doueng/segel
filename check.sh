@@ -5,7 +5,8 @@
 #      deltas, every button released, scrolls and gestures closed, a clean slide after),
 #      then that each checked-in Malm module (src/**/*_malm.zig) is what malm emit-module
 #      makes of its .malm, that Z3 finds no counterexample in the verified ones (zig
-#      build malm-verify), then the microbenchmarks' allocation check (bench/main.zig)
+#      build malm-verify), then the microbenchmarks' allocation check (bench/main.zig),
+#      then glslangValidator on every GLSL ES shader the Malm modules emit (zig build glsl-check)
 #   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
 #      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
 #      SQLite and zlib, wlroots with libliftoff, sources as guix.scm selects them, the
@@ -133,7 +134,7 @@
 # Timing budgets do not gate ./check.sh: a machine loaded by other work misses them
 # (T436), so gates 5, 7, 11, 22 and 25 print a miss instead of failing. ./check.sh perf,
 # by hand on a quiet machine, runs every gate with SEGEL_PERF=1, which makes them fail:
-# gate 1's 10,000 sim seeds in 15 s (zig build test -Dsim-perf), the microbenchmarks against bench/baseline.json (zig build perf), Command Palette
+# the microbenchmarks against bench/baseline.json (zig build perf), Command Palette
 # open (5 ms median) and 2560x1600 render p99 (3 ms) in gate 5, late frames and
 # layouts that waited out the barrier in gate 7, map-to-tiled and close-to-retiled
 # budgets and layout timeouts in gate 11, the greeter's keypress-to-frame median
@@ -159,7 +160,7 @@ if [ ! -e deps/snabb ] && [ -d ../snabb ]; then
 fi
 
 # Zig 0.17.1 comes from snabb's zig.scm, since Guix packages Zig only up to 0.16.
-GUIX_PKGS=(wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype fontconfig harfbuzz font-google-noto-emoji libjpeg-turbo libdrm dbus libnotify pkg-config pipewire wireplumber)
+GUIX_PKGS=(glslang wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype fontconfig harfbuzz font-google-noto-emoji libjpeg-turbo libdrm dbus libnotify pkg-config pipewire wireplumber)
 run_in_env() {
   if command -v guix >/dev/null; then
     guix shell -e "(load \"$PWD/deps/snabb/zig.scm\")" "${GUIX_PKGS[@]}" -- "$@"
@@ -198,8 +199,12 @@ echo "== 1. Zig unit & invariant tests"
 SEGEL_TOUCH_CORPUS=$(mktemp -d /tmp/segel-touch-corpus-XXXXXX)
 export SEGEL_TOUCH_CORPUS
 snabb test/touch_corpus.bb build "$SEGEL_TOUCH_CORPUS"
-# With perf, -Dsim-perf adds the sim harness's 10,000-seed time budget.
-run_in_env zig build test ${SEGEL_PERF:+-Dsim-perf}
+run_in_env zig build test
+# test/sim_mutate.sh (about 10 min, by hand) reverts these landed fixes to prove
+# the DST catches them; a fix that no longer reverts cleanly would prove nothing.
+for m in test/sim_mutants/T*.diff; do
+  patch -s -R -p1 --dry-run < "$m" > /dev/null || { echo "$m no longer reverts cleanly: refresh it from the fix"; exit 1; }
+done
 rm -rf "$SEGEL_TOUCH_CORPUS"
 
 # build.zig's malm_modules: each generated module against a fresh malm
@@ -240,6 +245,12 @@ if [ -n "$SEGEL_PERF" ]; then
   echo "== 1c. Microbenchmarks against bench/baseline.json (zig build perf)"
   run_in_env zig build perf
 fi
+
+# The GLES driver compiles segel's shaders only at its first frame, so a GLSL
+# error in a Malm module would pass every gate above; glslangValidator catches
+# it here, with no GPU.
+echo "== 1d. GLSL ES shaders compile offline (zig build glsl-check)"
+run_in_env zig build glsl-check
 
 echo "== 2. ReleaseSafe build + pre-booted core image"
 run_in_env zig build -p build --release -Dstrip=true

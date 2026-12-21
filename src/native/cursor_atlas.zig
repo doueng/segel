@@ -10,6 +10,9 @@
 //! (`SoftRaster`) sample the exact same atlas buffer, giving pixel-exact
 //! parity in tests and Retina-crisp cursors on the M1 panel.
 const std = @import("std");
+// The ^:dual sd_round_box the GLES shaders compile, so cursor and window
+// corners share one distance function.
+const shaders = @import("../render/shaders_malm.zig");
 
 pub const CELL_PX: u32 = 64;
 pub const COLS: u32 = 6;
@@ -187,9 +190,7 @@ fn sdCapsule(p: Vec2, a: Vec2, b: Vec2, r: f32) f32 {
 }
 
 fn sdRoundBox(p: Vec2, c: Vec2, half: Vec2, r: f32) f32 {
-    const qx = @abs(p[0] - c[0]) - half[0] + r;
-    const qy = @abs(p[1] - c[1]) - half[1] + r;
-    return len(.{ @max(qx, 0.0), @max(qy, 0.0) }) + @min(@max(qx, qy), 0.0) - r;
+    return shaders.sd_round_box(.{ p[0] - c[0], p[1] - c[1] }, half, r);
 }
 
 /// Exact signed distance to a simple closed polygon (negative inside, positive outside).

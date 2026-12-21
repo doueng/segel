@@ -1,0 +1,57 @@
+diff --git a/src/hal/native_adapter.zig b/src/hal/native_adapter.zig
+index fe5d17ad73..4f7d01fef5 100644
+--- a/src/hal/native_adapter.zig
++++ b/src/hal/native_adapter.zig
+@@ -379,6 +379,7 @@ pub const Compositor = struct {
+         self.nc.wl.defer_initial_configure = true;
+         self.nc.wl.presence_managed = true;
+         self.nc.wl.popup_bounds = .{ .ctx = @ptrCast(self), .func = popupBounds };
++        self.nc.wl.overlay_grab = &self.router.overlay_grab;
+         self.nc.policy = .{ .ctx = @ptrCast(self), .input = onInput, .compose = onCompose };
+         self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
+         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
+diff --git a/src/native/wl_server.zig b/src/native/wl_server.zig
+index 65df0cd07e..b59c59a50c 100644
+--- a/src/native/wl_server.zig
++++ b/src/native/wl_server.zig
+@@ -799,6 +799,9 @@ pub const VirtualKeyboard = struct {
+     obj_id: u32 = 0,
+     keymap_fd: i32 = -1,
+     keymap_size: u32 = 0,
++    /// Keys (below 256) whose press an overlay grab took; their release is
++    /// dropped too, so the focused client sees neither half.
++    grabbed: [4]u64 = @splat(0),
+ };
+ 
+ /// Virtual pointer requests, queued for the compositor that owns the cursor.
+@@ -1407,6 +1410,10 @@ pub const NativeWaylandServer = struct {
+     session_locked: bool = false,
+     /// True whenever biogate SAO is active: blocks screencopy and Wayland virtual input.
+     sao_active: bool = false,
++    /// The router's overlay grab (palette, window hints, HUD): while set,
++    /// virtual keyboard keys stay away from the focused client, as hardware
++    /// keys do. Null when no router is attached (tests of the server alone).
++    overlay_grab: ?*const bool = null,
+     lock_client: ?u16 = null,
+     lock_obj_id: u32 = 0,
+     lock_surfaces: [MAX_LOCK_SURFACES]LockSurface = @splat(.{}),
+@@ -4757,6 +4764,19 @@ pub const NativeWaylandServer = struct {
+                         const state = readU32(body, &pos) orelse return;
+                         if (vk.keymap_fd < 0) return postError(cl, obj_id, 0, "no keymap");
+                         if (self.sao_active or self.session_locked) return;
++                        const grab = if (self.overlay_grab) |g| g.* else false;
++                        if (key < 256) {
++                            const bit = @as(u64, 1) << @intCast(key & 63);
++                            const word = &vk.grabbed[key >> 6];
++                            if (state != 0 and grab) {
++                                word.* |= bit;
++                                return;
++                            }
++                            if (state == 0 and (word.* & bit) != 0) {
++                                word.* &= ~bit;
++                                return;
++                            }
++                        } else if (state != 0 and grab) return;
+                         const target = self.focused_client orelse return;
+                         self.ensureKeymap(target, @intCast(slot_idx));
+                         self.emitKeyboardKey(target, time_ms, key, state != 0);

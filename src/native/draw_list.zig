@@ -14,6 +14,9 @@ const ui = @import("../render/ui.zig");
 const geo = @import("../render/scene_malm.zig");
 const limits = @import("../limits.zig");
 const math = @import("draw_list_math_malm.zig");
+// The ^:dual sd_round_box the GLES shaders also compile, so the SoftRaster
+// edge and the GPU edge stay one function.
+const shaders = @import("../render/shaders_malm.zig");
 pub const cursor_atlas = @import("cursor_atlas.zig");
 
 /// Liquid Glass look (render/scene.malm), the same values gpu.zig takes.
@@ -645,11 +648,7 @@ pub const SoftStats = struct {
 };
 
 fn sdRoundBox(px: f32, py: f32, hx: f32, hy: f32, r: f32) f32 {
-    const qx = @abs(px) - hx + r;
-    const qy = @abs(py) - hy + r;
-    const outside = @sqrt(@max(qx, 0) * @max(qx, 0) + @max(qy, 0) * @max(qy, 0));
-    const inside = @min(@max(qx, qy), 0);
-    return inside + outside - r;
+    return shaders.sd_round_box(.{ px, py }, .{ hx, hy }, r);
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) f32 {
