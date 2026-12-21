@@ -1,7 +1,7 @@
 (load-file "test/fixtures.clj")
 
 (ns native-full-e2e
-  "End-to-end check of the C-lib-free segel (-Dbackend=native_full), run inside
+  "End-to-end check of the C-lib-free segel, run inside
   `segel --headless-eval`: segel.main/init-runtime! has run on NativeCompositor.
   A real Wayland client maps an xdg_toplevel with an xdg_toplevel_tag; map,
   layout, focus and close go through segel.core/step!; `segel ctl` answers over

@@ -7,9 +7,7 @@
 ;; it, so it prints the region dragged.
 ;;
 ;; Usage: bb test/layer_e2e.bb  (SEGEL_BIN, default build/segel; SLURP, else
-;; slurp on PATH, else the system's; without one it says SKIPPED; LAYER_KEYS=0
-;; leaves out the Escape gate, for the wlroots build, whose headless seat has
-;; no keyboard for injected keys to go through)
+;; slurp on PATH, else the system's; without one it says SKIPPED)
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[clojure.edn :as edn]
@@ -20,7 +18,6 @@
                    (let [s "/run/current-system/profile/bin/slurp"] (when (fs/executable? s) s))))
 (def scenario (str (fs/absolutize "test/layer_e2e.clj")))
 (def dir (str (fs/create-temp-dir {:prefix "segel-layer-"})))
-(def keys? (not= "0" (System/getenv "LAYER_KEYS")))
 
 (when-not slurp-bin
   (println "SKIPPED: no slurp (set SLURP)")
@@ -76,9 +73,8 @@
     (gate! (= (at b) (at a)) "and is gone once slurp exits")
     (gate! (= 0 exit) "slurp got a selection, not a timeout")
     (gate! (some? (re-matches #"100,100 20[01]x11[01]\s*" (str out))) "the drag reaches slurp: it prints the region dragged")
-    (when keys?
-      (println "  escape: exit" esc-exit (str/trim (str esc-err)))
-      (gate! (and (not esc-alive) (= 1 esc-exit)) "slurp holds the keyboard: Escape cancels it"))
+    (println "  escape: exit" esc-exit (str/trim (str esc-err)))
+    (gate! (and (not esc-alive) (= 1 esc-exit)) "slurp holds the keyboard: Escape cancels it")
     (println "  again:" (pr-str again-out) "exit" again-exit)
     (gate! (and (= 0 again-exit) (some? (re-matches #"400,300 10[01]x5[01]\s*" (str again-out))))
            "a later picker, in an earlier one's client slot and surface id, gets the pointer: it prints its drag"))

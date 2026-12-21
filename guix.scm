@@ -1,15 +1,9 @@
 ;; segel for Guix: `guix build -f guix.scm` builds bin/segel from this checkout
-;; and a snabb checkout, dynamically linked against wlroots 0.20 (with
-;; libliftoff), wayland-server, libinput, libxkbcommon, pixman, libdrm and Mesa,
+;; and a snabb checkout, on segel's own Wayland server, DRM and evdev stack. It
+;; links only libc and Mesa's EGL, GLESv2 and gbm, so Mesa is its one input,
 ;; with snabb's pre-booted core image appended for ~1 ms Clojure startup.
 ;; Text, images and D-Bus are pure Zig, so no FreeType, fontconfig, HarfBuzz,
 ;; libjpeg-turbo or libdbus is linked.
-;;
-;; segel-native (below) is the same segel on segel's own Wayland server, DRM
-;; and evdev stack (-Dbackend=native_full): it links only libc, EGL, GLESv2
-;; and gbm, so Mesa is its one input. The file still returns segel until the
-;; native stack is flipped to on hardware; build segel-native with
-;;   guix build -e '(begin (load "/path/to/segel/guix.scm") segel-native)'
 (use-modules (guix packages)
              (guix gexp)
              (guix git-download)
@@ -17,18 +11,8 @@
              (guix utils)
              ((guix licenses) #:prefix license:)
              (gnu packages base)
-             (gnu packages compression)
-             (gnu packages fontutils)
-             (gnu packages freedesktop)
              (gnu packages gl)
-             (gnu packages glib)
-             (gnu packages gtk)
-             (gnu packages image)
-             (gnu packages pcre)
-             (gnu packages pkg-config)
              (gnu packages sqlite)
-             (gnu packages window-management)
-             (gnu packages xdisorg)
              (ice-9 match))
 
 (define %source-dir (dirname (current-filename)))
@@ -78,33 +62,13 @@
 (define snabb-file?
   (checkout-files %snabb-dir '("build.zig" "build.zig.zon" "runtime" "LICENSE")))
 
-;; wlroots 0.20 built with libliftoff so wlr_output_layer can offload the
-;; cursor and video subsurfaces onto Apple DCP's hardware Overlay Plane 1.
-(define wlroots-with-liftoff
-  (package/inherit wlroots
-    (name "wlroots-liftoff")
-    (inputs (modify-inputs (package-inputs wlroots)
-              (prepend libliftoff)))))
-
 (define-public segel
   (package
     (name "segel")
     (version "0.1.0")
     (source (local-file %source-dir "segel-checkout" #:recursive? #t #:select? source-file?))
     (build-system zig-build-system)
-    (native-inputs
-     (list pkg-config wayland wayland-protocols))
-    (inputs
-     ;; wlroots-0.20.pc requires libliftoff and libdrm in Requires.private,
-     ;; so pkg-config needs them in inputs even though segel does not link libdrm directly.
-     (list wlroots-with-liftoff
-           libliftoff
-           wayland
-           libinput
-           libxkbcommon
-           pixman
-           mesa
-           libdrm))
+    (inputs (list mesa))
     (arguments
      (list
       #:zig zig-0.17
@@ -225,31 +189,16 @@
     (home-page "https://github.com/doueng/segel")
     (synopsis "Bespoke Zig + snabb Wayland compositor for the M1 MacBook Air")
     (description
-     "segel is a single-process Wayland compositor written in Zig 0.17 on wlroots
-0.20 with snabb embedded in-process. It combines an Apple AGX TBDR GLES
+     "segel is a single-process Wayland compositor written in Zig 0.17 with
+snabb embedded in-process, over its own Wayland server, DRM/KMS output and
+evdev input. It combines an Apple AGX TBDR GLES
 renderer (single-pass SDF rounded corners, damage-gated Kawase blur, direct
 scanout), declarative Clojure window trees and first-class tab groups, a
 Quint-verified input router, and built-in overlays: tab bars, notifications,
 a launcher and window hints.")
     (license license:expat)))
 
-;; Full segel on NativeCompositor: no wlroots, wayland-server, libinput,
-;; xkbcommon, pixman, libdrm or wayland-scanner, so Mesa (EGL, GLESv2, gbm)
-;; is the only input.
-(define-public segel-native
-  (package/inherit segel
-    (name "segel-native")
-    (native-inputs '())
-    (inputs (list mesa))
-    (arguments
-     (substitute-keyword-arguments (package-arguments segel)
-       ((#:zig-build-flags flags)
-        #~(append #$flags (list "-Dbackend=native_full" "-Dnative_gpu=true")))))
-    (synopsis "segel on its own Wayland server, DRM and evdev stack")
-    (description
-     "segel-native is segel built with -Dbackend=native_full: the same Clojure
-window manager, IPC, overlays and SGTG v2 over segel's pure-Zig Wayland server,
-DRM/KMS output and evdev input.  It links only libc and Mesa's EGL, GLESv2 and
-gbm.")))
+;; The name ~/guix asks for since before segel had only this stack.
+(define-public segel-native segel)
 
 segel

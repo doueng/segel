@@ -19,14 +19,14 @@ const math = @import("draw_list_math_malm.zig");
 const shaders = @import("../render/shaders_malm.zig");
 pub const cursor_atlas = @import("cursor_atlas.zig");
 
-/// Liquid Glass look (render/scene.malm), the same values gpu.zig takes.
+/// Liquid Glass look (render/scene.malm).
 pub const GlassParams = geo.GlassParams;
 /// Glass panes one frame can blur (backdrops; their rims reuse the blur).
 pub const GLASS_SLOTS = math.GLASS_SLOTS;
-/// Live blurs kept across frames (limits.glass_live_max, as gpu.zig).
+/// Live blurs kept across frames (limits.glass_live_max).
 pub const GLASS_LIVE_MAX = limits.glass_live_max;
 /// Glass keys of segel's cards: stable by anim_id, else by unshifted quad
-/// index (gpu.zig's uiCardKey).
+/// index.
 pub const card_key: u64 = 1 << 63;
 
 /// Straight (non-premultiplied) RGBA in 0..1 (Z3-verified draw_list_math.malm).
@@ -99,14 +99,14 @@ pub const GlassCmd = struct {
     key: u64 = 0,
     /// Read the wallpaper's blur over the whole output (built once) instead
     /// of blurring what the frame shows so far: tiled windows, which only
-    /// have the wallpaper behind them (gpu.zig's bgSource).
+    /// have the wallpaper behind them.
     bg: bool = false,
     /// Build the blur this frame; false reuses the cache's for `key` (the
     /// adapter plans this from the scene's backdrop damage).
     rebuild: bool = true,
 
     /// The integer box the blur covers: `rect` grown by the refraction's
-    /// reach, within the output; null when it is too small to blur (as gpu.zig).
+    /// reach, within the output; null when it is too small to blur.
     pub fn blurBox(self: GlassCmd, out_w: u32, out_h: u32) ?[4]i32 {
         const reach = @min(self.prm.refraction, 0.45 * self.prm.bezel) + 8;
         const x0 = @max(@floor(self.rect.x - reach), 0);
@@ -368,7 +368,7 @@ pub const DrawList = struct {
         }
     }
 
-    /// One SGTG v2 frame inside `win` (physical px), in gpu.zig's drawSgtg2
+    /// One SGTG v2 frame inside `win` (physical px), in this
     /// order: background, below-bg images, layer-0 rects and tables, cell
     /// backgrounds and decorations, cursor, below-text images, cell glyphs,
     /// text spans, above-text images. `atlas` null leaves the text out.
@@ -377,7 +377,7 @@ pub const DrawList = struct {
         const slot = frame.slot;
         // Cell and font metrics are per frame (FrameMeta, inside the seqlock);
         // the slab header keeps only the producer's initial defaults, so read
-        // them as gpu.zig's drawSgtg2 does, falling back to it for legacy producers.
+        // them from the frame, falling back to it for legacy producers.
         const mt = meta.resolveMetrics(frame.hdr);
         self.addRect(.{ .rect = win, .fill = Color.fromSgtg(meta.bg_rgba, opacity), .clip = win });
 
@@ -530,8 +530,7 @@ pub const DrawList = struct {
 
     /// segel's own UI (tab bars, launcher, notifications, which-key, hints),
     /// a flexbox tree solved in logical px, drawn at `scale` over the windows:
-    /// each card a rounded rect with its border (its drop shadow is gpu.zig's
-    /// only), on Liquid Glass when it asks for :blur and `glass` (the scene's
+    /// each card a rounded rect with its border (no drop shadow), on Liquid Glass when it asks for :blur and `glass` (the scene's
     /// look) is given, then each text run on one baseline, clipped to its box.
     /// `atlas` null leaves the text out.
     pub fn addUiTree(self: *DrawList, tree: *const ui.UiTree, scale: f32, atlas: ?*font.FontAtlas, glass: ?GlassParams) void {

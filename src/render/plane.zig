@@ -8,7 +8,7 @@
 //! but only where nothing that segel composes would show above it: the plane
 //! hides whatever the primary has there. No underlay is possible.
 //!
-//! The pure part of that decision lives here; render/gpu.zig gathers the
+//! The pure part of that decision lives here; native/drm_dcp.zig gathers the
 //! frame's surfaces and rectangles, and an atomic test-only commit has the
 //! last word (a rejected configuration is composed as before).
 const std = @import("std");

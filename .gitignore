@@ -10,3 +10,4 @@ local.env
 /tmp/
 zig-pkg/
 build-nf/
+build-chk/

@@ -1,7 +1,7 @@
 ;; Two pure rules behind protocols that report where a client is shown and
 ;; whether someone is at the machine, in Malm (T505). build.zig compiles this
 ;; with malm emit-module into presence_malm.zig, which hal/presence.zig
-;; re-exports and compositor.zig applies to wlroots; hal/presence_ref.zig
+;; re-exports and native_adapter.zig applies; hal/presence_ref.zig
 ;; keeps the hand-written Zig this replaced, the oracle of tests.zig's
 ;; differential test.
 ;;
@@ -13,7 +13,7 @@
 ;; segel puts every output at 0,0 to mirror the primary one, so a visible
 ;; surface is usually on every enabled output. The rule does not assume this.
 ;;
-;; Idle. wlroots' ext-idle-notify-v1 runs the timers. segel reports activity
+;; Idle. wl_server.zig's ext-idle-notify-v1 runs the timers. segel reports activity
 ;; and whether idle is inhibited: idle-inhibit-unstable-v1 inhibitors count
 ;; while their surface is mapped and shown (sway's rule, so a video on another
 ;; workspace no longer keeps the screen on), and while the session is locked
@@ -68,10 +68,10 @@
 
 ;; An xdg-activation-v1 token as segel judges it when a window asks to be
 ;; activated with it (mutter's and KWin's rule; sway asks only for the
-;; serial). It focuses only if it carries an input serial (wlroots checked
+;; serial). It focuses only if it carries an input serial (wl_server checked
 ;; it against the seat) and was made by the surface that had the keyboard
 ;; then: the focused app passing focus on (a clicked link, an Open with).
-;; wlroots already rejects a token whose surface has neither the keyboard
+;; wl_server already rejects a token whose surface has neither the keyboard
 ;; nor the pointer; this also refuses one the pointer merely passes over.
 ;; Any other token marks the window urgent, so a background app can't
 ;; steal focus.

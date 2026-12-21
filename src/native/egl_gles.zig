@@ -16,7 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const options = @import("native_options");
 const shaders = @import("../render/shaders_malm.zig");
-/// Only its GLSL strings: the Liquid Glass shaders wlroots' gpu.zig draws with.
+/// Only its GLSL strings: the Liquid Glass shaders.
 const glass_glsl = @import("../render/glass_malm.zig");
 const dl = @import("draw_list.zig");
 const font = @import("../render/font.zig");
@@ -1243,8 +1243,7 @@ const RealGpu = struct {
         G.glEnable(G.GL_SCISSOR_TEST);
     }
 
-    /// The wallpaper's blur over the whole output (gpu.zig's
-    /// prepareBackground): the wallpaper alone over the clear colour, drawn
+    /// The wallpaper's blur over the whole output: the wallpaper alone over the clear colour, drawn
     /// into the pane's source, then blurred. Kept while the levels, the
     /// output size and the wallpaper hold; a draw without the cache builds
     /// it into a scratch pane instead.

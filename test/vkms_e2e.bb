@@ -2,6 +2,11 @@
 ;; segel on vkms, a virtual DRM/KMS card: dmabuf feedback, direct scanout and
 ;; overlay-plane frames on real atomic KMS, without touching the panel.
 ;;
+;; For now it fails when a vkms card exists: the native session takes the first
+;; card with a connector and reads none of the WLR_* variables below, so the run
+;; would take the panel. What follows the failure is the test to bring back once
+;; the session can be given a card.
+;;
 ;; Finds the vkms card (/sys/class/drm/cardN under /sys/devices/faux/vkms),
 ;; reads its planes with drm_info when it is on PATH, and runs
 ;; segel --drm-eval test/vkms_e2e.clj on it with
@@ -11,7 +16,7 @@
 ;; The first process to open a card with no DRM master becomes its master, so
 ;; this needs read and write access to the card (group video) and nothing else
 ;; holding it. Keep the card off seat0 (a udev rule setting ID_SEAT), or the
-;; logged-in compositor's wlroots opens it on hotplug and holds it.
+;; logged-in compositor opens it on hotplug and holds it.
 ;;
 ;; Without a vkms card it prints SKIPPED and how to load one, and exits 0.
 ;; Load it with: sudo modprobe vkms enable_overlay=1 enable_cursor=0 enable_writeback=0
@@ -95,6 +100,8 @@
         pls (planes card)
         primary-mods (seq (:modifiers (first (filter #(= "Primary" (:type %)) pls))))]
     (when-not node (skip! "no GPU render node under /dev/dri"))
+    (println "FAILED: segel cannot be pointed at one DRM card yet, so" card "goes untested")
+    (System/exit 1)
     (println "INFO vkms card" card "render node" node
              "enable_overlay" (param "enable_overlay") "enable_cursor" (param "enable_cursor"))
     (when-let [pls (seq pls)]

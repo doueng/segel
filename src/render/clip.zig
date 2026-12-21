@@ -1,9 +1,6 @@
-//! The frame's repaint region as a GL scissor. A composed frame repaints only
-//! what changed (render/gpu.zig): every draw stays inside this rect, and a
-//! draw that needs its own scissor (a clipped window, a glass edge strip)
-//! narrows it and restores it after.
+//! The frame's repaint region. A composed frame repaints only what changed:
+//! every draw stays inside this rect.
 const std = @import("std");
-const c = @import("../c.zig").c;
 
 // Box and Boxes are Malm (render/clip.malm, T503): zig build malm regenerates
 // clip_malm.zig from it, and check.sh fails when the two disagree.
@@ -18,28 +15,6 @@ pub const Clip = struct {
 
     pub fn whole(self: Clip) bool {
         return self.region.contains(self.output);
-    }
-
-    /// Scissor to the repaint region (or none when it is the whole output).
-    pub fn apply(self: Clip) void {
-        if (self.whole()) {
-            c.glDisable(c.GL_SCISSOR_TEST);
-        } else {
-            std.debug.assert(self.region.w >= 0 and self.region.h >= 0);
-            c.glEnable(c.GL_SCISSOR_TEST);
-            c.glScissor(self.region.x, self.region.y, self.region.w, self.region.h);
-        }
-    }
-
-    /// Scissor to B inside the repaint region; false (and nothing to draw)
-    /// when they do not meet. Call apply after.
-    pub fn narrow(self: Clip, b: Box) bool {
-        const r = b.intersect(self.region.intersect(self.output));
-        if (r.empty()) return false;
-        std.debug.assert(r.w > 0 and r.h > 0);
-        c.glEnable(c.GL_SCISSOR_TEST);
-        c.glScissor(r.x, r.y, r.w, r.h);
-        return true;
     }
 
     /// True when something drawn inside B would show this frame.

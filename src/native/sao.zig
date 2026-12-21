@@ -25,7 +25,7 @@ pub fn socketPath(mode: types.BackendMode, greeter: bool, env: ?[]const u8) ?[]c
     // Exhaustive, so a new mode must decide whether it is the user's session.
     return switch (mode) {
         .auto => "/run/biogate/sao.sock",
-        .nested, .headless, .sim => null,
+        .headless, .sim => null,
     };
 }
 

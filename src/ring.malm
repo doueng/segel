@@ -1,7 +1,7 @@
 ;; A FIFO ring that grows on the heap, doubling from `initial` up to `max`
 ;; items. A push past `max` is refused and counted in `dropped`, never lost
 ;; unseen; so is one the allocator has no memory for. Used for the
-;; compositor's event queue, which wlroots callbacks fill and the Clojure
+;; compositor's event queue, which the Wayland server fills and the Clojure
 ;; main fiber drains.
 ;;
 ;; Malm (T511): zig build malm regenerates ring_malm.zig from it, and

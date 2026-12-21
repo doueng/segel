@@ -1,6 +1,6 @@
 (ns sgtg2-damage-e2e
   "SGTG v2 wakes damage only what they change, run inside
-  `segel --headless-eval` on -Dbackend=native_full. A real SGTG v2 producer
+  `segel --headless-eval`. A real SGTG v2 producer
   (test/sgtg2_mock_inbox.zig) draws into a real Wayland window beside a second
   one; the oracle is segel's own damage-check, which repaints every frame in full
   and counts pixels the partial repaint got wrong. While the producer publishes,

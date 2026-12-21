@@ -2,13 +2,12 @@
 //! written in Zig 0.15 with snabb embedded in-process.
 //!
 //! Usage:
-//!   segel                     bare-metal DRM/KMS (or Wayland if WAYLAND_DISPLAY set)
-//!   segel --nested            explicit nested Wayland window (safe live dogfooding)
+//!   segel                     bare-metal DRM/KMS; refuses to start inside a Wayland session
 //!   segel --headless          2560x1600@1.6 headless session (CI & screenshot tests)
 //!   segel --eval EXPR         evaluate Clojure inside segel (with all namespaces pre-loaded)
 //!   segel --headless-eval EX  boot headless compositor, evaluate EXPR, and exit cleanly
-//!   segel --drm-eval EXPR     the same on the DRM backend wlroots picks from the environment
-//!                             (test/vkms_e2e.bb drives a vkms card with it)
+//!   segel --drm-eval EXPR     the same on the real display (DRM/KMS)
+//!                             (no option picks the card, so it takes the panel)
 //!   segel ctl EXPR            send EDN/Clojure expression to running $SEGEL_SOCKET
 //!   segel reload [DIR]        load this binary's segel.* namespaces (or DIR/segel/*.clj)
 //!                             into the running segel, live (docs/upgrade.html)
@@ -18,13 +17,13 @@
 //!                             only in Clojure, which segel reload applies live;
 //!                             a running segel answers (segel.main/build-info)
 //!   segel --greeter CONFIG    the login screen greetd runs (segel.greeter); with
-//!                             --headless or --nested for tests
+//!                             --headless for tests
 const std = @import("std");
 const sys = @import("sys");
 const snabb = @import("snabb");
 const api = snabb.api;
 const limits = @import("limits.zig");
-const comp_mod = @import("hal/backend.zig").comp_mod;
+const comp_mod = @import("hal/native_adapter.zig");
 const natives = @import("bridge/natives.zig");
 const ipc = @import("bridge/ipc.zig");
 const db = @import("bridge/db.zig");
@@ -61,7 +60,7 @@ fn migrateVelaDir(dir: []const u8) void {
 /// In a login session (backend auto, no outer compositor) sddm discards stderr,
 /// so a crash leaves no trace. Point fd 2 at $XDG_STATE_HOME/segel/segel.log
 /// (append; the previous log moves to segel.log.1 once it passes 4 MiB).
-/// SEGEL_LOG=1 does the same in nested and headless runs.
+/// SEGEL_LOG=1 does the same in headless runs.
 fn openSessionLog() void {
     var dir_buf: [512]u8 = undefined;
     const dir = if (sys.getenv("XDG_STATE_HOME")) |s|
@@ -194,15 +193,15 @@ fn entry(args: []const [:0]const u8) anyerror!void {
         return ipc.runCtlClient(sock, "(segel.main/restart!)");
     }
 
-    // Pure Clojure eval mode (unit tests & scripting without starting wlroots)
+    // Pure Clojure eval mode (unit tests & scripting without starting the compositor)
     if (args.len >= 2 and std.mem.eql(u8, args[0], "--eval")) {
         _ = try evalStr(args[1]);
         return;
     }
 
-    // Headless E2E evaluation mode: boots real wlroots 0.20 headless compositor,
+    // Headless E2E evaluation mode: boots the real headless compositor,
     // initializes segel.main, evaluates the test script, and tears down cleanly.
-    // --drm-eval does the same on the DRM backend (WLR_BACKENDS=drm, WLR_DRM_DEVICES),
+    // --drm-eval does the same on the real display through seatd,
     // so a test can assert direct scanout, dmabuf feedback and overlay planes.
     const headless_eval = args.len >= 1 and std.mem.eql(u8, args[0], "--headless-eval");
     if (args.len >= 2 and (headless_eval or std.mem.eql(u8, args[0], "--drm-eval"))) {
@@ -224,7 +223,8 @@ fn entry(args: []const [:0]const u8) anyerror!void {
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--nested")) {
-            mode = .nested;
+            std.debug.print("segel: --nested went with the wlroots backend; use --headless, or start segel on a TTY\n", .{});
+            return error.NestedUnsupported;
         } else if (std.mem.eql(u8, a, "--headless")) {
             mode = .headless;
         } else if (std.mem.eql(u8, a, "--cmd") and i + 1 < args.len) {

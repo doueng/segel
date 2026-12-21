@@ -2,7 +2,7 @@
 
 (ns headless-e2e
   "Real Wayland headless end-to-end verification and performance benchmark suite.
-  Runs inside `segel --headless-eval` on a real wlroots 0.20 2560x1600@1.6 output
+  Runs inside `segel --headless-eval` on a real 2560x1600@1.6 headless output
   with real Wayland SHM xdg-shell clients, verifying:
     1. Exact M1 logical geometry (1600x1000 @ 1.6x) and Wayland/IPC sockets
     2. Real multi-client tiling, declarative Rex tab groups, and fullscreen scanout

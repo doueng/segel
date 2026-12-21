@@ -7,7 +7,7 @@
 (use "../input/router.malm" :as router :zig "../input/router_malm.zig")
 (zig-import "snabb" :as snabb)
 
-;; Compositor -> Clojure event kinds (single source of truth shared with compositor.zig).
+;; Compositor -> Clojure event kinds (single source of truth shared with hal/types.zig).
 (defenum EventKind u8
   [:window-map :window-unmap :window-destroy :window-title :window-class
    :window-tag :window-urgent :window-fullscreen-req :window-focus

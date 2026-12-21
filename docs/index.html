@@ -158,13 +158,13 @@ td.r,th.r{text-align:right;font-variant-numeric:lining-nums tabular-nums}
 <section id=s4>
 <h2>4. One program, with a language inside</h2>
 <p><span class=newthought>A desktop needs more than tiles.</span> It needs a launcher, notifications, a volume pop-up, tab bars and a clipboard history. On most Linux desktops each is a separate program that asks the compositor for a window and talks to it over a socket.</p>
-<p>segel puts them all in one program. The fast, low-level part is written in <b>Zig</b>, a small systems language like C. It sits on <b>wlroots</b>, the library many Wayland compositors use for the dull parts: talking to the graphics card, the screen, the keyboard and the Wayland protocol.<span class=sn></span><span class=sidenote>wlroots 0.20. segel draws the frame itself in OpenGL ES rather than through wlroots' scene graph, so it can round corners and blur in one pass.</span></p>
+<p>segel puts them all in one program. The fast, low-level part is written in <b>Zig</b>, a small systems language like C. It talks to the graphics card, the screen, the keyboard and the apps itself.<span class=sn></span><span class=sidenote>Many compositors use the wlroots library for this; segel did too, until its own Wayland server replaced it. Mesa, the OpenGL ES driver, is the only library it links besides libc.</span></p>
 <p>The decisions are written in Clojure, the language of the layout tree. It runs inside segel through <a href=https://github.com/doueng/snabb>snabb</a>, a Clojure runtime written in Zig that starts in about a millisecond. The window list, the layout trees, the keymap and the clipboard history are all ordinary Clojure values in one memory.</p>
 <table><tr><th>part</th><th>language</th><th class=r>lines</th></tr>
 <tr><td>compositor, input, drawing, sockets</td><td>Zig</td><td class=r>8,564</td></tr>
 <tr><td>window model, layouts, keymap, panels</td><td>Clojure</td><td class=r>2,111</td></tr>
 <tr><td>tests and the Quint model</td><td>Clojure, C, Quint</td><td class=r>3,998</td></tr></table>
-<p class=so><b>So:</b> segel is one Zig program on wlroots with a Clojure runtime inside, and everything it knows is Clojure data.</p>
+<p class=so><b>So:</b> segel is one Zig program with a Clojure runtime inside, and everything it knows is Clojure data.</p>
 </section>
 
 <section id=s5>
@@ -179,7 +179,7 @@ td.r,th.r{text-align:right;font-variant-numeric:lining-nums tabular-nums}
 <svg viewBox='0 0 360 170' role=img aria-label='Wayland and input events flow into a queue, Clojure reads it and sends a layout to the Zig frame path'>
 <defs><marker id=ah2 viewBox='0 0 8 8' refX=7 refY=4 markerWidth=7 markerHeight=7 orient=auto><path d='M0,1 L7,4 L0,7' fill=none stroke='#33302e'/></marker></defs>
 <g font-size=13 fill='#33302e'>
-<text x=4 y=18>wlroots: apps, keys, socket</text>
+<text x=4 y=18>Zig: apps, keys, socket</text>
 <line x1=60 y1=26 x2=60 y2=52 stroke='#33302e' marker-end='url(#ah2)'/>
 <rect x=4 y=56 width=112 height=30 fill=none stroke='#33302e'/><text x=14 y=76>event queue</text>
 <line x1=118 y1=71 x2=176 y2=71 stroke='#33302e' marker-end='url(#ah2)'/>
@@ -189,7 +189,7 @@ td.r,th.r{text-align:right;font-variant-numeric:lining-nums tabular-nums}
 <text x=4 y=142 font-size=12 fill='#66605c'>one thread, no locks</text>
 </g></svg>
 </figure>
-<p>Both run on one thread. C callbacks from wlroots never call Clojure directly; they drop a small record into a queue, and Clojure drains it after each turn of the event loop. With one thread there are no locks, and a window crosses the boundary as a number, never a pointer.<span class=sn></span><span class=sidenote>The queue starts at 256 slots and doubles up to 16,384, so a burst such as 128 windows closing at once is never cut short.</span></p>
+<p>Both run on one thread. The Wayland server never calls Clojure directly; it drops a small record into a queue, and Clojure drains it after each turn of the event loop. With one thread there are no locks, and a window crosses the boundary as a number, never a pointer.<span class=sn></span><span class=sidenote>The queue starts at 256 slots and doubles up to 16,384, so a burst such as 128 windows closing at once is never cut short.</span></p>
 <p>Measured in a test run at 2,560 by 1,600 pixels: a frame took 111&nbsp;µs to draw at the median and 814&nbsp;µs at the 99th percentile.</p>
 <p class=so><b>So:</b> Clojure runs only when something happens, never while a frame is drawn, and both halves share one thread.</p>
 </section>
@@ -322,27 +322,26 @@ td.r,th.r{text-align:right;font-variant-numeric:lining-nums tabular-nums}
 
 <section id=s13>
 <h2>13. Install and run it</h2>
-<p>segel needs Linux on 64-bit ARM, because snabb runs only there for now. It is built for an Apple M1 MacBook Air under <a href=https://asahilinux.org>Asahi Linux</a>, and its bare-metal mode has only been used there. You need Zig 0.17.1, snabb's source, and wlroots 0.20 with its usual companions: Wayland, libinput, xkbcommon, pixman, Mesa, FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libdrm and D-Bus.</p>
+<p>segel needs Linux on 64-bit ARM, because snabb runs only there for now. It is built for an Apple M1 MacBook Air under <a href=https://asahilinux.org>Asahi Linux</a>, and its bare-metal mode has only been used there. You need Zig 0.17.1, snabb's source and Mesa.</p>
 <pre><code>git clone https://github.com/doueng/snabb
 (cd snabb &amp;&amp; ./deps.sh)
 git clone https://github.com/doueng/segel &amp;&amp; cd segel
 mkdir -p deps &amp;&amp; ln -s ../../snabb deps/snabb
 zig build -p build --release</code></pre>
 <p>On Guix, <code>guix build -f guix.scm</code> builds the package. Then try it without risking your session:</p>
-<pre><code>build/segel --nested    # in a window
-build/segel --headless  # off screen
+<pre><code>build/segel --headless  # off screen
 build/segel             # on a TTY, as your session
 ./check.sh              # all fourteen gates</code></pre>
 <p>The first keys to know: Super+Return opens a terminal (<code>$TERMINAL</code>, else foot), Super+Space the Command Palette, Ctrl+Alt+H, J, K and L move the focus, adding Shift moves the window, Alt+1 to Alt+0 switch workspaces, and Alt+W closes a window.</p>
-<p class=so><b>So:</b> build it with Zig next to snabb, try it nested, and make it your session when you trust it.</p>
+<p class=so><b>So:</b> build it with Zig next to snabb, try it headless, and make it your session when you trust it.</p>
 </section>
 
 <section id=whole>
 <h2>The whole picture</h2>
-<p>A compositor turns every app's picture into the screen and decides who gets your keys (1). segel tiles windows (2) by solving layouts that are plain Clojure data (3). It is one Zig program on wlroots with a Clojure runtime inside (4); Zig draws every frame and Clojure decides on events, on one thread (5). A socket takes Clojure forms and answers with data (6), and your config is a Clojure file that reloads on save behind an error boundary (7). A Zig router sorts keys into binds, holds, leader menus and app routes (8), touchpad gestures go to the app under the pointer (9), and the palette, notifications and hints are drawn in segel's own frame (10). Thirteen gates (11), a bad network and random hands (12) keep it from breaking.</p>
+<p>A compositor turns every app's picture into the screen and decides who gets your keys (1). segel tiles windows (2) by solving layouts that are plain Clojure data (3). It is one Zig program with a Clojure runtime inside (4); Zig draws every frame and Clojure decides on events, on one thread (5). A socket takes Clojure forms and answers with data (6), and your config is a Clojure file that reloads on save behind an error boundary (7). A Zig router sorts keys into binds, holds, leader menus and app routes (8), touchpad gestures go to the app under the pointer (9), and the palette, notifications and hints are drawn in segel's own frame (10). Thirteen gates (11), a bad network and random hands (12) keep it from breaking.</p>
 <figure>
 <figcaption>segel in one picture: the parts in Zig, the parts in Clojure, and what crosses between them.</figcaption>
-<svg viewBox='0 0 360 260' role=img aria-label='Apps and input enter wlroots and Zig; events go to Clojure; Clojure sends layouts back; the socket and init.clj feed Clojure'>
+<svg viewBox='0 0 360 260' role=img aria-label='Apps and input enter Zig; events go to Clojure; Clojure sends layouts back; the socket and init.clj feed Clojure'>
 <defs><marker id=ah3 viewBox='0 0 8 8' refX=7 refY=4 markerWidth=7 markerHeight=7 orient=auto><path d='M0,1 L7,4 L0,7' fill=none stroke='#33302e'/></marker></defs>
 <g font-size=13 fill='#33302e'>
 <text x=4 y=16>apps (Wayland)</text><text x=130 y=16>keys, touchpad</text><text x=262 y=16>screen</text>
@@ -350,7 +349,7 @@ build/segel             # on a TTY, as your session
 <line x1=170 y1=22 x2=150 y2=46 stroke='#33302e' marker-end='url(#ah3)'/>
 <line x1=290 y1=46 x2=290 y2=24 stroke='#33302e' marker-end='url(#ah3)'/>
 <rect x=4 y=50 width=350 height=74 fill=none stroke='#33302e'/>
-<text x=12 y=68 font-weight=600>Zig on wlroots</text>
+<text x=12 y=68 font-weight=600>Zig</text>
 <text x=12 y=86 font-size=12>key router · frame drawing · gestures</text>
 <text x=12 y=102 font-size=12>notification server · control socket</text>
 <text x=12 y=118 font-size=12 fill='#990f3d'>no Clojure while a frame is drawn</text>

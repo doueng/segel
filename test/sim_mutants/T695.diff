@@ -1,26 +1,15 @@
 diff --git a/src/hal/native_adapter.zig b/src/hal/native_adapter.zig
-index 1bd37c9cda..bf19315411 100644
+index 37f517f..1b45fc2 100644
 --- a/src/hal/native_adapter.zig
 +++ b/src/hal/native_adapter.zig
-@@ -260,6 +260,9 @@ pub const Compositor = struct {
-     /// The client and surface under the pointer (wl_pointer focus).
-     ptr_client: ?usize = null,
-     ptr_surface: u32 = 0,
-+    /// Its wl_server Surface.uid: a client that took a dead one's slot and
-+    /// surface id (a second slurp) is a new surface and gets its enter.
-+    ptr_uid: u64 = 0,
-     ptr_win: u64 = 0,
-     /// Where the pointer surface's top-left is, logical (a popup or subsurface
-     /// sits off its window's).
-@@ -1914,13 +1917,16 @@ pub const Compositor = struct {
-         self.ptr_ox = ox;
+@@ -1980,12 +1980,12 @@ pub const Compositor = struct {
          self.ptr_oy = oy;
          if (sid == 0) client = null;
+         const uid: u64 = if (client) |ci| wl.surfaceUid(ci, sid) else 0;
 -        if (client != self.ptr_client or sid != self.ptr_surface) {
--            if (self.ptr_client) |old| {
-+        const uid: u64 = if (client) |ci| wl.surfaceUid(ci, sid) else 0;
 +        if (client != self.ptr_client or sid != self.ptr_surface or uid != self.ptr_uid) {
-+            // No leave once the entered surface is gone, nor to whoever took its slot and id.
+             // No leave once the entered surface is gone, nor to whoever took its slot and id.
+-            if (self.ptr_client) |old| {
 +            if (self.ptr_client) |old| if (wl.surfaceUid(old, self.ptr_surface) == self.ptr_uid) {
                  wl.sendPointerLeave(old, self.ptr_surface);
                  wl.sendPointerFrame(old);
@@ -28,54 +17,4 @@ index 1bd37c9cda..bf19315411 100644
 +            };
              self.ptr_client = client;
              self.ptr_surface = sid;
-+            self.ptr_uid = uid;
-             self.ptr_win = win;
-             if (client) |ci| wl.sendPointerEnter(ci, sid, sx, sy);
-         } else if (client) |ci| {
-diff --git a/src/native/wl_server.zig b/src/native/wl_server.zig
-index c7026e492f..d5badc4d24 100644
---- a/src/native/wl_server.zig
-+++ b/src/native/wl_server.zig
-@@ -583,6 +583,10 @@ pub const Surface = struct {
-     out_mask: u8 = 0,
-     /// A frame callback held while the surface is hidden (sent once shown).
-     held_frame_cb: u32 = 0,
-+    /// Unique for the server's life (0 never): a new client reuses a dead
-+    /// one's slot and wl_surface ids, so (client, id) alone cannot tell the
-+    /// surface the pointer entered from the one now under it.
-+    uid: u64 = 0,
- };
- 
- pub const Subsurface = struct {
-@@ -1583,6 +1587,8 @@ pub const NativeWaylandServer = struct {
- pub const NativeWaylandServer = struct {
-     listen_fd: i32 = -1,
-     next_serial: u32 = 1,
-+    /// The next Surface.uid.
-+    next_surface_uid: u64 = 1,
-     output_w: i32 = 2560,
-     output_h: i32 = 1600,
-     output_scale: i32 = 2,
-@@ -3571,6 +3577,12 @@ pub const NativeWaylandServer = struct {
-         return false;
-     }
- 
-+    /// The uid of surface `id` of client `ci`, 0 when it has none.
-+    pub fn surfaceUid(self: *NativeWaylandServer, ci: usize, id: u32) u64 {
-+        const si = self.surfaceIdxFor(ci, id) orelse return 0;
-+        return if (si < self.surfaces.len) self.surfaces[si].uid else 0;
-+    }
-+
-     /// Surface `id` of client `ci`, as a surfaces index.
-     pub fn surfaceIdxFor(self: *NativeWaylandServer, ci: usize, id: u32) ?u16 {
-         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return null;
-@@ -3961,7 +3973,8 @@ pub const NativeWaylandServer = struct {
-                     const sid = readU32(body, &pos) orelse return;
-                     for (&self.surfaces, 0..) |*s, si| {
-                         if (!s.used) {
--                            s.* = .{ .used = true, .client_idx = @intCast(ci), .obj_id = sid };
-+                            s.* = .{ .used = true, .client_idx = @intCast(ci), .obj_id = sid, .uid = self.next_surface_uid };
-+                            self.next_surface_uid += 1;
-                             _ = cl.addObj(sid, .surface, obj_ver, @intCast(si));
-                             break;
-                         }
+             self.ptr_uid = uid;

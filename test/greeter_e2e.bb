@@ -84,6 +84,15 @@
     (->> (str/split-lines (slurp (str d "/greetd.log"))) (map edn/read-string) (filter :violation) vec)
     []))
 
+;; The greeter's socket in its private runtime dir: a headless segel takes
+;; the first free name from wayland-33 up (native/wayland_socket.zig).
+(defn display [d]
+  (some->> (fs/glob (str d "/run") "wayland-*")
+           (map fs/file-name)
+           (remove #(str/ends-with? % ".lock"))
+           sort
+           first))
+
 (defn start-greeter [d]
   (let [t0 (now)
         ready (promise)
@@ -97,11 +106,11 @@
               (when (= line "segel-greeter: ready") (deliver ready (- (now) t0)))))
     (let [ms (deref ready 15000 nil)]
       (check! ms (str "greeter ready" (when ms (str " in " ms " ms"))))
-      (wait-until 3000 #(fs/exists? (str d "/run/wayland-0")))
+      (wait-until 3000 #(display d))
       {:proc proc :ready-ms ms})))
 
 (defn wl [d & args]
-  (apply p/shell {:extra-env {"XDG_RUNTIME_DIR" (str d "/run") "WAYLAND_DISPLAY" "wayland-0"}
+  (apply p/shell {:extra-env {"XDG_RUNTIME_DIR" (str d "/run") "WAYLAND_DISPLAY" (or (display d) "")}
                   :out :string :err :string :continue true}
          args))
 

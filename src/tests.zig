@@ -1697,7 +1697,7 @@ test {
 // ------------------------------------------------------------ presence (T399)
 // wl_surface.enter/leave and idle inhibition (src/hal/presence.zig), as
 // generative properties: random moves, resizes, shows and hides, output
-// scale changes and hotplug, with compositor.zig's sync step applied to a
+// scale changes and hotplug, with native_adapter.zig's syncPresence step applied to a
 // simulated wlroots surface (entered outputs, destroyed outputs forgotten).
 
 const presence = @import("hal/presence.zig");
@@ -1724,7 +1724,7 @@ const SimWorld = struct {
         };
     }
 
-    /// compositor.zig's PresenceWalk.visit for every surface.
+    /// What native_adapter.zig's syncPresence does for every surface.
     fn sync(self: *SimWorld) !void {
         for (&self.surfs) |*s| {
             const want = presence.outputsOf(if (s.shown) s.box else null, &self.outs);
@@ -5571,8 +5571,9 @@ test "wl_server: hotplugged wl_output globals come and go; surfaces enter and le
     try std.testing.expect(t.srv.removeOutput(slot2));
 }
 
-test "wl_server: zwp_linux_dmabuf_v1 is v3 and only sends its format(0) and modifier(1) events" {
+test "wl_server: zwp_linux_dmabuf_v1 is v4, and a v3 bind only gets its format(0) and modifier(1) events" {
     // A wrong event opcode makes libwayland drop the connection: GTK (ghostty) failed to open the display.
+    // v4 clients ask for feedback instead (get_default_feedback); format and modifier stop at v3.
     var t = try WlT.init();
     defer t.deinit();
     const k = try t.connect();
@@ -5586,7 +5587,7 @@ test "wl_server: zwp_linux_dmabuf_v1 is v3 and only sends its format(0) and modi
         const at = 8 + ((l + 3) & ~@as(usize, 3));
         announced = std.mem.readInt(u32, m.body[at..][0..4], .little);
     };
-    try std.testing.expectEqual(@as(?u32, 3), announced);
+    try std.testing.expectEqual(@as(?u32, 4), announced);
     t.bind(k, WlT.wl_server.GlobalId.linux_dmabuf, "zwp_linux_dmabuf_v1", 3, 10);
     t.step();
     n = t.drain(k, &msgs);
@@ -6977,6 +6978,14 @@ test "wl_server: idle notifications idle after their timeout, resume on input, r
     try std.testing.expect(WlT.find(msgs[0..n], 22, 1) != null);
 
     // An inhibitor (a playing video) holds back all but the input-idle one.
+    // It counts only on a mapped surface (presence.inhibitorActive); this
+    // harness commits no shm, so the toplevel gets a buffer's size and is
+    // shown on every output directly.
+    for (&t.srv.surfaces) |*s| if (s.used) {
+        s.buf_w = 64;
+        s.buf_h = 64;
+        s.out_mask = 0xff;
+    };
     t.bind(a, G.idle_inhibit_manager, "zwp_idle_inhibit_manager_v1", 1, 30);
     t.req(a, 30, 1, &.{ 31, 10 });
     t.step();
@@ -6988,7 +6997,11 @@ test "wl_server: idle notifications idle after their timeout, resume on input, r
     t.req(a, 31, 0, &.{}); // destroy inhibitor
     t.step();
     try std.testing.expect(!t.srv.idleInhibited());
-    try std.testing.expectEqual(@as(usize, 1), t.srv.tickIdle(3001));
+    // The inhibitor held the timer until it went (seen at 9000, after a long
+    // sleep): a full timeout from then.
+    try std.testing.expectEqual(@as(usize, 0), t.srv.tickIdle(9000));
+    try std.testing.expectEqual(@as(usize, 0), t.srv.tickIdle(9999));
+    try std.testing.expectEqual(@as(usize, 1), t.srv.tickIdle(10000));
 }
 
 test "wl_server: cursor shape sets the pointer's shape and rejects unknown shapes" {
@@ -8648,7 +8661,7 @@ test "macOS Phase 4: 3-finger drag + 300ms clutch continuation & release, extern
 test "native SGTG v2 cells use the frame's metrics, not the slab header's initial defaults (T601)" {
     // Promise: segel-native lays a kaj pane's grid out with the cell size the
     // producer publishes for *this* frame (FrameMeta, seqlock-protected), as
-    // gpu.zig's drawSgtg2 does; the slab header only holds the producer's
+    // draw_list.zig does; the slab header only holds the producer's
     // initial defaults (kaj leaves it at 2x: font 25, cell 15x34). Reading the
     // header drew a 1.6x Kaj 1.25x too large and pushed the pane past its window.
     // Swarm: random per-frame metrics (and a legacy producer that sets none, so
@@ -9532,10 +9545,11 @@ test "xdg popup placement: slide keeps a fitting menu on the output, flip mirror
         if (in_x) try std.testing.expectEqual(free.x, b.x);
         if (in_y) try std.testing.expectEqual(free.y, b.y);
         // Flip alone (x): an overflowing box goes to its mirror image about
-        // the anchor rect's centre line when that fits (within the 1 px a
-        // centred gravity's halving can shift it), and stays put when not.
+        // the anchor rect's centre line, offset kept (xdg-shell flips anchor
+        // and gravity only), when that fits (within the 1 px a centred
+        // gravity's halving can shift it), and stays put when not.
         if (adj & (1 | 4 | 16) == 4 and !in_x) {
-            const mirror = 2 * ps.anchor_x + ps.anchor_w - (free.x + free.w);
+            const mirror = 2 * ps.anchor_x + ps.anchor_w - (free.x - ps.offset_x + free.w) + ps.offset_x;
             if (mirror >= bounds.x + 1 and mirror + free.w <= bounds.x + bounds.w - 1) {
                 try std.testing.expect(@abs(b.x - mirror) <= 1);
                 reach.flipped += 1;
@@ -10267,4 +10281,252 @@ test "property: an attached SGTG v2 surface stays on its own window, at its late
     try std.testing.expect(reach.resized > cfg.cases / 4);
     try std.testing.expect(reach.by_id > cfg.cases / 4);
     try std.testing.expect(reach.late_window > cfg.cases / 20);
+}
+
+test "virtual keyboard keymaps: every key a wtype-style keymap names reads back as its keysym, and typed characters as their own codepoint" {
+    const xkb_text = @import("native/xkb_text.zig");
+    const cfg = TestCfg.init("xkb-text", "SEGEL_XKB_TEXT_SEED", 0x714, "SEGEL_XKB_TEXT_CASES", 200);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    // Reach: named keysyms, single ASCII characters, U<hex> ones (Latin-1 and beyond the BMP too), keymaps of 1 and of 100+ keys.
+    var reach_named: usize = 0;
+    var reach_char: usize = 0;
+    var reach_unicode: usize = 0;
+    var reach_latin1: usize = 0;
+    var reach_astral: usize = 0;
+    var reach_big: usize = 0;
+    var buf: [64 * 1024]u8 = undefined;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        // Swarm: per case, the key count and how much whitespace the writer puts between tokens.
+        const n = ([_]usize{ 1, 3, 30, 200 })[rnd.uintLessThan(usize, 4)];
+        const ws = ([_][]const u8{ "", " ", "\n\t " })[rnd.uintLessThan(usize, 3)];
+        var want: [256]u32 = @splat(0);
+        var cps: [256]u32 = @splat(0);
+        var w = std.Io.Writer.fixed(&buf);
+        try w.print("xkb_keymap {{\nxkb_keycodes \"(unnamed)\" {{\nminimum = 8;\nmaximum = {d};\n", .{n + 9});
+        for (0..n) |i| try w.print("<K{d}>{s}={s}{d};\n", .{ i + 1, ws, ws, i + 9 });
+        try w.print("}};\nxkb_types \"(unnamed)\" {{ include \"complete\" }};\nxkb_compat \"(unnamed)\" {{ include \"complete\" }};\nxkb_symbols \"(unnamed)\" {{\n", .{});
+        for (0..n) |i| {
+            const code = i + 9;
+            switch (rnd.uintLessThan(u8, 3)) {
+                0 => {
+                    const e = xkb_text.named[rnd.uintLessThan(usize, xkb_text.named.len)];
+                    want[code] = e[1];
+                    try w.print("key <K{d}>{s}{{{s}[{s}{s}{s}]{s}}};\n", .{ i + 1, ws, ws, ws, e[0], ws, ws });
+                    reach_named += 1;
+                },
+                1 => {
+                    // xkb names only letters and digits by themselves (`[` is bracketleft).
+                    const alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                    const ch: u8 = alnum[rnd.uintLessThan(usize, alnum.len)];
+                    want[code] = ch;
+                    cps[code] = ch;
+                    try w.print("key <K{d}> {{[{c}]}};\n", .{ i + 1, ch });
+                    reach_char += 1;
+                },
+                else => {
+                    // X11 gives ASCII and Latin-1 characters their own code as keysym, the rest 0x1000000 + theirs.
+                    const range = ([_][2]u32{ .{ 0x20, 0x7e }, .{ 0xa0, 0xff }, .{ 0x100, 0x2fff }, .{ 0x1f300, 0x1faff } })[rnd.uintLessThan(usize, 4)];
+                    const cp = rnd.intRangeAtMost(u32, range[0], range[1]);
+                    cps[code] = cp;
+                    want[code] = if (cp < 0x100) cp else 0x1000000 + cp;
+                    if (cp >= 0xa0 and cp < 0x100) reach_latin1 += 1;
+                    if (cp > 0xffff) reach_astral += 1;
+                    try w.print("key <K{d}> {{[U{X:0>4}]}};\n", .{ i + 1, cp });
+                    reach_unicode += 1;
+                },
+            }
+        }
+        try w.print("}};\n}};\n", .{});
+        if (n >= 100) reach_big += 1;
+        const got = xkb_text.parse(w.buffered());
+        for (0..256) |code| {
+            try std.testing.expectEqual(want[code], got[code]);
+            if (cps[code] != 0) try std.testing.expectEqual(cps[code], xkb_text.codepointOf(got[code]));
+        }
+    }
+    try std.testing.expect(reach_named > 0 and reach_char > 0 and reach_unicode > 0 and reach_latin1 > 0 and reach_astral > 0 and reach_big > 0);
+}
+
+test "wl_buffer: each attached buffer is released once, and a reused id never stands for the buffer it named before" {
+    const cfg = TestCfg.init("buffer-release", "SEGEL_BUFFER_RELEASE_SEED", 0x719, "SEGEL_BUFFER_RELEASE_CASES", 150);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    // A buffer is known by its width: every one a client makes has its own.
+    const Buf = struct { live: bool = false, w: i32 = 0, dmabuf: bool = false };
+    const Surf = struct { pending: ?i32 = null, shown: i32 = 0, held: i32 = 0 };
+    const buf_id0: u32 = 50;
+    var reach_reused: usize = 0;
+    var reach_bare: usize = 0;
+    var reach_bare_reused: usize = 0;
+    var reach_held: usize = 0;
+    var reach_destroyed_pending: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var t = try WlT.init();
+        defer t.deinit();
+        const k = try t.connect();
+        t.bind(k, WlT.wl_server.GlobalId.compositor, "wl_compositor", 6, 3);
+        try shmSolid(&t, k, 40, 49, 1000, 1, 0xff00ff00); // pool 41
+        t.req(k, 3, 0, &.{10});
+        t.req(k, 3, 0, &.{11});
+        t.step();
+        var msgs: [128]WlT.Msg = undefined;
+        _ = t.drain(k, &msgs);
+        var bufs: [4]Buf = @splat(.{});
+        var surfs: [2]Surf = @splat(.{});
+        var last_shown_id: [2]?usize = @splat(null);
+        var next_w: i32 = 1;
+        // Swarm: per case, how often each command comes, how many ids there are and how many commands.
+        var weight: [5]u32 = undefined;
+        for (&weight) |*x| x.* = ([_]u32{ 0, 1, 3, 9 })[rnd.uintLessThan(usize, 4)];
+        weight[0] += 1;
+        const n_ids = 1 + rnd.uintLessThan(usize, bufs.len);
+        for (0..([_]usize{ 5, 40, 300 })[rnd.uintLessThan(usize, 3)]) |_| {
+            const si = rnd.uintLessThan(usize, 2);
+            const bi = rnd.uintLessThan(usize, n_ids);
+            const sid: u32 = 10 + @as(u32, @intCast(si));
+            const bid: u32 = buf_id0 + @as(u32, @intCast(bi));
+            const s = &surfs[si];
+            const b = &bufs[bi];
+            var want: [4]usize = @splat(0); // releases by id
+            const release = struct {
+                fn f(all: []const Buf, out: *[4]usize, w: i32) void {
+                    if (w != 0) for (all, 0..) |x, i| if (x.live and x.w == w) {
+                        out[i] += 1;
+                    };
+                }
+            }.f;
+            switch (rnd.weightedIndex(u32, &weight)) {
+                0 => if (!b.live) { // create_buffer
+                    if (b.w != 0) reach_reused += 1;
+                    b.* = .{ .live = true, .w = next_w, .dmabuf = rnd.boolean() };
+                    next_w += 1;
+                    t.req(k, 41, 0, &.{ bid, 0, @intCast(b.w), 1, 4000, 0 });
+                    t.step();
+                    // A dmabuf needs a GPU to make: its lifetime is all that matters here.
+                    if (b.dmabuf) for (&t.srv.buffers) |*x| if (x.used and x.width == b.w) {
+                        x.kind = .dmabuf;
+                    };
+                },
+                1 => { // attach (sometimes nothing, which hides the surface)
+                    const none = !b.live or rnd.uintLessThan(u8, 8) == 0;
+                    s.pending = if (none) 0 else b.w;
+                    t.req(k, sid, 1, &.{ if (none) 0 else bid, 0, 0 });
+                },
+                2 => { // commit, damaged or not
+                    if (rnd.boolean()) t.req(k, sid, 2, &.{ 0, 0, 1, 1 });
+                    t.req(k, sid, 6, &.{});
+                    if (s.pending) |w| {
+                        if (s.held != w) release(&bufs, &want, s.held);
+                        s.held = 0;
+                        s.shown = w;
+                        for (bufs, 0..) |x, i| if (x.live and x.w == w) {
+                            last_shown_id[si] = i;
+                            if (x.dmabuf) {
+                                s.held = w;
+                                reach_held += 1;
+                            } else release(&bufs, &want, w);
+                        };
+                    } else if (s.shown != 0) {
+                        reach_bare += 1;
+                        if (last_shown_id[si]) |i| if (bufs[i].live and bufs[i].w != s.shown) {
+                            reach_bare_reused += 1;
+                        };
+                    }
+                    s.pending = null;
+                },
+                3 => if (b.live) { // wl_buffer.destroy
+                    for (&surfs) |*x| {
+                        if (x.pending == b.w) {
+                            x.pending = null;
+                            reach_destroyed_pending += 1;
+                        }
+                        if (x.held == b.w) x.held = 0;
+                    }
+                    b.live = false;
+                    t.req(k, bid, 0, &.{});
+                },
+                else => { // the surface goes and another takes its id
+                    release(&bufs, &want, s.held);
+                    s.* = .{};
+                    last_shown_id[si] = null;
+                    t.req(k, sid, 0, &.{});
+                    t.req(k, 3, 0, &.{sid});
+                },
+            }
+            t.step();
+            const n = t.drain(k, &msgs);
+            for (0..bufs.len) |i| try std.testing.expectEqual(want[i], WlT.count(msgs[0..n], buf_id0 + @as(u32, @intCast(i)), 0));
+            for (t.srv.surfaces) |x| if (x.used and x.obj_id >= 10 and x.obj_id <= 11) {
+                try std.testing.expectEqual(surfs[x.obj_id - 10].shown, x.buf_w);
+            };
+        }
+    }
+    try std.testing.expect(reach_reused > 0 and reach_bare > 0 and reach_bare_reused > 0 and reach_held > 0 and reach_destroyed_pending > 0);
+}
+
+test "wl_subsurface: place_above and place_below move a subsurface next to the sibling (or parent) named, and nothing else" {
+    const cfg = TestCfg.init("subsurface-stack", "SEGEL_SUBSTACK_SEED", 0x71a, "SEGEL_SUBSTACK_CASES", 150);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    var reach_below: usize = 0;
+    var reach_above_below_side: usize = 0;
+    var reach_parent_ref: usize = 0;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        var t = try WlT.init();
+        defer t.deinit();
+        const k = try t.connect();
+        t.toplevel(k, 10);
+        t.bind(k, WlT.wl_server.GlobalId.subcompositor, "wl_subcompositor", 1, 5);
+        // The model: surface ids bottom to top, the parent (10) among them.
+        var stack: [7]u32 = undefined;
+        stack[0] = 10;
+        var len: usize = 1;
+        const n_subs = 1 + rnd.uintLessThan(u32, 6);
+        for (0..n_subs) |i| {
+            const sid: u32 = 20 + @as(u32, @intCast(i));
+            t.req(k, 3, 0, &.{sid});
+            t.req(k, 5, 1, &.{ sid + 20, sid, 10 });
+            stack[len] = sid;
+            len += 1;
+        }
+        t.step();
+        for (&t.srv.surfaces) |*s| if (s.used) {
+            s.buf_w = 8;
+            s.buf_h = 8;
+        };
+        for (0..([_]usize{ 1, 6, 40 })[rnd.uintLessThan(usize, 3)]) |_| {
+            const sid: u32 = 20 + rnd.uintLessThan(u32, n_subs);
+            const from = std.mem.indexOfScalar(u32, stack[0..len], sid).?;
+            std.mem.copyForwards(u32, stack[from .. len - 1], stack[from + 1 .. len]);
+            const at = rnd.uintLessThan(usize, len - 1);
+            const above = rnd.boolean();
+            const ref = stack[at];
+            const parent_at = std.mem.indexOfScalar(u32, stack[0 .. len - 1], 10).?;
+            if (ref == 10) reach_parent_ref += 1;
+            if (above and at < parent_at) reach_above_below_side += 1;
+            const to = if (above) at + 1 else at;
+            std.mem.copyBackwards(u32, stack[to + 1 .. len], stack[to .. len - 1]);
+            stack[to] = sid;
+            t.req(k, sid + 20, if (above) 2 else 3, &.{ref});
+            t.step();
+            var root: u16 = 0;
+            for (t.srv.surfaces, 0..) |s, i| if (s.used and s.obj_id == 10) {
+                root = @intCast(i);
+            };
+            var tree: [16]WlT.wl_server.TreeSurface = undefined;
+            const n = t.srv.surfaceTree(root, &tree);
+            try std.testing.expectEqual(len - 1, n);
+            const p = std.mem.indexOfScalar(u32, stack[0..len], 10).?;
+            reach_below += p;
+            for (tree[0..n], 0..) |x, i| {
+                try std.testing.expectEqual(stack[if (i < p) i else i + 1], t.srv.surfaces[x.surface_idx].obj_id);
+                try std.testing.expectEqual(i < p, x.below);
+            }
+        }
+    }
+    try std.testing.expect(reach_below > 0 and reach_above_below_side > 0 and reach_parent_ref > 0);
 }

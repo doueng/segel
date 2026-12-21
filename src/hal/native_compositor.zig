@@ -508,7 +508,7 @@ pub const OutputRenderer = struct {
             };
             const r = if (w.fullscreen) 0 else radius * s;
             // scene.glassy: glass on, the window asks for it, not fullscreen.
-            // Tiled windows only have the wallpaper behind them (gpu.zig).
+            // Tiled windows only have the wallpaper behind them.
             const pane = if (glass.windows) |base| (if (w.glass and !w.fullscreen) self.list.addGlassKeyed(rect, r, w.opacity, dl.scaledGlass(w.glass_over.apply(base), s), self.list.output(), w.win_id, !w.floating) else null) else null;
             defer self.list.addGlassRim(pane);
             if (pool.snapshotFor(w.win_id)) |snap| {
@@ -522,12 +522,18 @@ pub const OutputRenderer = struct {
             // as pointer input maps it (native_adapter updatePointerFocus).
             const surf = &wl.surfaces[sidx];
             const view = wl_server.windowView(surf.current, surf.buf_w, surf.buf_h);
-            self.list.addTexture(.{ .src = .{ .surface = sidx }, .rect = rect, .uv = if (view) |v| v.uv() else .{ 0, 0, 1, 1 }, .has_alpha = true, .radius = r, .clip = rect });
-            // Its subsurfaces (video, Chrome's bubbles), inside its box.
+            // On whole output pixels, so a buffer drawn 1:1 at a fractional
+            // scale samples texel centres (1-px stripes stay sharp, as wlroots).
+            const px = pixelSnap(rect);
             const f = surfaceFrame(rect, view, s);
             var tree: [48]wl_server.TreeSurface = undefined;
             const tn = wl.surfaceTree(sidx, &tree);
-            for (tree[0..tn]) |t| if (!t.popup) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .uv = t.uv, .has_alpha = true, .clip = rect });
+            for (tree[0..tn]) |t| if (t.below) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .uv = t.uv, .has_alpha = true, .clip = rect });
+            self.list.addTexture(.{ .src = .{ .surface = sidx }, .rect = px, .uv = if (view) |v| v.uv() else .{ 0, 0, 1, 1 }, .has_alpha = true, .radius = r, .clip = rect });
+            // Its subsurfaces (video, Chrome's bubbles), inside its box.
+            // Subsurfaces keep the exact frame: each is its own buffer, and
+            // the slot's rounding would shift or stretch a small one.
+            for (tree[0..tn]) |t| if (!t.popup and !t.below) self.list.addTexture(.{ .src = .{ .surface = t.surface_idx }, .rect = treeRect(f, t), .uv = t.uv, .has_alpha = true, .clip = rect });
         }
         // Popups (menus, dropdowns) above every window, clipped to the output.
         for (wins) |w| {
@@ -546,6 +552,15 @@ pub const OutputRenderer = struct {
         self.list.ui_shift = glass.ui_shift;
         if (ui_tree) |t| self.list.addUiTree(t, s, self.atlas, glass.cards);
         self.addLayers(wl, s, 3);
+    }
+
+    /// `r` with its corner and its size each rounded to whole output pixels,
+    /// as wlr_scene places a buffer. A client at a fractional scale crops its
+    /// buffer to round(logical size x scale) px, so only a slot of exactly
+    /// that size samples it 1:1; rounding both edges instead can make it a
+    /// pixel wider, and the 1-texel drift greys 1-px detail.
+    fn pixelSnap(r: dl.Rect) dl.Rect {
+        return .{ .x = @round(r.x), .y = @round(r.y), .w = @round(r.w), .h = @round(r.h) };
     }
 
     /// Draw the configured layer surfaces of zwlr layer LAYER (0 background,
@@ -953,6 +968,8 @@ pub const NativeCompositor = struct {
     sgtg2_dirty: bool = false,
     /// drmSyncobjOps' context (points into this struct: the compositor stays put once initialised).
     syncobj: DrmSyncobj = .{ .drm = undefined },
+    /// Render node opened headless only for linux-drm-syncobj-v1 (-1 fd: none).
+    syncobj_node: drm_dcp.DrmDevice = .{},
 
     pub fn syncSaoGuards(self: *NativeCompositor) void {
         const active = self.sao.blocksUntrustedIo();
@@ -1023,6 +1040,17 @@ pub const NativeCompositor = struct {
         try self.initCore(cfg);
         errdefer self.deinit();
         try self.initRenderer(cfg, -1);
+        if (cfg.render != .none) self.enableHeadlessSyncobj();
+    }
+
+    /// Headless has no KMS card, so explicit sync runs on the render node's syncobjs.
+    fn enableHeadlessSyncobj(self: *NativeCompositor) void {
+        const rc = linux.open("/dev/dri/renderD128", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (@as(isize, @bitCast(rc)) < 0) return;
+        self.syncobj_node = drm_dcp.DrmDevice.init(@intCast(rc));
+        if (!self.syncobj_node.supportsSyncobjTimeline()) return self.syncobj_node.close();
+        self.syncobj = .{ .drm = &self.syncobj_node, .epoll_fd = self.epoll_fd };
+        self.wl.syncobj_ops = drmSyncobjOps(&self.syncobj);
     }
 
     /// Compose frames with `cfg.render` into `fd`'s GBM device (or offscreen with -1).
@@ -1212,6 +1240,7 @@ pub const NativeCompositor = struct {
         self.drm.close();
         self.seat.close();
         self.wl.deinit();
+        self.syncobj_node.close();
         if (self.epoll_fd >= 0) {
             _ = linux.close(self.epoll_fd);
             self.epoll_fd = -1;
@@ -1535,6 +1564,10 @@ pub const NativeCompositor = struct {
                     n += 1;
                 },
                 .frame => {},
+                .key => |k| {
+                    evs[n] = .{ .key = .{ .evdev_code = k.evdev_code, .pressed = k.pressed, .keysym = k.keysym, .codepoint = k.codepoint, .mods = k.mods } };
+                    n += 1;
+                },
             }
         }
         if (n > 0 and self.session_active) self.deliverInput(evs[0..n]);
@@ -1709,6 +1742,8 @@ pub const NativeCompositor = struct {
         }
 
         // 4. Wayland client wire protocol dispatch
+        // The wait may have been long: a new idle notification counts from now.
+        self.wl.now_ms = monoMs();
         self.wl.step();
         if (self.wl.screencopyPending()) self.serviceScreencopy();
         self.syncClientEpoll();

@@ -93,7 +93,7 @@ fn Keys(comptime R: type) type {
     };
 }
 
-/// The bare wallpaper under opaque glass (render/gpu.zig cutOpaqueGlass):
+/// The bare wallpaper under opaque glass (native/draw_list.zig):
 /// a damaged region of the output minus PANELS glass panels, then a walk over
 /// the boxes left, as the frame clears each, in the Malm module segel ships
 /// (render/clip.malm) and the hand Zig it replaced.

@@ -1,5 +1,5 @@
 //! Two pure rules behind protocols that report where a client is shown and
-//! whether someone is at the machine. compositor.zig applies them to wlroots.
+//! whether someone is at the machine. native_adapter.zig applies them.
 //!
 //! The rules are Malm (hal/presence.malm, T505, where they are explained):
 //! zig build malm regenerates presence_malm.zig from it, and check.sh fails

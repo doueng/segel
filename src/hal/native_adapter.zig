@@ -1,15 +1,12 @@
-//! Full segel on the native stack (`-Dbackend=native_full`): the compositor
-//! surface main.zig and bridge/natives.zig use (hal/backend.zig picks it),
-//! backed by NativeCompositor (pure-Zig Wayland server, evdev, DRM/KMS,
+//! The compositor surface main.zig and bridge/natives.zig use, backed by NativeCompositor (pure-Zig Wayland server, evdev, DRM/KMS,
 //! seatd/elogind) and its OutputRenderer (GLES2 or SoftRaster DrawList).
 //!
 //! NativeCompositor runs the epoll loop; this adapter is its Policy: it gets
 //! every input event (segel's key router, ui clicks, click to focus), places
 //! the windows Clojure lays out (configure barriers, suspended states) and
 //! composes them with segel's UI tree on top. Window lifecycle is read from
-//! the server's toplevel and surface tables after each step and queued as the
-//! same Events the wlroots backend queues, so segel.core/step! sees no
-//! difference. No C library besides libc (and EGL/GLESv2/gbm with
+//! the server's toplevel and surface tables after each step and queued as
+//! Events (hal/types.zig) for segel.core/step!. No C library besides libc (and EGL/GLESv2/gbm with
 //! -Dnative_gpu) is reachable from here.
 const std = @import("std");
 const sys = @import("sys");
@@ -116,8 +113,6 @@ pub const Window = struct {
     }
 };
 
-/// idle-state's view: the server tracks inhibitors itself (idleInhibited).
-pub const InhibitorSlot = struct { used: bool = false };
 
 /// The DrawList renderer's Liquid Glass keeps no blur across frames (each
 /// frame blurs what it drew, native/draw_list.zig's GlassCmd): nothing to drop.
@@ -125,7 +120,7 @@ pub const Glass = struct {
     pub fn invalidateAll(_: *Glass) void {}
 };
 
-/// What natives reads of gpu.zig's GpuRenderer, for the DrawList renderer.
+/// What natives reads of the renderer.
 pub const Gpu = struct {
     atlas: font.FontAtlas = .{},
     audit: audit_mod.FrameAudit = .{},
@@ -175,7 +170,7 @@ pub const Gpu = struct {
         return if (self.wp_rgb) |b| b.len else 0;
     }
 
-    /// Hash the frame and, when asked, write it as a binary PPM (as gpu.zig does).
+    /// Hash the frame and, when asked, write it as a binary PPM.
     fn capture(self: *Gpu, out: *nc_mod.OutputRenderer) void {
         const w: usize = out.width;
         const h: usize = out.height;
@@ -234,7 +229,7 @@ pub const Compositor = struct {
     facts_ring: ?facts.SpscRing = null,
     facts_off: bool = false,
 
-    /// As compositor.zig: j313_sched boosts the focused client and segel by this map.
+    /// j313_sched boosts the focused client and segel by this map.
     sched_focus: sched_focus_mod.SchedFocus = .{},
 
     next_win_id: u64 = 1,
@@ -259,7 +254,6 @@ pub const Compositor = struct {
     cursor_drawn_sig: u64 = 0,
     dbus_wanted: bool = false,
     windows: [limits.windows_max]Window = @splat(.{}),
-    inhibitors: [limits.idle_inhibitors_max]InhibitorSlot = @splat(.{}),
     idle_inhibited: bool = false,
     /// Buttons whose press went to segel's UI: their release goes there too.
     ui_buttons: u8 = 0,
@@ -354,12 +348,12 @@ pub const Compositor = struct {
         const kind: []const u8 = switch (self.mode) {
             .headless => "headless",
             .sim => "sim",
-            .nested => "nested",
             .auto => "session",
         };
         var prev_buf: [64]u8 = @splat(0);
         const prev = if (sys.getenv("SEGEL_RESTARTED") != null) wayland_socket.recorded(dir, kind, &prev_buf) else null;
-        self.wl_claim = try wayland_socket.claimPreferring(dir, prev);
+        const from = if (self.mode == .auto) wayland_socket.first else wayland_socket.first_test;
+        self.wl_claim = try wayland_socket.claimFrom(dir, prev, from);
         wayland_socket.record(dir, kind, self.wl_claim.name());
         const name = self.wl_claim.name();
         @memcpy(self.socket_name_buf[0..name.len], name);
@@ -408,15 +402,17 @@ pub const Compositor = struct {
                 cfg.render = .soft;
                 try self.nc.initHeadless(cfg);
             },
-            .nested => return error.NestedUnsupported,
             .auto => {
-                if (sys.getenv("WAYLAND_DISPLAY") != null) return error.NestedUnsupported;
+                if (sys.getenv("WAYLAND_DISPLAY") != null) {
+                    std.debug.print("segel: WAYLAND_DISPLAY is set, and segel has no nested mode; use --headless, or start it on a TTY\n", .{});
+                    return error.NestedUnsupported;
+                }
                 try self.nc.initDrm(cfg);
                 self.output_name = "eDP-1";
                 self.internal = true;
             },
         }
-        // As compositor.zig: off real hardware the first output stands in for the panel.
+        // Off real hardware the first output stands in for the panel.
         if (mode == .headless) self.internal = true;
         self.nc.wl.primary_label = self.output_name;
         if (self.gpu.atlas.isReady()) self.nc.out.atlas = &self.gpu.atlas;
@@ -429,6 +425,11 @@ pub const Compositor = struct {
         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
         self.nc.cursor_y = @as(f32, @floatFromInt(self.logicalH())) / 2;
         self.loadCursorTheme();
+        // The session log's record of the panel segel came up on (test/session_repro.sh
+        // reads it): a black screen report starts from what was set up here.
+        if (mode != .sim) std.debug.print("segel: output: \"{s}\" {d}x{d} scale {d:.2}, cursor drawn by segel\n", .{
+            self.output_name, self.nc.wl.output_w, self.nc.wl.output_h, self.scale,
+        });
 
         var ipc_buf: [256]u8 = undefined;
         const ipc_path = if (sys.getenv("SEGEL_LISTEN_SOCKET")) |p| p else blk: {
@@ -522,8 +523,10 @@ pub const Compositor = struct {
         self.syncLayerReserved();
         if (stats.frame.rendered) self.afterFrame(stats.frame);
         if (stats.present_lat_us) |us| self.scene.perf.recordLatency(us);
+        self.scene.perf.acquire_waits = self.nc.wl.acquire_holds;
         self.syncWindows();
         self.syncFreedSurfaces();
+        self.nc.wl.replaceReactivePopups();
         self.syncPresence();
         self.applyClientRequests();
         // Keyboard focus moves in many places (focusWindow, lock, SAO, popups,
@@ -787,6 +790,7 @@ pub const Compositor = struct {
                 self.events.push(ev);
             } else if (w.mapped and !has_buffer) {
                 w.mapped = false;
+                wl.dismissPopupsOf(tl.surface_idx);
                 if (self.ptr_win == w.id) {
                     self.ptr_win = 0;
                     self.ptr_client = null;
@@ -907,6 +911,15 @@ pub const Compositor = struct {
     }
 
     pub fn focusWindow(self: *Compositor, win_id: u64) void {
+        // Focus going to another client dismisses every other client's
+        // popups, grabbed or not (as wlroots-era segel and sway).
+        const to = if (self.getWindowById(win_id)) |w| @as(?usize, w.client_idx) else null;
+        for (self.nc.wl.popups) |pp| {
+            if (!pp.used or pp.done_sent) continue;
+            if (to != null and to.? == pp.client_idx) continue;
+            self.nc.wl.dismissPopups(pp.client_idx);
+            self.scheduleAllOutputs();
+        }
         self.focused_win_id = win_id;
         if (self.scene.has_pending) {
             self.staged_visual_focus = win_id;
@@ -1164,7 +1177,7 @@ pub const Compositor = struct {
         self.composeCursor(&self.nc.out.list, self.scale);
         self.nc.out.composeSao(&self.nc.sao, self.scale, look.cards);
         if (!rectEql(cursor, self.cursor_drawn) or cursor_sig != self.cursor_drawn_sig) {
-            // Above every glass pane: repaint, but no backdrop changed (as gpu.zig's cursor marks).
+            // Above every glass pane: repaint, but no backdrop changed.
             if (self.cursor_drawn) |old| sc.addTopDamage(old);
             if (cursor) |b| sc.addTopDamage(b);
             self.cursor_drawn = cursor;
@@ -1180,7 +1193,7 @@ pub const Compositor = struct {
         }
     }
 
-    /// Damage-limited redraws (gpu.zig's planGlass and repaintClip): add
+    /// Damage-limited redraws: add
     /// what clients committed since the last frame to the scene's damage,
     /// decide which live glass blurs must be rebuilt (none kept for their
     /// box, or something under it changed; a rebuild repaints the whole box,
@@ -1425,7 +1438,7 @@ pub const Compositor = struct {
         while (i > 0) {
             i -= 1;
             const t = tree[i];
-            if (t.popup) continue;
+            if (t.popup or t.below) continue; // under the window's own surface
             if (hitTree(f, t, x, y)) |o| return .{ .client = w.client_idx, .sid = wl.surfaces[t.surface_idx].obj_id, .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
         }
         const sid = self.surfaceObjId(w);
@@ -1662,7 +1675,8 @@ pub const Compositor = struct {
             };
             return;
         }
-        self.nc.wl.notifyActivity(nowMs());
+        // On tickIdle's clock (monotonic): a wall-clock stamp lies years ahead of it, so nothing ever idled.
+        self.nc.wl.notifyActivity(nc_mod.monoMs());
         const t = timeMs();
         for (events) |ev| switch (ev) {
             .key => |k| {
@@ -2012,8 +2026,7 @@ pub const Compositor = struct {
 
     /// Pointer motion by (dx, dy) logical: relative pointers get it whole, as
     /// games and Pointer Lock want; the cursor moves only as far as an active
-    /// lock (not at all) or confinement (inside its region) lets it
-    /// (compositor.zig pointerMotion).
+    /// lock (not at all) or confinement (inside its region) lets it.
     fn pointerMotion(self: *Compositor, dx_in: f32, dy_in: f32, time_ms: u32) void {
         const wl = &self.nc.wl;
         if (self.ptr_client) |ci| wl.sendRelativeMotion(ci, @as(u64, time_ms) * 1000, dx_in, dy_in, dx_in, dy_in);
@@ -2130,16 +2143,20 @@ pub const Compositor = struct {
             return;
         }
         // A popup grab: a press anywhere but on its client's popups closes
-        // them all and goes no further (as wlroots' xdg popup grab).
+        // them all. A press on another client's surface then reaches it (as
+        // Hyprland); one on the grabbing client's own surfaces goes no further.
         if (pressed and self.ptr_buttons == 0) if (self.nc.wl.grabbedPopup()) |gi| {
             const gci: usize = self.nc.wl.popups[gi].client_idx;
             self.updatePointerFocus(time_ms);
             const inside = if (self.ptr_client) |ci| ci == gci and self.onPopup(ci, self.ptr_surface) else false;
             if (!inside) {
                 self.nc.wl.dismissPopups(gci);
-                self.dismiss_buttons |= bit;
                 self.scheduleAllOutputs();
-                return;
+                const other = if (self.ptr_client) |ci| ci != gci else false;
+                if (!other) {
+                    self.dismiss_buttons |= bit;
+                    return;
+                }
             }
         };
         if (pressed) {
@@ -2174,10 +2191,12 @@ pub const Compositor = struct {
         } else {
             self.ptr_buttons &= ~bit;
         }
-        if (self.ptr_client) |ci| {
+        // Only to the surface the pointer entered while it lives: a menu item
+        // that closes its popup on press gets no release on a dead surface.
+        if (self.ptr_client) |ci| if (self.nc.wl.surfaceUid(ci, self.ptr_surface) == self.ptr_uid) {
             self.nc.wl.sendPointerButton(ci, time_ms, button, pressed);
             self.nc.wl.sendPointerFrame(ci);
-        }
+        };
         if (!pressed and self.ptr_buttons == 0) self.updatePointerFocus(time_ms);
         self.scheduleAllOutputs();
     }
@@ -2227,8 +2246,7 @@ pub const Compositor = struct {
         return true;
     }
 
-    /// The lid turns the panel off or on and leaves monitors on (as
-    /// compositor.zig setLid): while it is shut the layout is sized for the
+    /// The lid turns the panel off or on and leaves monitors on: while it is shut the layout is sized for the
     /// first monitor (primaryOutput), which shows it at its own scale, 1.
     pub fn setLid(self: *Compositor, closed: bool) void {
         if (closed == self.lid_closed) return;
@@ -2242,6 +2260,8 @@ pub const Compositor = struct {
                 self.nc.mirror_scale[i] = self.mirror_fit_scale[i];
             }
         }
+        // The shut panel is reported disabled (outputInfo), so its surfaces leave it.
+        if (self.internal) self.nc.wl.setOutputDark(0, closed);
         self.scheduleAllOutputs();
         self.events.push(.{ .kind = .lid_toggle, .a = if (closed) 1 else 0 });
     }

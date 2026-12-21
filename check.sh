@@ -9,7 +9,7 @@
 #      then glslangValidator on every GLSL ES shader the Malm modules emit (zig build glsl-check)
 #   2. ReleaseSafe build with appended pre-booted snabb core image, then the Guix recipe
 #      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
-#      SQLite and zlib, wlroots with libliftoff, sources as guix.scm selects them, the
+#      SQLite and zlib, Mesa its only library, sources as guix.scm selects them, the
 #      deps/snabb checkout), so green means make switch can build segel
 #   3. Clojure unit & integration tests (layout, Rex tabs, rules, SQLite FTS5, hyprctl compat)
 #   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
@@ -56,13 +56,14 @@
 #  16. Layer-shell surfaces (test/layer_e2e.bb): slurp's full-screen overlay is
 #      configured, drawn over the screen and gone after, and a drag reaches it,
 #      so it prints the region, and to a later picker that took an earlier one's
-#      client slot and surface id (SKIPPED without slurp); 2g runs it on native_full,
-#      where Escape must also reach slurp, which holds the keyboard
+#      client slot and surface id (SKIPPED without slurp);
+#      Escape reaches slurp, which holds the keyboard
 #  17. Unified memory (test/unified_mem_e2e.clj): smart-gaps direct scanout, partial
 #      damage tracking, suspended hidden windows and wallpaper CPU buffer cleanup
 #  18. Real KMS on vkms (test/vkms_e2e.bb): a fullscreen dma-buf client gets scanout
 #      dmabuf feedback in the card's modifiers, is scanned out directly, and its cursor
-#      goes on the overlay plane; skipped, saying how to load vkms, without a vkms card
+#      goes on the overlay plane; skipped, saying how to load vkms, without a vkms card.
+#      With one it fails for now: segel cannot be pointed at one card yet
 #  19. Popup properties (test/popup_props.clj): random xdg_popup trees from
 #      test/positioner_client.c on random positioners and parents, grabbing or not, are
 #      configured and mapped, placed as the positioner and its constraint adjustments
@@ -95,7 +96,7 @@
 #      windows and workspace; a namespace that fails to compile is named and changes
 #      nothing it did not reach; segel restart ends segel with status 75, which
 #      segel-session takes as start-again, and the restarted segel takes back its display
-#      name; run on both the wlroots and the native_full build (docs/upgrade.html)
+#      name (docs/upgrade.html)
 #  24. Outputs and idle (T399): test/presence_props.clj drives real clients
 #      (test/presence_client.c) through random windows, workspaces, output
 #      hotplug and the lid; every surface (and its subsurface) has entered
@@ -124,8 +125,8 @@
 #  26. Explicit sync (test/syncobj_e2e.clj, T420): a client that commits a dma-buf
 #      with a linux-drm-syncobj-v1 acquire point its GPU has not reached yet
 #      (test/syncobj_client.c) is not sampled before the point signals: segel
-#      makes the GPU wait (:acquire-waits) and the frame shows the finished
-#      buffer. Without it, Vulkan clients such as oilfm showed half-drawn AGX
+#      holds the commit and keeps the old buffer up, then shows the finished
+#      one. Without it, Vulkan clients such as oilfm showed half-drawn AGX
 #      tiles (magenta blocks) while they redrew quickly
 #  27. Notification history (test/notify_history_e2e.bb, T428): on a private D-Bus,
 #      notify-send's items are kept newest first, a replacement takes its old
@@ -160,7 +161,7 @@ if [ ! -e deps/snabb ] && [ -d ../snabb ]; then
 fi
 
 # Zig 0.17.1 comes from snabb's zig.scm, since Guix packages Zig only up to 0.16.
-GUIX_PKGS=(glslang wlroots wayland wayland-protocols wlr-protocols libinput libxkbcommon pixman mesa freetype fontconfig harfbuzz font-google-noto-emoji libjpeg-turbo libdrm dbus libnotify pkg-config pipewire wireplumber)
+GUIX_PKGS=(glslang wayland wayland-protocols wlr-protocols libxkbcommon mesa freetype fontconfig harfbuzz font-google-noto-emoji libjpeg-turbo libdrm dbus libnotify pkg-config pipewire wireplumber)
 run_in_env() {
   if command -v guix >/dev/null; then
     guix shell -e "(load \"$PWD/deps/snabb/zig.scm\")" "${GUIX_PKGS[@]}" -- "$@"
@@ -257,7 +258,7 @@ run_in_env zig build -p build --release -Dstrip=true
 echo "== 2b. Guix recipe build (guix build -f guix.scm)"
 guix_recipe_build
 
-echo "== 2c. C-lib-free segel (-Dbackend=native_full): soft and GPU builds link no wlroots,"
+echo "== 2c. C-lib-free segel: gate 2's GPU build and a soft one link no wlroots,"
 echo "   wayland-server, libinput, xkbcommon, pixman or libdrm; a tagged client maps, tiles, focuses,"
 echo "   answers segel ctl, renders its pixels and the pointer, and closes (test/native_full_e2e.clj);"
 echo "   raw evdev scroll/DWT/cursor-visibility/trace-replay + damage-check pass (test/scroll_cursor_e2e.clj);"
@@ -278,11 +279,11 @@ run_in_env sh -c '
   zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c build/xdg-toplevel-tag-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/scene_client
   zig build-exe -O ReleaseSafe --dep sgtg2 --dep sys -Mroot=test/sgtg2_mock_inbox.zig -Msgtg2=deps/virke/src/sgtg2.zig -Msys=deps/virke/src/sys.zig -femit-bin=build/sgtg2_mock_inbox
   zig cc -O2 -Ibuild test/pointer_probe.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c build/cursor-shape-v1-client-protocol.c build/tablet-unstable-v2-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pointer_probe
+  zig build -p "$1/soft" -Dnative_gpu=false --release=safe
   for gpu in false true; do
-    out="$1/gpu-$gpu"
-    zig build -p "$out" -Dbackend=native_full -Dnative_gpu=$gpu --release=safe
+    if [ $gpu = true ]; then out=$PWD/build; else out=$1/soft; fi
     if readelf -d "$out/segel" | grep NEEDED | grep -E "wlroots|wayland-server|libinput|xkbcommon|pixman|libdrm"; then
-      echo "FAIL: native_full (gpu=$gpu) links a library it must not"; exit 1
+      echo "FAIL: segel (gpu=$gpu) links a library it must not"; exit 1
     fi
     mkdir -p -m 700 "$1/rt-$gpu"
     env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$1/rt-$gpu" XDG_STATE_HOME="$1/state-$gpu" SEGEL_SCENE_CLIENT=build/scene_client \
@@ -302,29 +303,26 @@ run_in_env sh -c '
   "$1/native/segel-native" --headless-egl
 ' sh "$NF_DIR"
 
-echo "== 2d. Real Chrome scroll + cursor-visibility E2E (native_full + evdev injection, Google Chrome flatpak)"
+echo "== 2d. Real Chrome scroll + cursor-visibility E2E (evdev injection, Google Chrome flatpak)"
 set +e
-run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/chrome_scroll_e2e.bb
+run_in_env env SEGEL_BIN=build/segel snabb test/chrome_scroll_e2e.bb
 chrome_scroll_rc=$?
 set -e
 if [ "$chrome_scroll_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_scroll_rc" -ne 0 ]; then exit "$chrome_scroll_rc"; fi
 
 echo "== 2e. Real Chrome click accuracy, windowed and fullscreen (T615: a click lands on the pixel drawn under the pointer)"
 set +e
-run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/chrome_click_e2e.bb
+run_in_env env SEGEL_BIN=build/segel snabb test/chrome_click_e2e.bb
 chrome_click_rc=$?
 set -e
 if [ "$chrome_click_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_click_rc" -ne 0 ]; then exit "$chrome_click_rc"; fi
 
 echo "== 2f. Real Chrome omnibox dropdown (a subsurface showing a box of a taller buffer) is drawn at the size Chrome asks for"
 set +e
-run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/chrome_omnibox_e2e.bb
+run_in_env env SEGEL_BIN=build/segel snabb test/chrome_omnibox_e2e.bb
 chrome_omnibox_rc=$?
 set -e
 if [ "$chrome_omnibox_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_omnibox_rc" -ne 0 ]; then exit "$chrome_omnibox_rc"; fi
-
-echo "== 2g. Layer-shell surfaces on native_full: slurp's overlay draws, a drag and Escape reach it, and a later picker in an earlier one's slot (test/layer_e2e.bb)"
-run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/layer_e2e.bb
 
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"
 run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
@@ -480,7 +478,7 @@ run_in_env sh -c '
 '
 
 echo "== 16. Layer-shell surfaces: slurp's region picker (test/layer_e2e.bb)"
-LAYER_KEYS=0 SEGEL_BIN=build/segel snabb test/layer_e2e.bb
+SEGEL_BIN=build/segel snabb test/layer_e2e.bb
 
 echo "== 17. Unified memory: smart-gaps scanout, partial damage, suspend & wallpaper cleanup"
 run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/unified_mem_e2e.clj")'
@@ -529,10 +527,8 @@ greeter_rc=$?
 set -e
 if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$greeter_rc" -ne 0 ]; then exit "$greeter_rc"; fi
 
-echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients), on the wlroots and the native_full build"
+echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
 run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client snabb test/reload_e2e.bb
-# The session runs native_full, which claims its display name in its own code.
-run_in_env env -u WAYLAND_DISPLAY SEGEL_BIN="$NF_DIR/gpu-false/segel" SEGEL_TEST_CLIENT=build/wl_client snabb test/reload_e2e.bb
 
 echo "== 24. Outputs, idle and input protocols (T399): enter/leave, idle-notify and xdg-activation vs their Quint models, pointer locks, shortcut inhibitors, bell, DPMS, foreign toplevels"
 run_in_env sh -c '

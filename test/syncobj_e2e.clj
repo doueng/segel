@@ -5,14 +5,13 @@
 ;; showed as magenta blocks and streaks while oilfm's cursor moved.
 ;;
 ;; Runs inside `segel --headless-eval`. build/syncobj_client (test/syncobj_client.c)
-;; shows a finished red buffer, then commits a buffer that stays red until slow
-;; GPU work paints it green, with that work's fence as the acquire point. The
-;; frame drawn right after the commit, while the work runs, must make the GPU
-;; wait for the point: (segel.main/perf) :acquire-waits grows. That is the gate
-;; that catches T420 here, since Mesa's GL driver also fences the dma-buf
-;; implicitly and keeps the picture green regardless; Vulkan clients (oilfm)
-;; do not, and there a missing wait shows half-drawn tiles. The screenshot is
-;; still checked for green.
+;; shows a finished red buffer, then commits a buffer that stays blue until slow
+;; GPU work paints it green, with that work's fence as the acquire point. segel
+;; holds such a commit until the point signals, so a screenshot while the work
+;; runs must still show the red buffer, and one after it ends the green one.
+;; Green while the work runs is a failure too: Mesa's GL driver also fences the
+;; dma-buf implicitly, so a buffer sampled too early comes out green here;
+;; Vulkan clients (oilfm) have no such fence, and there it shows half-drawn tiles.
 ;;
 ;; Usage: SYNCOBJ_CLIENT=build/syncobj_client ./build/segel --headless-eval '(load-file "test/syncobj_e2e.clj")'
 ;; SYNCOBJ_OUT keeps the screenshots; SYNCOBJ_ITERATIONS sets the shader's work.
@@ -76,7 +75,7 @@
     {:w (parse-long w) :h (parse-long h) :bytes bs :off (count m)}))
 
 (defn colours
-  "How many of a 7x7 grid inside window WIN (logical, at SCALE) are red, green or other."
+  "How many of a 7x7 grid inside window WIN (logical, at SCALE) are red, green, blue or other."
   [path win scale]
   (let [{:keys [w ^bytes bytes off]} (read-ppm path)
         px (fn [x y] (let [i (+ off (* 3 (+ x (* y w))))]
@@ -88,6 +87,7 @@
                  [r g b] (px x y)]]
        (cond (and (> r 200) (< g 60) (< b 60)) :red
              (and (> g 200) (< r 60) (< b 60)) :green
+             (and (> b 200) (< r 60) (< g 60)) :blue
              :else :other)))))
 
 (def failures (atom []))
@@ -98,6 +98,8 @@
 (let [red (await-line "red shown" 15000)]
   (gate! (some? red) (str "the client showed its red buffer " (pr-str (mapv second @lines))))
   (when red
+    ;; Keep segel's cursor off the sampled grid.
+    (core/inject-pointer! 0.0 0.0)
     (pump! 300)
     (let [win (first (core/scene-windows))
           scale (nth (core/output-size) 2)
@@ -119,8 +121,11 @@
           (println "  window" (select-keys win [:x :y :w :h]) "shader" done-ms "ms, screenshot after" (- shot-at (first committed)) "ms")
           (gate! (and done-ms (> done-ms (+ 50 (- shot-at (first committed)))))
                  (str "the shader outlasts the screenshot (raise SYNCOBJ_ITERATIONS if not): " done-ms " ms"))
-          (gate! (= {:green 49} seen) (str "the buffer shows only once its acquire point signals: green, not red " (pr-str seen)))
-          (gate! (pos? waits) (str "segel waited on the GPU for the acquire point (:acquire-waits " waits ")")))))))
+          (gate! (= {:red 49} seen) (str "the old red buffer stays up until the new one's acquire point signals " (pr-str seen)))
+          (pump! 100)
+          (let [after (colours (shot! "after") win scale)]
+            (gate! (= {:green 49} after) (str "the green buffer shows once its point signals " (pr-str after))))
+          (gate! (pos? waits) (str "segel counted the held commit (:acquire-waits " waits ")")))))))
 
 (p/destroy client)
 (pump! 200)

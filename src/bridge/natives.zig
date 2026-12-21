@@ -5,7 +5,7 @@
 //!     boundary as an integer handle, never a raw C pointer.
 //!   - The compositor instance is one static global so snabb's GC scans its
 //!     writable segment without extra root registration.
-//!   - Zero Clojure callbacks execute inside C wlroots handlers; step! returns
+//!   - Zero Clojure callbacks execute inside protocol handlers; step! returns
 //!     queued events as a Clojure vector of maps cleanly on the main fiber.
 const std = @import("std");
 const sys = @import("sys");
@@ -15,7 +15,7 @@ const Value = api.value.Value;
 const E = api.err.Error;
 
 const limits = @import("../limits.zig");
-const comp_mod = @import("../hal/backend.zig").comp_mod;
+const comp_mod = @import("../hal/native_adapter.zig");
 const hal = @import("../hal/types.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
 const evdev_mod = @import("../input/evdev.zig");
@@ -290,10 +290,7 @@ fn popupStateF(args: []Value) E!Value {
 /// For tests (test/idle_mbt.clj).
 fn idleStateF(args: []Value) E!Value {
     try arity(args, 0, "idle-state");
-    var n: i64 = 0;
-    for (comp.inhibitors) |slot| {
-        if (slot.used) n += 1;
-    }
+    const n: i64 = @intCast(comp.nc.wl.idleInhibitorCount());
     return api.coll.mapFromKvs(&.{
         try kwV("inhibited"),  if (comp.idle_inhibited) Value.true else Value.false,
         try kwV("inhibitors"), Value.makeFix(n),
@@ -1039,7 +1036,7 @@ fn buildUiNode(tree: *ui_mod.UiTree, parent: i16, m: Value, depth: usize) E!void
 
 var measure_scale: f32 = 1.0;
 
-/// ui.zig's text measure: the run as gpu.zig will lay it out at the output's scale.
+/// ui.zig's text measure: the run as the renderer will lay it out at the output's scale.
 fn measureText(ctx: *anyopaque, text: []const u8, font_size: f32, bold: bool) f32 {
     const atlas: *@TypeOf(comp.gpu.atlas) = @ptrCast(@alignCast(ctx));
     const px: u16 = @intFromFloat(@max(8.0, @round(font_size * measure_scale)));

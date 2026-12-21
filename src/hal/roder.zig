@@ -21,14 +21,14 @@ pub fn socketPath(mode: types.BackendMode, env: ?[]const u8, outer_wayland: bool
     if (env) |path| return path;
     return switch (mode) {
         .auto => if (outer_wayland) "" else "/run/roder.sock",
-        .nested, .headless, .sim => "",
+        .headless, .sim => "",
     };
 }
 
 test "socketPath: only the login session falls back to /run/roder.sock" {
     const std = @import("std");
     // Every mode x RODER_SOCKET set/unset x outer Wayland display or not.
-    for ([_]types.BackendMode{ .auto, .nested, .headless, .sim }) |mode| {
+    for ([_]types.BackendMode{ .auto, .headless, .sim }) |mode| {
         for ([_]?[]const u8{ null, "/tmp/x/roder.sock" }) |env| {
             for ([_]bool{ false, true }) |outer| {
                 const got = socketPath(mode, env, outer);

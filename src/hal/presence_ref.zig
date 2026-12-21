@@ -2,7 +2,7 @@
 //! oracle of tests.zig's differential test. Not used by segel itself.
 //!
 //! Two pure rules behind protocols that report where a client is shown and
-//! whether someone is at the machine. compositor.zig applies them to wlroots.
+//! whether someone is at the machine. native_adapter.zig applies them.
 //!
 //! Outputs. A surface is on an output when the surface's box (layout
 //! coordinates) overlaps the output's layout box with positive area, and only

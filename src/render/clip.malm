@@ -1,7 +1,6 @@
 ;; The repaint region's boxes, in Malm (T503): segel's first Malm module.
 ;; build.zig compiles it with malm emit-module into the Zig module clip_malm,
-;; whose Box and Boxes render/clip.zig re-exports; the GL scissor (Clip)
-;; stays in Zig. render/clip_ref.zig keeps the hand-written Zig this
+;; whose Box and Boxes render/clip.zig re-exports. render/clip_ref.zig keeps the hand-written Zig this
 ;; replaced, the oracle of tests.zig's differential test.
 
 ;; A rect in physical pixels. :methods make box-empty and friends Zig

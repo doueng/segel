@@ -1,8 +1,7 @@
-//! What every compositor backend hands segel's runtime (main.zig,
+//! What the compositor hands segel's runtime (main.zig,
 //! bridge/natives.zig): its event queue, IPC payload slots and the plain
-//! views of outputs, windows and cursors that natives reads. hal/backend.zig
-//! picks the backend (wlroots, hal/compositor.zig, or the native stack,
-//! hal/native_adapter.zig); neither of these types names a C library.
+//! views of outputs, windows and cursors that natives reads. The
+//! compositor is hal/native_adapter.zig.
 
 const std = @import("std");
 const limits = @import("../limits.zig");
@@ -10,7 +9,6 @@ const ring_mod = @import("../ring.zig");
 
 pub const BackendMode = enum {
     auto,
-    nested,
     headless,
     /// Single-process deterministic simulation mode (Stage 2 of virke.sim).
     /// Zero GPU, DRM, or real Wayland display server; driven by SimCompositor.

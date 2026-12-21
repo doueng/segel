@@ -91,7 +91,7 @@ svg{width:100%;height:auto;display:block}svg text{font-family:system-ui,-apple-s
 </ul>
 
 <h2>Windows with their own decorations were drawn offset</h2>
-<p>GTK apps and Ghostty draw a shadow around their window, so their buffer is larger than their window geometry. segel's pointer input already mapped each tile to the geometry. The renderer instead drew the buffer from its own corner, so every such window showed about 30 px down and to the right of its tile, with its close button and the end of each line cut off. Clicks then landed off from what was shown. The renderer now places the geometry on the tile and clips the shadow. A unit test covers it, and a real-Ghostty check runs it in a nested segel inside a test display (test/nested_ghostty.bb). In that check, Ghostty's map-to-tiled was 9.9, 26.0 and 26.6 ms before, and 8.9, 14.8 and 3.9 ms after.</p>
+<p>GTK apps and Ghostty draw a shadow around their window, so their buffer is larger than their window geometry. segel's pointer input already mapped each tile to the geometry. The renderer instead drew the buffer from its own corner, so every such window showed about 30 px down and to the right of its tile, with its close button and the end of each line cut off. Clicks then landed off from what was shown. The renderer now places the geometry on the tile and clips the shadow. A unit test covers it, and a real-Ghostty check ran it in a nested segel, which went with the wlroots backend. In that check, Ghostty's map-to-tiled was 9.9, 26.0 and 26.6 ms before, and 8.9, 14.8 and 3.9 ms after.</p>
 
 <h2>What the properties found in the model</h2>
 <ol>

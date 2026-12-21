@@ -201,8 +201,8 @@ const Shelf = struct {
     }
 
     /// Upload the dirty rows through `gl`, a namespace with the GLES2 entry
-    /// points and enums by their C names: wlroots' translated c.zig, or the
-    /// native backend's native/egl_gles.zig `gl`.
+    /// points and enums by their C names
+    /// (native/egl_gles.zig's `gl`).
     fn sync(self: *Shelf, comptime gl: type, format: u32) void {
         const pixels = self.pixels orelse return;
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);

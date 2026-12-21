@@ -5,7 +5,7 @@
  * or Zed, so it never waits for its own GPU work before committing:
  *
  *   1. buffer A cleared red and finished, acquire point 1 signalled on the CPU;
- *   2. buffer B cleared red and finished, then painted green after a slow
+ *   2. buffer B cleared blue and finished, then painted green after a slow
  *      compute pass (ITERATIONS per invocation), committed at once with the
  *      GPU fence as acquire point 3.
  *
@@ -13,7 +13,7 @@
  * GL driver also attaches an implicit fence to the shared dma-buf, so B shows
  * green even in a compositor that ignores the acquire point; Vulkan's WSI
  * attaches none, and there the buffer showed half-drawn. The gate therefore
- * checks that segel issued the wait (its :acquire-waits counter).
+ * checks that A, the only red buffer, is still shown while the shader runs.
  *
  * Usage: syncobj_client [ITERATIONS]   (default 200000)
  * Prints one line per step on stdout, and waits for a line on stdin (go)
@@ -326,8 +326,9 @@ int main(int argc, char **argv) {
     if (!fgets(go, sizeof go, stdin)) die("stdin closed before go");
     wl_display_roundtrip(a.display);
 
-    /* 2. Buffer B: red, finished; then green by a slow shader, not waited for. */
+    /* 2. Buffer B: blue, finished; then green by a slow shader, not waited for. */
     glBindFramebuffer(GL_FRAMEBUFFER, a.b.fbo);
+    glClearColor(0, 0, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glFinish();
     glUseProgram(slow);

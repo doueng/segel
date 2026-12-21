@@ -5,7 +5,8 @@ A tiling Wayland compositor you configure and script in Clojure.
 ![Three terminals tiled by segel](docs/segel.webp)
 
 segel is one program: the compositor, its tab bars, notifications, launcher,
-window hints and clipboard history. It is written in Zig on wlroots, with
+window hints and clipboard history. It is written in Zig, down to
+its own Wayland server and display driver code, with
 [snabb](https://github.com/doueng/snabb), a small Clojure runtime, running
 inside it. Window layouts are Clojure data, your config is a Clojure file
 that reloads when you save it, and a socket takes Clojure forms, so you can
@@ -31,15 +32,13 @@ What makes it different:
 
 segel is young and built for one laptop: an Apple M1 MacBook Air under
 [Asahi Linux](https://asahilinux.org). It needs Linux on 64-bit ARM, as
-snabb does. It runs nested inside another Wayland session or headless, but
-its bare-metal mode has only been used on that one machine.
+snabb does. It runs headless anywhere, but its
+bare-metal mode has only been used on that one machine.
 
 ## Install
 
 You need [Zig 0.17.1](https://ziglang.org/download/), snabb's source and
-wlroots 0.20 with its usual companions (Wayland, libinput, xkbcommon,
-pixman, Mesa, FreeType, fontconfig, HarfBuzz, libjpeg-turbo, libdrm,
-D-Bus).
+Mesa (EGL, GLESv2, gbm).
 
     git clone https://github.com/doueng/snabb
     (cd snabb && ./deps.sh)      # PCRE2, SQLite and zlib sources, checksummed
@@ -52,7 +51,6 @@ up its own build shell.
 
 ## Use
 
-    build/segel --nested       # in a window inside your current session
     build/segel --headless     # off screen, for tests and scripts
     build/segel                # on a TTY, as your session
 

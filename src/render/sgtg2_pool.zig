@@ -19,7 +19,7 @@ pub const GL_TEXTURE_2D: u32 = 0x0DE1;
 pub const WatchHandle = ?*anyopaque;
 
 /// Backend-neutral file-descriptor readability watcher.
-/// Implemented via `wl_event_loop` in `compositor.zig` and Linux `epoll`
+/// Implemented via Linux `epoll`
 /// in `native_compositor.zig`, decoupling SGTG v2 completely from `wayland-server`.
 pub const FdWatcher = struct {
     ctx: ?*anyopaque = null,
@@ -27,7 +27,7 @@ pub const FdWatcher = struct {
     removeFd: *const fn (ctx: ?*anyopaque, fd: i32, handle: WatchHandle) void,
 };
 
-/// Optional GPU texture upload/delete hooks (GLES2 in `gpu.zig`, null in headless/native core).
+/// Optional GPU texture upload/delete hooks (GLES2 in `egl_gles.zig`, null in headless/native core).
 pub const TexOps = struct {
     uploadRgba: *const fn (width: u32, height: u32, pixels: [*]const u8) u32,
     deleteTex: *const fn (tex: u32) void,
@@ -454,7 +454,7 @@ pub const Sgtg2Pool = struct {
         }
     }
 
-    /// Upload any pending sealed-memfd images via `tex_ops` (GLES2 in `gpu.zig`,
+    /// Upload any pending sealed-memfd images via `tex_ops` (GLES2 in `egl_gles.zig`,
     /// no-op when `tex_ops` is null in headless/native core).
     pub fn uploadPendingImages(self: *Sgtg2Pool) void {
         self.frame_counter += 1;

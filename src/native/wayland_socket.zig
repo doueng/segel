@@ -11,6 +11,11 @@ const linux = std.os.linux;
 /// bare session; libwayland gives up at the same bound.
 pub const first: u32 = 1;
 pub const limit: u32 = 64;
+/// Test segels (headless, sim) claim from here up: Kaj and every
+/// program a session segel started keep its name after it goes and attach to
+/// whatever claims that name next, so a test segel on a session's old name
+/// would take the person's live Kaj panes.
+pub const first_test: u32 = 33;
 
 /// flock(2) operations; std.os.linux has no LOCK constants.
 pub const LOCK_EX: i32 = 2;
@@ -58,10 +63,15 @@ pub fn claim(dir: []const u8) !Claim {
 /// segel passes its predecessor's name: Kaj and every program started before the
 /// restart carry that WAYLAND_DISPLAY and can only reconnect to it.
 pub fn claimPreferring(dir: []const u8, preferred: ?[]const u8) !Claim {
-    if (preferred) |name| if (parseName(name)) |n| {
+    return claimFrom(dir, preferred, first);
+}
+
+/// As claimPreferring, trying names from wayland-`from` up.
+pub fn claimFrom(dir: []const u8, preferred: ?[]const u8, from: u32) !Claim {
+    if (preferred) |name| if (parseName(name)) |n| if (n >= from) {
         if (try tryAt(dir, n)) |c| return c;
     };
-    var n: u32 = first;
+    var n: u32 = from;
     while (n < limit) : (n += 1) {
         if (try tryAt(dir, n)) |c| return c;
     }
