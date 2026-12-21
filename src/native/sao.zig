@@ -9,8 +9,34 @@ const linux = std.os.linux;
 const dl = @import("draw_list.zig");
 const font = @import("../render/font.zig");
 const core = @import("sao_core_malm.zig");
+const types = @import("../hal/types.zig");
 
 pub const SaoState = core.SaoState;
+
+/// The biogate SAO socket a segel in MODE connects to: SEGEL_SAO_SOCKET (ENV) when
+/// set, else /run/biogate/sao.sock for the login-session compositor alone. The
+/// greeter never connects, since Touch ID prompts need a logged-in user. biogate
+/// hands its one SAO slot, with the trust phrase and every prompt, to the first
+/// live peer, so a test segel on that path whenever the session segel restarts
+/// would keep the user's prompts where nobody sees them.
+pub fn socketPath(mode: types.BackendMode, greeter: bool, env: ?[]const u8) ?[]const u8 {
+    if (greeter) return null;
+    if (env) |path| return path;
+    // Exhaustive, so a new mode must decide whether it is the user's session.
+    return switch (mode) {
+        .auto => "/run/biogate/sao.sock",
+        .nested, .headless, .sim => null,
+    };
+}
+
+test "regression: a headless or sim segel with no SEGEL_SAO_SOCKET stays off the live SAO socket" {
+    // Workers' headless segels used to fall back to /run/biogate/sao.sock and took the
+    // user's Touch ID prompts from the session segel every few seconds.
+    for (std.enums.values(types.BackendMode)) |mode| {
+        if (mode == .auto) continue;
+        try std.testing.expect(socketPath(mode, false, null) == null);
+    }
+}
 
 pub const SaoRisk = enum(u8) {
     normal = 0,

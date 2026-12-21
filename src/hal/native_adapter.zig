@@ -34,6 +34,7 @@ const evdev = @import("../input/evdev.zig");
 const keymap = @import("../input/keymap_malm.zig");
 const nc_mod = @import("native_compositor.zig");
 const dl = @import("../native/draw_list.zig");
+const sao_mod = @import("../native/sao.zig");
 const xcursor = @import("../native/xcursor.zig");
 const wl_server = @import("../native/wl_server.zig");
 const wayland_socket = @import("../native/wayland_socket.zig");
@@ -390,7 +391,7 @@ pub const Compositor = struct {
             .wayland_sock_path = sock_path,
             .render = if (native_options.native_gpu) .gpu else .soft,
             .text = false,
-            .sao_sock_path = if (!self.greeter) (sys.getenv("SEGEL_SAO_SOCKET") orelse "/run/biogate/sao.sock") else null,
+            .sao_sock_path = sao_mod.socketPath(mode, self.greeter, sys.getenv("SEGEL_SAO_SOCKET")),
         };
         switch (mode) {
             .headless, .sim => self.nc.initHeadless(cfg) catch |err| {
