@@ -1,9 +1,11 @@
-//! Zero-syscall BPF_F_MMAPABLE focus_map writer for j313_sched.
+//! BPF_F_MMAPABLE focus_map writer for j313_sched.
 //!
 //! Writes segel's compositor PID, focused Wayland client PID, and vblank
-//! deadline into /sys/fs/bpf/j313_sched/focus_map via 3 atomic stores (~15 ns)
-//! on the 60/120 Hz render thread. Degrades to a no-op if j313-schedd is not
-//! running and automatically attaches if j313-schedd starts later.
+//! deadline into j313-schedd's focus_map via 3 atomic stores (~15 ns) on the
+//! 60/120 Hz render thread, plus one poll(0) on the daemon's map socket.
+//! Degrades to a no-op if j313-schedd is not running and attaches when it
+//! starts. j313_handoff.zig is a byte-identical copy of the guix repo's
+//! desktop/build/j313-sched/src/handoff.zig (its checks.edn compares them).
 const std = @import("std");
 const linux = std.os.linux;
 
@@ -47,26 +49,7 @@ comptime {
     if (@offsetOf(FocusMap, "next_vblank_ns") != 24) @compileError("FocusMap.next_vblank_ns offset mismatch");
 }
 
-const BPF_OBJ_GET: u32 = 7;
-pub const focus_map_path: [*:0]const u8 = "/sys/fs/bpf/j313_sched/focus_map";
-
-const BpfObjAttr = extern struct {
-    pathname: u64 = 0,
-    bpf_fd: u32 = 0,
-    file_flags: u32 = 0,
-    path_fd: i32 = 0,
-    _pad: u32 = 0,
-};
-
-/// Opens the pinned map at `path` and returns its fd, or null when it is absent.
-pub const OpenFn = *const fn (path: [*:0]const u8) ?i32;
-
-fn bpfObjGet(path: [*:0]const u8) ?i32 {
-    var attr = BpfObjAttr{ .pathname = @intFromPtr(path) };
-    const rc = linux.syscall3(.bpf, BPF_OBJ_GET, @intFromPtr(&attr), @sizeOf(BpfObjAttr));
-    if (linux.errno(rc) != .SUCCESS) return null;
-    return @intCast(rc);
-}
+const handoff = @import("j313_handoff.zig");
 
 fn monoNs() u64 {
     var ts: linux.timespec = undefined;
@@ -75,9 +58,11 @@ fn monoNs() u64 {
 }
 
 pub const SchedFocus = struct {
-    fd: i32 = -1,
+    /// focus_map's fd, handed over by j313-schedd's map socket. The daemon's
+    /// connection closing is how a respawn shows, so no pin path or inode is
+    /// compared (a re-pinned map can reuse the old inode number).
+    maps: handoff.Client = .{ .want = handoff.Slot.focus_map.bit() },
     ptr: ?*volatile FocusMap = null,
-    last_probe_ns: u64 = 0,
     compositor_tgid: u32 = 0,
     focused_tgid: u32 = 0,
     focused_aux_tgid: u32 = 0,
@@ -85,71 +70,30 @@ pub const SchedFocus = struct {
     last_flags: u32 = 0,
     /// Headless and sim segels (tests) leave the live scheduler's focus_map alone.
     disabled: bool = false,
-    /// The pinned map; tests point these at a plain file in a temp directory.
-    map_path: [*:0]const u8 = focus_map_path,
-    open_fn: OpenFn = bpfObjGet,
-    /// The pin's identity when it was mapped. A restarted j313-schedd pins a new
-    /// map (a new bpffs inode) at the same path, and the old mapping stays
-    /// writable but unread, so this is the only way to see the switch.
-    pin_dev: u64 = 0,
-    pin_ino: u64 = 0,
-    last_check_ns: u64 = 0,
 
-    /// One statx a second, not one per frame at 60/120 Hz.
-    const recheck_ns: u64 = 1_000_000_000;
-    const probe_ns: u64 = 5_000_000_000;
-
-    const PinId = struct { dev: u64, ino: u64 };
-
-    fn pinId(path: [*:0]const u8) ?PinId {
-        var stx: linux.Statx = undefined;
-        const rc = linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &stx);
-        if (linux.errno(rc) != .SUCCESS) return null;
-        return .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino };
-    }
-
-    fn recent(now_ns: u64, since_ns: u64, window_ns: u64) bool {
-        return since_ns != 0 and now_ns >= since_ns and (now_ns - since_ns) < window_ns;
-    }
-
+    /// One poll(0) a frame while attached; a connect at most every probe
+    /// interval while j313-schedd is down.
     fn ensureMapped(self: *SchedFocus, now_ns: u64) void {
         if (self.disabled) return;
-        if (self.ptr != null) {
-            if (recent(now_ns, self.last_check_ns, recheck_ns)) return;
-            self.last_check_ns = now_ns;
-            if (pinId(self.map_path)) |id| {
-                if (id.dev == self.pin_dev and id.ino == self.pin_ino) return;
-            }
-            self.unmap();
-            // The pin moved under us, so look for its replacement now rather than in 5 s.
-            self.last_probe_ns = 0;
-        }
-        if (recent(now_ns, self.last_probe_ns, probe_ns)) return;
-        self.last_probe_ns = now_ns;
-
         if (self.compositor_tgid == 0) {
             const p = linux.getpid();
             if (p > 0) self.compositor_tgid = @intCast(p);
         }
-
-        // Stat before opening: a re-pin in between leaves an old id beside the new
-        // map, which the next recheck remaps once, instead of a new id on the old map.
-        const id = pinId(self.map_path) orelse return;
-        const fd = self.open_fn(self.map_path) orelse return;
-
-        const prot: u32 = 0x1 | 0x2; // PROT_READ | PROT_WRITE
-        const mrc = linux.mmap(null, page_size, @bitCast(prot), .{ .TYPE = .SHARED }, fd, 0);
-        if (linux.errno(mrc) != .SUCCESS) {
-            _ = linux.close(fd);
-            return;
+        switch (self.maps.refresh(now_ns)) {
+            .none => {},
+            .lost => self.unmap(),
+            // A run's fds replace whatever was mapped. Callers publish right after
+            // this, which republishes the whole focus state (compositor, focused
+            // and aux tgids) into the new run's zeroed map.
+            .attached, .new_generation => {
+                self.unmap();
+                const prot: u32 = 0x1 | 0x2; // PROT_READ | PROT_WRITE
+                const mrc = linux.mmap(null, page_size, @bitCast(prot), .{ .TYPE = .SHARED }, self.maps.fd(.focus_map), 0);
+                // Not mappable: drop the fds and try again after a probe interval.
+                if (linux.errno(mrc) != .SUCCESS) return self.maps.reset();
+                self.ptr = @ptrFromInt(mrc);
+            },
         }
-        self.fd = fd;
-        self.ptr = @ptrFromInt(mrc);
-        self.pin_dev = id.dev;
-        self.pin_ino = id.ino;
-        self.last_check_ns = now_ns;
-        // Callers publish right after this, which republishes the whole focus state
-        // (compositor, focused and aux tgids) into a freshly pinned, zeroed map.
     }
 
     pub fn setFocus(self: *SchedFocus, tgid: u32, aux_tgid: u32) void {
@@ -198,16 +142,13 @@ pub const SchedFocus = struct {
 
     pub fn deinit(self: *SchedFocus) void {
         self.unmap();
+        self.maps.reset();
     }
 
     fn unmap(self: *SchedFocus) void {
         if (self.ptr) |p| {
             _ = linux.munmap(@ptrCast(@volatileCast(p)), page_size);
             self.ptr = null;
-        }
-        if (self.fd >= 0) {
-            _ = linux.close(self.fd);
-            self.fd = -1;
         }
     }
 };
@@ -232,99 +173,106 @@ test "FocusMap ABI layout and seqlock publish" {
     try t.expectEqual(focus_flag_animating, page.flags);
 }
 
-test "SchedFocus degrades cleanly when focus_map is absent" {
-    // Never the live /sys/fs/bpf/j313_sched/focus_map: a path that cannot exist.
-    var sf = SchedFocus{ .map_path = "/nonexistent/segel-sched-focus/focus_map" };
-    defer sf.deinit();
-    sf.setFocus(1234, 0);
-    sf.publishFrame(120000, true);
-    try std.testing.expectEqual(@as(u32, 1234), sf.focused_tgid);
-    try std.testing.expectEqual(@as(u32, 120000), sf.last_refresh_mhz);
-}
-
-fn testOpenPlain(path: [*:0]const u8) ?i32 {
-    const rc = linux.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return null;
-    return @intCast(rc);
-}
-
-/// A fresh page-sized file at `path`: a new inode, as a re-pinned map is.
-fn testPin(path: [*:0]const u8) !void {
-    const rc = linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(rc) != .SUCCESS) return error.PinFailed;
-    const fd: i32 = @intCast(rc);
-    defer _ = linux.close(fd);
-    if (linux.errno(linux.ftruncate(fd, page_size)) != .SUCCESS) return error.PinFailed;
-}
-
-fn testRead(path: [*:0]const u8) !FocusMap {
-    const fd = testOpenPlain(path) orelse return error.ReadFailed;
-    defer _ = linux.close(fd);
-    var bytes: [@sizeOf(FocusMap)]u8 = undefined;
-    if (linux.pread(fd, &bytes, bytes.len, 0) != bytes.len) return error.ReadFailed;
-    return std.mem.bytesToValue(FocusMap, &bytes);
-}
-
-test "SchedFocus remaps a re-pinned or removed focus_map and republishes the focus" {
+// Map-following DST against a real handoff socket and real files.
+// Promise: whatever page segel writes is the live j313-schedd run's focus_map
+// (never a dead run's, even when the new run's map reuses the old inode); a
+// tick after attaching leaves that map holding segel's whole focus state; a
+// daemon exit unmaps at the next tick; a live daemon is reattached within one
+// probe interval.
+test "focus_map writes follow j313-schedd respawns and republish the focus (seeded DST on a real handoff socket)" {
     const t = std.testing;
-    var dir_buf: [96]u8 = undefined;
-    var map_buf: [128]u8 = undefined;
-    var next_buf: [128]u8 = undefined;
+    const Fake = handoff.testing.FakeDaemon;
     const pid: u32 = @intCast(linux.getpid());
-    const dir_s = try std.fmt.bufPrint(&dir_buf, "/tmp/segel-sched-focus-{d}-{d}\x00", .{ pid, monoNs() });
-    const dir: [*:0]const u8 = @ptrCast(dir_s.ptr);
-    const map: [*:0]const u8 = @ptrCast((try std.fmt.bufPrint(&map_buf, "{s}/focus_map\x00", .{dir_s[0 .. dir_s.len - 1]})).ptr);
-    const next: [*:0]const u8 = @ptrCast((try std.fmt.bufPrint(&next_buf, "{s}/focus_map.next\x00", .{dir_s[0 .. dir_s.len - 1]})).ptr);
-    if (linux.errno(linux.mkdir(dir, 0o700)) != .SUCCESS) return error.MkdirFailed;
-    defer {
-        _ = linux.unlink(map);
-        _ = linux.unlink(next);
-        _ = linux.rmdir(dir);
+    var reach_respawn_followed: usize = 0;
+    var reach_same_identity_followed: usize = 0;
+    var reach_exit_unmapped: usize = 0;
+    var seed: u64 = 0;
+    while (seed < 64) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(seed);
+        errdefer std.debug.print("failing seed {d}\n", .{seed});
+        const r = prng.random();
+        var d: Fake = .{};
+        try d.init("segel-sched-focus", seed);
+        defer d.deinit();
+        if (r.boolean()) d.startFresh();
+        var sf = SchedFocus{};
+        sf.maps.path = &d.sock;
+        sf.maps.wait_ms = 0;
+        defer sf.deinit();
+        // Swarm: per-seed weights over {fresh respawn, same-identity respawn, exit, pump, advance,
+        // setFocus tick, publishFrame tick}.
+        var w: [7]u32 = undefined;
+        for (&w) |*x| x.* = r.uintLessThan(u32, 6);
+        w[3] += 1;
+        w[6] += 1;
+        const steps = ([_]u32{ 4, 40, 300 })[r.uintLessThan(usize, 3)];
+        var now: u64 = 1_000_000_000;
+        var mapped_gen: u64 = 0;
+        var restarted_since: enum { no, fresh, same } = .no;
+        var step: u32 = 0;
+        while (step < steps) : (step += 1) {
+            var pick = r.uintLessThan(u32, blk: {
+                var s: u32 = 0;
+                for (w) |x| s += x;
+                break :blk s;
+            });
+            var op: usize = 0;
+            while (pick >= w[op]) : (op += 1) pick -= w[op];
+            switch (op) {
+                0, 1 => {
+                    d.stop(r.boolean());
+                    if (op == 1) d.startSameIdentity() else d.startFresh();
+                    restarted_since = if (op == 1) .same else .fresh;
+                },
+                2 => d.stop(r.boolean()),
+                3 => d.pump(),
+                4 => now += ([_]u64{ 0, 16_666_666, 1_000_000_000, 4_999_999_999, 5_000_000_000, 10_000_000_000 })[r.uintLessThan(usize, 6)],
+                else => {
+                    const was_mapped = sf.ptr != null;
+                    if (op == 5)
+                        sf.setFocusAt(r.uintLessThan(u32, 1 << 22), r.uintLessThan(u32, 3), now)
+                    else
+                        sf.publishFrameAt(([_]u32{ 0, 60000, 120000 })[r.uintLessThan(usize, 3)], r.boolean(), now);
+                    if (sf.ptr) |p| {
+                        // Safety: the mapped page is the live run's focus_map.
+                        try t.expect(d.up());
+                        try t.expectEqual(d.generation, sf.maps.generation);
+                        const page: [*]const volatile u8 = @ptrCast(p);
+                        var g: u64 = 0;
+                        for (std.mem.asBytes(&g), 0..) |*b, i| b.* = page[handoff.testing.marker_off + i];
+                        try t.expectEqual(d.generation, g);
+                        // Republish: the live map holds the whole focus state.
+                        var bytes: [@sizeOf(FocusMap)]u8 = undefined;
+                        try t.expectEqual(bytes.len, linux.pread(d.liveFd(.focus_map), &bytes, bytes.len, 0));
+                        const live = std.mem.bytesToValue(FocusMap, &bytes);
+                        try t.expect(live.seq != 0 and live.seq % 2 == 0);
+                        try t.expectEqual(pid, live.compositor_tgid);
+                        try t.expectEqual(sf.focused_tgid, live.focused_tgid);
+                        try t.expectEqual(sf.focused_aux_tgid, live.focused_aux_tgid);
+                        try t.expectEqual(sf.last_refresh_mhz, live.refresh_mhz);
+                        try t.expectEqual(sf.last_flags, live.flags);
+                        if (sf.maps.generation != mapped_gen) {
+                            switch (restarted_since) {
+                                .fresh => reach_respawn_followed += 1,
+                                .same => reach_same_identity_followed += 1,
+                                .no => {},
+                            }
+                            restarted_since = .no;
+                            mapped_gen = sf.maps.generation;
+                        }
+                    } else {
+                        for (sf.maps.fds) |f| try t.expectEqual(@as(i32, -1), f);
+                        if (was_mapped) reach_exit_unmapped += 1;
+                        // Bounded latency: a live daemon is retried within one probe.
+                        const c = &sf.maps;
+                        if (d.up()) try t.expect(c.pending or (c.last_probe_ns != null and now - c.last_probe_ns.? < c.probe_ns));
+                    }
+                },
+            }
+        }
     }
-
-    try testPin(map);
-    var sf = SchedFocus{ .map_path = map, .open_fn = testOpenPlain };
-    defer sf.deinit();
-    var now: u64 = 1_000_000_000;
-    sf.setFocusAt(4242, 77, now);
-    try t.expect(sf.ptr != null);
-    const first = try testRead(map);
-    try t.expectEqual(@as(u32, 4242), first.focused_tgid);
-    try t.expectEqual(@as(u32, 77), first.focused_aux_tgid);
-    try t.expectEqual(pid, first.compositor_tgid);
-
-    // j313-schedd restarts: a new map is pinned over the old path.
-    try testPin(next);
-    if (linux.errno(linux.rename(next, map)) != .SUCCESS) return error.RenameFailed;
-
-    // Inside the recheck interval the frame path skips the statx, so the switch waits.
-    now += 100_000_000;
-    sf.publishFrameAt(120000, false, now);
-    try t.expectEqual(@as(u32, 0), (try testRead(map)).seq);
-
-    // Past it, segel drops the orphaned map and publishes the focus into the new one.
-    now += 5_000_000_000;
-    sf.publishFrameAt(120000, true, now);
-    const second = try testRead(map);
-    try t.expect(second.seq != 0 and second.seq % 2 == 0);
-    try t.expectEqual(pid, second.compositor_tgid);
-    try t.expectEqual(@as(u32, 4242), second.focused_tgid);
-    try t.expectEqual(@as(u32, 77), second.focused_aux_tgid);
-    try t.expectEqual(@as(u32, 120000), second.refresh_mhz);
-    try t.expectEqual(focus_flag_animating, second.flags);
-
-    // j313-schedd stops: the pin is gone, so segel unmaps and closes it.
-    _ = linux.unlink(map);
-    now += 5_000_000_000;
-    sf.publishFrameAt(120000, false, now);
-    try t.expect(sf.ptr == null);
-    try t.expectEqual(@as(i32, -1), sf.fd);
-
-    // And attaches again once a map is pinned once more.
-    try testPin(map);
-    now += 6_000_000_000;
-    sf.setFocusAt(5151, 0, now);
-    const third = try testRead(map);
-    try t.expectEqual(pid, third.compositor_tgid);
-    try t.expectEqual(@as(u32, 5151), third.focused_tgid);
+    // Reach: respawns of both kinds were followed, exits unmapped.
+    try t.expect(reach_respawn_followed > 0);
+    try t.expect(reach_same_identity_followed > 0);
+    try t.expect(reach_exit_unmapped > 0);
 }
