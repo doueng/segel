@@ -66,7 +66,8 @@
                               "XDG_STATE_HOME" (str dir "/state")
                               "RODER_SOCKET" (str dir "/roder.sock")
                               "CLICK_TARGETS" (pr-str ts)
-                              "CHROME_OUT" dir "CHROME_PROFILE_ROOT" profile-root}}
+                              "CHROME_OUT" dir "CHROME_PROFILE_ROOT" profile-root
+                              "CHROME_XDG_RUNTIME_DIR" (or (System/getenv "XDG_RUNTIME_DIR") "")}}
                  "timeout" "150" segel-bin "--headless-eval" (str "(load-file " (pr-str scenario) ")"))
       facts (let [f (str dir "/facts.edn")] (when (fs/exists? f) (edn/read-string (slurp f))))
       wl (let [f (str dir "/chrome.err")] (if (fs/exists? f) (slurp f) ""))

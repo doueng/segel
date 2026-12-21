@@ -36,7 +36,15 @@
       (doseq [ev (core/step! 2)] (vm/handle-event! ev))
       (or (pred) (if (< (System/currentTimeMillis) d) (recur) false)))))
 
-(def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path) "DISPLAY" ""})
+;; segel runs in a scratch XDG_RUNTIME_DIR (the .bb's), but flatpak must see
+;; the session's: it records the sandbox in $XDG_RUNTIME_DIR/.flatpak, where
+;; the session's flatpak-portal looks it up when Chrome's preload zygote calls
+;; Spawn. Under the scratch dir the portal cannot find the requesting pid and
+;; Chrome never maps a window. So Chrome gets the session dir and segel's
+;; socket as an absolute WAYLAND_DISPLAY.
+(def env {"WAYLAND_DISPLAY" (str (System/getenv "XDG_RUNTIME_DIR") "/" (core/socket-name))
+          "XDG_RUNTIME_DIR" (System/getenv "CHROME_XDG_RUNTIME_DIR")
+          "SEGEL_SOCKET" (core/ipc-path) "DISPLAY" ""})
 (def profile (str (System/getenv "CHROME_PROFILE_ROOT") "/segel-click-e2e-" (System/currentTimeMillis)))
 (fs/create-dirs (str profile "/Default"))
 
