@@ -54,7 +54,8 @@
 #      release and no popup grab outlives its menu
 #  16. Layer-shell surfaces (test/layer_e2e.bb): slurp's full-screen overlay is
 #      configured, drawn over the screen and gone after, and a drag reaches it,
-#      so it prints the region (SKIPPED without slurp); 2g runs it on native_full,
+#      so it prints the region, and to a later picker that took an earlier one's
+#      client slot and surface id (SKIPPED without slurp); 2g runs it on native_full,
 #      where Escape must also reach slurp, which holds the keyboard
 #  17. Unified memory (test/unified_mem_e2e.clj): smart-gaps direct scanout, partial
 #      damage tracking, suspended hidden windows and wallpaper CPU buffer cleanup
@@ -306,7 +307,7 @@ chrome_omnibox_rc=$?
 set -e
 if [ "$chrome_omnibox_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_omnibox_rc" -ne 0 ]; then exit "$chrome_omnibox_rc"; fi
 
-echo "== 2g. Layer-shell surfaces on native_full: slurp's overlay draws, a drag and Escape reach it (test/layer_e2e.bb)"
+echo "== 2g. Layer-shell surfaces on native_full: slurp's overlay draws, a drag and Escape reach it, and a later picker in an earlier one's slot (test/layer_e2e.bb)"
 run_in_env env SEGEL_BIN="$NF_DIR/gpu-true/segel" snabb test/layer_e2e.bb
 
 echo "== 3. Clojure unit, layout, FTS5 & compat tests"

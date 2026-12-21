@@ -63,7 +63,7 @@
   (when-not (fs/exists? facts-file)
     (println (:out r) (:err r))
     (System/exit 1))
-  (let [{:keys [before during after exit out err esc-alive esc-exit esc-err]} (edn/read-string (slurp facts-file))
+  (let [{:keys [before during after exit out err esc-alive esc-exit esc-err again-exit again-out]} (edn/read-string (slurp facts-file))
         [b d a] (map read-ppm [before during after])
         ;; A point seven eighths down and across, away from the drag and
         ;; from the cursor (which segel-native draws into screenshots) at the
@@ -78,7 +78,10 @@
     (gate! (some? (re-matches #"100,100 20[01]x11[01]\s*" (str out))) "the drag reaches slurp: it prints the region dragged")
     (when keys?
       (println "  escape: exit" esc-exit (str/trim (str esc-err)))
-      (gate! (and (not esc-alive) (= 1 esc-exit)) "slurp holds the keyboard: Escape cancels it")))
+      (gate! (and (not esc-alive) (= 1 esc-exit)) "slurp holds the keyboard: Escape cancels it"))
+    (println "  again:" (pr-str again-out) "exit" again-exit)
+    (gate! (and (= 0 again-exit) (some? (re-matches #"400,300 10[01]x5[01]\s*" (str again-out))))
+           "a later picker, in an earlier one's client slot and surface id, gets the pointer: it prints its drag"))
   (if (empty? @failures)
     (do (println "layer e2e passed") (fs/delete-tree dir))
     (do (println "layer e2e FAILED; kept" dir) (System/exit 1))))

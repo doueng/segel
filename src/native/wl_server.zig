@@ -583,6 +583,10 @@ pub const Surface = struct {
     out_mask: u8 = 0,
     /// A frame callback held while the surface is hidden (sent once shown).
     held_frame_cb: u32 = 0,
+    /// Unique for the server's life (0 never): a new client reuses a dead
+    /// one's slot and wl_surface ids, so (client, id) alone cannot tell the
+    /// surface the pointer entered from the one now under it.
+    uid: u64 = 0,
 };
 
 pub const Subsurface = struct {
@@ -1583,6 +1587,8 @@ pub const PhoenixSnapshot = extern struct {
 pub const NativeWaylandServer = struct {
     listen_fd: i32 = -1,
     next_serial: u32 = 1,
+    /// The next Surface.uid.
+    next_surface_uid: u64 = 1,
     output_w: i32 = 2560,
     output_h: i32 = 1600,
     output_scale: i32 = 2,
@@ -3571,6 +3577,12 @@ pub const NativeWaylandServer = struct {
         return false;
     }
 
+    /// The uid of surface `id` of client `ci`, 0 when it has none.
+    pub fn surfaceUid(self: *NativeWaylandServer, ci: usize, id: u32) u64 {
+        const si = self.surfaceIdxFor(ci, id) orelse return 0;
+        return if (si < self.surfaces.len) self.surfaces[si].uid else 0;
+    }
+
     /// Surface `id` of client `ci`, as a surfaces index.
     pub fn surfaceIdxFor(self: *NativeWaylandServer, ci: usize, id: u32) ?u16 {
         if (ci >= MAX_CLIENTS or !self.clients[ci].used) return null;
@@ -3961,7 +3973,8 @@ pub const NativeWaylandServer = struct {
                     const sid = readU32(body, &pos) orelse return;
                     for (&self.surfaces, 0..) |*s, si| {
                         if (!s.used) {
-                            s.* = .{ .used = true, .client_idx = @intCast(ci), .obj_id = sid };
+                            s.* = .{ .used = true, .client_idx = @intCast(ci), .obj_id = sid, .uid = self.next_surface_uid };
+                            self.next_surface_uid += 1;
                             _ = cl.addObj(sid, .surface, obj_ver, @intCast(si));
                             break;
                         }

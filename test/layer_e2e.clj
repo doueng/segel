@@ -66,7 +66,27 @@
 (when esc-alive (p/destroy esc-proc))
 (def esc (deref esc-proc 2000 nil))
 (pump! 200)
+;; A picker after others exit takes their client slot and wl_surface id:
+;; it must still get wl_pointer.enter before motion, or slurp crashes on
+;; the output it records on enter.
+(def again-proc (p/process [slurp-bin] {:in "" :out :string :err :string
+                                        :extra-env {"WAYLAND_DISPLAY" (core/socket-name)}}))
+(pump! 800)
+(core/inject-pointer! 400.0 300.0)
+(pump! 50)
+(core/inject-button! 272 true)
+(pump! 40)
+(doseq [i (range 1 6)]
+  (core/inject-pointer! (+ 400.0 (* i 20.0)) (+ 300.0 (* i 10.0)))
+  (pump! 30))
+(core/inject-button! 272 false)
+(let [deadline (+ (System/currentTimeMillis) 5000)]
+  (while (and (p/alive? again-proc) (< (System/currentTimeMillis) deadline)) (pump! 50)))
+(when (p/alive? again-proc) (p/destroy again-proc))
+(def again (deref again-proc 2000 nil))
+(pump! 200)
 (spit (str out-dir "/facts.edn")
       (pr-str {:before before :during during :after after :exit (:exit r) :out (:out r) :err (:err r)
                :esc-alive esc-alive :esc-exit (:exit esc) :esc-err (:err esc)
+               :again-exit (:exit again) :again-out (:out again)
                :output (core/output-size)}))

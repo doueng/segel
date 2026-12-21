@@ -260,6 +260,9 @@ pub const Compositor = struct {
     /// The client and surface under the pointer (wl_pointer focus).
     ptr_client: ?usize = null,
     ptr_surface: u32 = 0,
+    /// Its wl_server Surface.uid: a client that took a dead one's slot and
+    /// surface id (a second slurp) is a new surface and gets its enter.
+    ptr_uid: u64 = 0,
     ptr_win: u64 = 0,
     /// Where the pointer surface's top-left is, logical (a popup or subsurface
     /// sits off its window's).
@@ -1914,13 +1917,16 @@ pub const Compositor = struct {
         self.ptr_ox = ox;
         self.ptr_oy = oy;
         if (sid == 0) client = null;
-        if (client != self.ptr_client or sid != self.ptr_surface) {
-            if (self.ptr_client) |old| {
+        const uid: u64 = if (client) |ci| wl.surfaceUid(ci, sid) else 0;
+        if (client != self.ptr_client or sid != self.ptr_surface or uid != self.ptr_uid) {
+            // No leave once the entered surface is gone, nor to whoever took its slot and id.
+            if (self.ptr_client) |old| if (wl.surfaceUid(old, self.ptr_surface) == self.ptr_uid) {
                 wl.sendPointerLeave(old, self.ptr_surface);
                 wl.sendPointerFrame(old);
-            }
+            };
             self.ptr_client = client;
             self.ptr_surface = sid;
+            self.ptr_uid = uid;
             self.ptr_win = win;
             if (client) |ci| wl.sendPointerEnter(ci, sid, sx, sy);
         } else if (client) |ci| {
