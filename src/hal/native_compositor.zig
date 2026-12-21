@@ -1469,7 +1469,7 @@ pub const NativeCompositor = struct {
             if (!tl.used) continue;
             const win_id: u64 = @intCast(ti + 1);
             const surf_obj_id: u32 = if (tl.surface_idx < self.wl.surfaces.len) self.wl.surfaces[tl.surface_idx].obj_id else 0;
-            self.sgtg2.bindWindow(win_id, surf_obj_id, tl.title());
+            self.sgtg2.bindWindow(win_id, sgtg2_pool.surfaceKey(self.wl.clients[tl.client_idx].pid, surf_obj_id), tl.title());
             wins[count] = .{
                 .win_id = win_id,
                 .x = out_box.x,

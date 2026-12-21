@@ -39,6 +39,7 @@ const xcursor = @import("../native/xcursor.zig");
 const wl_server = @import("../native/wl_server.zig");
 const wayland_socket = @import("../native/wayland_socket.zig");
 const sgtg2 = @import("sgtg2");
+const sgtg2_pool = @import("../render/sgtg2_pool.zig");
 const native_options = @import("native_options");
 
 pub const BackendMode = types.BackendMode;
@@ -553,10 +554,10 @@ pub const Compositor = struct {
     fn bindSgtg2(self: *Compositor) void {
         for (&self.windows) |*w| {
             if (!w.used) continue;
-            const sid = self.surfaceObjId(w);
-            if (w.tag_len > 0) self.nc.sgtg2.bindWindow(w.id, sid, w.tagSlice());
-            if (w.title_len > 0) self.nc.sgtg2.bindWindow(w.id, sid, w.titleSlice());
-            if (w.tag_len == 0 and w.title_len == 0) self.nc.sgtg2.bindWindow(w.id, sid, "");
+            const key = self.surfaceKey(w);
+            if (w.tag_len > 0) self.nc.sgtg2.bindWindow(w.id, key, w.tagSlice());
+            if (w.title_len > 0) self.nc.sgtg2.bindWindow(w.id, key, w.titleSlice());
+            if (w.tag_len == 0 and w.title_len == 0) self.nc.sgtg2.bindWindow(w.id, key, "");
         }
         self.scheduleAllOutputs();
     }
@@ -690,6 +691,10 @@ pub const Compositor = struct {
         return self.nc.wl.surfaces[tl.surface_idx].obj_id;
     }
 
+    fn surfaceKey(self: *Compositor, w: *const Window) u64 {
+        return sgtg2_pool.surfaceKey(self.nc.wl.clients[w.client_idx].pid, self.surfaceObjId(w));
+    }
+
     fn push(self: *Compositor, kind: EventKind, id: u64, text: []const u8, extra: []const u8) void {
         var ev = Event{ .kind = kind, .id = id };
         ev.setText(text);
@@ -726,14 +731,14 @@ pub const Compositor = struct {
         for (&self.windows) |*w| {
             if (!w.used) continue;
             const tl = self.toplevelOf(w) orelse continue;
-            const sid = self.surfaceObjId(w);
+            const key = self.surfaceKey(w);
             if (copyInto(&w.app_id, &w.app_id_len, tl.appId()) and w.announced) self.push(.window_class, w.id, w.appIdSlice(), "");
             if (copyInto(&w.title, &w.title_len, tl.title())) {
-                self.nc.sgtg2.bindWindow(w.id, sid, w.titleSlice());
+                self.nc.sgtg2.bindWindow(w.id, key, w.titleSlice());
                 if (w.announced) self.push(.window_title, w.id, w.titleSlice(), "");
             }
             if (copyInto(&w.tag, &w.tag_len, tl.tag())) {
-                self.nc.sgtg2.bindWindow(w.id, sid, w.tagSlice());
+                self.nc.sgtg2.bindWindow(w.id, key, w.tagSlice());
                 if (w.announced) self.push(.window_tag, w.id, w.tagSlice(), "");
             }
             if (!w.announced and (tl.initial_committed or tl.configured)) {

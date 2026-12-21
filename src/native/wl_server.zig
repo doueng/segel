@@ -1283,7 +1283,7 @@ pub const GlobalId = struct {
 
 const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
 
-fn peerPid(fd: i32) u32 {
+pub fn peerPid(fd: i32) u32 {
     var cred: Ucred = undefined;
     var len: linux.socklen_t = @sizeOf(Ucred);
     const rc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len);

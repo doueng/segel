@@ -10115,3 +10115,156 @@ test "wayland-N claim: dead sockets and stale locks are reused, live or locked n
     try std.testing.expect(reach.records_kept > 0);
     try std.testing.expect(reach.records_refused > 0);
 }
+
+test "property: an attached SGTG v2 surface stays on its own window, at its latest size, while other apps' windows open, retitle and close (T733)" {
+    // Promise: a Kaj pane keeps showing its program's surface through resizes,
+    // whatever other windows do; no other window ever shows it. Oracle (model):
+    // which window each surface belongs to, and the size last published on it.
+    // Wayland ids are per connection, so other processes' windows here reuse
+    // the panes' wl_surface ids, as a second Kaj's or Chrome's do.
+    const linux = std.os.linux;
+    const sgtg2 = @import("sgtg2");
+    const sgtg2_pool = @import("render/sgtg2_pool.zig");
+    const cfg = TestCfg.init("sgtg2-bind", "SEGEL_SGTG2_BIND_SEED", 0x733, "SEGEL_SGTG2_BIND_CASES", 200);
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rnd = prng.random();
+    const gpa = std.testing.allocator;
+    const pool = try gpa.create(sgtg2_pool.Sgtg2Pool);
+    defer gpa.destroy(pool);
+    const me: u32 = @intCast(linux.getpid());
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/segel-sgtg2-bind-{d}.sock", .{me});
+
+    const PANES = 3;
+    const WINS = 7; // the panes' windows, then other processes'
+    var slab_fds: [PANES]i32 = undefined;
+    var wakes: [PANES]i32 = undefined;
+    var slabs: [PANES]*sgtg2.Sgtg2Slab = undefined;
+    for (0..PANES) |i| {
+        slab_fds[i] = try sgtg2.createSealedMemfd("bind-slab", @sizeOf(sgtg2.Sgtg2Slab));
+        wakes[i] = try sgtg2.createWakeEventfd();
+        slabs[i] = try sgtg2.mmapSlabReadWrite(slab_fds[i]);
+    }
+    defer for (0..PANES) |i| {
+        sgtg2.munmapSlab(slabs[i]);
+        _ = linux.close(slab_fds[i]);
+        _ = linux.close(wakes[i]);
+    };
+
+    // TAG is null for a window that set none: only its surface id binds it.
+    const Win = struct {
+        id: u64 = 0,
+        key: u64 = 0,
+        tag: ?[]const u8 = null,
+        title: []const u8 = "",
+        fn bind(w: @This(), p: *sgtg2_pool.Sgtg2Pool) void {
+            if (w.id == 0) return;
+            p.bindWindow(w.id, w.key, w.tag orelse "");
+            p.bindWindow(w.id, w.key, w.title);
+        }
+    };
+    const tags = [PANES][]const u8{ "kaj-pane-1", "kaj-pane-2", "kaj-pane-3" };
+    // Not a pane's tag: a title equal to one binds on purpose.
+    const titles = [_][]const u8{ "", "tern", "kaj-pane-", "kaj-pane-1048576", "\u{e5}\u{e4}\u{f6}" };
+    const other_pids = [_]u32{ 0, 1, me - 1, me + 1 }; // 0: the kernel gave none
+    const sizes = [_]u16{ 1, 2, 39, 80, 208, sgtg2.MAX_CELLS / 80 };
+    const Op = enum { open_pane, open_other, retitle, close, attach, detach, resize };
+    var reach: struct { stolen_id: usize = 0, resized: usize = 0, by_id: usize = 0, late_window: usize = 0 } = .{};
+    var next_id: u64 = 1;
+    for (0..cfg.cases) |case| {
+        errdefer cfg.noteFail(case);
+        pool.* = .{};
+        pool.initAtPath(path, null, null);
+        defer pool.deinit();
+        const sock: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+        defer _ = linux.close(sock);
+        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+        @memcpy(addr.path[0..path.len], path);
+        try std.testing.expectEqual(@as(usize, 0), linux.connect(sock, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
+        var writers: [PANES]sgtg2.SlabWriter = undefined;
+        for (&writers, slabs, 1..) |*w, s, sid| w.* = sgtg2.SlabWriter.init(s, sid);
+        var wins: [WINS]Win = @splat(.{});
+        var attached: [PANES]bool = @splat(false);
+        var size: [PANES]?[2]u16 = @splat(null);
+        const tagged = rnd.boolean();
+        // Swarm: each case draws its ops' weights, some of them 0.
+        var weights: [std.enums.values(Op).len]u32 = undefined;
+        for (&weights) |*w| w.* = if (rnd.uintLessThan(u8, 4) == 0) 0 else rnd.intRangeAtMost(u32, 1, 10);
+        weights[@intFromEnum(Op.open_pane)] |= 1;
+        weights[@intFromEnum(Op.attach)] |= 1;
+        const steps = ([_]usize{ 4, 20, 100 })[rnd.uintLessThan(usize, 3)];
+        for (0..steps) |_| {
+            const k = rnd.uintLessThan(usize, PANES);
+            const any = rnd.uintLessThan(usize, WINS);
+            switch (@as(Op, @enumFromInt(rnd.weightedIndex(u32, &weights)))) {
+                .open_pane => if (wins[k].id == 0) {
+                    if (attached[k]) reach.late_window += 1;
+                    wins[k] = .{ .id = next_id, .key = sgtg2_pool.surfaceKey(me, @intCast(11 + k)), .tag = if (tagged) tags[k] else null, .title = titles[rnd.uintLessThan(usize, titles.len)] };
+                    next_id += 1;
+                    wins[k].bind(pool);
+                },
+                .open_other => {
+                    const o = rnd.intRangeLessThan(usize, PANES, WINS);
+                    if (wins[o].id == 0) {
+                        const obj = rnd.uintLessThan(usize, PANES);
+                        if (attached[obj] and wins[obj].id != 0) reach.stolen_id += 1;
+                        wins[o] = .{ .id = next_id, .key = sgtg2_pool.surfaceKey(other_pids[rnd.uintLessThan(usize, other_pids.len)], @intCast(11 + obj)), .title = titles[rnd.uintLessThan(usize, titles.len)] };
+                        next_id += 1;
+                        wins[o].bind(pool);
+                    }
+                },
+                .retitle => {
+                    wins[any].title = titles[rnd.uintLessThan(usize, titles.len)];
+                    wins[any].bind(pool);
+                },
+                .close => {
+                    if (wins[any].id != 0) pool.removeWindow(wins[any].id);
+                    wins[any] = .{};
+                },
+                .attach => { // again, too: Kaj re-attaches a pane when its window maps
+                    var p: sgtg2.AttachSurfacePayload = .{ .surface_id = k + 1, .wl_surface_id = @intCast(11 + k) };
+                    @memcpy(p.tag[0..tags[k].len], tags[k]);
+                    try sgtg2.sendMsgWithFds(sock, .{ .opcode = @intFromEnum(sgtg2.KajOp.attach_surface) }, std.mem.asBytes(&p), &.{ slab_fds[k], wakes[k] });
+                    attached[k] = true;
+                },
+                .detach => {
+                    const p: sgtg2.DetachSurfacePayload = .{ .surface_id = k + 1 };
+                    try sgtg2.sendMsgWithFds(sock, .{ .opcode = @intFromEnum(sgtg2.KajOp.detach_surface) }, std.mem.asBytes(&p), &.{});
+                    attached[k] = false;
+                },
+                .resize => {
+                    const rows = sizes[rnd.uintLessThan(usize, sizes.len)];
+                    const cols: u16 = @min(sizes[rnd.uintLessThan(usize, sizes.len)], sgtg2.MAX_CELLS / rows);
+                    const slot = writers[k].beginFrame();
+                    slot.meta.rows = rows;
+                    slot.meta.cols = cols;
+                    slot.meta.flags = sgtg2.FLAG_READY | sgtg2.FLAG_FULL_DAMAGE;
+                    _ = writers[k].commitFrame();
+                    sgtg2.signalWake(wakes[k]);
+                    if (attached[k] and wins[k].id != 0 and size[k] != null) reach.resized += 1;
+                    size[k] = .{ rows, cols };
+                },
+            }
+            // The compositor's step: a new or unbound surface looks at every window.
+            _ = pool.step();
+            if (pool.takeTopologyChanged() or pool.hasUnboundSurface()) for (wins) |w| w.bind(pool);
+
+            for (wins, 0..) |w, i| {
+                if (w.id == 0) continue;
+                const got = pool.snapshotFor(w.id);
+                if (i < PANES and attached[i] and size[i] != null) {
+                    const g = got orelse return error.PaneLostItsSurface;
+                    try std.testing.expectEqual(@as(u64, i + 1), g.surface_id);
+                    try std.testing.expectEqual(size[i].?, [2]u16{ g.res.meta.rows, g.res.meta.cols });
+                    if (!tagged) reach.by_id += 1;
+                } else if (got != null) return error.WindowShowsAnothersSurface;
+            }
+        }
+    }
+    // Reach: another process's window reused a live pane's id, a live pane
+    // resized, an untagged pane bound by id, a window came after its surface.
+    try std.testing.expect(reach.stolen_id > cfg.cases / 4);
+    try std.testing.expect(reach.resized > cfg.cases / 4);
+    try std.testing.expect(reach.by_id > cfg.cases / 4);
+    try std.testing.expect(reach.late_window > cfg.cases / 20);
+}

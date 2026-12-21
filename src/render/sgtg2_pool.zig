@@ -11,6 +11,7 @@ const sys = @import("sys");
 const sgtg2 = @import("sgtg2");
 const limits = @import("../limits.zig");
 const core = @import("sgtg2_core.zig");
+const peerPid = @import("../native/wl_server.zig").peerPid;
 
 pub const MAX_CLIENTS: usize = 32;
 pub const GL_TEXTURE_2D: u32 = 0x0DE1;
@@ -40,11 +41,19 @@ const env_c = if (builtin.link_libc) struct {
     }
 };
 
+/// A wl_surface named across clients: every Wayland connection numbers its
+/// objects from the same low ids, so the id alone also names a surface in most
+/// other apps. 0 (matches nothing) when either part is unknown.
+pub fn surfaceKey(pid: u32, obj_id: u32) u64 {
+    if (pid == 0 or obj_id == 0) return 0;
+    return (@as(u64, pid) << 32) | obj_id;
+}
+
 pub const SurfaceEntry = struct {
     used: bool = false,
     surface_id: u64 = 0,
     win_id: u64 = 0,
-    wl_surface_id: u32 = 0,
+    wl_surface_key: u64 = 0,
     owner_client: usize = MAX_CLIENTS,
     tag: [32]u8 = @splat(0),
     tag_len: u8 = 0,
@@ -80,6 +89,7 @@ pub const ImageTex = struct {
 pub const ClientConn = struct {
     used: bool = false,
     fd: i32 = -1,
+    pid: u32 = 0,
     watch: WatchHandle = null,
 };
 
@@ -258,6 +268,7 @@ pub const Sgtg2Pool = struct {
                 if (!cl.used) {
                     cl.used = true;
                     cl.fd = cfd;
+                    cl.pid = peerPid(cfd);
                     if (self.watcher) |w| {
                         cl.watch = w.addFd(w.ctx, cfd);
                     }
@@ -366,7 +377,7 @@ pub const Sgtg2Pool = struct {
                     .used = true,
                     .surface_id = p.surface_id,
                     .win_id = prev_win,
-                    .wl_surface_id = p.wl_surface_id,
+                    .wl_surface_key = surfaceKey(self.clients[client_idx].pid, p.wl_surface_id),
                     .owner_client = client_idx,
                     .tag = p.tag,
                     .tag_len = @intCast(std.mem.indexOfScalar(u8, &p.tag, 0) orelse p.tag.len),
@@ -468,11 +479,11 @@ pub const Sgtg2Pool = struct {
         }
     }
 
-    /// Bind a Wayland window to an attached SGTG v2 surface by wl_surface_id or tag string.
-    pub fn bindWindow(self: *Sgtg2Pool, win_id: u64, wl_surface_id: u32, tag: []const u8) void {
+    /// Bind a Wayland window to an attached SGTG v2 surface by surfaceKey (0: unknown) or tag string.
+    pub fn bindWindow(self: *Sgtg2Pool, win_id: u64, wl_surface_key: u64, tag: []const u8) void {
         for (&self.surfaces) |*s| {
             if (!s.used) continue;
-            const id_match = (wl_surface_id != 0 and s.wl_surface_id == wl_surface_id);
+            const id_match = (wl_surface_key != 0 and s.wl_surface_key == wl_surface_key);
             const tag_match = (tag.len > 0 and s.tag_len > 0 and std.mem.eql(u8, s.tag[0..s.tag_len], tag));
             if (id_match or tag_match) {
                 if (s.win_id != win_id) {
