@@ -494,13 +494,18 @@ fn runCleanForDeterminism(gpa: std.mem.Allocator, seed: u64, profile: sim.FaultP
 // ---- Stage 2 Hard-Gate Tests ----
 
 fn runTenThousandSeeds(reach: *ReachCounts) !void {
-    var prof_rng = sim.RngTree.init(0x5e6e1);
-    for (0..10_000) |i| {
-        const seed: u64 = 1 + i;
+    const base = sim_options.seed_base;
+    var prof_rng = sim.RngTree.init(0x5e6e1 +% base);
+    for (0..sim_options.seeds) |i| {
+        const seed: u64 = 1 + base + i;
         const prof = sim.FaultProfile.swarmDraw(&prof_rng);
         var viol: SimViolation = .none;
-        var summary = try runOneSeed(std.testing.allocator, seed, prof, 24, .{ .record_checkpoints = false }, .none, reach, &viol);
+        var summary = runOneSeed(std.testing.allocator, seed, prof, 24, .{ .record_checkpoints = false }, .none, reach, &viol) catch |e| {
+            std.debug.print("sim-hunter: segel seed {d} (seed-base {d}) failed: {s}\n", .{ seed, base, @errorName(e) });
+            return e;
+        };
         summary.deinit(std.testing.allocator);
+        if (viol != .none) std.debug.print("sim-hunter: segel seed {d} (seed-base {d}) violation {s}\n", .{ seed, base, @tagName(viol) });
         try std.testing.expectEqual(SimViolation.none, viol);
     }
 }

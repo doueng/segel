@@ -275,6 +275,9 @@ pub fn build(b: *std.Build) void {
     // turns on and the gate leaves out (T436).
     const sim_opts = b.addOptions();
     sim_opts.addOption(bool, "perf", b.option(bool, "sim-perf", "Also run the sim-test timing budgets (./check.sh perf)") orelse false);
+    // guix's sim-hunter nightly sweeps fresh seeds: -Dsim-seed-base=<dated offset> -Dsim-seeds=N.
+    sim_opts.addOption(u64, "seed_base", b.option(u64, "sim-seed-base", "Offset added to the 10k-seed sweep's seeds (default 0)") orelse 0);
+    sim_opts.addOption(u32, "seeds", b.option(u32, "sim-seeds", "Seeds in the sweep (default 10000)") orelse 10_000);
     sim_tmod.addOptions("sim_options", sim_opts);
     const sim_tests = b.addTest(.{ .root_module = sim_tmod });
     const run_sim_tests = b.addRunArtifact(sim_tests);
