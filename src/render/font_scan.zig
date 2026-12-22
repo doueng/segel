@@ -5,12 +5,7 @@ const std = @import("std");
 const sys = @import("sys");
 const ttf = @import("ttf.zig");
 const tm = @import("ttf_math_malm.zig");
-
-pub const default_dirs = [_][]const u8{
-    "/run/current-system/profile/share/fonts/truetype",
-    "/run/current-system/profile/share/fonts",
-    "/usr/share/fonts",
-};
+const paths = @import("../paths.zig");
 
 pub fn loadFontFile(path: []const u8) ?*ttf.FontFace {
     const gpa = std.heap.page_allocator;
@@ -48,7 +43,7 @@ pub fn destroy(f: *ttf.FontFace) void {
 }
 
 /// The directories `findFontInDirs` scans: `$GUIX_ENVIRONMENT/share/fonts`,
-/// `$HOME/.guix-home/profile/share/fonts`, then `default_dirs`.
+/// `$HOME/.guix-home/profile/share/fonts`, Guix's system profile, then `/usr/share/fonts`.
 pub const Dirs = struct {
     bufs: [2][256]u8 = undefined,
     list: [5][]const u8 = undefined,
@@ -68,11 +63,14 @@ pub const Dirs = struct {
                 self.len += 1;
             } else |_| {}
         }
-        for (default_dirs) |d| {
-            if (self.len < self.list.len) {
-                self.list[self.len] = d;
-                self.len += 1;
-            }
+        const defaults = [_]anyerror![]const u8{
+            paths.run(paths.system_fonts),
+            paths.run(paths.system_profile ++ "/share/fonts"),
+            "/usr/share/fonts",
+        };
+        for (defaults) |d| {
+            self.list[self.len] = d catch continue;
+            self.len += 1;
         }
         return self.list[0..self.len];
     }

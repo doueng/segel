@@ -219,7 +219,7 @@ if [ -n "$malm_cmd" ]; then
   sed -n 's/^ *\.{ "\(src\/[^"]*\.malm\)", "\(src\/[^"]*\.zig\)" },$/\1 \2/p' build.zig |
     while read -r src gen; do
       fresh=$(mktemp)
-      "$malm_cmd" emit-module "$src" -o "$fresh"
+      "$malm_cmd" emit-module "$src" -o "$fresh" --rt malm_rt
       if ! diff -u "$gen" "$fresh"; then
         rm -f "$fresh"
         echo "FAIL: $gen is stale; run zig build malm -Dmalm=$malm_cmd"

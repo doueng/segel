@@ -10,6 +10,7 @@ const dl = @import("draw_list.zig");
 const font = @import("../render/font.zig");
 const core = @import("sao_core_malm.zig");
 const types = @import("../hal/types.zig");
+const paths = @import("../paths.zig");
 
 pub const SaoState = core.SaoState;
 
@@ -24,7 +25,7 @@ pub fn socketPath(mode: types.BackendMode, greeter: bool, env: ?[]const u8) ?[]c
     if (env) |path| return path;
     // Exhaustive, so a new mode must decide whether it is the user's session.
     return switch (mode) {
-        .auto => "/run/biogate/sao.sock",
+        .auto => paths.run("biogate/sao.sock") catch null,
         .headless, .sim => null,
     };
 }

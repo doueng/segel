@@ -15,6 +15,7 @@ const Value = api.value.Value;
 const E = api.err.Error;
 
 const limits = @import("../limits.zig");
+const paths = @import("../paths.zig");
 const comp_mod = @import("../hal/native_adapter.zig");
 const hal = @import("../hal/types.zig");
 const touchpad_mod = @import("../input/touchpad.zig");
@@ -775,6 +776,13 @@ fn exitNow(status: u8) noreturn {
     std.os.linux.exit_group(status);
 }
 
+/// The $PATH of a process that has none: Guix's system profile, then /bin and /usr/bin.
+fn defaultPath(buf: []u8) []const u8 {
+    const fhs = "/bin:/usr/bin";
+    const guix = paths.run(paths.system_profile ++ "/bin") catch return fhs;
+    return std.fmt.bufPrint(buf, "{s}:" ++ fhs, .{guix}) catch fhs;
+}
+
 /// execvp(3) in system calls: FILE as a path when it has a slash, else the
 /// first $PATH directory where execve(2) runs it; the errno it failed with
 /// (EACCES when some match was not executable, as execvp reports). A file
@@ -784,7 +792,8 @@ fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) std.posix.E {
     const envp = sys.environZ();
     const name = std.mem.span(file);
     if (std.mem.indexOfScalar(u8, name, '/') != null) return execOrSh(file, argv, envp);
-    const path = sys.getenv("PATH") orelse "/run/current-system/profile/bin:/bin:/usr/bin";
+    var default_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path = sys.getenv("PATH") orelse defaultPath(&default_buf);
     var saw_eacces = false;
     var last: std.posix.E = .NOENT;
     var dirs = std.mem.splitScalar(u8, path, ':');

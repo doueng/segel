@@ -50,6 +50,7 @@ comptime {
 }
 
 const handoff = @import("j313_handoff.zig");
+const paths = @import("../paths.zig");
 
 fn monoNs() u64 {
     var ts: linux.timespec = undefined;
@@ -61,7 +62,8 @@ pub const SchedFocus = struct {
     /// focus_map's fd, handed over by j313-schedd's map socket. The daemon's
     /// connection closing is how a respawn shows, so no pin path or inode is
     /// compared (a re-pinned map can reuse the old inode number).
-    maps: handoff.Client = .{ .want = handoff.Slot.focus_map.bit() },
+    /// The empty path names no daemon; live() sets the real one.
+    maps: handoff.Client = .{ .path = "", .want = handoff.Slot.focus_map.bit() },
     ptr: ?*volatile FocusMap = null,
     compositor_tgid: u32 = 0,
     focused_tgid: u32 = 0,
@@ -70,6 +72,14 @@ pub const SchedFocus = struct {
     last_flags: u32 = 0,
     /// Headless and sim segels (tests) leave the live scheduler's focus_map alone.
     disabled: bool = false,
+
+    /// segel's writer for the running j313-schedd, disabled when its socket's
+    /// path cannot be resolved.
+    pub fn live() SchedFocus {
+        var self: SchedFocus = .{};
+        if (paths.run(handoff.socket_run_path)) |path| self.maps.path = path else |_| self.disabled = true;
+        return self;
+    }
 
     /// One poll(0) a frame while attached; a connect at most every probe
     /// interval while j313-schedd is down.

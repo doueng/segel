@@ -18,6 +18,7 @@ const emoji = @import("emoji.zig");
 const ttf = @import("ttf.zig");
 const tm = @import("ttf_math_malm.zig");
 const font_scan = @import("font_scan.zig");
+const paths = @import("../paths.zig");
 
 pub const GlyphKey = packed struct(u64) {
     /// A Unicode code point, or for shaped glyphs `glyph_index_bit | index`.
@@ -53,68 +54,111 @@ pub const Placed = struct {
     pen_x: f32,
 };
 
-const font_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMono-Regular.ttf",
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-Regular.ttf",
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono.ttf",
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+/// Font files to try in order: names in the Guix system profile's font
+/// directory, then paths on distributions with /usr/share/fonts.
+const Candidates = struct {
+    guix: []const []const u8,
+    fhs: []const []const u8,
 };
 
-const bold_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMono-Bold.ttf",
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-Bold.ttf",
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono-Bold.ttf",
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
-    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+const font_candidates: Candidates = .{
+    .guix = &.{
+        "JetBrainsMono-Regular.ttf",
+        "JetBrainsMonoNerdFont-Regular.ttf",
+        "DejaVuSansMono.ttf",
+        "DejaVuSans.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    },
 };
 
-const italic_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMono-Italic.ttf",
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-Italic.ttf",
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono-Oblique.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+const bold_candidates: Candidates = .{
+    .guix = &.{
+        "JetBrainsMono-Bold.ttf",
+        "JetBrainsMonoNerdFont-Bold.ttf",
+        "DejaVuSansMono-Bold.ttf",
+        "DejaVuSans-Bold.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+    },
 };
 
-const bold_italic_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMono-BoldItalic.ttf",
-    "/run/current-system/profile/share/fonts/truetype/JetBrainsMonoNerdFont-BoldItalic.ttf",
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSansMono-BoldOblique.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+const italic_candidates: Candidates = .{
+    .guix = &.{
+        "JetBrainsMono-Italic.ttf",
+        "JetBrainsMonoNerdFont-Italic.ttf",
+        "DejaVuSansMono-Oblique.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+    },
 };
 
-const prose_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+const bold_italic_candidates: Candidates = .{
+    .guix = &.{
+        "JetBrainsMono-BoldItalic.ttf",
+        "JetBrainsMonoNerdFont-BoldItalic.ttf",
+        "DejaVuSansMono-BoldOblique.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+    },
 };
 
-const prose_bold_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+const prose_candidates: Candidates = .{
+    .guix = &.{
+        "DejaVuSans.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    },
 };
 
-const prose_italic_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSans-Oblique.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+const prose_bold_candidates: Candidates = .{
+    .guix = &.{
+        "DejaVuSans-Bold.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    },
 };
 
-const prose_bold_italic_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/DejaVuSans-BoldOblique.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf",
+const prose_italic_candidates: Candidates = .{
+    .guix = &.{
+        "DejaVuSans-Oblique.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+    },
 };
 
-const emoji_candidates = [_][:0]const u8{
-    "/run/current-system/profile/share/fonts/truetype/NotoColorEmoji.ttf",
-    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
-    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+const prose_bold_italic_candidates: Candidates = .{
+    .guix = &.{
+        "DejaVuSans-BoldOblique.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf",
+    },
+};
+
+const emoji_candidates: Candidates = .{
+    .guix = &.{
+        "NotoColorEmoji.ttf",
+    },
+    .fhs = &.{
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    },
 };
 
 const face_regular = 0;
@@ -265,14 +309,14 @@ pub const FontAtlas = struct {
         self.cache = @splat(.{});
         _ = self.alpha.alloc();
 
-        self.faces[face_regular] = openEnvFont("SEGEL_FONT") orelse openFirstFont(&font_candidates);
-        self.faces[face_bold] = openEnvFont("SEGEL_FONT_BOLD") orelse openFirstFontStrict(&bold_candidates) orelse self.faces[face_regular];
-        self.faces[face_italic] = openFirstFontStrict(&italic_candidates) orelse self.faces[face_regular];
-        self.faces[face_bold_italic] = openFirstFontStrict(&bold_italic_candidates) orelse self.faces[face_bold];
-        self.faces[face_prose_regular] = openEnvFont("SEGEL_FONT_PROSE") orelse openFirstFontStrict(&prose_candidates) orelse self.faces[face_regular];
-        self.faces[face_prose_bold] = openFirstFontStrict(&prose_bold_candidates) orelse self.faces[face_prose_regular];
-        self.faces[face_prose_italic] = openFirstFontStrict(&prose_italic_candidates) orelse self.faces[face_prose_regular];
-        self.faces[face_prose_bold_italic] = openFirstFontStrict(&prose_bold_italic_candidates) orelse self.faces[face_prose_bold];
+        self.faces[face_regular] = openEnvFont("SEGEL_FONT") orelse openFirstFont(font_candidates);
+        self.faces[face_bold] = openEnvFont("SEGEL_FONT_BOLD") orelse openFirstFontStrict(bold_candidates) orelse self.faces[face_regular];
+        self.faces[face_italic] = openFirstFontStrict(italic_candidates) orelse self.faces[face_regular];
+        self.faces[face_bold_italic] = openFirstFontStrict(bold_italic_candidates) orelse self.faces[face_bold];
+        self.faces[face_prose_regular] = openEnvFont("SEGEL_FONT_PROSE") orelse openFirstFontStrict(prose_candidates) orelse self.faces[face_regular];
+        self.faces[face_prose_bold] = openFirstFontStrict(prose_bold_candidates) orelse self.faces[face_prose_regular];
+        self.faces[face_prose_italic] = openFirstFontStrict(prose_italic_candidates) orelse self.faces[face_prose_regular];
+        self.faces[face_prose_bold_italic] = openFirstFontStrict(prose_bold_italic_candidates) orelse self.faces[face_prose_bold];
     }
 
     pub fn deinit(self: *FontAtlas) void {
@@ -302,14 +346,21 @@ pub const FontAtlas = struct {
         return loadFontFile(path);
     }
 
-    fn openFirstFontStrict(candidates: []const [:0]const u8) ?*ttf.FontFace {
-        for (candidates) |path| {
+    fn openFirstFontStrict(candidates: Candidates) ?*ttf.FontFace {
+        if (paths.run(paths.system_fonts)) |dir| {
+            for (candidates.guix) |name| {
+                var buf: [std.posix.PATH_MAX]u8 = undefined;
+                const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch continue;
+                if (loadFontFile(path)) |f| return f;
+            }
+        } else |_| {}
+        for (candidates.fhs) |path| {
             if (loadFontFile(path)) |f| return f;
         }
         return null;
     }
 
-    fn openFirstFont(candidates: []const [:0]const u8) ?*ttf.FontFace {
+    fn openFirstFont(candidates: Candidates) ?*ttf.FontFace {
         if (openFirstFontStrict(candidates)) |f| return f;
         if (findFontInDirs(null, false)) |f| return f;
         return null;
@@ -325,7 +376,7 @@ pub const FontAtlas = struct {
     fn ensureFallback(self: *FontAtlas) void {
         if (self.fallback_ready) return;
         self.fallback_ready = true;
-        var ef = openEnvFont("SEGEL_EMOJI_FONT") orelse openFirstFontStrict(&emoji_candidates);
+        var ef = openEnvFont("SEGEL_EMOJI_FONT") orelse openFirstFontStrict(emoji_candidates);
         if (ef == null) ef = findFontInDirs(null, true);
         if (ef) |f| {
             if (f.is_color) {

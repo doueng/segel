@@ -14,7 +14,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-pub const socket_path_default = "/run/j313-sched/maps.sock";
+/// The daemon's socket, relative to /run: each program prepends its own idea of
+/// /run, so a sandboxed one cannot reach the live daemon by default.
+pub const socket_run_path = "j313-sched/maps.sock";
 pub const magic: u32 = 0x3133_334a; // "J313" little-endian
 pub const version: u32 = 1;
 
@@ -194,7 +196,7 @@ pub const Server = struct {
 };
 
 pub const Client = struct {
-    path: [*:0]const u8 = socket_path_default,
+    path: [*:0]const u8,
     /// Slots the holder needs; a Hello missing any of them is refused whole,
     /// so a holder never mixes one generation's maps with another's.
     want: u32,

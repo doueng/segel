@@ -2,6 +2,7 @@
 //! Migrated to Malm (src/hal/roder.malm -> roder_malm.zig).
 const m = @import("roder_malm.zig");
 const types = @import("types.zig");
+const paths = @import("../paths.zig");
 
 pub const RoderClient = m.RoderClient;
 
@@ -20,7 +21,7 @@ pub fn pathSlice(self: *const RoderClient) []const u8 {
 pub fn socketPath(mode: types.BackendMode, env: ?[]const u8, outer_wayland: bool) []const u8 {
     if (env) |path| return path;
     return switch (mode) {
-        .auto => if (outer_wayland) "" else "/run/roder.sock",
+        .auto => if (outer_wayland) "" else paths.run("roder.sock") catch "",
         .headless, .sim => "",
     };
 }
@@ -32,7 +33,7 @@ test "socketPath: only the login session falls back to /run/roder.sock" {
         for ([_]?[]const u8{ null, "/tmp/x/roder.sock" }) |env| {
             for ([_]bool{ false, true }) |outer| {
                 const got = socketPath(mode, env, outer);
-                const want: []const u8 = if (env) |e| e else if (mode == .auto and !outer) "/run/roder.sock" else "";
+                const want: []const u8 = if (env) |e| e else if (mode == .auto and !outer) try paths.run("roder.sock") else "";
                 try std.testing.expectEqualStrings(want, got);
             }
         }

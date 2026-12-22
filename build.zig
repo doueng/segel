@@ -78,6 +78,7 @@ pub fn build(b: *std.Build) void {
     native_mod.addImport("sys", native_sys);
     native_mod.addImport("trace", trace);
     native_mod.addImport("sgtg2", sgtg2);
+    addVirkeShared(b, native_mod, virke);
     native_mod.addOptions("native_options", native_opts);
     if (native_gpu) {
         for ([_][]const u8{ "EGL", "GLESv2", "gbm" }) |lib| native_mod.linkSystemLibrary(lib, .{});
@@ -119,6 +120,7 @@ pub fn build(b: *std.Build) void {
         // virke.facts' ring, which native_adapter.zig reports frame times into.
         mod.addImport("facts", snabb.import_table.get("facts").?);
         mod.addImport("sgtg2", sgtg2);
+        addVirkeShared(b, mod, virke);
         mod.addOptions("native_options", native_opts);
 
         // GPU composition through src/native/egl_gles.zig; nothing else.
@@ -193,6 +195,7 @@ pub fn build(b: *std.Build) void {
     tmod.addImport("sys", if (backend == .native) native_sys else sys);
     tmod.addImport("trace", trace);
     tmod.addImport("sgtg2", sgtg2);
+    addVirkeShared(b, tmod, virke);
     tmod.addOptions("native_options", test_native_opts);
     const tests = b.addTest(.{ .root_module = tmod });
     const run_tests = b.addRunArtifact(tests);
@@ -214,6 +217,7 @@ pub fn build(b: *std.Build) void {
     native_tmod.addImport("sys", native_sys);
     native_tmod.addImport("trace", trace);
     native_tmod.addImport("sgtg2", sgtg2);
+    addVirkeShared(b, native_tmod, virke);
     native_tmod.addOptions("native_options", test_native_opts);
     const native_tests = b.addTest(.{ .root_module = native_tmod });
     const run_native_tests = b.addRunArtifact(native_tests);
@@ -237,6 +241,7 @@ pub fn build(b: *std.Build) void {
     sim_tmod.addImport("trace", virke_sim.module("trace"));
     sim_tmod.addImport("sgtg2", virke_sim.module("sgtg2"));
     sim_tmod.addImport("facts", virke_sim.module("facts"));
+    addVirkeShared(b, sim_tmod, virke_sim);
     sim_tmod.addOptions("native_options", test_native_opts);
     const sim_opts = b.addOptions();
     // guix's sim-hunter nightly sweeps fresh seeds: -Dsim-seed-base=<dated offset> -Dsim-seeds=N.
@@ -282,6 +287,9 @@ pub fn build(b: *std.Build) void {
         .omit_frame_pointer = false,
     });
     bench_segel_mod.addImport("sgtg2", virke_sgtg2.module("sgtg2"));
+    // Not virke.module("malm_rt"): that one has the project's mode, and the
+    // router would then be timed with Debug helpers.
+    bench_segel_mod.addImport("malm_rt", b.createModule(.{ .root_source_file = virke.path("src/malm_rt.zig") }));
     @import("virke").benchSteps(b, virke, .{
         .project = "segel",
         .root_source_file = b.path("bench/main.zig"),
@@ -300,9 +308,9 @@ pub fn build(b: *std.Build) void {
     const malm_step = b.step("malm", "Regenerate the Zig modules of segel's Malm sources");
     for (malm_modules) |m| {
         const gen = if (proved_elide)
-            b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1], "--proved-elide" })
+            b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1], "--rt", "malm_rt", "--proved-elide" })
         else
-            b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1] });
+            b.addSystemCommand(&.{ malm_bin, "emit-module", m[0], "-o", m[1], "--rt", "malm_rt" });
         gen.setCwd(b.path("."));
         gen.has_side_effects = true;
         malm_step.dependOn(&gen.step);
@@ -315,6 +323,18 @@ pub fn build(b: *std.Build) void {
         v.has_side_effects = true;
         malm_verify_step.dependOn(&v.step);
     }
+}
+
+/// Gives `mod`, whose "sys" import is already set, virke's malm_rt (the
+/// generated Malm modules' runtime) and runtime_ctx (src/paths.zig).
+/// runtime_ctx is built on that same sys, because snabb brings its own
+/// instance and one binary cannot hold sys twice.
+fn addVirkeShared(b: *std.Build, mod: *std.Build.Module, virke: *std.Build.Dependency) void {
+    mod.addImport("malm_rt", virke.module("malm_rt"));
+    mod.addImport("runtime_ctx", b.createModule(.{
+        .root_source_file = virke.path("src/runtime_ctx.zig"),
+        .imports = &.{.{ .name = "sys", .module = mod.import_table.get("sys").? }},
+    }));
 }
 
 /// The Malm modules that emit GLSL, checked by zig build glsl-check.

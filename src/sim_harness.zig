@@ -1192,14 +1192,14 @@ test "Stage 2: ipc.zig OutBuf backpressure & :overflow recovery over virke.sys S
 
     // Start real segel IpcServer on simulated AF_UNIX path!
     var srv = ipc_mod.IpcServer{};
-    try srv.start("/run/sim-segel.sock");
+    try srv.start("/sim/segel.sock");
     defer srv.stop();
 
     // Connect a slow subscriber over SimTransport with tight 512B receive cap.
     const cli = try sys.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0);
     defer sys.close(cli);
     var addr: std.posix.sockaddr.un = .{ .family = std.posix.AF.UNIX, .path = @splat(0) };
-    const path = "/run/sim-segel.sock";
+    const path = "/sim/segel.sock";
     @memcpy(addr.path[0..path.len], path);
     try sys.connect(cli, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.un));
     k.transport.setRecvCapacity(cli, 512);
@@ -1261,14 +1261,14 @@ test "Stage 2: roder.malm focus socket handles EPIPE disconnect & reconnect via 
     k.bind();
     defer k.unbind();
 
-    // Simulated /run/roder.sock server (actor 1).
+    // Simulated roder server (actor 1).
     const roder_srv = try k.transport.socket(1, std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK);
-    try k.transport.bindPath(roder_srv, "/run/sim-roder.sock");
+    try k.transport.bindPath(roder_srv, "/sim/roder.sock");
     try k.transport.listen(roder_srv, 4);
 
     // Real Malm-compiled RoderClient (actor 2) writes focus updates through virke.sys!
     k.transport.active_actor = 2;
-    var rc = roder_mod.RoderClient.init("/run/sim-roder.sock");
+    var rc = roder_mod.RoderClient.init("/sim/roder.sock");
     rc.pushFocus("ghostty");
     try std.testing.expectEqual(@as(u64, 1), rc.pushes_ok);
     try std.testing.expectEqual(@as(u64, 0), rc.pushes_err);
@@ -1286,7 +1286,7 @@ test "Stage 2: roder.malm focus socket handles EPIPE disconnect & reconnect via 
 
     // Roder daemon restarts on the same socket path -> next focus push succeeds cleanly!
     const roder_srv2 = try k.transport.socket(1, std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK);
-    try k.transport.bindPath(roder_srv2, "/run/sim-roder.sock");
+    try k.transport.bindPath(roder_srv2, "/sim/roder.sock");
     try k.transport.listen(roder_srv2, 4);
     rc.pushFocus("tern");
     try std.testing.expectEqual(@as(u64, 2), rc.pushes_ok);

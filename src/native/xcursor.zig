@@ -3,6 +3,7 @@
 //! image at XCURSOR_SIZE x the output scale, as wlroots segel showed it.
 const std = @import("std");
 const sys = @import("sys");
+const paths = @import("../paths.zig");
 
 /// One cursor image: premultiplied ARGB rows (0xAARRGGBB, as wl_shm's
 /// ARGB8888 and SoftRaster's textures), its hotspot inside it.
@@ -78,8 +79,8 @@ pub fn parseBest(alloc: std.mem.Allocator, bytes: []const u8, target: u32) ?Imag
     return .{ .width = w, .height = h, .xhot = xhot, .yhot = yhot, .pixels = pixels };
 }
 
-/// libXcursor's search path without XCURSOR_PATH (~ is $HOME), and Guix's system profile.
-const default_dirs = [_][]const u8{ "~/.local/share/icons", "~/.icons", "/usr/share/icons", "/usr/share/pixmaps", "/run/current-system/profile/share/icons" };
+/// libXcursor's search path without XCURSOR_PATH (~ is $HOME); loadDefault adds Guix's system profile.
+const default_dirs = [_][]const u8{ "~/.local/share/icons", "~/.icons", "/usr/share/icons", "/usr/share/pixmaps" };
 
 /// The `default` pointer of XCURSOR_THEME (else Adwaita, then Adwaita) at
 /// XCURSOR_SIZE (else 20) x `scale`, from the first directory of XCURSOR_PATH
@@ -93,7 +94,11 @@ pub fn loadDefault(alloc: std.mem.Allocator, scale: f32) ?Image {
         if (sys.getenv("XCURSOR_PATH")) |p| {
             var it = std.mem.tokenizeScalar(u8, p, ':');
             while (it.next()) |dir| if (loadFrom(alloc, home, dir, theme, target)) |img| return img;
-        } else for (default_dirs) |dir| if (loadFrom(alloc, home, dir, theme, target)) |img| return img;
+        } else {
+            for (default_dirs) |dir| if (loadFrom(alloc, home, dir, theme, target)) |img| return img;
+            const guix_dir = paths.run(paths.system_profile ++ "/share/icons") catch continue;
+            if (loadFrom(alloc, home, guix_dir, theme, target)) |img| return img;
+        }
     }
     return null;
 }
