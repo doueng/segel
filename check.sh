@@ -229,6 +229,12 @@ for m in test/sim_mutants/T*.diff; do
 done
 rm -rf "$SEGEL_TOUCH_CORPUS"
 
+# The version gate's table (wl_server.eventSince) against the protocol XML of
+# the packages this environment brings.
+echo "== 1a. Event versions match the protocol XML (src/native/wl_event_since.sh)"
+run_in_env src/native/wl_event_since.sh | diff -u src/native/wl_event_since.zig - ||
+  { echo "FAIL: src/native/wl_event_since.zig is stale; src/native/wl_event_since.sh says how to make it"; exit 1; }
+
 # build.zig's malm_modules: each generated module against a fresh malm
 # emit-module of its source (T503). malm is $MALM, else on PATH, else
 # ../malm (projects/malm beside segel); without one the gate is skipped.
@@ -253,6 +259,14 @@ if [ -n "$malm_cmd" ]; then
   # (an :ensures Z3 refutes, or a cast or overflow trap it can reach).
   echo "== 1b. Malm proofs hold (zig build malm-verify)"
   run_in_env zig build malm-verify -Dmalm="$malm_cmd"
+  # Who has the keyboard and where a key goes: their machines' invariants by
+  # induction in Z3, and quint and property runs over the same actions.
+  echo "== 1b. Seat and router machines hold (malm quint)"
+  for m in src/input/seat.malm src/input/router.malm; do
+    out=$("$malm_cmd" quint "$m" -I src) || { echo "$out"; exit 1; }
+    echo "$out" | tail -n 3
+    case $out in *quint:OK*smt-inductive:PROVED*pbt:PASS*) ;; *) echo "FAIL: $m: want quint:OK smt-inductive:PROVED pbt:PASS"; exit 1 ;; esac
+  done
 else
   echo "SKIPPED: no malm (set MALM, or put projects/malm beside segel)"
 fi

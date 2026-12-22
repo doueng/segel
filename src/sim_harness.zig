@@ -57,6 +57,7 @@ pub const Violation = enum {
     exclusive_zone_ignored,
     barrier_stuck,
     ack_from_another_client,
+    keyboard_misplaced,
     ipc_event_lost,
     ipc_out_unbounded,
     ipc_subscriber_closed,
@@ -69,6 +70,9 @@ pub const Reach = struct {
     old_seat_bind: u64 = 0,
     layer_overlay_entered: u64 = 0,
     layer_kb_exclusive_enter: u64 = 0,
+    /// An on-demand layer surface in the slot and id of one that had been clicked.
+    clicked_layer_replaced: u64 = 0,
+    popup_kb_enter: u64 = 0,
     exclusive_zone_reserved: u64 = 0,
     popup_configured: u64 = 0,
     sgtg_ready_motion: u64 = 0,
@@ -127,6 +131,11 @@ const Wc = struct {
     xdg: u32 = 0,
     top: u32 = 0,
     layer: u32 = 0,
+    on_layer: u32 = 0,
+    /// zwlr_layer_surface_v1.keyboard_interactivity: 0 none, 1 exclusive, 2 on demand.
+    kb_mode: u32 = 0,
+    /// A button press reached this client.
+    clicked: bool = false,
     pointer: u32 = 0,
     keyboard: u32 = 0,
     shm: u32 = 0,
@@ -139,6 +148,7 @@ const Wc = struct {
     lock: u32 = 0,
     popup_surface: u32 = 0,
     popup_xdg: u32 = 0,
+    popup_grabs: bool = false,
     // What the wire told this client (checked at emission).
     ptr_focus: u32 = 0,
     kb_focus: u32 = 0,
@@ -234,6 +244,12 @@ pub const Sim = struct {
     wire_hash: u64 = 0,
     focus_win: u64 = 0,
     slot_ids: [wls.MAX_CLIENTS]u32 = @splat(0),
+    /// connect(.layer) makes an on-demand full-screen picker over everything.
+    pick_on_demand: bool = false,
+    /// Whether the slot's last client was a clicked on-demand layer surface.
+    slot_clicked: [wls.MAX_CLIENTS]bool = @splat(false),
+    /// Steps in a row the keyboard has been where it should not (checkKeyboard).
+    kb_wrong: u32 = 0,
     sub: Sub = .{},
     /// Events broadcast so far; each line carries its number.
     ipc_seq: u64 = 0,
@@ -247,7 +263,10 @@ pub const Sim = struct {
     }
 
     fn blocked(self: *Sim) bool {
-        return self.comp.router.overlay_grab or self.comp.nc.wl.sao_active or self.comp.nc.wl.session_locked;
+        return switch (self.comp.nc.wl.seat.top()) {
+            .overlay, .sao, .lock => true,
+            else => false,
+        };
     }
 
     fn connect(self: *Sim, role: Role) ?*Wc {
@@ -308,15 +327,15 @@ pub const Sim = struct {
                 const ls_ver: u32 = @intCast(self.rng.range(1, 5));
                 const ls = wc.bind(wls.GlobalId.layer_shell, "zwlr_layer_shell_v1", ls_ver, .layer_shell);
                 wc.layer = wc.newObj(.layer_surface, ls_ver);
-                const layer: u32 = @intCast(self.rng.range(0, 4)); // background..overlay
+                wc.on_layer = if (self.pick_on_demand) 3 else @intCast(self.rng.range(0, 4)); // background..overlay
                 var w: wls.WlWriter = .{};
                 w.putU32(wc.layer);
                 w.putU32(wc.surface);
                 w.putU32(0);
-                w.putU32(layer);
+                w.putU32(wc.on_layer);
                 w.putString("slurp");
                 wc.send(w.finish(ls, 0));
-                const bar = self.rng.range(0, 2) == 0;
+                const bar = !self.pick_on_demand and self.rng.range(0, 2) == 0;
                 wc.bar = bar;
                 if (bar) {
                     wc.req(wc.layer, 0, &.{ 0, 20 }); // set_size(0, 20)
@@ -326,7 +345,8 @@ pub const Sim = struct {
                     wc.req(wc.layer, 1, &.{15}); // anchored to all edges: slurp's full-screen picker
                     wc.req(wc.layer, 2, &.{@bitCast(@as(i32, -1))});
                 }
-                if (ls_ver >= 3) wc.req(wc.layer, 4, &.{@intCast(self.rng.range(0, 3))}) else wc.req(wc.layer, 4, &.{@intCast(self.rng.range(0, 2))});
+                wc.kb_mode = if (self.pick_on_demand) 2 else @intCast(self.rng.range(0, if (ls_ver >= 3) 3 else 2));
+                wc.req(wc.layer, 4, &.{wc.kb_mode});
                 wc.req(wc.surface, 6, &.{});
             },
             .locker => {
@@ -336,13 +356,17 @@ pub const Sim = struct {
                 wc.req(lm, 1, &.{wc.lock});
             },
         }
-        if (self.slot_ids[ci] != 0 and self.slot_ids[ci] == wc.surface) self.reach.slot_reused_surface_id += 1;
+        if (self.slot_ids[ci] != 0 and self.slot_ids[ci] == wc.surface) {
+            self.reach.slot_reused_surface_id += 1;
+            if (self.slot_clicked[ci] and wc.kb_mode == 2) self.reach.clicked_layer_replaced += 1;
+        }
         self.slot_ids[ci] = wc.surface;
         return wc;
     }
 
     fn disconnect(self: *Sim, wc: *Wc) void {
         if (self.comp.scene.has_pending) self.reach.mid_barrier_destroy += 1;
+        self.slot_clicked[wc.ci] = wc.clicked and wc.kb_mode == 2;
         self.k.transport.close(wc.cli);
         self.k.transport.close(wc.rel);
         _ = linux.close(wc.knl);
@@ -506,7 +530,10 @@ pub const Sim = struct {
                 if (wc.ptr_focus == 0) self.fail(.motion_without_enter);
                 self.checkMapping(wc, wc.ptr_focus, fixed(body, 1), fixed(body, 2));
             },
-            3 => if (wc.ptr_focus == 0) self.fail(.button_without_enter),
+            3 => {
+                if (wc.ptr_focus == 0) self.fail(.button_without_enter);
+                wc.clicked = true;
+            },
             else => {},
         };
         if (oid == wc.keyboard) switch (op) {
@@ -514,6 +541,7 @@ pub const Sim = struct {
                 if (wc.kb_focus != 0) self.fail(.double_enter);
                 wc.kb_focus = arg(body, 1);
                 if (wc.role == .layer) self.reach.layer_kb_exclusive_enter += 1;
+                if (wc.kb_focus == wc.popup_surface) self.reach.popup_kb_enter += 1;
             },
             2 => {
                 if (wc.kb_focus != arg(body, 1)) self.fail(.orphan_leave);
@@ -537,7 +565,7 @@ pub const Sim = struct {
         if (c.animating or c.gliding or c.was_gliding or c.scene.has_pending) return;
         const cur = c.cursorPos() orelse return;
         const win = for (c.windows) |w| {
-            if (w.used and w.client_idx == wc.ci) break w;
+            if (w.used) if (c.nc.wl.toplevel(w.tl)) |tl| if (tl.client_idx == wc.ci) break w;
         } else return;
         const pw = for (c.scene.active_wins[0..c.scene.active_len]) |p| {
             if (p.win_id == win.id) break p;
@@ -647,7 +675,7 @@ pub const Sim = struct {
         wc.req(surface, 6, &.{});
     }
 
-    fn openPopup(_: *Sim, wc: *Wc) void {
+    fn openPopup(self: *Sim, wc: *Wc) void {
         if (wc.role != .toplevel or wc.ack_serial == 0 or wc.popup_xdg != 0) return;
         const wm = for (wc.objs) |o| {
             if (o.kind == .xdg_wm_base) break o;
@@ -665,6 +693,10 @@ pub const Sim = struct {
         wc.req(wm.id, 2, &.{ wc.popup_xdg, wc.popup_surface });
         const pp = wc.newObj(.xdg_popup, wm.ver);
         wc.req(wc.popup_xdg, 2, &.{ pp, wc.xdg, pos });
+        if (self.rng.range(0, 2) == 0) for (wc.objs) |o| if (o.kind == .seat) {
+            wc.popup_grabs = true;
+            wc.req(pp, 1, &.{ o.id, 1 }); // grab(seat, serial)
+        };
         wc.req(wc.popup_surface, 6, &.{});
     }
 
@@ -743,6 +775,7 @@ pub const Sim = struct {
         self.pumpS2c(self.blocked_ticks >= 2 and self.blocked());
         self.clientsReact();
         self.checkLayers();
+        self.checkKeyboard();
         // A staged layout waits for acks only until its deadline; a step
         // past it, the scene must have committed whatever acked or not.
         // Read on the compositor's own clock (nanoTimestamp, not now_ns).
@@ -782,6 +815,35 @@ pub const Sim = struct {
                 wc.bar_ticks = 1000;
             } else if (wc.bar_ticks > 6) self.fail(.exclusive_zone_ignored);
         }
+    }
+
+    /// Who the clients were told has the keyboard, against what they asked for
+    /// and the clicks they saw: at most one, nobody under the lock or the SAO
+    /// (these lockers show no lock surface), an exclusive layer surface over
+    /// the windows if there is one, and an on-demand one only once clicked.
+    /// A client takes a few steps to map, so only a lasting fault counts.
+    fn checkKeyboard(self: *Sim) void {
+        const top = self.comp.nc.wl.seat.top();
+        var holder: ?*Wc = null;
+        var holders: usize = 0;
+        var exclusive = false;
+        var grab = false;
+        for (&self.wcs) |*wc| {
+            if (!wc.used) continue;
+            if (wc.kb_focus != 0) {
+                holder = wc;
+                holders += 1;
+            }
+            if (wc.popup_grabs) grab = true;
+            if (wc.role == .layer and wc.kb_mode == 1 and wc.on_layer >= 2 and wc.ack_serial != 0) exclusive = true;
+        }
+        const wrong = holders > 1 or
+            (if (top == .lock or top == .sao) holders > 0 else if (holder) |h| blk: {
+                if (h.role == .layer and (h.kb_mode == 0 or (h.kb_mode == 2 and !h.clicked))) break :blk true;
+                break :blk exclusive and !grab and !(h.role == .layer and h.kb_mode == 1);
+            } else exclusive or self.comp.getWindowById(self.comp.focused_win_id) != null);
+        self.kb_wrong = if (wrong) self.kb_wrong + 1 else 0;
+        if (self.kb_wrong > 6) self.fail(.keyboard_misplaced);
     }
 
     fn pick(self: *Sim, role: ?Role) ?*Wc {
@@ -829,7 +891,7 @@ pub const Sim = struct {
         // flip can start one before any frame has told the adapter it glides.
         if (!wc.used or c.animating or c.gliding or c.was_gliding or c.scene.has_pending or c.scene.moving or c.scene.dropping) return;
         const win = for (c.windows) |w| {
-            if (w.used and w.client_idx == wc.ci) break w;
+            if (w.used) if (c.nc.wl.toplevel(w.tl)) |tl| if (tl.client_idx == wc.ci) break w;
         } else return;
         if (!c.nc.sgtg2.hasReadySurface(win.id) or c.scene.placed(win.id) == null) return;
         // A surface destroyed with no frame since still owes damageCommits a
@@ -932,8 +994,31 @@ pub const Sim = struct {
         }
     }
 
+    fn typing(self: *Sim) ?*Wc {
+        for (&self.wcs) |*wc| if (wc.used and wc.role == .toplevel and wc.kb_focus != 0) return wc;
+        return null;
+    }
+
+    /// A picker is clicked, so it has the keyboard, and dies; the next one
+    /// gets its slots and ids but not its click.
+    fn replaceClickedPicker(self: *Sim) void {
+        if (self.blocked()) return;
+        self.pick_on_demand = true;
+        defer self.pick_on_demand = false;
+        const wc = self.connect(.layer) orelse return;
+        self.settle(4);
+        self.movePointer();
+        self.comp.injectPointerButton(0x110, true);
+        self.comp.injectPointerButton(0x110, false);
+        self.settle(2);
+        self.disconnect(wc);
+        self.settle(1);
+        _ = self.connect(.layer);
+        self.settle(12);
+    }
+
     fn act(self: *Sim) void {
-        switch (self.rng.range(0, 16)) {
+        switch (self.rng.range(0, 17)) {
             0, 1 => _ = self.connect(.toplevel),
             2 => _ = self.connect(.sgtg),
             3 => _ = self.connect(.layer),
@@ -955,16 +1040,18 @@ pub const Sim = struct {
             },
             10 => if (self.pick(null)) |wc| self.virtualKey(wc, @intCast(self.rng.range(1, 60))),
             11 => switch (self.rng.range(0, 3)) {
-                0 => self.comp.router.overlay_grab = !self.comp.router.overlay_grab,
-                1 => if (self.comp.nc.wl.sao_active) self.saoEnd() else self.saoShow(),
+                0 => self.comp.setOverlayGrab(!self.comp.nc.wl.seat.overlay),
+                1 => if (self.comp.nc.wl.seat.sao) self.saoEnd() else self.saoShow(),
                 else => if (self.pick(.locker)) |wc| if (wc.lock != 0) {
                     wc.req(wc.lock, 2, &.{}); // unlock_and_destroy
                     wc.lock = 0;
                 },
             },
-            12 => if (self.pick(.toplevel)) |wc| self.openPopup(wc),
+            // A grab counts only from the client with the keyboard.
+            12 => if (self.typing() orelse self.pick(.toplevel)) |wc| self.openPopup(wc),
             13 => self.ipcSubscribe(),
             14 => self.ipcBurst(),
+            15 => self.replaceClickedPicker(),
             else => self.idleWake(),
         }
         if (self.blocked()) self.reach.sao_blocked_step += 1;
@@ -1148,7 +1235,7 @@ fn cursorSeed(seed: u64, reach: *CursorReach) !void {
         var roll = rng.range(0, total);
         var op: usize = 0;
         while (roll >= weights[op]) : (op += 1) roll -= weights[op];
-        const locked = comp.nc.wl.session_locked;
+        const locked = comp.nc.wl.seat.locked;
         const input = comp.nc.policy.?.input;
         const ctx = comp.nc.policy.?.ctx;
         switch (op) {
@@ -1193,7 +1280,7 @@ fn cursorSeed(seed: u64, reach: *CursorReach) !void {
                     reach.typing_hid += 1;
                 }
             },
-            else => comp.nc.wl.session_locked = !locked,
+            else => comp.nc.wl.setLocked(!locked),
         }
         comp.step(0);
         const idle_ms = simMs() - last;

@@ -1,20 +1,11 @@
-diff --git a/src/hal/native_adapter.zig b/src/hal/native_adapter.zig
-index 37f517f..1b45fc2 100644
---- a/src/hal/native_adapter.zig
-+++ b/src/hal/native_adapter.zig
-@@ -1980,12 +1980,12 @@ pub const Compositor = struct {
-         self.ptr_oy = oy;
-         if (sid == 0) client = null;
-         const uid: u64 = if (client) |ci| wl.surfaceUid(ci, sid) else 0;
--        if (client != self.ptr_client or sid != self.ptr_surface) {
-+        if (client != self.ptr_client or sid != self.ptr_surface or uid != self.ptr_uid) {
-             // No leave once the entered surface is gone, nor to whoever took its slot and id.
--            if (self.ptr_client) |old| {
-+            if (self.ptr_client) |old| if (wl.surfaceUid(old, self.ptr_surface) == self.ptr_uid) {
-                 wl.sendPointerLeave(old, self.ptr_surface);
-                 wl.sendPointerFrame(old);
--            }
-+            };
-             self.ptr_client = client;
-             self.ptr_surface = sid;
-             self.ptr_uid = uid;
+--- a/src/native/wl_server.zig
++++ b/src/native/wl_server.zig
+@@ -2003,7 +2003,7 @@
+     }
+ 
+     fn nextGen(self: *NativeWaylandServer) u48 {
+-        self.last_gen = 1;
++        self.last_gen += 1;
+         return self.last_gen;
+     }
+ 

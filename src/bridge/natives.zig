@@ -541,7 +541,7 @@ fn addAppRouteF(args: []Value) E!Value {
 
 fn setOverlayGrabF(args: []Value) E!Value {
     try arity(args, 1, "set-overlay-grab!");
-    comp.router.overlay_grab = asBool(args[0]);
+    comp.setOverlayGrab(asBool(args[0]));
     return .nil;
 }
 

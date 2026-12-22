@@ -83,10 +83,8 @@ pub const Window = struct {
     used: bool = false,
     mapped: bool = false,
     id: u64 = 0,
-    /// wl_server toplevel slot, and who held it (a reused slot is a new window).
-    tl_idx: usize = 0,
-    client_idx: u16 = 0,
-    toplevel_id: u32 = 0,
+    /// A reused toplevel slot is a new window.
+    tl: ?wl_server.ToplevelHandle = null,
     app_id: [128]u8 = @splat(0),
     app_id_len: usize = 0,
     title: [128]u8 = @splat(0),
@@ -270,30 +268,22 @@ pub const Compositor = struct {
     ui_buttons: u8 = 0,
     /// Client mouse buttons currently held down (implicit pointer grab while non-zero).
     ptr_buttons: u8 = 0,
-    /// The client and surface under the pointer (wl_pointer focus).
-    ptr_client: ?usize = null,
-    ptr_surface: u32 = 0,
-    /// Its wl_server Surface.uid: a client that took a dead one's slot and
-    /// surface id (a second slurp) is a new surface and gets its enter.
-    ptr_uid: u64 = 0,
+    /// The window whose surface has the pointer (wl_server pointer_focus), 0 for none.
     ptr_win: u64 = 0,
     /// Where the pointer surface's top-left is, logical (a popup or subsurface
     /// sits off its window's).
     ptr_ox: f32 = 0,
     ptr_oy: f32 = 0,
-    /// The layer surface holding the keyboard (client << 32 | wl_surface id; 0 none).
-    kb_layer: u64 = 0,
     /// The on-demand layer surface clicked last, until a window is clicked.
-    kb_layer_click: ?struct { client: usize, sid: u32 } = null,
+    kb_layer_click: ?wl_server.LayerHandle = null,
+    /// The keyboard focus roder last heard the app of (publishFocus).
+    published_focus: ?wl_server.SurfaceHandle = null,
     /// What layer surfaces' exclusive zones keep from the layout: top, right, bottom, left.
     layer_reserved: [4]i32 = .{ 0, 0, 0, 0 },
     /// Buttons whose press dismissed popups: their release goes nowhere.
     dismiss_buttons: u8 = 0,
     /// wl.popup_gen at the last frame: a popup came, moved or went.
     popup_gen_seen: u32 = 0,
-    /// Modifiers last sent with a key, for sendSyntheticKey to restore.
-    mods_depressed: u32 = 0,
-    mods_locked: u32 = 0,
     touchpad: touchpad_mod.Config = .{},
     /// A resize glide or UI spring wants the next frame too.
     animating: bool = false,
@@ -308,8 +298,8 @@ pub const Compositor = struct {
     was_locked: bool = false,
     /// The last frame showed the Secure Attention Overlay (a change repaints everything).
     was_sao: bool = false,
-    /// Keyboard focus is suspended while SAO is active so clients stop key repeat.
-    sao_focus_suspended: bool = false,
+    /// roder let go of the keyboard (EVIOCGRAB) for the SAO.
+    roder_ungrabbed: bool = false,
     /// Keys currently pressed and forwarded to a client (released synthetically on SAO enter).
     forwarded_keys: [16]ForwardedKey = @splat(.{}),
     forwarded_keys_len: usize = 0,
@@ -343,7 +333,7 @@ pub const Compositor = struct {
     const ForwardedKey = struct {
         keycode: u32 = 0,
         keysym: u32 = 0,
-        client_idx: usize = 0,
+        client: ?wl_server.ClientHandle = null,
         win_id: u64 = 0,
     };
 
@@ -430,7 +420,7 @@ pub const Compositor = struct {
         self.nc.wl.defer_initial_configure = true;
         self.nc.wl.presence_managed = true;
         self.nc.wl.popup_bounds = .{ .ctx = @ptrCast(self), .func = popupBounds };
-        self.nc.wl.overlay_grab = &self.router.overlay_grab;
+        self.nc.wl.release_hook = .{ .ctx = @ptrCast(self), .func = releaseForwardedKeys };
         self.nc.policy = .{ .ctx = @ptrCast(self), .input = onInput, .compose = onCompose };
         self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
@@ -470,8 +460,8 @@ pub const Compositor = struct {
 
     pub fn deinit(self: *Compositor) void {
         self.running = false;
-        if (self.sao_focus_suspended) {
-            self.sao_focus_suspended = false;
+        if (self.roder_ungrabbed) {
+            self.roder_ungrabbed = false;
             self.roder.setGrab(true);
         }
         self.ipcUnwatchAll();
@@ -530,7 +520,7 @@ pub const Compositor = struct {
         self.ipcWatch();
         const stats = self.nc.stepOnce(wait);
         self.syncSaoFocus();
-        self.syncLayerKeyboard();
+        self.syncKeyboard();
         self.syncLayerReserved();
         if (stats.frame.rendered) self.afterFrame(stats.frame);
         if (stats.present_lat_us) |us| self.scene.perf.recordLatency(us);
@@ -703,10 +693,13 @@ pub const Compositor = struct {
     }
 
     fn toplevelOf(self: *Compositor, w: *const Window) ?*wl_server.Toplevel {
-        if (w.tl_idx >= self.nc.wl.toplevels.len) return null;
-        const tl = &self.nc.wl.toplevels[w.tl_idx];
-        if (!tl.used or tl.client_idx != w.client_idx or tl.toplevel_id != w.toplevel_id) return null;
-        return tl;
+        return self.nc.wl.toplevel(w.tl);
+    }
+
+    /// Window W's own wl_surface.
+    fn surfaceHandle(self: *Compositor, w: *const Window) ?wl_server.SurfaceHandle {
+        const tl = self.toplevelOf(w) orelse return null;
+        return self.nc.wl.surfaceHandle(tl.surface_idx);
     }
 
     fn surfaceObjId(self: *Compositor, w: *const Window) u32 {
@@ -716,7 +709,8 @@ pub const Compositor = struct {
     }
 
     fn surfaceKey(self: *Compositor, w: *const Window) u64 {
-        return sgtg2_pool.surfaceKey(self.nc.wl.clients[w.client_idx].pid, self.surfaceObjId(w));
+        const tl = self.toplevelOf(w) orelse return sgtg2_pool.surfaceKey(0, 0);
+        return sgtg2_pool.surfaceKey(self.nc.wl.clients[tl.client_idx].pid, self.surfaceObjId(w));
     }
 
     fn push(self: *Compositor, kind: EventKind, id: u64, text: []const u8, extra: []const u8) void {
@@ -739,7 +733,7 @@ pub const Compositor = struct {
         for (&wl.toplevels, 0..) |*tl, ti| {
             if (!tl.used) continue;
             const known = for (&self.windows) |*w| {
-                if (w.used and w.tl_idx == ti and w.client_idx == tl.client_idx and w.toplevel_id == tl.toplevel_id) break true;
+                if (w.used and wl_server.ToplevelHandle.eql(w.tl, wl.toplevelHandle(ti))) break true;
             } else false;
             if (known) continue;
             const slot = for (&self.windows) |*w| {
@@ -748,7 +742,7 @@ pub const Compositor = struct {
                 wl.sendToplevelClose(ti);
                 continue;
             };
-            slot.* = .{ .used = true, .id = self.next_win_id, .tl_idx = ti, .client_idx = tl.client_idx, .toplevel_id = tl.toplevel_id, .fs_sent = tl.fullscreen };
+            slot.* = .{ .used = true, .id = self.next_win_id, .tl = wl.toplevelHandle(ti), .fs_sent = tl.fullscreen };
             self.next_win_id += 1;
             tl.activated = false;
         }
@@ -779,8 +773,8 @@ pub const Compositor = struct {
                 w.fs_sent = tl.fullscreen;
                 self.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = if (tl.fullscreen) 1 else 0 });
             }
-            if (tl.surface_idx >= wl.surfaces.len) continue;
-            const surf = &wl.surfaces[tl.surface_idx];
+            // A toplevel whose wl_surface went first shows nothing.
+            const surf: *const wl_server.Surface = wl.surface(wl.surfaceHandle(tl.surface_idx)) orelse &.{};
             if (surf.commit_count == w.commit_seen) continue;
             w.commit_seen = surf.commit_count;
             const has_buffer = surf.current.buffer_obj_id != 0;
@@ -804,8 +798,6 @@ pub const Compositor = struct {
                 wl.dismissPopupsOf(tl.surface_idx);
                 if (self.ptr_win == w.id) {
                     self.ptr_win = 0;
-                    self.ptr_client = null;
-                    self.ptr_surface = 0;
                     self.updatePointerFocus(timeMs());
                 }
                 self.events.push(.{ .kind = .window_unmap, .id = w.id });
@@ -847,11 +839,7 @@ pub const Compositor = struct {
         if (w.mapped) self.events.push(.{ .kind = .window_unmap, .id = wid });
         self.nc.sgtg2.removeWindow(wid);
         if (self.focused_win_id == wid) self.focused_win_id = 0;
-        if (self.ptr_win == wid) {
-            self.ptr_win = 0;
-            self.ptr_client = null;
-            self.ptr_surface = 0;
-        }
+        if (self.ptr_win == wid) self.ptr_win = 0;
         w.* = .{};
         self.updatePointerFocus(timeMs());
         self.events.push(.{ .kind = .window_destroy, .id = wid });
@@ -861,7 +849,7 @@ pub const Compositor = struct {
     /// Configure WIN's toplevel at W x H with its tl states as set; its serial.
     fn configure(self: *Compositor, w: *Window, tl: *wl_server.Toplevel, width: i32, height: i32) u32 {
         _ = tl;
-        const serial = self.nc.wl.configureToplevel(w.tl_idx, width, height);
+        const serial = self.nc.wl.configureToplevel(if (w.tl) |h| h.idx else return 0, width, height);
         if (width > 0 and height > 0) {
             w.last_w = width;
             w.last_h = height;
@@ -924,10 +912,10 @@ pub const Compositor = struct {
     pub fn focusWindow(self: *Compositor, win_id: u64) void {
         // Focus going to another client dismisses every other client's
         // popups, grabbed or not (as wlroots-era segel and sway).
-        const to = if (self.getWindowById(win_id)) |w| @as(?usize, w.client_idx) else null;
+        const to = if (self.getWindowById(win_id)) |w| self.toplevelOf(w) else null;
         for (self.nc.wl.popups) |pp| {
             if (!pp.used or pp.done_sent) continue;
-            if (to != null and to.? == pp.client_idx) continue;
+            if (to) |tl| if (tl.client_idx == pp.client_idx and !(pp.grabbed and self.nc.wl.popupRoot(pp.surface_idx) != tl.surface_idx)) continue;
             self.nc.wl.dismissPopups(pp.client_idx);
             self.scheduleAllOutputs();
         }
@@ -939,44 +927,34 @@ pub const Compositor = struct {
             self.has_staged_focus = false;
             self.applyVisualActivation(win_id);
         }
-        self.focusKeyboard();
+        self.syncKeyboard();
     }
 
-    /// The keyboard to the layer surface that holds it (keyboardLayer), else
-    /// to the focused window.
-    fn focusKeyboard(self: *Compositor) void {
+    /// What layer surfaces and the focused window claim of the keyboard, to
+    /// the seat (input/seat.malm), which decides who has it.
+    fn syncKeyboard(self: *Compositor) void {
         const wl = &self.nc.wl;
-        if (wl.session_locked or self.nc.sao.blocksUntrustedIo()) return;
-        if (self.keyboardLayer()) |i| {
-            const ls = wl.layer_surfaces[i];
-            const sid = wl.surfaces[ls.surface_idx].obj_id;
-            if (wl.focused_client) |fc| {
-                if (fc == ls.client_idx and wl.focused_surface_id == sid) return;
-                wl.sendKeyboardLeave(fc, wl.focused_surface_id);
-            }
-            wl.sendKeyboardEnter(ls.client_idx, sid, &.{});
-            wl.sendKeyboardModifiers(ls.client_idx, self.mods_depressed, 0, self.mods_locked, 0);
-            return;
-        }
-        const w = self.getWindowById(self.focused_win_id) orelse {
-            if (wl.focused_client) |old| wl.sendKeyboardLeave(old, wl.focused_surface_id);
-            self.roder.pushFocus("");
-            return;
-        };
-        const sid = self.surfaceObjId(w);
-        if (sid == 0) return;
-        if (wl.focused_client) |fc| {
-            if (fc == w.client_idx and wl.focused_surface_id == sid) return;
-            wl.sendKeyboardLeave(fc, wl.focused_surface_id);
-        }
-        wl.sendKeyboardEnter(w.client_idx, sid, &.{});
-        wl.sendKeyboardModifiers(w.client_idx, self.mods_depressed, 0, self.mods_locked, 0);
-        self.roder.pushFocus(w.appIdSlice());
+        const click = wl.layer(self.kb_layer_click);
+        wl.claimKeyboard(.exclusive, self.exclusiveLayer());
+        wl.claimKeyboard(.on_demand, if (click) |ls| if (ls.keyboard_interactivity == 2) wl.surfaceHandle(ls.surface_idx) else null else null);
+        const w = self.getWindowById(self.focused_win_id);
+        wl.claimKeyboard(.window, if (w) |win| self.surfaceHandle(win) else null);
+        self.publishFocus(w);
+    }
+
+    /// roder's per-app rules follow the focused window, and stay with it
+    /// while a popup, a layer surface, the lock screen or the SAO has the keyboard.
+    fn publishFocus(self: *Compositor, w: ?*const Window) void {
+        const h = if (w) |win| self.surfaceHandle(win) else null;
+        if (!wl_server.SurfaceHandle.eql(h, self.nc.wl.keyboardFocus())) return;
+        if (wl_server.SurfaceHandle.eql(h, self.published_focus)) return;
+        self.published_focus = h;
+        self.roder.pushFocus(if (h != null) w.?.appIdSlice() else "");
     }
 
     pub fn closeWindow(self: *Compositor, win_id: u64) void {
         const w = self.getWindowById(win_id) orelse return;
-        if (self.toplevelOf(w) != null) self.nc.wl.sendToplevelClose(w.tl_idx);
+        if (self.toplevelOf(w) != null) self.nc.wl.sendToplevelClose(w.tl.?.idx);
     }
 
     /// Clojure's layout: configure each window that changes size or state in
@@ -1285,7 +1263,7 @@ pub const Compositor = struct {
     /// Identity signature of the active cursor visual (changes on shape switch or cursor surface commit).
     fn cursorSig(self: *const Compositor) u64 {
         if (self.cursor_hidden) return 0;
-        return switch (self.nc.wl.activeCursor(self.ptr_client)) {
+        return switch (self.nc.wl.activeCursor(self.nc.wl.pointerClient())) {
             .hidden => 0,
             .shape => |s| 1 + (@as(u64, s) << 1),
             .surface => |cs| (1 << 63) | (@as(u64, cs.surface_idx) << 40) ^ cs.commit_count ^ (@as(u64, @as(u32, @bitCast(cs.hotspot_x))) << 16) ^ @as(u32, @bitCast(cs.hotspot_y)),
@@ -1295,7 +1273,7 @@ pub const Compositor = struct {
     /// Emit the active macOS cursor shape or client cursor surface into `list`.
     fn composeCursor(self: *const Compositor, list: *dl.DrawList, scale: f32) void {
         if (self.cursor_hidden) return;
-        switch (self.nc.wl.activeCursor(self.ptr_client)) {
+        switch (self.nc.wl.activeCursor(self.nc.wl.pointerClient())) {
             .hidden => {},
             .shape => |s| list.addCursorShape(s, self.nc.cursor_x, self.nc.cursor_y, self.cursor_size_pt, scale),
             .surface => |cs| {
@@ -1312,7 +1290,7 @@ pub const Compositor = struct {
     /// or null when it is hidden: typing/idle, or its client asked for no cursor.
     fn cursorBox(self: *const Compositor, scale: f32) ?scene_mod.Rect {
         if (self.cursor_hidden) return null;
-        return switch (self.nc.wl.activeCursor(self.ptr_client)) {
+        return switch (self.nc.wl.activeCursor(self.nc.wl.pointerClient())) {
             .hidden => null,
             .shape => |s| blk: {
                 const r = dl.cursor_atlas.shapeRect(s, self.nc.cursor_x, self.nc.cursor_y, self.cursor_size_pt, scale);
@@ -1415,7 +1393,7 @@ pub const Compositor = struct {
 
     /// A surface under the pointer: its top-left (ox, oy) logical, and
     /// (kx, ky) logical per surface unit (1 but for a window drawn at another size).
-    const SurfaceHit = struct { client: usize, sid: u32, win: u64, ox: f32, oy: f32, kx: f32 = 1, ky: f32 = 1 };
+    const SurfaceHit = struct { surface: ?wl_server.SurfaceHandle, win: u64, ox: f32, oy: f32, kx: f32 = 1, ky: f32 = 1 };
 
     /// The client surface at (x, y) logical, in the order they draw from
     /// the top: an overlay or top layer surface, a popup (or what is on it)
@@ -1436,7 +1414,7 @@ pub const Compositor = struct {
                 const t = tree[i];
                 if (!t.popup) continue;
                 const f = self.surfaceFrame(w, pw);
-                if (hitTree(f, t, x, y)) |o| return .{ .client = w.client_idx, .sid = wl.surfaces[t.surface_idx].obj_id, .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
+                if (hitTree(f, t, x, y)) |o| return .{ .surface = wl.surfaceHandle(t.surface_idx), .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
             }
         }
         const pw = self.scene.windowAt(x, y) orelse return self.layerSurfaceAt(x, y, &.{1});
@@ -1450,11 +1428,9 @@ pub const Compositor = struct {
             i -= 1;
             const t = tree[i];
             if (t.popup or t.below) continue; // under the window's own surface
-            if (hitTree(f, t, x, y)) |o| return .{ .client = w.client_idx, .sid = wl.surfaces[t.surface_idx].obj_id, .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
+            if (hitTree(f, t, x, y)) |o| return .{ .surface = wl.surfaceHandle(t.surface_idx), .win = w.id, .ox = o[0], .oy = o[1], .kx = f[2], .ky = f[3] };
         }
-        const sid = self.surfaceObjId(w);
-        if (sid == 0) return null;
-        return .{ .client = w.client_idx, .sid = sid, .win = w.id, .ox = f[0], .oy = f[1], .kx = f[2], .ky = f[3] };
+        return .{ .surface = self.surfaceHandle(w) orelse return null, .win = w.id, .ox = f[0], .oy = f[1], .kx = f[2], .ky = f[3] };
     }
 
     /// The layer surfaces placed on the primary output (logical), as drawn.
@@ -1472,27 +1448,24 @@ pub const Compositor = struct {
         };
         const arr = self.layerArrangement();
         const i = wl_server.layerAt(&wl.layer_surfaces, arr, &sizes, x, y, bands) orelse return null;
-        const ls = wl.layer_surfaces[i];
-        const sid = wl.surfaces[ls.surface_idx].obj_id;
-        if (sid == 0) return null;
+        const h = wl.surfaceHandle(wl.layer_surfaces[i].surface_idx) orelse return null;
         const b = arr.boxes[i].?;
-        return .{ .client = ls.client_idx, .sid = sid, .win = 0, .ox = b[0], .oy = b[1] };
+        return .{ .surface = h, .win = 0, .ox = b[0], .oy = b[1] };
     }
 
-    /// The slot of the mapped layer surface of client CI whose wl_surface is SID.
-    fn layerOf(self: *const Compositor, ci: usize, sid: u32) ?usize {
+    /// The mapped layer surface whose wl_surface is H.
+    fn layerOf(self: *const Compositor, h: ?wl_server.SurfaceHandle) ?wl_server.LayerHandle {
         const wl = &self.nc.wl;
+        if (wl.surface(h) == null) return null;
         for (wl.layer_surfaces, 0..) |ls, i| {
-            if (!ls.used or !ls.configured or ls.client_idx != ci) continue;
-            if (wl.surfaces[ls.surface_idx].used and wl.surfaces[ls.surface_idx].obj_id == sid) return i;
+            if (ls.used and ls.configured and ls.surface_idx == h.?.idx) return wl.layerHandle(i);
         }
         return null;
     }
 
-    /// The layer surface that holds the keyboard: the top one of the overlay
-    /// and top layers that asks for it exclusively and has a buffer, else
-    /// the one with on-demand interactivity last clicked (kb_layer_click).
-    fn keyboardLayer(self: *const Compositor) ?usize {
+    /// The top layer surface of the overlay and top layers that asks for the
+    /// keyboard exclusively and has a buffer.
+    fn exclusiveLayer(self: *const Compositor) ?wl_server.SurfaceHandle {
         const wl = &self.nc.wl;
         for ([_]u32{ 3, 2 }) |band| {
             var i: usize = wl.layer_surfaces.len;
@@ -1500,12 +1473,10 @@ pub const Compositor = struct {
                 i -= 1;
                 const ls = wl.layer_surfaces[i];
                 if (!ls.used or !ls.configured or ls.layer != band or ls.keyboard_interactivity != 1) continue;
-                if (wl.surfaceViewOf(ls.surface_idx) != null) return i;
+                if (wl.surfaceViewOf(ls.surface_idx) != null) return wl.surfaceHandle(ls.surface_idx);
             }
         }
-        const k = self.kb_layer_click orelse return null;
-        const i = self.layerOf(k.client, k.sid) orelse return null;
-        return if (wl.layer_surfaces[i].keyboard_interactivity == 2) i else null;
+        return null;
     }
 
     /// When layer surfaces' exclusive zones change what they keep from the
@@ -1523,16 +1494,6 @@ pub const Compositor = struct {
     /// off the primary output's top, right, bottom and left.
     pub fn layerReserved(self: *const Compositor) [4]i32 {
         return self.layer_reserved;
-    }
-
-    /// Give the keyboard to the layer surface that holds it (keyboardLayer)
-    /// when that changed, and back to the focused window when it lets go.
-    fn syncLayerKeyboard(self: *Compositor) void {
-        const wl = &self.nc.wl;
-        const want: u64 = if (self.keyboardLayer()) |i| (@as(u64, wl.layer_surfaces[i].client_idx) << 32) | wl.surfaces[wl.layer_surfaces[i].surface_idx].obj_id else 0;
-        if (want == self.kb_layer) return;
-        self.kb_layer = want;
-        self.focusKeyboard();
     }
 
     /// Where window W's toplevel surface's top-left is drawn (logical; left
@@ -1554,10 +1515,11 @@ pub const Compositor = struct {
         return .{ ox, oy };
     }
 
-    /// Surface `sid` of client `ci` is a popup or on one.
-    fn onPopup(self: *Compositor, ci: usize, sid: u32) bool {
+    /// The pointer is on a popup, or on a subsurface of one.
+    fn ptrOnPopup(self: *Compositor) bool {
         const wl = &self.nc.wl;
-        var idx = wl.surfaceIdxFor(ci, sid) orelse return false;
+        if (wl.pointerClient() == null) return false;
+        var idx = wl.pointer_focus.?.idx;
         var d: u8 = 0;
         while (d < 16) : (d += 1) {
             if (wl.popupOfSurface(idx) != null) return true;
@@ -1650,9 +1612,13 @@ pub const Compositor = struct {
     /// NativeCompositor's input step: every evdev and virtual-pointer event.
     fn onInput(ctx: *anyopaque, events: []const evdev.EmittedEvent) void {
         const self: *Compositor = @ptrCast(@alignCast(ctx));
+        // Sync SAO focus & release any keys pressed just before SAO appeared (e.g. Enter
+        // running `biogate exec` before key-up) so terminals never start repeating them.
+        self.syncSaoFocus();
+        const route = self.nc.wl.seat.route(.evdev);
         // Locked: the lock surface's client gets everything, as standalone.
         // It moves the cursor without moveCursor, which would show it again.
-        if (self.nc.wl.session_locked) {
+        if (route == .focus) {
             for (events) |ev| switch (ev) {
                 .pointer_motion => |m| self.noteCursorMotion(m.dx, m.dy),
                 .pointer_button => self.showCursor(),
@@ -1660,13 +1626,10 @@ pub const Compositor = struct {
             };
             return self.nc.routeInputEvents(events);
         }
-        // Sync SAO focus & release any keys pressed just before SAO appeared (e.g. Enter
-        // running `biogate exec` before key-up) so terminals never start repeating them.
-        self.syncSaoFocus();
         // Secure Attention Overlay active: physical Esc cancels, physical Tab switches to
         // password fallback, and ALL other input is swallowed so untrusted windows cannot
         // observe or interfere with a biometric approval prompt.
-        if (self.nc.sao.blocksUntrustedIo()) {
+        if (route == .sao) {
             const now = nc_mod.monoMs();
             for (events) |ev| switch (ev) {
                 .key => |k| if (k.pressed) {
@@ -1676,7 +1639,6 @@ pub const Compositor = struct {
                         else => self.nc.sao.handlePhysicalKey(.other, now),
                     };
                     if (changed) {
-                        self.nc.syncSaoGuards();
                         self.syncSaoFocus();
                         self.scheduleAllOutputs();
                     }
@@ -1702,19 +1664,25 @@ pub const Compositor = struct {
             .pointer_motion => |m| self.pointerMotion(m.dx, m.dy, t),
             .pointer_button => |b| self.handlePointerButton(t, b.button, b.pressed),
             .scroll => |s| {
-                if (self.ptr_client) |ci| {
+                if (self.nc.wl.pointerClient()) |ci| {
                     self.nc.wl.sendPointerAxisBundle(ci, t, @intFromEnum(s.source), s.natural, s.dx, s.dy, s.v120_x, s.v120_y);
                 }
             },
             .scroll_stop => |st| {
-                if (self.ptr_client) |ci| {
+                if (self.nc.wl.pointerClient()) |ci| {
                     self.nc.wl.sendPointerAxisStopBundle(ci, t, @intFromEnum(st.source), st.vertical, st.horizontal);
                 }
             },
-            .hold_begin, .hold_end, .swipe, .pinch, .gesture_end => self.nc.gestures.feed(&self.nc.wl, self.ptr_client, self.ptr_surface, t, ev),
+            .hold_begin, .hold_end, .swipe, .pinch, .gesture_end => self.nc.gestures.feed(&self.nc.wl, self.nc.wl.pointerClient(), self.ptrSurfaceId(), t, ev),
             .lid => |l| self.setLid(l.closed),
             .force_click => {},
         };
+    }
+
+    /// The object id of the surface under the pointer, 0 for none.
+    fn ptrSurfaceId(self: *const Compositor) u32 {
+        const s = self.nc.wl.surface(self.nc.wl.pointer_focus) orelse return 0;
+        return s.obj_id;
     }
 
     fn wlMods(mods: u8) [2]u32 {
@@ -1727,10 +1695,10 @@ pub const Compositor = struct {
         return .{ depressed, locked };
     }
 
-    fn recordForwardedKey(self: *Compositor, ci: usize, win_id: u64, keycode: u32, keysym: u32, pressed: bool) void {
+    fn recordForwardedKey(self: *Compositor, client: ?wl_server.ClientHandle, win_id: u64, keycode: u32, keysym: u32, pressed: bool) void {
         if (pressed) {
             for (self.forwarded_keys[0..self.forwarded_keys_len]) |*fk| {
-                if (fk.keycode == keycode and fk.client_idx == ci and fk.win_id == win_id) {
+                if (fk.keycode == keycode and wl_server.ClientHandle.eql(fk.client, client) and fk.win_id == win_id) {
                     fk.keysym = keysym;
                     return;
                 }
@@ -1739,7 +1707,7 @@ pub const Compositor = struct {
                 self.forwarded_keys[self.forwarded_keys_len] = .{
                     .keycode = keycode,
                     .keysym = keysym,
-                    .client_idx = ci,
+                    .client = client,
                     .win_id = win_id,
                 };
                 self.forwarded_keys_len += 1;
@@ -1756,11 +1724,14 @@ pub const Compositor = struct {
         }
     }
 
-    fn releaseForwardedKeys(self: *Compositor) void {
+    /// Every key still held at a client goes up there, and binds held end:
+    /// client OLD loses the keyboard to the lock screen or the SAO.
+    fn releaseForwardedKeys(ctx: *anyopaque, old: ?usize) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx));
         const wl = &self.nc.wl;
         const t = timeMs();
         for (self.forwarded_keys[0..self.forwarded_keys_len]) |fk| {
-            wl.sendKeyboardKey(fk.client_idx, t, fk.keycode, false);
+            if (wl.client(fk.client) != null) wl.sendKeyboardKey(fk.client.?.idx, t, fk.keycode, false);
             _ = self.nc.sgtg2.forwardInput(fk.win_id, .{
                 .kind = @intFromEnum(sgtg2.InputKind.key),
                 .mods = 0,
@@ -1770,46 +1741,42 @@ pub const Compositor = struct {
             });
         }
         self.forwarded_keys_len = 0;
-        if (self.mods_depressed != 0) {
-            if (wl.focused_client) |fc| wl.sendKeyboardModifiers(fc, 0, 0, self.mods_locked, 0);
-            self.mods_depressed = 0;
+        if (wl.mods_depressed != 0) {
+            wl.mods_depressed = 0;
+            if (old) |ci| wl.sendKeyboardModifiers(ci, 0, 0, wl.mods_locked, 0);
         }
+        self.endHolds();
+    }
+
+    fn endHolds(self: *Compositor) void {
         while (self.router.drainActiveHold()) |hid| self.events.push(.{ .kind = .hold_end, .id = hid });
     }
 
-    /// Suspend focused client's keyboard (releasing any held keys & sending wl_keyboard.leave)
-    /// and release roder's EVIOCGRAB so raw physical Esc reaches segel while BUS_VIRTUAL stays
-    /// dropped during SAO, then restore roder grab and window focus when SAO returns to idle.
+    /// Tell the seat whether the SAO is up (it takes the keyboard from the
+    /// focused client and gives it back), and release roder's EVIOCGRAB while
+    /// it is, so raw physical Esc reaches segel while BUS_VIRTUAL stays dropped.
     fn syncSaoFocus(self: *Compositor) void {
-        const active = self.nc.sao.blocksUntrustedIo();
-        const wl = &self.nc.wl;
-        if (active and !self.sao_focus_suspended) {
-            self.sao_focus_suspended = true;
-            self.releaseForwardedKeys();
-            if (wl.focused_client) |fc| wl.sendKeyboardLeave(fc, wl.focused_surface_id);
-            self.roder.setGrab(false);
-            self.flushClients();
-        } else if (!active and self.sao_focus_suspended) {
-            self.sao_focus_suspended = false;
-            self.roder.setGrab(true);
-            if (!wl.session_locked and self.focused_win_id != 0) {
-                self.focusWindow(self.focused_win_id);
-                self.flushClients();
-            }
-        }
+        self.nc.syncSaoGuards();
+        const active = self.nc.wl.seat.sao;
+        if (active == self.roder_ungrabbed) return;
+        self.roder_ungrabbed = active;
+        self.roder.setGrab(!active);
+        // With nobody focused no focus moved, and no release hook ran.
+        if (active) self.endHolds();
+        self.flushClients();
     }
 
     /// A key to the focused window: its modifiers, the key, and SGTG v2's copy.
     fn forwardKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool, time_ms: u32, keysym: u32) void {
         const wl = &self.nc.wl;
-        const ci = wl.focused_client orelse return;
+        const ci = wl.keyboardClient() orelse return;
         const m = wlMods(mods);
-        if (m[0] != self.mods_depressed or m[1] != self.mods_locked) {
-            self.mods_depressed = m[0];
-            self.mods_locked = m[1];
+        if (m[0] != wl.mods_depressed or m[1] != wl.mods_locked) {
+            wl.mods_depressed = m[0];
+            wl.mods_locked = m[1];
             wl.sendKeyboardModifiers(ci, m[0], 0, m[1], 0);
         }
-        self.recordForwardedKey(ci, self.focused_win_id, keycode, keysym, pressed);
+        self.recordForwardedKey(wl.clientHandle(ci), self.focused_win_id, keycode, keysym, pressed);
         wl.sendKeyboardKey(ci, time_ms, keycode, pressed);
         _ = self.nc.sgtg2.forwardInput(self.focused_win_id, .{
             .kind = @intFromEnum(sgtg2.InputKind.key),
@@ -1822,7 +1789,8 @@ pub const Compositor = struct {
 
     fn dispatchKeyDecision(self: *Compositor, mods: u8, keycode: u32, pressed: bool, is_repeat: bool, time_ms: u32, keysym: u32, codepoint: u32) bool {
         const rmods = mods & (router_mod.Mod.shift | router_mod.Mod.ctrl | router_mod.Mod.alt | router_mod.Mod.super);
-        self.syncShortcutsInhibit();
+        self.nc.wl.syncShortcutsInhibit();
+        self.router.overlay_grab = self.nc.wl.seat.overlay;
         const decision = if (self.nc.wl.shortcutsInhibited())
             self.router.processInhibited(rmods, keycode, pressed)
         else
@@ -1834,7 +1802,7 @@ pub const Compositor = struct {
             },
             .swallow => {},
             .vt_switch => |vt| {
-                while (self.router.drainActiveHold()) |hid| self.events.push(.{ .kind = .hold_end, .id = hid });
+                self.endHolds();
                 _ = self.nc.seat.switchVt(@intCast(vt));
             },
             .emergency_exit => self.running = false,
@@ -1871,13 +1839,18 @@ pub const Compositor = struct {
 
     pub fn sendSyntheticKey(self: *Compositor, mods: u8, keycode: u32) void {
         const wl = &self.nc.wl;
-        const ci = wl.focused_client orelse return;
+        const ci = wl.keyboardClient() orelse return;
         const m = wlMods(mods);
         const t = timeMs();
-        wl.sendKeyboardModifiers(ci, m[0], 0, self.mods_locked, 0);
+        wl.sendKeyboardModifiers(ci, m[0], 0, wl.mods_locked, 0);
         wl.sendKeyboardKey(ci, t, keycode, true);
         wl.sendKeyboardKey(ci, t, keycode, false);
-        wl.sendKeyboardModifiers(ci, self.mods_depressed, 0, self.mods_locked, 0);
+        wl.sendKeyboardModifiers(ci, wl.mods_depressed, 0, wl.mods_locked, 0);
+    }
+
+    /// A palette, window hints or HUD takes the keys (or stops).
+    pub fn setOverlayGrab(self: *Compositor, on: bool) void {
+        self.nc.wl.setOverlay(on);
     }
 
     pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {
@@ -1970,28 +1943,25 @@ pub const Compositor = struct {
         const wl = &self.nc.wl;
         const x = self.nc.cursor_x;
         const y = self.nc.cursor_y;
-        var client: ?usize = null;
-        var sid: u32 = 0;
+        var over: ?wl_server.SurfaceHandle = null;
         var win: u64 = 0;
         var sx: f32 = 0;
         var sy: f32 = 0;
         var ox: f32 = 0;
         var oy: f32 = 0;
         // Held buttons keep the pointer where they were pressed (implicit grab).
-        if (self.ptr_buttons != 0 and self.ptr_client != null and self.ptr_win == 0 and self.layerOf(self.ptr_client.?, self.ptr_surface) != null) {
-            client = self.ptr_client;
-            sid = self.ptr_surface;
+        if (self.ptr_buttons != 0 and self.ptr_win == 0 and self.layerOf(wl.pointer_focus) != null) {
+            over = wl.pointer_focus;
             ox = self.ptr_ox;
             oy = self.ptr_oy;
             sx = x - ox;
             sy = y - oy;
         }
-        if (self.ptr_buttons != 0 and self.ptr_client != null and self.ptr_win != 0) {
-            if (self.getWindowById(self.ptr_win)) |w| if (w.mapped and wl.surfaceIdxFor(self.ptr_client.?, self.ptr_surface) != null) {
+        if (self.ptr_buttons != 0 and wl.pointerClient() != null and self.ptr_win != 0) {
+            if (self.getWindowById(self.ptr_win)) |w| if (w.mapped) {
                 if (self.scene.placed(w.id)) |pw| {
                     const f = self.surfaceFrame(w, pw);
-                    client = self.ptr_client;
-                    sid = self.ptr_surface;
+                    over = wl.pointer_focus;
                     win = w.id;
                     ox = self.ptr_ox;
                     oy = self.ptr_oy;
@@ -2000,10 +1970,9 @@ pub const Compositor = struct {
                 }
             };
         }
-        if (sid == 0) {
+        if (over == null) {
             if (self.surfaceAt(x, y)) |h| {
-                client = h.client;
-                sid = h.sid;
+                over = h.surface;
                 win = h.win;
                 ox = h.ox;
                 oy = h.oy;
@@ -2013,23 +1982,12 @@ pub const Compositor = struct {
         }
         self.ptr_ox = ox;
         self.ptr_oy = oy;
-        if (sid == 0) client = null;
-        const uid: u64 = if (client) |ci| wl.surfaceUid(ci, sid) else 0;
-        if (client != self.ptr_client or sid != self.ptr_surface or uid != self.ptr_uid) {
-            // No leave once the entered surface is gone, nor to whoever took its slot and id.
-            if (self.ptr_client) |old| if (wl.surfaceUid(old, self.ptr_surface) == self.ptr_uid) {
-                wl.sendPointerLeave(old, self.ptr_surface);
-                wl.sendPointerFrame(old);
-            };
-            self.ptr_client = client;
-            self.ptr_surface = sid;
-            self.ptr_uid = uid;
+        if (!wl_server.SurfaceHandle.eql(over, wl.pointer_focus)) {
             self.ptr_win = win;
-            if (client) |ci| wl.sendPointerEnter(ci, sid, sx, sy);
-        } else if (client) |ci| {
+            wl.movePointerFocus(over, sx, sy);
+        } else if (wl.pointerClient()) |ci| {
             wl.sendPointerMotion(ci, time_ms, sx, sy);
         }
-        if (client) |ci| wl.sendPointerFrame(ci);
         self.syncConstraint();
     }
 
@@ -2040,7 +1998,7 @@ pub const Compositor = struct {
     /// lock (not at all) or confinement (inside its region) lets it.
     fn pointerMotion(self: *Compositor, dx_in: f32, dy_in: f32, time_ms: u32) void {
         const wl = &self.nc.wl;
-        if (self.ptr_client) |ci| wl.sendRelativeMotion(ci, @as(u64, time_ms) * 1000, dx_in, dy_in, dx_in, dy_in);
+        if (wl.pointerClient()) |ci| wl.sendRelativeMotion(ci, @as(u64, time_ms) * 1000, dx_in, dy_in, dx_in, dy_in);
         var dx: f64 = dx_in;
         var dy: f64 = dy_in;
         if (wl.activeConstraint()) |idx| {
@@ -2070,7 +2028,7 @@ pub const Compositor = struct {
     fn syncConstraint(self: *Compositor) void {
         const wl = &self.nc.wl;
         var want: ?u16 = null;
-        if (self.ptr_client) |ci| if (wl.surfaceIdxFor(ci, self.ptr_surface)) |si| if (wl.constraintFor(si)) |idx| {
+        if (wl.pointerClient() != null) if (wl.constraintFor(wl.pointer_focus.?.idx)) |idx| {
             const pc = &wl.constraints[idx];
             const pw_opt = self.scene.placed(self.ptr_win);
             const w_opt = self.getWindowById(self.ptr_win);
@@ -2094,12 +2052,6 @@ pub const Compositor = struct {
         if (want) |w| wl.setConstraintActive(w, true);
     }
 
-    /// A shortcut inhibitor is active exactly while its surface has the keyboard.
-    fn syncShortcutsInhibit(self: *Compositor) void {
-        const wl = &self.nc.wl;
-        wl.syncShortcutsInhibit(wl.focused_client, wl.focused_surface_id);
-    }
-
     /// The window of client `ci`'s surface `sid`, if it is a toplevel's.
     fn windowOfClientSurface(self: *Compositor, ci: usize, sid: u32) ?*Window {
         const si = self.nc.wl.surfaceIdxFor(ci, sid) orelse return null;
@@ -2121,7 +2073,7 @@ pub const Compositor = struct {
         }
         while (wl.takeFtlRequest()) |r| {
             const w = for (&self.windows) |*w| {
-                if (w.used and w.tl_idx == r.tl_idx) break w;
+                if (w.used and wl_server.ToplevelHandle.eql(w.tl, wl.toplevelHandle(r.tl_idx))) break w;
             } else continue;
             switch (r.kind) {
                 .activate => self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 1 }),
@@ -2135,10 +2087,10 @@ pub const Compositor = struct {
             if (!w.used) continue;
             const tl = self.toplevelOf(w) orelse continue;
             const outs: u8 = if (tl.surface_idx < wl.surfaces.len) wl.surfaces[tl.surface_idx].entered else 0;
-            wl.ftlSync(w.tl_idx, w.mapped, tl.activated, outs);
+            wl.ftlSync(w.tl.?.idx, w.mapped, tl.activated, outs);
         }
         self.syncConstraint();
-        self.syncShortcutsInhibit();
+        wl.syncShortcutsInhibit();
     }
 
     fn handlePointerButton(self: *Compositor, time_ms: u32, button: u32, pressed: bool) void {
@@ -2159,11 +2111,11 @@ pub const Compositor = struct {
         if (pressed and self.ptr_buttons == 0) if (self.nc.wl.grabbedPopup()) |gi| {
             const gci: usize = self.nc.wl.popups[gi].client_idx;
             self.updatePointerFocus(time_ms);
-            const inside = if (self.ptr_client) |ci| ci == gci and self.onPopup(ci, self.ptr_surface) else false;
+            const inside = self.nc.wl.pointerClient() == gci and self.ptrOnPopup();
             if (!inside) {
                 self.nc.wl.dismissPopups(gci);
                 self.scheduleAllOutputs();
-                const other = if (self.ptr_client) |ci| ci != gci else false;
+                const other = if (self.nc.wl.pointerClient()) |ci| ci != gci else false;
                 if (!other) {
                     self.dismiss_buttons |= bit;
                     return;
@@ -2184,14 +2136,13 @@ pub const Compositor = struct {
                 self.updatePointerFocus(time_ms);
                 // A click on a layer surface with on-demand keyboard
                 // interactivity gives it the keyboard; one on a window takes it back.
-                if (self.ptr_client) |ci| {
-                    const on_demand = if (self.ptr_win == 0) if (self.layerOf(ci, self.ptr_surface)) |li| self.nc.wl.layer_surfaces[li].keyboard_interactivity == 2 else false else false;
-                    if (on_demand) {
-                        self.kb_layer_click = .{ .client = ci, .sid = self.ptr_surface };
-                    } else if (self.ptr_win != 0) self.kb_layer_click = null;
-                    self.syncLayerKeyboard();
+                if (self.ptr_win != 0) {
+                    self.kb_layer_click = null;
+                } else if (self.layerOf(self.nc.wl.pointer_focus)) |lh| {
+                    if (self.nc.wl.layer(lh).?.keyboard_interactivity == 2) self.kb_layer_click = lh;
                 }
-                if (self.ptr_client != null and self.ptr_win != 0 and self.ptr_win != self.focused_win_id and !self.onPopup(self.ptr_client.?, self.ptr_surface)) {
+                self.syncKeyboard();
+                if (self.ptr_win != 0 and self.ptr_win != self.focused_win_id and !self.ptrOnPopup()) {
                     const wid = self.ptr_win;
                     self.focusWindow(wid);
                     self.events.push(.{ .kind = .window_focus, .id = wid });
@@ -2204,10 +2155,10 @@ pub const Compositor = struct {
         }
         // Only to the surface the pointer entered while it lives: a menu item
         // that closes its popup on press gets no release on a dead surface.
-        if (self.ptr_client) |ci| if (self.nc.wl.surfaceUid(ci, self.ptr_surface) == self.ptr_uid) {
+        if (self.nc.wl.pointerClient()) |ci| {
             self.nc.wl.sendPointerButton(ci, time_ms, button, pressed);
             self.nc.wl.sendPointerFrame(ci);
-        };
+        }
         if (!pressed and self.ptr_buttons == 0) self.updatePointerFocus(time_ms);
         self.scheduleAllOutputs();
     }
@@ -2231,7 +2182,7 @@ pub const Compositor = struct {
     }
 
     pub fn injectScroll(self: *Compositor, dy: f64) bool {
-        const ci = self.ptr_client orelse return true;
+        const ci = self.nc.wl.pointerClient() orelse return true;
         if (dy == 0) {
             self.nc.wl.sendPointerAxisStopBundle(ci, timeMs(), @intFromEnum(evdev.ScrollSource.finger), true, false);
         } else {
@@ -2247,10 +2198,10 @@ pub const Compositor = struct {
             .hold => .hold,
         };
         if (kind == .hold and phase == .update) return false;
-        const ci = self.ptr_client orelse return true;
+        const ci = self.nc.wl.pointerClient() orelse return true;
         const t = timeMs();
         switch (phase) {
-            .begin => self.nc.wl.sendGestureBegin(ci, g, t, self.ptr_surface, fingers),
+            .begin => self.nc.wl.sendGestureBegin(ci, g, t, self.ptrSurfaceId(), fingers),
             .update => self.nc.wl.sendGestureUpdate(ci, g, t, @floatCast(dx), @floatCast(dy), @floatCast(scale), @floatCast(rotation)),
             .end, .cancel => self.nc.wl.sendGestureEnd(ci, g, t, phase == .cancel),
         }
@@ -2369,10 +2320,10 @@ pub const Compositor = struct {
     }
 
     pub fn cursorDetail(self: *const Compositor) types.CursorDetail {
-        const active = self.nc.wl.activeCursor(self.ptr_client);
+        const active = self.nc.wl.activeCursor(self.nc.wl.pointerClient());
         var det: types.CursorDetail = .{
             .compositor_hidden = self.cursor_hidden,
-            .client_hidden = self.nc.wl.cursorHiddenBy(self.ptr_client),
+            .client_hidden = self.nc.wl.cursorHiddenBy(self.nc.wl.pointerClient()),
             .reveal_dist = self.cursor_reveal_dist,
             .ptr_win = self.ptr_win,
         };

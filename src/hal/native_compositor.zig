@@ -478,7 +478,7 @@ pub const OutputRenderer = struct {
     /// notifications, hints) over the windows; the wallpaper under them all
     /// and Liquid Glass under what `glass` says.
     pub fn composeWith(self: *OutputRenderer, wl: *const wl_server.NativeWaylandServer, pool: *sgtg2_pool.Sgtg2Pool, wins: []const scene_mod.PlacedWindow, scale: f32, radius: f32, surface_of: SurfaceOf, ui_tree: ?*const ui.UiTree, glass: GlassLook) void {
-        self.locked = wl.session_locked;
+        self.locked = wl.seat.locked;
         if (self.locked) {
             self.list.reset(self.width, self.height, lock_clear);
             const full: dl.Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(self.width), .h = @floatFromInt(self.height) };
@@ -973,8 +973,8 @@ pub const NativeCompositor = struct {
 
     pub fn syncSaoGuards(self: *NativeCompositor) void {
         const active = self.sao.blocksUntrustedIo();
-        self.wl.sao_active = active;
-        self.evdev_mgr.drop_virtual = active;
+        self.wl.setSao(active);
+        self.evdev_mgr.drop_virtual = self.wl.seat.route(.roder) == .drop;
         self.out.sao_active = active;
     }
 
@@ -1012,9 +1012,6 @@ pub const NativeCompositor = struct {
         // composeSao draws only while it blocks: a line biogate sends while the
         // overlay is hidden (HELLO, a trust phrase) changes nothing on screen.
         if ((changed and active) or active != self.sao_last_active) {
-            if (active and !self.sao_last_active and self.policy == null) {
-                if (self.wl.focused_client) |fc| self.wl.sendKeyboardLeave(fc, self.wl.focused_surface_id);
-            }
             self.sao_last_active = active;
             self.scene.full_damage = true;
             self.out.dirty = true;
@@ -1324,16 +1321,13 @@ pub const NativeCompositor = struct {
     }
 
     fn ensureFocus(self: *NativeCompositor) void {
-        if (self.wl.focused_client) |fc| {
-            if (fc < wl_server.MAX_CLIENTS and self.wl.clients[fc].used and self.wl.focused_surface_id != 0) return;
-        }
+        if (self.wl.keyboardFocus() != null) return;
         for (self.wl.toplevels) |tl| {
-            if (tl.used and tl.surface_idx < self.wl.surfaces.len and self.wl.surfaces[tl.surface_idx].used) {
-                const surf_id = self.wl.surfaces[tl.surface_idx].obj_id;
-                self.wl.sendKeyboardEnter(tl.client_idx, surf_id, &.{});
-                self.wl.sendPointerEnter(tl.client_idx, surf_id, self.cursor_x, self.cursor_y);
-                return;
-            }
+            if (!tl.used) continue;
+            const h = self.wl.surfaceHandle(tl.surface_idx) orelse continue;
+            self.wl.claimKeyboard(.window, h);
+            self.wl.movePointerFocus(h, self.cursor_x, self.cursor_y);
+            return;
         }
     }
 
@@ -1345,15 +1339,9 @@ pub const NativeCompositor = struct {
 
         self.wl.notifyActivity(monoMs());
         // Locked: only the lock surface's client gets input (none if its locker died).
-        if (self.wl.session_locked) {
-            const lc = self.wl.lockSurfaceClient();
-            if (lc) |c| if (self.wl.focused_client != c) {
-                if (self.wl.focused_client) |old| self.wl.sendKeyboardLeave(old, self.wl.focused_surface_id);
-                self.wl.sendKeyboardEnter(c, self.wl.lockSurfaceObjId(), &.{});
-            };
-            if (lc == null) return;
-        } else self.ensureFocus();
-        const target_ci = self.wl.focused_client;
+        if (!self.wl.seat.locked) self.ensureFocus() else if (self.wl.keyboardFocus() == null) return;
+        const target_ci = self.wl.keyboardClient();
+        const target_sid = if (self.wl.surface(self.wl.keyboardFocus())) |s| s.obj_id else 0;
 
         for (events) |ev| {
             switch (ev) {
@@ -1366,6 +1354,8 @@ pub const NativeCompositor = struct {
                             (if ((k.mods & keymap.km_mod_alt) != 0) @as(u32, 8) else 0) |
                             (if ((k.mods & keymap.km_mod_super) != 0) @as(u32, 64) else 0);
                         const locked: u32 = if ((k.mods & keymap.km_mod_caps) != 0) @as(u32, 2) else 0;
+                        self.wl.mods_depressed = depressed;
+                        self.wl.mods_locked = locked;
                         self.wl.sendKeyboardModifiers(ci, depressed, 0, locked, 0);
                         _ = self.sgtg2.forwardInput(ci + 1, .{
                             .kind = @intFromEnum(sgtg2.InputKind.key),
@@ -1398,7 +1388,7 @@ pub const NativeCompositor = struct {
                         self.wl.sendPointerAxisStopBundle(ci, time_ms, @intFromEnum(st.source), st.vertical, st.horizontal);
                     }
                 },
-                .hold_begin, .hold_end, .swipe, .pinch, .gesture_end => self.gestures.feed(&self.wl, target_ci, self.wl.focused_surface_id, time_ms, ev),
+                .hold_begin, .hold_end, .swipe, .pinch, .gesture_end => self.gestures.feed(&self.wl, target_ci, target_sid, time_ms, ev),
                 else => {},
             }
         }
@@ -1581,10 +1571,7 @@ pub const NativeCompositor = struct {
 
         // With a policy (segel's adapter) the activation is its to decide.
         if (self.policy == null) if (self.wl.takeActivation()) |act| {
-            if (act.focus and !self.wl.session_locked) {
-                if (self.wl.focused_client) |old| self.wl.sendKeyboardLeave(old, self.wl.focused_surface_id);
-                self.wl.sendKeyboardEnter(act.client_idx, act.surface_obj_id, &.{});
-            }
+            if (act.focus) if (self.wl.surfaceOf(act.client_idx, act.surface_obj_id)) |h| self.wl.claimKeyboard(.window, h);
         };
 
         if (self.wl.outputPowerMode(0) != self.last_power_mode) {
@@ -1596,8 +1583,8 @@ pub const NativeCompositor = struct {
         }
 
         // Locking and unlocking change everything on screen.
-        if (self.wl.session_locked != self.last_locked) {
-            self.last_locked = self.wl.session_locked;
+        if (self.wl.seat.locked != self.last_locked) {
+            self.last_locked = self.wl.seat.locked;
             self.scene.full_damage = true;
             self.out.dirty = true;
             if (self.last_locked) self.gestures.end(&self.wl, @truncate(self.frame_count * 16), true);

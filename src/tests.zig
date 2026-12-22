@@ -5239,7 +5239,8 @@ test "a Wayland client's pid is the process that connected, and the focused clie
     const ci = srv.addClientFd(afd) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, @intCast(child)), srv.clients[ci].pid);
     try std.testing.expectEqual(@as(u32, 0), srv.focusedClientPid());
-    srv.focused_client = ci;
+    srv.surfaces[0] = .{ .used = true, .gen = 1, .client_idx = @intCast(ci) };
+    srv.claimKeyboard(.window, srv.surfaceHandle(0));
     try std.testing.expectEqual(@as(u32, @intCast(child)), srv.focusedClientPid());
     srv.deinit(); // closes afd: the child reads EOF and exits
     try std.testing.expectEqual(@as(u32, 0), srv.focusedClientPid());
@@ -5637,7 +5638,8 @@ test "wl_server: virtual keyboard types into the focused client with its own key
     t.step();
     var msgs: [64]WlT.Msg = undefined;
     WlT.closeFds(msgs[0..t.drain(target, &msgs)]);
-    t.srv.sendKeyboardEnter(t.cis[target], 10, &.{});
+    t.srv.claimKeyboard(.window, t.srv.surfaceOf(t.cis[target], 10));
+    WlT.closeFds(msgs[0..t.drain(target, &msgs)]);
 
     t.bind(typer, WlT.wl_server.GlobalId.virtual_keyboard_manager, "zwp_virtual_keyboard_manager_v1", 1, 40);
     t.req(typer, 40, 0, &.{ 0, 41 }); // create_virtual_keyboard(seat, id)
@@ -6464,9 +6466,11 @@ test "wl_server: every event speaks its object's bound version (slurp aborted on
     // slurp binds wl_seat v1 and died on wl_seat.name, from v2), and a
     // child object speaks its parent's version (wl_surface its
     // wl_compositor's, xdg_toplevel its xdg_wm_base's). Oracle: each
-    // interface's event `since` list, copied from the protocol XML.
+    // interface's event `since` list, copied by hand from the protocol XML
+    // (wl_event_since.zig is generated from it).
     // Swarm per case: the bound versions of wl_seat, wl_compositor,
-    // xdg_wm_base and wl_output, then a random run of keyboard and pointer
+    // xdg_wm_base, wl_output, wl_data_device_manager and
+    // zwp_pointer_gestures_v1; then a random run of keyboard and pointer
     // traffic (enter, keys, modifiers, motion, buttons, axis bundles and
     // stops, frames); and one queueTx batch of random events to those
     // objects, which must come out as exactly the speakable ones in order.
@@ -6483,6 +6487,8 @@ test "wl_server: every event speaks its object's bound version (slurp aborted on
     const output_since = [_]u32{ 1, 1, 2, 2, 4, 4 };
     const toplevel_since = [_]u32{ 1, 1, 4, 5 };
     const xdg_surface_since = [_]u32{1};
+    const source_since = [_]u32{ 1, 1, 1, 3, 3, 3 };
+    const hold_since = [_]u32{ 3, 3 };
     const Obj = struct { id: u32, ver: u32, since: []const u32 };
     var reach = struct { name_sent: usize = 0, name_withheld: usize = 0, dropped_live: usize = 0, frames_v5: usize = 0, batch_dropped: usize = 0 }{};
     var msgs: [256]WlT.Msg = undefined;
@@ -6494,15 +6500,21 @@ test "wl_server: every event speaks its object's bound version (slurp aborted on
         const cv = r.intRangeAtMost(u32, 1, 6);
         const wv = r.intRangeAtMost(u32, 1, 6);
         const ov = r.intRangeAtMost(u32, 1, 4);
-        errdefer std.debug.print("event-since case {d}: seat v{d} compositor v{d} wm_base v{d} output v{d}\n", .{ case, sv, cv, wv, ov });
+        const dv = r.intRangeAtMost(u32, 1, 3);
+        const gv = r.intRangeAtMost(u32, 1, 3);
+        errdefer std.debug.print("event-since case {d}: seat v{d} compositor v{d} wm_base v{d} output v{d} data v{d} gestures v{d}\n", .{ case, sv, cv, wv, ov, dv, gv });
         const a = try t.connect();
         const ci = t.cis[a];
         t.bind(a, G.seat, "wl_seat", sv, 4);
         t.bind(a, G.compositor, "wl_compositor", cv, 5);
         t.bind(a, G.xdg_wm_base, "xdg_wm_base", wv, 6);
         t.bind(a, G.output, "wl_output", ov, 7);
+        t.bind(a, G.data_device_manager, "wl_data_device_manager", dv, 13);
+        t.bind(a, G.pointer_gestures, "zwp_pointer_gestures_v1", gv, 14);
         t.req(a, 4, 0, &.{8}); // get_pointer
         t.req(a, 4, 1, &.{9}); // get_keyboard
+        t.req(a, 13, 0, &.{15}); // create_data_source
+        t.req(a, 14, 3, &.{ 16, 8 }); // get_hold_gesture
         t.req(a, 5, 0, &.{10}); // create_surface
         t.req(a, 6, 2, &.{ 11, 10 }); // get_xdg_surface
         t.req(a, 11, 1, &.{12}); // get_toplevel
@@ -6516,6 +6528,8 @@ test "wl_server: every event speaks its object's bound version (slurp aborted on
             .{ .id = 10, .ver = cv, .since = &surface_since },
             .{ .id = 11, .ver = wv, .since = &xdg_surface_since },
             .{ .id = 12, .ver = wv, .since = &toplevel_since },
+            .{ .id = 15, .ver = dv, .since = &source_since },
+            .{ .id = 16, .ver = gv, .since = &hold_since },
         };
         // Children speak their parent's version.
         const cl = &t.srv.clients[ci];
@@ -6528,10 +6542,10 @@ test "wl_server: every event speaks its object's bound version (slurp aborted on
         for (0..r.intRangeAtMost(usize, 1, 24)) |_| {
             const tm = r.int(u32);
             switch (r.uintLessThan(u8, 8)) {
-                0 => t.srv.sendKeyboardEnter(ci, 10, &.{}),
+                0 => t.srv.claimKeyboard(.window, if (r.boolean()) t.srv.surfaceOf(ci, 10) else null),
                 1 => t.srv.sendKeyboardKey(ci, tm, r.intRangeAtMost(u32, 1, 120), r.boolean()),
                 2 => t.srv.sendKeyboardModifiers(ci, r.int(u4), 0, r.int(u2), 0),
-                3 => t.srv.sendPointerEnter(ci, 10, 5, 5),
+                3 => t.srv.movePointerFocus(if (r.boolean()) t.srv.surfaceOf(ci, 10) else null, 5, 5),
                 4 => t.srv.sendPointerMotion(ci, tm, r.float(f32) * 100, r.float(f32) * 100),
                 5 => t.srv.sendPointerButton(ci, tm, 0x110 + r.uintLessThan(u32, 3), r.boolean()),
                 6 => t.srv.sendPointerAxisBundle(ci, tm, r.uintLessThan(u32, 4), r.boolean(), r.float(f32) * 10 - 5, r.float(f32) * 10 - 5, r.intRangeAtMost(i32, -240, 240), r.intRangeAtMost(i32, -240, 240)),
@@ -6610,8 +6624,8 @@ test "wl_server: session lock locks, refuses a second locker, survives the locke
     const cfg = WlT.find(msgs[0..n], 22, 0) orelse return error.NoConfigure;
     try std.testing.expectEqual(@as(u32, 1600), WlT.u32At(cfg, 1));
     try std.testing.expectEqual(@as(u32, 1000), WlT.u32At(cfg, 2));
-    try std.testing.expect(t.srv.session_locked);
-    try std.testing.expectEqual(@as(?usize, t.cis[locker]), t.srv.lockSurfaceClient());
+    try std.testing.expect(t.srv.seat.locked);
+    try std.testing.expectEqual(@as(?usize, t.cis[locker]), t.srv.keyboardClient());
 
     t.bind(rival, G.session_lock_manager, "ext_session_lock_manager_v1", 1, 20);
     t.req(rival, 20, 1, &.{21});
@@ -6622,8 +6636,8 @@ test "wl_server: session lock locks, refuses a second locker, survives the locke
     // The locker crashes: fail closed.
     t.hangup(locker);
     t.step();
-    try std.testing.expect(t.srv.session_locked);
-    try std.testing.expect(t.srv.lockSurfaceClient() == null);
+    try std.testing.expect(t.srv.seat.locked);
+    try std.testing.expect(t.srv.keyboardClient() == null);
 
     // A new locker may take over, and only it unlocks.
     t.req(rival, 20, 1, &.{23});
@@ -6632,7 +6646,7 @@ test "wl_server: session lock locks, refuses a second locker, survives the locke
     try std.testing.expect(WlT.find(msgs[0..n], 23, 0) != null);
     t.req(rival, 23, 2, &.{}); // unlock_and_destroy
     t.step();
-    try std.testing.expect(!t.srv.session_locked);
+    try std.testing.expect(!t.srv.seat.locked);
 }
 
 test "wl_server: output power reports and switches DPMS mode, rejects bad modes" {
@@ -6706,8 +6720,7 @@ test "wl_server: xdg_activation focuses only with a token from input in the focu
     const app = try t.connect();
     t.toplevel(launcher, 10);
     t.toplevel(app, 10);
-    t.srv.focused_client = t.cis[launcher];
-    t.srv.focused_surface_id = 10;
+    t.srv.claimKeyboard(.window, t.srv.surfaceOf(t.cis[launcher], 10));
     for ([_]usize{ launcher, app }) |k| t.bind(k, G.activation, "xdg_activation_v1", 1, 20);
 
     // The focused launcher asks with a seat serial from its focused surface
@@ -6745,7 +6758,7 @@ test "wl_server: xdg_activation focuses only with a token from input in the focu
     // An unfocused client's token (or one without a serial) only marks urgent.
     const editor = try t.connect();
     t.toplevel(editor, 10);
-    t.srv.focused_client = t.cis[editor];
+    t.srv.claimKeyboard(.window, t.srv.surfaceOf(t.cis[editor], 10));
     t.req(app, 20, 1, &.{22});
     t.req(app, 22, 0, &.{ 9, 0 });
     t.req(app, 22, 3, &.{});
@@ -7050,7 +7063,8 @@ test "wl_server: wl_pointer.set_cursor with no surface hides the pointer for its
     t.req(a, 16, 0, &.{ 3, 0, 0, 0 });
     t.step();
     try std.testing.expect(t.srv.cursorHiddenBy(ca));
-    t.srv.sendPointerEnter(ca, 10, 1, 1); // a client sets its cursor anew on enter
+    t.srv.movePointerFocus(null, 0, 0);
+    t.srv.movePointerFocus(t.srv.surfaceOf(ca, 10), 1, 1); // a client sets its cursor anew on enter
     try std.testing.expect(!t.srv.cursorHiddenBy(ca));
 }
 
@@ -7135,7 +7149,7 @@ test "native render: a locked session shows only the lock surface or black, neve
     t.req(k, 20, 1, &.{21}); // lock(21)
     t.req(k, 21, 1, &.{ 22, 10, 0 }); // get_lock_surface(22, 10, output)
     _ = comp.stepOnce(0);
-    try std.testing.expect(comp.wl.session_locked);
+    try std.testing.expect(comp.wl.seat.locked);
     try frame(comp, px); // (the lock repaints without being asked, too)
     try std.testing.expectEqual(@as(usize, 0), countPx(px, win_argb));
     try std.testing.expectEqual(@as(usize, W * H), countPx(px, 0xFF000000));
@@ -7156,7 +7170,7 @@ test "native render: a locked session shows only the lock surface or black, neve
     // The locker dies: still locked, back to black (fail closed).
     t.hangup(k);
     _ = comp.stepOnce(0);
-    try std.testing.expect(comp.wl.session_locked);
+    try std.testing.expect(comp.wl.seat.locked);
     try frame(comp, px);
     try std.testing.expectEqual(@as(usize, 0), countPx(px, win_argb));
     try std.testing.expectEqual(@as(usize, 0), countPx(px, lock_argb));
@@ -7168,7 +7182,7 @@ test "native render: a locked session shows only the lock surface or black, neve
     _ = comp.stepOnce(0);
     t.req(k2, 21, 2, &.{}); // unlock_and_destroy
     _ = comp.stepOnce(0);
-    try std.testing.expect(!comp.wl.session_locked);
+    try std.testing.expect(!comp.wl.seat.locked);
     try frame(comp, px);
     try std.testing.expectEqual(@as(usize, W * H), countPx(px, win_argb));
 }
@@ -7638,7 +7652,7 @@ test "SAO blocks screencopy, Wayland virtual keyboard, and invokes sao.zig unit/
     t.step();
     var drain_buf: [64]WlT.Msg = undefined;
     WlT.closeFds(drain_buf[0..t.drain(target, &drain_buf)]);
-    t.srv.sendKeyboardEnter(t.cis[target], 10, &.{});
+    t.srv.claimKeyboard(.window, t.srv.surfaceOf(t.cis[target], 10));
     t.step();
     WlT.closeFds(drain_buf[0..t.drain(target, &drain_buf)]);
 
@@ -7657,7 +7671,7 @@ test "SAO blocks screencopy, Wayland virtual keyboard, and invokes sao.zig unit/
     WlT.closeFds(drain_buf[0..t.drain(a, &drain_buf)]);
 
     // Activate SAO on the Wayland server.
-    t.srv.sao_active = true;
+    t.srv.setSao(true);
 
     // 1. Screencopy capture_output(frame=30, overlay_cursor=0, output=0) MUST fail (opcode 4) immediately!
     t.req(a, 20, 0, &.{ 30, 0, 0 });
@@ -7678,7 +7692,7 @@ test "SAO blocks screencopy, Wayland virtual keyboard, and invokes sao.zig unit/
     try std.testing.expectEqual(@as(usize, 0), WlT.count(tmsgs[0..tn1], 31, 3)); // zero wl_keyboard.key
 
     // 3. Returning to idle restores virtual keyboard delivery.
-    t.srv.sao_active = false;
+    t.srv.setSao(false);
     t.req(a, 22, 1, &.{ 2, 28, 1 });
     t.step();
     var tmsgs2: [32]WlT.Msg = undefined;

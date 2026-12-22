@@ -73,9 +73,9 @@ index 797036d607..bff503c1d7 100644
 +        // composeSao draws only while it blocks: a line biogate sends while the
 +        // overlay is hidden (HELLO, a trust phrase) changes nothing on screen.
 +        if ((changed and active) or active != self.sao_last_active) {
-             if (active and !self.sao_last_active and self.policy == null) {
-                 if (self.wl.focused_client) |fc| self.wl.sendKeyboardLeave(fc, self.wl.focused_surface_id);
-             }
+             self.sao_last_active = active;
+             self.scene.full_damage = true;
+             self.out.dirty = true;
 diff --git a/src/render/sgtg2_pool.zig b/src/render/sgtg2_pool.zig
 index 75de235d76..3463613644 100644
 --- a/src/render/sgtg2_pool.zig

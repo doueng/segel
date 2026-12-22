@@ -27,6 +27,8 @@ pub const Message = struct {
     name: []const u8,
     opcode: u16,
     is_destructor: bool = false,
+    /// The interface version it first appears in.
+    since: u32 = 1,
     args: []const Arg = &.{},
 };
 
@@ -144,6 +146,7 @@ pub fn parseProtocolXml(arena: std.mem.Allocator, xml: []const u8) !Protocol {
                     .name = name,
                     .opcode = opcode,
                     .is_destructor = std.mem.eql(u8, kind, "destructor"),
+                    .since = if (findAttr(attrs, "since")) |s| try std.fmt.parseInt(u32, s, 10) else 1,
                 };
                 if (self_close) {
                     if (is_evt) try cur_evts.append(arena, msg) else try cur_reqs.append(arena, msg);

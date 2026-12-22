@@ -1,0 +1,150 @@
+;; Who has segel's keyboard, in Malm. Everything that can want it
+;; claims a level here, and the highest claim wins:
+;;   Lock > SAO > Overlay > PopupGrab > ExclusiveLayer > OnDemandLayer > Window
+;; Each action moves the focus in the same step and says what the clients
+;; must be told, so focus never lags the claims. native/wl_server.zig holds
+;; the one Seat and applies its Transitions; build.zig compiles this into
+;; seat_malm.zig, and check.sh model checks SeatMachine.
+;;
+;; A surface is the bits of a wl_server SurfaceHandle: its generation makes
+;; a reused slot another surface, so an equal claim is the same surface. 0
+;; is none.
+
+(defmacro all [& xs]
+  (if (= 1 (count xs)) (first xs) (list 'and (first xs) (cons 'all (rest xs)))))
+
+(defenum Level u8 [:none :window :on-demand :exclusive :popup :overlay :sao :lock])
+
+;; Where a key comes from: the kernel's devices, roder's uinput device, or a
+;; Wayland client's virtual keyboard.
+(defenum Source u8 [:evdev :roder :virtual])
+
+;; Where a key goes: nowhere, straight to the focused surface, to the Secure
+;; Attention Overlay, or through segel's router (binds, then the overlay or
+;; the focused surface).
+(defenum Route u8 [:drop :focus :sao :router])
+
+;; What a focus change asks for, in this order: release the keys held at the
+;; old surface, leave it, enter the new one (0: nothing to leave or enter).
+(defstruct Transition [^bool release ^u64 leave ^u64 enter])
+
+;; lock-surface stays 0 while the locker is dead or has shown nothing: a
+;; locked seat without one focuses nobody.
+(defstruct Seat [^bool locked ^bool sao ^bool overlay
+                 ^u64 lock-surface ^u64 popup ^u64 exclusive ^u64 on-demand ^u64 window
+                 ^u64 focus]
+  {:defaults {:locked false :sao false :overlay false
+              :lock-surface 0 :popup 0 :exclusive 0 :on-demand 0 :window 0 :focus 0}
+   :methods {:setLocked set-locked :setSao set-sao :setOverlay set-overlay
+             :claim claim :forget forget :top top :route route}})
+
+;; The highest level with a claim: whose keys they are.
+(defn ^:total ^Level top [^Seat s]
+  (if (. s :locked) :lock
+    (if (. s :sao) :sao
+      (if (. s :overlay) :overlay
+        (if (not= (. s :popup) 0) :popup
+          (if (not= (. s :exclusive) 0) :exclusive
+            (if (not= (. s :on-demand) 0) :on-demand
+              (if (not= (. s :window) 0) :window :none))))))))
+
+;; The surface that should have wl_keyboard focus. An overlay takes keys but
+;; not the focus: the client under a palette would redraw as inactive.
+(defn- ^:total ^u64 target [^Seat s]
+  (if (. s :locked) (. s :lock-surface)
+    (if (. s :sao) 0
+      (if (not= (. s :popup) 0) (. s :popup)
+        (if (not= (. s :exclusive) 0) (. s :exclusive)
+          (if (not= (. s :on-demand) 0) (. s :on-demand) (. s :window)))))))
+
+;; Held keys are released only when lock or SAO comes between a client and
+;; the keyboard: any other new focus gets their releases, as the router
+;; pairs them.
+(defn- ^:total ^Transition refocus [^(&mut Seat) s]
+  (let [from (. s :focus)
+        to (target s)]
+    (set! (. s :focus) to)
+    (if (= from to)
+      (Transition false 0 0)
+      (Transition (or (. s :locked) (. s :sao)) from to))))
+
+(defn ^:total ^Transition set-locked [^(&mut Seat) s ^bool on]
+  (set! (. s :locked) on)
+  (refocus s))
+
+(defn ^:total ^Transition set-sao [^(&mut Seat) s ^bool on]
+  (set! (. s :sao) on)
+  (refocus s))
+
+(defn ^:total ^Transition set-overlay [^(&mut Seat) s ^bool on]
+  {:ensures {:keeps-focus (all (= (. % :leave) (. % :enter)) (not (. % :release)))}
+   :requires [(= (. s :focus) (target s))]}
+  (set! (. s :overlay) on)
+  (refocus s))
+
+;; SURFACE is what LEVEL wants focused from now on, 0 for nothing.
+(defn ^:total ^Transition claim [^(&mut Seat) s ^Level level ^u64 surface]
+  (set! (. s :lock-surface) (if (= level :lock) surface (. s :lock-surface)))
+  (set! (. s :popup) (if (= level :popup) surface (. s :popup)))
+  (set! (. s :exclusive) (if (= level :exclusive) surface (. s :exclusive)))
+  (set! (. s :on-demand) (if (= level :on-demand) surface (. s :on-demand)))
+  (set! (. s :window) (if (= level :window) surface (. s :window)))
+  (refocus s))
+
+(defn- ^:total ^u64 without [^u64 claimed ^u64 surface]
+  (if (= claimed surface) 0 claimed))
+
+;; SURFACE is gone: nothing may claim it any more.
+(defn ^:total ^Transition forget [^(&mut Seat) s ^u64 surface]
+  {:ensures {:unfocused (or (= surface 0) (not= (. s :focus) surface))}}
+  (set! (. s :lock-surface) (without (. s :lock-surface) surface))
+  (set! (. s :popup) (without (. s :popup) surface))
+  (set! (. s :exclusive) (without (. s :exclusive) surface))
+  (set! (. s :on-demand) (without (. s :on-demand) surface))
+  (set! (. s :window) (without (. s :window) surface))
+  (refocus s))
+
+;; Where a key from SOURCE goes now. A client can make a virtual keyboard,
+;; and roder types for clients, so neither may answer a biometric prompt;
+;; no client may type into the lock screen.
+(defn ^:total ^Route route [^Seat s ^Source source]
+  {:ensures {:sao-hears-hardware-only (or (not (. s :sao)) (= source :evdev) (= % :drop))
+             :lock-hears-no-client (or (not (. s :locked)) (not= source :virtual) (= % :drop))
+             :overlay-hides-keys (or (not (. s :overlay)) (. s :locked) (not= % :focus))}}
+  (if (all (. s :sao) (not= source :evdev)) :drop
+    (if (. s :locked) (if (= source :virtual) :drop :focus)
+      (if (. s :sao) :sao
+        (if (all (= source :virtual) (not (. s :overlay))) :focus :router)))))
+
+(defn- ^Seat seat-init []
+  (Seat false false false 0 0 0 0 0 0))
+
+(defn- ^bool focus-follows-claims [^Seat s]
+  (= (. s :focus) (target s)))
+
+;; The priority order again, as what each level promises.
+(defn- ^bool levels-hold [^Seat s]
+  (all (or (not (. s :locked)) (= (. s :focus) (. s :lock-surface)))
+       (or (. s :locked) (not (. s :sao)) (= (. s :focus) 0))
+       (or (. s :locked) (. s :sao) (= (. s :popup) 0) (= (. s :focus) (. s :popup)))
+       (or (. s :locked) (. s :sao) (not= (. s :popup) 0) (= (. s :exclusive) 0)
+           (= (. s :focus) (. s :exclusive)))
+       (or (. s :locked) (. s :sao) (not= (. s :popup) 0) (not= (. s :exclusive) 0) (= (. s :on-demand) 0)
+           (= (. s :focus) (. s :on-demand)))
+       (or (not= (. s :focus) 0) (. s :locked) (. s :sao)
+           (all (= (. s :popup) 0) (= (. s :exclusive) 0) (= (. s :on-demand) 0) (= (. s :window) 0)))))
+
+(defmachine SeatMachine
+  {:state Seat
+   :init seat-init
+   :invariant [focus-follows-claims levels-hold]
+   :actions {:lock set-locked
+             :sao set-sao
+             :overlay set-overlay
+             :claim claim
+             :forget forget}
+   :domains {:lock [[true false]]
+             :sao [[true false]]
+             :overlay [[true false]]
+             :claim [[:lock :popup :exclusive :on-demand :window] [0 1 2 3]]
+             :forget [[1 2 3]]}})

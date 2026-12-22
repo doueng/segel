@@ -179,7 +179,8 @@
       (let-mut [route (AppRoute (array-repeat ClassBuf 0) (as u8 n) mods keycode kind
                                 out-mods out-keycode leader-root action-id)]
         (loop [^usize i 0]
-          {:invariant [(<= i n)]
+          {:max 64
+           :invariant [(<= i n)]
            :variant (- n i)}
           (if (< i n)
             (do (set! (aget (. route :class-buf) i) (aget class-name i))
@@ -192,7 +193,8 @@
 (defn ^:total ^usize active-hold-count [^Router r]
   {:ensures {:at-most-8 (<= % 8usize)}}
   (loop [^usize i 0 ^usize n 0]
-    {:invariant [(<= i 8usize) (<= n i)]
+    {:max 8
+     :invariant [(<= i 8usize) (<= n i)]
      :variant (- 8usize i)}
     (if (< i (len (. r :holds)))
       (recur (+ i 1) (if (. (aget (. r :holds) i) :active) (+ n 1) n))
@@ -202,8 +204,7 @@
 ;; left: on a VT switch the compositor drains them all.
 (defn ^:total ^(? u32) drain-active-hold [^(&mut Router) r]
   (loop [^usize i 0]
-    {:invariant [(<= i 8usize)]
-     :variant (- 8usize i)}
+    {:max 8}
     (if (< i (len (. r :holds)))
       (if (. (aget (. r :holds) i) :active)
         (do (set! (. (aget (. r :holds) i) :active) false)
