@@ -4,13 +4,16 @@
  *
  * One xdg toplevel that draws a solid SHM buffer at the size segel configures.
  * SCENE_RESIZE_MS=N makes it take N ms to draw a new size, as Ghostty or Chrome
- * do, so the layout barrier has something to wait for. It reports on stdout,
+ * do, so the layout barrier has something to wait for. SCENE_FIXED=WxH makes
+ * it a fixed-size dialog, as GTK's: min and max size W x H, whatever segel
+ * configures. It reports on stdout,
  * each line after its CLOCK_REALTIME time in us (segel.core/clock-us's clock):
  *   configure W H ACTIVATED FULLSCREEN   (every xdg_toplevel.configure)
  *   commit W H                           (every buffer it commits)
  *   kbd enter | kbd leave | key CODE STATE
  * and takes commands on stdin, one per line:
  *   title T | fs | unfs | quit
+ *   size WxH (as SCENE_FIXED: draw at another fixed size)
  *   anim (draw on every frame callback, as a playing video does) | count
  *     (prints `frames N`, the frame callbacks it has had)
  *   token (an xdg-activation token tied to the last key, as a terminal gets
@@ -56,6 +59,7 @@ struct app {
     uint32_t pending_serial;    /* configure to ack once drawn, 0 if none */
     long long due_ms;           /* when the pending draw is ready */
     int resize_ms;
+    int fixed_w, fixed_h;       /* 0: takes the configured size */
     bool anim;
     long frames;
 };
@@ -164,7 +168,7 @@ static void toplevel_configure(void *data, struct xdg_toplevel *tl, int32_t w, i
         if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) act = true;
         if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) fs = true;
     }
-    if (w > 0 && h > 0) { a->width = w; a->height = h; }
+    if (a->fixed_w == 0 && w > 0 && h > 0) { a->width = w; a->height = h; }
     a->activated = act;
     a->fullscreen = fs;
     out("configure %d %d %d %d", w, h, act ? 1 : 0, fs ? 1 : 0);
@@ -234,6 +238,15 @@ static void request_token(struct app *a, bool with_serial) {
     xdg_activation_token_v1_commit(t);
 }
 
+static bool fix_size(struct app *a, const char *wxh) {
+    if (sscanf(wxh, "%dx%d", &a->fixed_w, &a->fixed_h) != 2) return false;
+    a->width = a->fixed_w;
+    a->height = a->fixed_h;
+    xdg_toplevel_set_min_size(a->toplevel, a->width, a->height);
+    xdg_toplevel_set_max_size(a->toplevel, a->width, a->height);
+    return true;
+}
+
 static void command(struct app *a, char *line) {
     line[strcspn(line, "\n")] = 0;
     if (strcmp(line, "token") == 0) { request_token(a, true); return; }
@@ -242,6 +255,7 @@ static void command(struct app *a, char *line) {
         if (a->activation) xdg_activation_v1_activate(a->activation, line + 9, a->surface);
         return;
     }
+    if (strncmp(line, "size ", 5) == 0) { if (fix_size(a, line + 5)) draw(a); return; }
     if (strncmp(line, "title ", 6) == 0) xdg_toplevel_set_title(a->toplevel, line + 6);
     else if (strcmp(line, "fs") == 0) xdg_toplevel_set_fullscreen(a->toplevel, NULL);
     else if (strcmp(line, "unfs") == 0) xdg_toplevel_unset_fullscreen(a->toplevel);
@@ -271,6 +285,7 @@ int main(int argc, char **argv) {
     xdg_toplevel_add_listener(a.toplevel, &toplevel_listener, &a);
     xdg_toplevel_set_app_id(a.toplevel, argv[1]);
     xdg_toplevel_set_title(a.toplevel, argv[2]);
+    if (getenv("SCENE_FIXED")) fix_size(&a, getenv("SCENE_FIXED"));
     /* SCENE_TAG=T: a stable xdg_toplevel_tag_v1 tag, as kaj sets its pane ids. */
     if (getenv("SCENE_TAG") && a.tag_mgr)
         xdg_toplevel_tag_manager_v1_set_toplevel_tag(a.tag_mgr, a.toplevel, getenv("SCENE_TAG"));

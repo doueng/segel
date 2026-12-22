@@ -189,7 +189,8 @@
 (defn predict-window
   "The rect window W ({:id :class :title :tag}) will get once it maps, for its
   initial configure: an app that draws its first frame at its final size opens
-  without a resize. Nil when it will not show (explicitly hidden)."
+  without a resize. 0 x 0 for a dialog that picks its own size. Nil when it
+  will not show (explicitly hidden)."
   [st {:keys [id] :as w}]
   (let [st' (map-window st w)
         ws (get-in st' [:windows id :ws])
@@ -197,7 +198,9 @@
     (or (when (dropdown? st' id)
           ;; Down or not, its first frame is at its own size.
           (assoc (layout/dropdown-rect (:output st') (:opts st')) :id id))
-        (some #(when (= id (:id %)) %) (:windows solved))
+        (when-let [r (some #(when (= id (:id %)) %) (:windows solved))]
+          (let [{:keys [own-size w]} (get-in st' [:windows id])]
+            (if (and (:floating r) own-size (nil? w)) (assoc r :w 0 :h 0) r)))
         ;; One that waits for the hub will most likely be a new tab: the
         ;; tab group's rect, so it draws its first frame at that size.
         (when (contains? (:awaiting st') id)
@@ -422,7 +425,8 @@
   :dropdown goes to the drop-down (map-dropdown). One a rule says to :stash
   (Cmd+I's popup, started ahead so it shows at once) maps on no
   workspace, unseen and without the focus, until unstash shows it; :show
-  maps it now instead."
+  maps it now instead. A :dialog (it has a parent window or a fixed size)
+  floats centred at the size it drew, :w x :h, unless a rule says otherwise."
   [st {:keys [id class title tag at show] :as w}]
   (if (or (contains? (:windows st) id) (dropdown? st id) (contains? (:stashed st) id))
     st
@@ -433,22 +437,28 @@
         (map-workspace-window st w)))))
 
 (defn- map-workspace-window
-  [st {:keys [id class title tag at show]}]
+  [st {:keys [id class title tag at show dialog w h]}]
   (let [tag (or (not-empty tag) (get-in st [:pending-tags id]) "")
           st (update st :pending-tags dissoc id)
           [slot restore] (take-restore (:restore st) (or class "") (or title ""))
           st (if slot (assoc st :restore restore) st)
           rule (match-rule (:rules st) {:class class :title title :tag tag})
           ws (clamp-ws (or (:ws slot) (:workspace rule) (:active-ws st)))
-          floating? (boolean (if slot (:floating slot) (:float rule)))
+          floating? (boolean (cond
+                              slot (:floating slot)
+                              (contains? rule :float) (:float rule)
+                              :else (and dialog (not (:await-place rule)) (not (:fullscreen rule)))))
+          own-size? (boolean (and dialog (not (:w rule)) (not (:h rule))))
           win {:id id
                :class (or class "")
                :title (or title "")
                :tag (or tag "")
                :ws ws
                :floating floating?
-               :w (:w rule)
-               :h (:h rule)
+               :w (if own-size? w (:w rule))
+               :h (if own-size? h (:h rule))
+               ;; While it floats, its slot follows the size it draws (update-size).
+               :own-size own-size?
                :center (:center rule)
                :border-w (:border-w rule 0)
                :border-color (:border-color rule)
@@ -488,7 +498,8 @@
   (if-let [w (get-in st [:stashed id])]
     (-> st
         (update :stashed dissoc id)
-        (map-window {:id id :class (:class w) :title (:title w) :tag (:tag w) :show true}))
+        (map-window {:id id :class (:class w) :title (:title w) :tag (:tag w) :show true
+                     :dialog (:own-size w) :w (:w w) :h (:h w)}))
     st))
 
 (defn heir
@@ -580,6 +591,15 @@
             (focus-window st' nf)
             st')
           st')))))
+
+(defn update-size
+  "A dialog drew itself at W x H: while it floats at its own size, its slot
+  is that size."
+  [st id w h]
+  (let [{:keys [ws floating own-size]} (get-in st [:windows id])]
+    (if (and floating own-size (not= id (get-in st [:ws-fullscreen ws])))
+      (update-in st [:windows id] assoc :w w :h h)
+      st)))
 
 (defn update-title [st id title]
   (if (contains? (:windows st) id)

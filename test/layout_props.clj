@@ -48,6 +48,10 @@
   (gen/elements [[1600 1000] [2560 1440] [1280 800] [640 400]
                  [1000 1600] [800 800] [320 240]]))
 
+;; A dialog's own size: polkit's, 1, around the largest float (20 less than an
+;; output of gen-output) and far past it.
+(def gen-side (gen/frequency [[3 (gen/elements [1 203 237 300 301 380 381 620 1580 1581 5000])] [1 (gen/choose 1 1600)]]))
+
 (def gen-px (gen/elements [nil -50 0 40 120 200 5000]))
 
 (def gen-cmd
@@ -71,6 +75,8 @@
     [1 (gen/tuple (gen/return :set-3elem-split) gen-ws (gen/elements [:hsplit :vsplit]) gen-id gen-id)]
     [1 (gen/tuple (gen/return :release-awaiting) (gen/elements [500 2000]))]
     [1 (gen/tuple (gen/return :title) gen-id gen/string-alphanumeric)]
+    [2 (gen/tuple (gen/return :map-dialog) gen-id (gen/elements classes) gen-side gen-side)]
+    [2 (gen/tuple (gen/return :draw) gen-id gen-side gen-side)]
     ;; Cmd+I's popup started ahead: it maps stashed, and Cmd+I shows it.
     [2 (gen/tuple (gen/return :map-warm) gen-id)]
     [2 (gen/tuple (gen/return :unstash) gen-id)]]))
@@ -87,6 +93,8 @@
   (case op
     ;; Intentionally do NOT pre-check (contains? (:windows st) a): map-window itself must guard duplicate IDs.
     :map (state/map-window st {:id a :class b :title c :at 1000})
+    :map-dialog (state/map-window st {:id a :class b :title "Authenticate" :at 1000 :dialog true :w c :h d})
+    :draw (state/update-size st a b c)
     :unmap (state/unmap-window st a)
     :focus (state/focus-window st a)
     :switch (state/switch-workspace st a)
@@ -294,6 +302,40 @@
 
 (def fresh-id 99)
 
+(def dialog-reach (atom {:over-fullscreen 0 :beside-tiles 0 :larger-than-output 0 :redrawn 0 :ruled-tiled 0}))
+
+(def prop-dialog-shows-as-drawn
+  ;; A dialog opens focused and centred at the size it drew, as large as the
+  ;; output lets it be, follows its later sizes, and moves no other window. A rule
+  ;; that tiles it wins, and then what it draws moves nothing.
+  (prop/for-all [[output opts cmds] gen-run
+                 sizes (gen/vector (gen/tuple gen-side gen-side) 1 4)]
+    (let [st (peek (vec (run-cmds output (assoc opts :smart-gaps false) cmds)))
+          [vw vh] output
+          dialog {:id fresh-id :class "polkit" :title "Authenticate" :dialog true :w (ffirst sizes) :h (second (first sizes))}
+          sts (reductions (fn [s [w h]] (state/update-size s fresh-id w h)) (state/map-window st dialog) (rest sizes))
+          others (fn [s] (set (remove #(= fresh-id (:id %)) (layout-of s))))
+          tiled (state/map-window (state/set-rule st {:name "tile" :class #"^polkit$" :float false}) dialog)]
+      (swap! dialog-reach
+             #(cond-> %
+                (get-in st [:ws-fullscreen (:active-ws st)]) (update :over-fullscreen inc)
+                (some (complement :floating) (layout-of st)) (update :beside-tiles inc)
+                (some (fn [[w h]] (or (> w vw) (> h vh))) sizes) (update :larger-than-output inc)
+                (next sizes) (update :redrawn inc)
+                (not (:floating (peek (:windows (state/solve-active tiled))))) (update :ruled-tiled inc)))
+      (and (every? true?
+                   (map (fn [s [w h]]
+                          (let [r (peek (:windows (state/solve-active s)))]
+                            (and (= fresh-id (:id r) (:focused s))
+                                 (:floating r)
+                                 (= [(min w (- vw 20)) (min h (- vh 20))] [(:w r) (:h r)])
+                                 (<= 0 (- vw (:x r) (:x r) (:w r)) 1)
+                                 (<= 0 (- vh (:y r) (:y r) (:h r)) 1)
+                                 (= (others st) (others s)))))
+                        sts sizes))
+           (not (get-in tiled [:windows fresh-id :floating]))
+           (= (layout-of tiled) (layout-of (state/update-size tiled fresh-id 300 301)))))))
+
 (def laws
   {;; xmonad's prop_insert_delete: opening a window and closing it again restores
    ;; the layout and the focus (unless a window was fullscreen: opening one ends it).
@@ -353,10 +395,14 @@
                    (= (select-keys p [:w :h]) (select-keys r [:w :h])))))
    ;; Non-vacuous hidden-placement oracle: every window in hidden-placements MUST
    ;; actually show when focused, with the exact [w h] predicted!
-   ;; A stashed window shows by unstash, the rest by focus.
+   ;; A stashed window shows by unstash, a fullscreen pane Rex hides (focus-window
+   ;; leaves those hidden) by a switch to its workspace, the rest by focus.
    :hidden-placement-is-final
    (law (fn [st] (every? (fn [{:keys [id w h]}]
-                           (let [st' (if (contains? (:stashed st) id) (state/unstash st id) (state/focus-window st id))
+                           (let [ws (get-in st [:windows id :ws])
+                                 st' (cond (contains? (:stashed st) id) (state/unstash st id)
+                                           (and (= id (get-in st [:ws-fullscreen ws])) (contains? (get-in st [:ws-hidden ws]) id)) (state/switch-workspace st ws)
+                                           :else (state/focus-window st id))
                                  r (some #(when (= id (:id %)) %) (:windows (state/solve-active st')))]
                              (and (some? r) (= [w h] [(:w r) (:h r)]))))
                          (state/hidden-placements st))))
@@ -531,6 +577,7 @@
 
 (def all-props
   (into [[:invariants invariants n-tests]
+         [:dialog-shows-as-drawn prop-dialog-shows-as-drawn n-tests]
          [:heir prop-heir n-tests]
          [:workspace-rule-clamping prop-workspace-rule-clamping 40]
          [:solve-node-bounds prop-solve-node-bounds n-tests]
@@ -548,11 +595,12 @@
                     (pos? (:tab-layouts r)) (pos? (:below r)) (pos? (:awaiting r))
                     (pos? (:hidden r)) (pos? (:portrait r)) (pos? (:small-out r))
                     (pos? (:smart-gaps r)) (pos? (:reserved r)) (pos? (:split3 r)) (>= (count (:workspaces r)) 5)
-                    (pos? (:stashed r)) (pos? (:stashed-over-fullscreen r)))
+                    (pos? (:stashed r)) (pos? (:stashed-over-fullscreen r))
+                    (every? pos? (vals @dialog-reach)))
       bad (remove :pass? results)]
-  (println "  reach:" (update r :workspaces count))
+  (println "  reach:" (update r :workspaces count) "dialogs:" @dialog-reach)
   (when-not reach-ok
-    (println "  FAIL reach assertion:" r))
+    (println "  FAIL reach assertion:" r @dialog-reach))
   (doseq [res bad :when (= :invariants (:name res))]
     (println "  first broken state:" (pr-str (explain (first (get-in res [:shrunk :smallest]))))))
   (if (or (seq bad) (not reach-ok))

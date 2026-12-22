@@ -976,7 +976,7 @@
   (try
     (case kind
       :window-new
-      (let [r (state/predict-window @wm {:id id :class text :title extra :tag (get-in @wm [:pending-tags id] "")})]
+      (let [r (state/predict-window @wm {:id id :class text :title extra :dialog (= 1 a) :tag (get-in @wm [:pending-tags id] "")})]
         (core/initial-configure! id (long (:w r 0)) (long (:h r 0))
                                  (boolean (and r (not (:floating r))))
                                  (boolean (:fullscreen r))))
@@ -995,7 +995,8 @@
 
       :window-map
       (let [prev (:focused @wm)]
-        (swap! wm state/map-window {:id id :class text :title extra :at (System/currentTimeMillis)})
+        (swap! wm state/map-window (cond-> {:id id :class text :title extra :at (System/currentTimeMillis)}
+                                     (and (pos? a) (pos? b)) (assoc :dialog true :w a :h b)))
         (sync-scene!)
         ;; A stashed window maps for the world when unstash! shows it.
         (when-let [{:keys [tag]} (get-in @wm [:windows id])]
@@ -1008,6 +1009,10 @@
         (sync-scene!)
         (core/ipc-broadcast! (str (pr-str {:event kind :id id}) "\n"))
         (broadcast-focus-if-changed! prev))
+
+      :window-size
+      (do (swap! wm state/update-size id a b)
+          (sync-scene!))
 
       :window-title
       (do (swap! wm state/update-title id text)

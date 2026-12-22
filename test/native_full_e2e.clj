@@ -148,7 +148,24 @@
           (assert! (every? true? (map #(<= (Math/abs (- %1 %2)) 24) c [0x89 0xb4 0xfa])) (str "the pointer's old place shows pane-a again (partial redraw): " c))))
       (vm/close-focused!)
       (assert! (pump-until! #(nil? (by-title "pane-b")) 3000) "close-focused! closes pane-b; unmap comes back through step!")
-      (assert! (= 1 (count (vm/windows))) "one window left"))
+      (assert! (= 1 (count (vm/windows))) "one window left")
+      ;; Polkit's dialog takes no size but its own: in a tile its buffer would stretch.
+      (let [d (p/process [client-bin "polkit-agent" "dialog" "a6e3a1"]
+                         {:extra-env (assoc env "SCENE_FIXED" "700x200") :in :pipe :out :discard :err :inherit})
+            [vw vh] (core/output-size)
+            slot (fn [] (let [id (:id (by-title "dialog"))] (some #(when (= id (:id %)) %) (core/scene-windows))))
+            floats-at? (fn [w h]
+                         (let [s (slot)]
+                           (and (:floating s) (= [w h] [(:w s) (:h s)] [(:drawn-w s) (:drawn-h s)])
+                                (<= (abs (- (+ (:x s) (:x s) w) vw)) 1) (<= (abs (- (+ (:y s) (:y s) h) vh)) 1))))]
+        (try
+          (assert! (pump-until! #(floats-at? 700 200) 3000) "a fixed-size dialog floats centred at the size it drew")
+          (assert! (= (:id (by-title "dialog")) (vm/focused)) "the dialog has the focus")
+          (.write (:in d) (.getBytes "size 700x320\n"))
+          (.flush (:in d))
+          (assert! (pump-until! #(floats-at? 700 320) 3000) (str "a dialog that redraws itself taller keeps its proportions: " (slot)))
+          (finally (p/destroy-tree d)))
+        (assert! (pump-until! #(nil? (by-title "dialog")) 3000) "the dialog closes")))
     (finally
       (p/destroy-tree a)
       (p/destroy-tree b))))

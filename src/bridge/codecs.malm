@@ -15,7 +15,7 @@
    :leader-enter :leader-fire :leader-cancel
    :overlay-key :ui-click :lid-toggle
    :notification :notification-close :ipc-eval :emergency-reload
-   :window-new :output-change :greetd])
+   :window-new :output-change :greetd :window-size])
 
 (deferror CodecError [:InvalidTapButtonMap :InvalidDragLock :ExpectedNumber :ExpectedEnum :ApiError])
 

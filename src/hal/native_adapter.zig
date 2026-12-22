@@ -87,6 +87,9 @@ pub const Window = struct {
     tag_len: usize = 0,
     mapped_us: i64 = 0,
     shown_us: i64 = 0,
+    /// A dialog when it mapped (wl_server isDialog), and the size last reported of it.
+    dialog: bool = false,
+    reported: [2]i32 = .{ 0, 0 },
     /// window_new is out; its initial configure is Clojure's until it answers.
     announced: bool = false,
     awaiting_initial: bool = false,
@@ -752,7 +755,10 @@ pub const Compositor = struct {
                 w.announced = true;
                 w.awaiting_initial = !tl.configured;
                 w.created_ms = nowMs();
-                self.push(.window_new, w.id, w.appIdSlice(), w.titleSlice());
+                var ev = Event{ .kind = .window_new, .id = w.id, .a = @intFromBool(wl.isDialog(tl)) };
+                ev.setText(w.appIdSlice());
+                ev.setExtra(w.titleSlice());
+                self.events.push(ev);
                 if (w.tag_len > 0) self.push(.window_tag, w.id, w.tagSlice(), "");
             }
             if (tl.fullscreen != w.fs_sent) {
@@ -768,7 +774,17 @@ pub const Compositor = struct {
                 w.mapped = true;
                 w.mapped_us = nowUs();
                 w.shown_us = 0;
-                self.push(.window_map, w.id, w.appIdSlice(), w.titleSlice());
+                var ev = Event{ .kind = .window_map, .id = w.id };
+                ev.setText(w.appIdSlice());
+                ev.setExtra(w.titleSlice());
+                // A dialog maps with the size it drew: its float's size.
+                w.dialog = wl.isDialog(tl);
+                if (w.dialog) {
+                    w.reported = self.windowDrawnSize(w.id);
+                    ev.a = @intCast(w.reported[0]);
+                    ev.b = @intCast(w.reported[1]);
+                }
+                self.events.push(ev);
             } else if (w.mapped and !has_buffer) {
                 w.mapped = false;
                 if (self.ptr_win == w.id) {
@@ -778,6 +794,12 @@ pub const Compositor = struct {
                     self.updatePointerFocus(timeMs());
                 }
                 self.events.push(.{ .kind = .window_unmap, .id = w.id });
+            } else if (w.mapped and w.dialog and !configureInFlight(w, tl)) {
+                const drawn = self.windowDrawnSize(w.id);
+                if (drawn[0] > 0 and drawn[1] > 0 and !std.mem.eql(i32, &drawn, &w.reported)) {
+                    w.reported = drawn;
+                    self.events.push(.{ .kind = .window_size, .id = w.id, .a = @intCast(drawn[0]), .b = @intCast(drawn[1]) });
+                }
             }
             if (self.scene.onClientCommit(w.id, tl.acked_serial)) {
                 self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
@@ -837,24 +859,16 @@ pub const Compositor = struct {
         return w.last_serial != 0 and tl.acked_serial < w.last_serial;
     }
 
-    /// The size a window drew itself at, logical: its xdg geometry, else
-    /// its viewport, else its buffer at the output's scale.
+    /// The size a window drew itself at, logical: the part of its surface
+    /// that is its window (wl_server windowView), {0, 0} before it has any.
     pub fn windowDrawnSize(self: *Compositor, win_id: u64) [2]i32 {
         const w = self.getWindowById(win_id) orelse return .{ 0, 0 };
         const tl = self.toplevelOf(w) orelse return .{ 0, 0 };
         const wl = &self.nc.wl;
         if (tl.surface_idx >= wl.surfaces.len) return .{ 0, 0 };
-        const cur = &wl.surfaces[tl.surface_idx].current;
-        if (cur.has_window_geom and cur.window_geom.w > 0 and cur.window_geom.h > 0) return .{ cur.window_geom.w, cur.window_geom.h };
-        if (cur.viewport_dst_w > 0 and cur.viewport_dst_h > 0) return .{ cur.viewport_dst_w, cur.viewport_dst_h };
-        if (cur.buffer_obj_id == 0) return .{ 0, 0 };
-        for (&wl.buffers) |*b| {
-            if (b.used and b.client_idx == tl.client_idx and b.obj_id == cur.buffer_obj_id) {
-                const s: f32 = @floatFromInt(@max(self.nc.wl.output_scale, 1));
-                return .{ @intFromFloat(@round(@as(f32, @floatFromInt(b.width)) / s)), @intFromFloat(@round(@as(f32, @floatFromInt(b.height)) / s)) };
-            }
-        }
-        return .{ 0, 0 };
+        const surf = &wl.surfaces[tl.surface_idx];
+        const view = wl_server.windowView(surf.current, surf.buf_w, surf.buf_h) orelse return .{ 0, 0 };
+        return .{ @intFromFloat(@round(view.w)), @intFromFloat(@round(view.h)) };
     }
 
     fn sizeDiffers(self: *Compositor, w: *const Window, width: i32, height: i32) bool {
@@ -957,6 +971,11 @@ pub const Compositor = struct {
             tl.fullscreen = pw.fullscreen;
             tl.suspended = false;
             win.fs_sent = pw.fullscreen;
+            // A float whose slot follows the size its client chose is no resize.
+            if (pw.floating and win.mapped and !configureInFlight(win, tl) and std.mem.eql(i32, &self.windowDrawnSize(win.id), &.{ pw.w, pw.h })) {
+                win.last_w = pw.w;
+                win.last_h = pw.h;
+            }
             const resize = pw.w > 0 and pw.h > 0 and (pw.w != win.last_w or pw.h != win.last_h);
             var serial: u32 = 0;
             if (resize or states) serial = self.configure(win, tl, if (resize) pw.w else win.last_w, if (resize) pw.h else win.last_h);

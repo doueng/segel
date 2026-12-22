@@ -80,6 +80,9 @@ it. A file that throws keeps the last working config and shows the error.
 (vm/set-rule! {:name "calc" :class "^org.gnome.Calculator$" :float true})
 ```
 
+A dialog (a window with a parent, or one that fixes its size) floats centred at
+the size it draws; a rule with `:float false` tiles it.
+
 [docs/init.example.clj](docs/init.example.clj) has more.
 
 `segel reload` loads a new build's Clojure into the running segel, and

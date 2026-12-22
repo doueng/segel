@@ -470,6 +470,9 @@ pub const SurfaceState = struct {
     window_geom: clip.Box = .{},
     has_window_geom: bool = false,
     buffer_scale: i32 = 1,
+    /// xdg_toplevel.set_min_size and set_max_size, logical (0: no limit).
+    min_size: [2]i32 = .{ 0, 0 },
+    max_size: [2]i32 = .{ 0, 0 },
     /// The configure serial its toplevel had acked when the client sent this
     /// commit: the commit draws that configure. An explicit-sync commit
     /// applies later, after acks the client sent since.
@@ -3709,6 +3712,15 @@ pub const NativeWaylandServer = struct {
         sendDeleteId(cl, cb_id);
     }
 
+    /// Whether TL is a dialog: it has a parent window, or a fixed size (its
+    /// min and max size agree), as sway tells the windows it floats.
+    pub fn isDialog(self: *const NativeWaylandServer, tl: *const Toplevel) bool {
+        if (tl.parent_toplevel_id != 0) return true;
+        if (tl.surface_idx >= self.surfaces.len) return false;
+        const st = &self.surfaces[tl.surface_idx].current;
+        return st.min_size[0] > 0 and st.min_size[1] > 0 and std.mem.eql(i32, &st.min_size, &st.max_size);
+    }
+
     /// Configure toplevel slot `tl_idx` to W x H logical (0 lets the client
     /// pick) with its `fullscreen`, `tiled`, `activated` and `suspended`
     /// states; the serial its ack carries, or 0 when there is no such toplevel.
@@ -4317,6 +4329,13 @@ pub const NativeWaylandServer = struct {
                         const n = @min(s.len, tl.app_id_buf.len);
                         @memcpy(tl.app_id_buf[0..n], s[0..n]);
                         tl.app_id_len = n;
+                    },
+                    7, 8 => { // set_max_size(w, h), set_min_size(w, h): from the next commit
+                        const mw = readI32(body, &pos) orelse return;
+                        const mh = readI32(body, &pos) orelse return;
+                        if (tl.surface_idx >= self.surfaces.len) return;
+                        const pending = &self.surfaces[tl.surface_idx].pending;
+                        if (opcode == 7) pending.max_size = .{ mw, mh } else pending.min_size = .{ mw, mh };
                     },
                     9 => { // set_maximized
                         tl.maximized = true;
