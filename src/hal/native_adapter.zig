@@ -517,6 +517,7 @@ pub const Compositor = struct {
         if (stats.frame.rendered) self.afterFrame(stats.frame);
         if (stats.present_lat_us) |us| self.scene.perf.recordLatency(us);
         self.syncWindows();
+        self.syncFreedSurfaces();
         self.syncPresence();
         self.applyClientRequests();
         // Keyboard focus moves in many places (focusWindow, lock, SAO, popups,
@@ -778,6 +779,15 @@ pub const Compositor = struct {
             }
             // planFrame repaints what the commit damaged; count it here.
             if (self.scene.placed(w.id) != null) self.scene.perf.client_commits += 1;
+        }
+    }
+
+    /// A surface that committed and was then freed leaves its pixels on
+    /// screen until a frame: ask for one now, not at the next wake
+    /// (damageCommits forgets the slot and damages the output in it).
+    fn syncFreedSurfaces(self: *Compositor) void {
+        for (&self.nc.wl.surfaces, 0..) |*s, i| {
+            if (!s.used and self.surf_commit_seen[i] != 0) self.scheduleAllOutputs();
         }
     }
 
