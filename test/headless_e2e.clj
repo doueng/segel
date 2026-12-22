@@ -221,6 +221,22 @@
                   (assert! (= "{:ok true, :value \"1\"}" (str/trim (:out res)))
                            (str "IPC palette reply mismatch: " (pr-str (:out res))))))
 
+              ;; 6d. A secret, free-text palette whose rows are replaced while it shows.
+              (let [req (pr-str [:request {:op :request :name :palette
+                                           :args {:prompt "Password" :free true :secret true :id "e2e" :entries []}}])
+                    proc (p/process [segel-bin "ctl" req] {:extra-env env :out :string :err :string})]
+                (assert! (pump-until! #(some? (:launcher @vm/ui-state)) 1000) "IPC secret palette did not open")
+                (core/inject-key! 0 30 true) ;; a
+                (core/inject-key! 0 48 true) ;; b
+                (assert! (pump-until! #(= "ab" (:query (:launcher @vm/ui-state))) 1000) "typed text did not reach the palette")
+                (assert! (false? (vm/update-palette! "other" [{:label "x"}])) "update-palette! took another palette's id")
+                (assert! (true? (vm/update-palette! "e2e" [])) "update-palette! missed the open palette")
+                (assert! (= "ab" (:query (:launcher @vm/ui-state))) "update-palette! dropped the typed text")
+                (core/inject-key! 0 28 true)
+                (assert! (pump-until! #(not (.isAlive (:proc proc))) 2000) "IPC secret palette reply timed out")
+                (assert! (= "{:ok true, :value \"ab\"}" (str/trim (:out @proc))) "IPC secret palette reply mismatch"))
+              (assert! (false? (vm/update-palette! "e2e" [])) "update-palette! answered for a closed palette")
+
               (let [req (pr-str [:request {:op :request :name :window-hints
                                            :args {:style :token
                                                   :targets [{:label "a" :x 100 :y 100 :w 40 :h 18 :cw 8.0}

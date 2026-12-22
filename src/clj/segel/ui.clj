@@ -92,6 +92,18 @@
          (sort-by (fn [[s i]] [(- s) i]))
          (mapv (fn [[_ i it]] (assoc it :idx i))))))
 
+(defn refresh-launcher
+  "LAUNCHER with ITEMS in place of its own: the query stays, and so does the
+  selection, on the entry with the same :value while one still matches."
+  [{:keys [query matches selected] :as launcher} items]
+  (let [items (vec items)
+        matches' (rank-entries items query)
+        picked (:value (get matches selected))
+        same (when (some? picked)
+               (first (keep-indexed (fn [i m] (when (= picked (:value m)) i)) matches')))]
+    (assoc launcher :items items :matches matches'
+           :selected (or same (max 0 (min selected (dec (count matches'))))))))
+
 ;; ---------------------------- UI tree builders ----------------------------
 
 (def tab-gap
@@ -307,8 +319,13 @@
                :fill (color :accent) :track (color :raised)}
               {:kind :text :text (if muted? "Off" (str pct "%")) :width 38 :font-size (size :sm) :color (color :text)}]}))))
 
+(defn- secret-dots
+  "A dot per character of S, at most 24, so a long secret stays in the field."
+  [s]
+  (apply str (repeat (min (count s) 24) "●")))
+
 (defn- launcher-node [launcher vw vh]
-  (when-let [{:keys [query matches selected prompt free]} launcher]
+  (when-let [{:keys [query matches selected prompt free secret glass]} launcher]
     (let [visible (if (seq matches)
                     (let [start (min (max 0 (- (count matches) 8)) (max 0 (- selected 7)))]
                       (map-indexed (fn [i m] [(+ start i) m])
@@ -327,7 +344,9 @@
               [{:kind :input
                 :width :full :height 32 :padding [0 (space :card)] :radius (rad :md)
                 :bg (hex-alpha (color :raised) (alpha :card))
-                :text (if (str/blank? query) (or prompt "Search...") (str query "_"))
+                :text (if (str/blank? query) (or prompt "Search...")
+                          ;; Dots alone would not say which password they are.
+                          (if secret (str (or prompt "Password") ": " (secret-dots query) "_") (str query "_")))
                 :font-size (size :md)
                 :color (if (str/blank? query) (color :text-dim) (color :text))}]
               (for [[i {:keys [label keys source]}] visible
@@ -341,7 +360,9 @@
                  :children (vec (keep identity
                                       [{:kind :text :grow true :text (or label "") :font-size (size :sm) :color fg}
                                        (when keys {:kind :text :width 110 :text keys :font-size (size :xs) :color dim})
-                                       (when source {:kind :text :width 64 :text source :font-size (size :xs) :color dim})]))}))}))))
+                                       (when source {:kind :text :width 64 :text source :font-size (size :xs) :color dim})]))}))}
+            ;; The panes' clearer glass, as the HUD has.
+            (if glass :pane :card)))))
 
 (defn- leader-panel-node [leader-info vw vh]
   (when-let [{:keys [title rows]} leader-info]

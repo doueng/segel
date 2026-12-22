@@ -287,6 +287,53 @@
       (is (= 5 (count (:children notif-card))))
       (is (= "Line 5" (:text (last (:children notif-card))))))))
 
+(deftest palette-secret-and-refresh-properties-test
+  (let [seed (or (some-> (System/getenv "SEGEL_PROPS_SEED") parse-long) (System/currentTimeMillis))
+        reached (atom #{})
+        reach! (fn [k v] (when v (swap! reached conj k)) true)
+        gen-char* (gen/frequency [[8 (gen/elements (seq "abAB 19:\\'\""))] [1 (gen/elements [\å \é \● \_])]])
+        gen-text (gen/let [n (gen/frequency [[3 (gen/elements [0 1 23 24 25 63])] [2 (gen/choose 2 12)]])]
+                   (gen/fmap #(apply str %) (gen/vector gen-char* n)))
+        ;; Few labels and values, so lists before and after a refresh overlap.
+        gen-items (gen/let [n (gen/elements [0 1 2 7 8 9 30])
+                            vs (gen/vector (gen/one-of [(gen/choose 0 12) (gen/return nil)]) n)]
+                    (gen/return (vec (for [v (distinct vs)] {:label (str "net" v) :value v}))))
+        texts (fn texts [node] (concat (when (:text node) [(:text node)]) (mapcat texts (:children node))))
+        drawn (fn [launcher] (texts (ui/build-ui-tree {:launcher launcher} [1600 1000])))
+        ;; Same-length secrets draw the same, so nothing drawn tells them apart.
+        p-secret (prop/for-all [a gen-text pad gen-char* prompt (gen/elements [nil "Password"])]
+                   (let [b (apply str (repeat (count a) pad))
+                         launcher (fn [q secret] {:query q :matches [] :selected 0 :prompt prompt :free true :secret secret})
+                         blank-alike? (= (str/blank? a) (str/blank? b))]
+                     (reach! :long-secret (> (count a) 24))
+                     (reach! :differs (and blank-alike? (not= a b)))
+                     (and (or (not blank-alike?) (= (drawn (launcher a true)) (drawn (launcher b true))))
+                          (or (str/blank? a) (= [(str a "_")] (drawn (launcher a false)))))))
+        p-refresh (prop/for-all [old gen-items new gen-items
+                                 query (gen/elements ["" "net" "net1" "1" "zz"])
+                                 pick gen/nat]
+                    (let [matches (ui/rank-entries old query)
+                          selected (if (seq matches) (mod pick (count matches)) 0)
+                          before {:items old :matches matches :query query :selected selected :prompt "p" :id "x"}
+                          after (ui/refresh-launcher before new)
+                          value (:value (get matches selected))
+                          still? (and (some? value) (some #(= value (:value %)) (:matches after)))]
+                      (reach! :selection-moved (and still? (not= selected (:selected after))))
+                      (reach! :selection-gone (and (some? value) (not still?) (seq (:matches after))))
+                      (reach! :emptied (and (seq matches) (empty? (:matches after))))
+                      (and (= (dissoc before :items :matches :selected) (dissoc after :items :matches :selected))
+                           (= (set (map :label (:matches after)))
+                              (set (map :label (filter #(ui/score-entry % query) new))))
+                           (if (seq (:matches after))
+                             (some? (get (:matches after) (:selected after)))
+                             (zero? (:selected after)))
+                           (or (not still?) (= value (:value (get (:matches after) (:selected after))))))))]
+    (testing (str "seed " seed)
+      (doseq [[nm p] {:secret p-secret :refresh p-refresh}
+              :let [r (tc/quick-check 300 p :seed seed)]]
+        (is (:pass? r) (str nm " " (pr-str (select-keys r [:seed :fail :shrunk])))))
+      (is (= #{:long-secret :differs :selection-moved :selection-gone :emptied} @reached)))))
+
 (deftest overlays-do-not-overlap-test
   ;; T447: the OSD sat on the first notification (both at the top right).
   ;; It goes to the bottom centre, clear of the notifications and the tab

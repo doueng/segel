@@ -430,6 +430,11 @@
                      (f)))})))
 
 (defn open-palette!
+  "Open the palette on ITEMS under PROMPT. OPTS: :on-pick gets the picked
+  item's :value (else its :on-select runs); :free gives it the typed text
+  when nothing matches; :secret draws the typed text as dots, for a password;
+  :glass draws the card on the HUD's clearer glass;
+  :id names the palette for update-palette!."
   ([] (open-palette! (vec (default-palette-entries)) "Command Palette" nil))
   ([items prompt] (open-palette! items prompt nil))
   ([items prompt opts]
@@ -442,12 +447,26 @@
                        :selected 0
                        :prompt prompt
                        :free (boolean (:free opts))
+                       :secret (boolean (:secret opts))
+                       :glass (boolean (:glass opts))
+                       :id (:id opts)
                        :on-pick (:on-pick opts)}
             :winhints nil :leader-panel nil :hud nil
             :ipc-reply (:ipc-reply opts))
      (core/set-overlay-grab! true)
      (sync-scene!)
      :open)))
+
+(defn update-palette!
+  "Give the open palette named ID new ITEMS, for a list that fills in while
+  it shows. The typed text stays, and so does the selection, by its item's
+  :value. True when that palette was open."
+  [id items]
+  (if (and id (= id (:id (:launcher @ui-state))))
+    (do (swap! ui-state update :launcher ui/refresh-launcher items)
+        (sync-scene!)
+        true)
+    false))
 
 ;; ---------------------------- HUD ----------------------------
 ;; A glanceable panel whose rows a feed process pushes (T462). segel only
@@ -914,7 +933,7 @@
         args (or (:args req) req)]
     (case req-name
       :palette
-      (let [{:keys [prompt free source entries]} args
+      (let [{:keys [prompt free secret glass id source entries]} args
             items (mapv (fn [e]
                           (if (vector? e)
                             {:label (first e) :value (first e) :keys (second e) :source source}
@@ -923,6 +942,9 @@
                         (or entries []))]
         (open-palette! items (or prompt "Search...")
                        {:free (boolean free)
+                        :secret secret
+                        :glass glass
+                        :id id
                         :ipc-reply client-idx
                         :on-pick #(finish-ipc-reply! %)}))
 
