@@ -242,6 +242,9 @@ pub const Compositor = struct {
     cursor_hide_on_type: bool = true,
     cursor_hide_idle_ms: i64 = 0,
     cursor_reveal_dist: f32 = 0.0,
+    /// Travel (logical px) that shows a hidden cursor again: after typing, more
+    /// than a palm's jitter; after the idle timeout, any motion.
+    cursor_reveal_min: f32 = 0.0,
     /// The pointer's box (physical px) in the last composed frame, null when
     /// none was drawn: where the next frame repaints when it moves or hides.
     cursor_drawn: ?scene_mod.Rect = null,
@@ -537,7 +540,10 @@ pub const Compositor = struct {
             self.layoutFlipped();
         }
         self.idle_inhibited = self.nc.wl.idleInhibited();
-        if (!self.cursor_hidden and self.cursor_hide_idle_ms > 0 and now - self.cursor_last_move_ms >= self.cursor_hide_idle_ms) self.cursor_hidden = true;
+        if (!self.cursor_hidden and self.cursor_hide_idle_ms > 0 and now - self.cursor_last_move_ms >= self.cursor_hide_idle_ms) {
+            self.cursor_hidden = true;
+            self.cursor_reveal_min = 0.0;
+        }
         // The pointer moved, changed shape/surface, hid or showed:
         // a frame repaints its old and new box (onCompose).
         if (!rectEql(self.cursorBox(self.scale), self.cursor_drawn) or self.cursorSig() != self.cursor_drawn_sig) self.scheduleDamaged();
@@ -1602,7 +1608,15 @@ pub const Compositor = struct {
     fn onInput(ctx: *anyopaque, events: []const evdev.EmittedEvent) void {
         const self: *Compositor = @ptrCast(@alignCast(ctx));
         // Locked: the lock surface's client gets everything, as standalone.
-        if (self.nc.wl.session_locked) return self.nc.routeInputEvents(events);
+        // It moves the cursor without moveCursor, which would show it again.
+        if (self.nc.wl.session_locked) {
+            for (events) |ev| switch (ev) {
+                .pointer_motion => |m| self.noteCursorMotion(m.dx, m.dy),
+                .pointer_button => self.showCursor(),
+                else => {},
+            };
+            return self.nc.routeInputEvents(events);
+        }
         // Sync SAO focus & release any keys pressed just before SAO appeared (e.g. Enter
         // running `biogate exec` before key-up) so terminals never start repeating them.
         self.syncSaoFocus();
@@ -1637,6 +1651,7 @@ pub const Compositor = struct {
                 if (forwarded and self.cursor_hide_on_type and k.pressed and !evdev.isModifierKey(k.evdev_code)) {
                     self.cursor_hidden = true;
                     self.cursor_reveal_dist = 0.0;
+                    self.cursor_reveal_min = 1.5;
                     if (self.cursor_drawn != null) self.scheduleDamaged();
                 }
             },
@@ -1856,16 +1871,19 @@ pub const Compositor = struct {
         self.cursor_reveal_dist = 0.0;
     }
 
-    /// Move the cursor to (X, Y) logical and give the pointer to what is under it.
-    fn moveCursor(self: *Compositor, x: f32, y: f32, time_ms: u32) void {
-        const dx = x - self.nc.cursor_x;
-        const dy = y - self.nc.cursor_y;
+    /// Motion by (DX, DY) logical restarts the idle timeout and shows a hidden cursor.
+    fn noteCursorMotion(self: *Compositor, dx: f32, dy: f32) void {
         if (self.cursor_hidden) {
             self.cursor_reveal_dist += @sqrt(dx * dx + dy * dy);
-            if (self.cursor_reveal_dist >= 1.5) self.showCursor();
+            if (self.cursor_reveal_dist > 0 and self.cursor_reveal_dist >= self.cursor_reveal_min) self.showCursor();
         } else {
             self.cursor_last_move_ms = nowMs();
         }
+    }
+
+    /// Move the cursor to (X, Y) logical and give the pointer to what is under it.
+    fn moveCursor(self: *Compositor, x: f32, y: f32, time_ms: u32) void {
+        self.noteCursorMotion(x - self.nc.cursor_x, y - self.nc.cursor_y);
         self.nc.cursor_x = std.math.clamp(x, 0, @as(f32, @floatFromInt(self.logicalW())));
         self.nc.cursor_y = std.math.clamp(y, 0, @as(f32, @floatFromInt(self.logicalH())));
         self.updatePointerFocus(time_ms);

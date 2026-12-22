@@ -1043,6 +1043,140 @@ test "real compositor DST: a seed replays to the same wire and damage digest" {
     }
 }
 
+const CursorReach = struct {
+    idle_hid: u64 = 0,
+    kept_just_before_timeout: u64 = 0,
+    tiny_motion_after_idle: u64 = 0,
+    tiny_motion_after_typing: u64 = 0,
+    typing_hid: u64 = 0,
+    shown_while_locked: u64 = 0,
+    timeout_off_long_wait: u64 = 0,
+};
+
+/// One random session of motion, clicks, typing, locking and waiting on the
+/// real compositor. The model knows only the promise: the cursor hides once
+/// nothing moved it for the timeout, or on typing; any motion ends an idle
+/// hide, 1.5 px of travel ends a typing one, and a click ends either.
+fn cursorSeed(seed: u64, reach: *CursorReach) !void {
+    privateRuntimeDir();
+    const k = try sim.SimKernel.init(std.testing.allocator, .{ .root_seed = seed, .profile = sim.FaultProfile.clean(), .trace_capacity = 64 });
+    defer k.deinit();
+    k.bind();
+    defer k.unbind();
+    const comp = try std.heap.page_allocator.create(na.Compositor);
+    defer std.heap.page_allocator.destroy(comp);
+    comp.* = .{};
+    const s = try std.heap.page_allocator.create(Sim);
+    defer std.heap.page_allocator.destroy(s);
+    try s.init(k, comp, seed);
+    defer s.deinit();
+    // A focused window, so typing has a client to go to.
+    _ = s.connect(.toplevel);
+    s.settle(40);
+
+    var rng = s.rng.fork("cursor");
+    const timeouts = [_]i32{ 3000, 3000, 3000, 1, 0, 60000 };
+    const timeout: i64 = timeouts[@intCast(rng.range(0, timeouts.len))];
+    comp.setCursor(.{ .hide_idle_ms = @intCast(timeout) });
+    comp.injectPointerMotion(160, 100);
+
+    const Hid = enum { no, idle, typing };
+    var hid: Hid = .no;
+    var travel: f32 = 0;
+    var last: i64 = simMs();
+    var weights: [5]u64 = undefined;
+    for (&weights) |*w| w.* = rng.range(0, 6);
+    weights[0] += 1; // waiting is what the timeout is about
+    var total: u64 = 0;
+    for (weights) |w| total += w;
+    const lens = [_]u64{ 8, 40, 200 };
+    const steps = rng.range(1, lens[@intCast(rng.range(0, lens.len))]);
+    for (0..steps) |step| {
+        var roll = rng.range(0, total);
+        var op: usize = 0;
+        while (roll >= weights[op]) : (op += 1) roll -= weights[op];
+        const locked = comp.nc.wl.session_locked;
+        const input = comp.nc.policy.?.input;
+        const ctx = comp.nc.policy.?.ctx;
+        switch (op) {
+            0 => {
+                // Up to the timeout's edge from the last motion, or a menu entry.
+                const waits = [_]i64{ 0, 1, 8, 500, 2999, 3000, 3001, 10000 };
+                const edge = last + timeout - simMs() + @as(i64, @intCast(rng.range(0, 3))) - 1;
+                const ms = if (rng.range(0, 2) == 0 and edge > 0) edge else waits[@intCast(rng.range(0, waits.len))];
+                k.clock.advanceBy(@intCast(ms * std.time.ns_per_ms));
+                if (timeout == 0 and ms == 10000) reach.timeout_off_long_wait += 1;
+            },
+            1 => {
+                // Dyadic, so the model and the compositor add travel exactly.
+                const dists = [_]f32{ 0, 0.25, 0.5, 1, 1.5, 2, 40 };
+                const d = dists[@intCast(rng.range(0, dists.len))];
+                const sign: f32 = if (comp.nc.cursor_x > 160) -1 else 1;
+                input(ctx, &.{.{ .pointer_motion = .{ .dx = d * sign, .dy = 0 } }});
+                travel += d;
+                if (d > 0 and d < 1.5 and hid == .idle) reach.tiny_motion_after_idle += 1;
+                if (d > 0 and travel < 1.5 and hid == .typing) reach.tiny_motion_after_typing += 1;
+                const shows = switch (hid) {
+                    .no => true,
+                    .idle => d > 0,
+                    .typing => travel >= 1.5,
+                };
+                if (shows) {
+                    if (hid != .no and locked) reach.shown_while_locked += 1;
+                    hid = .no;
+                    last = simMs();
+                }
+            },
+            2 => {
+                input(ctx, &.{ .{ .pointer_button = .{ .button = 0x110, .pressed = true } }, .{ .pointer_button = .{ .button = 0x110, .pressed = false } } });
+                hid = .no;
+                last = simMs();
+            },
+            3 => {
+                input(ctx, &.{ .{ .key = .{ .evdev_code = 30, .pressed = true, .keysym = 'a', .codepoint = 'a', .mods = 0 } }, .{ .key = .{ .evdev_code = 30, .pressed = false, .keysym = 'a', .codepoint = 0, .mods = 0 } } });
+                if (!locked) {
+                    hid = .typing;
+                    travel = 0;
+                    reach.typing_hid += 1;
+                }
+            },
+            else => comp.nc.wl.session_locked = !locked,
+        }
+        comp.step(0);
+        const idle_ms = simMs() - last;
+        if (hid == .no and timeout > 0) {
+            if (idle_ms >= timeout) {
+                hid = .idle;
+                reach.idle_hid += 1;
+            } else if (idle_ms == timeout - 1) reach.kept_just_before_timeout += 1;
+        }
+        if (comp.cursor_hidden != (hid != .no)) {
+            std.debug.print("segel cursor: seed {d} step {d} op {d} timeout {d} idle {d} ms locked {}: model {s}, compositor hidden {}\n", .{ seed, step, op, timeout, idle_ms, locked, @tagName(hid), comp.cursor_hidden });
+            return error.CursorVisibilityWrong;
+        }
+    }
+}
+
+/// The compositor's own clock, as it reads it.
+fn simMs() i64 {
+    return @intCast(@divTrunc(sys.nanoTimestamp(), std.time.ns_per_ms));
+}
+
+test "cursor: hides after the idle timeout or on typing, and motion shows it again, locked or not (T755)" {
+    // -Dsim-seed-base=N -Dsim-seeds=1 replays the seed a failure prints.
+    var reach: CursorReach = .{};
+    const n = @as(u64, sim_options.seeds) * 8;
+    for (0..n) |i| try cursorSeed(sim_options.seed_base + i, &reach);
+    std.debug.print("segel cursor reach over {d} seeds: {any}\n", .{ n, reach });
+    if (sim_options.seeds < dst_reach_min_seeds) return;
+    inline for (@typeInfo(CursorReach).@"struct".field_names) |f| {
+        if (@field(reach, f) == 0) {
+            std.debug.print("segel cursor: unreached {s}\n", .{f});
+            return error.Unreached;
+        }
+    }
+}
+
 test "Stage 2: ipc.zig OutBuf backpressure & :overflow recovery over virke.sys SimTransport" {
     try std.testing.expect(sim.enabled);
     const k = try sim.SimKernel.init(std.testing.allocator, .{
