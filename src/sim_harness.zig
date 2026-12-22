@@ -9,13 +9,17 @@
 //! versions) against overlay grabs, SAO prompts and lock. Invariants are
 //! judged on the wire the server actually wrote; reach counts real server
 //! transitions. test/sim_mutate.sh proves the oracle catches regressions in
-//! surface-slot reuse, virtual keys under a grab, SGTG pointer mapping and
-//! idle-wake repaint by reverting landed fixes in production source.
+//! surface-slot reuse, virtual keys under a grab, SGTG pointer mapping,
+//! idle-wake repaint and IPC drop accounting by reverting landed fixes in
+//! production source.
+//!
+//! A status-bar-style subscriber on the compositor's real IPC socket reads
+//! as slowly as the seed says while the policy broadcasts events; every
+//! event must arrive in order or be counted in an :overflow notice, and the
+//! server's queue must stay bounded.
 //!
 //! Also here: segel's IPC OutBuf backpressure and roder focus socket over
-//! SimTransport, in their own tests: the compositor DST cannot carry an IPC
-//! client, since ipc.zig reads with posix.read, which virke's sys does not
-//! route to SimTransport.
+//! SimTransport, in their own tests.
 
 const std = @import("std");
 const sim = @import("sim");
@@ -52,6 +56,9 @@ pub const Violation = enum {
     repaint_while_hidden_wake,
     exclusive_zone_ignored,
     barrier_stuck,
+    ipc_event_lost,
+    ipc_out_unbounded,
+    ipc_subscriber_closed,
 };
 
 /// Real server state transitions the seeds must reach (counted from the
@@ -72,6 +79,8 @@ pub const Reach = struct {
     barrier_commit: u64 = 0,
     barrier_timeout: u64 = 0,
     mid_barrier_destroy: u64 = 0,
+    ipc_dropped: u64 = 0,
+    ipc_overflow_notice: u64 = 0,
 
     fn add(self: *Reach, o: Reach) void {
         inline for (@typeInfo(Reach).@"struct".field_names) |n| @field(self, n) += @field(o, n);
@@ -79,6 +88,17 @@ pub const Reach = struct {
 };
 
 const Role = enum { toplevel, sgtg, layer, locker };
+
+/// A `segel ctl subscribe` client (a status bar) on the compositor's IPC
+/// socket. `slow` shrinks its receive buffer and stops it reading.
+const Sub = struct {
+    fd: sys.fd_t = -1,
+    slow: bool = false,
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+    /// The event number the wire owes next (null until the first arrives).
+    next: ?u64 = null,
+};
 
 const Obj = struct { id: u32 = 0, kind: wls.ObjKind = .none, ver: u32 = 0 };
 
@@ -203,6 +223,9 @@ pub const Sim = struct {
     wire_hash: u64 = 0,
     focus_win: u64 = 0,
     slot_ids: [wls.MAX_CLIENTS]u32 = @splat(0),
+    sub: Sub = .{},
+    /// Events broadcast so far; each line carries its number.
+    ipc_seq: u64 = 0,
 
     fn fail(self: *Sim, v: Violation) void {
         if (self.violation == .none) self.violation = v;
@@ -215,7 +238,6 @@ pub const Sim = struct {
     fn blocked(self: *Sim) bool {
         return self.comp.router.overlay_grab or self.comp.nc.wl.sao_active or self.comp.nc.wl.session_locked;
     }
-
 
     fn connect(self: *Sim, role: Role) ?*Wc {
         const wc = for (&self.wcs) |*w| {
@@ -340,7 +362,7 @@ pub const Sim = struct {
         const slab = sgtg2.mmapSlabReadWrite(slab_fd) catch return;
         var att: sgtg2.AttachSurfacePayload = .{ .surface_id = @intCast(0x5100 + wc.ci), .wl_surface_id = 0, .flags = 0 };
         @memcpy(att.tag[0..wc.title_len], wc.title[0..wc.title_len]);
-        sgtg2.sendMsgWithFds(fd, .{ .opcode = @intFromEnum(sgtg2.KajOp.attach_surface), .req_id = 1 }, std.mem.asBytes(&att), &.{ slab_fd, wake }) catch return;
+        sgtg2.sendMsgWithFds(fd, .{ .opcode = @backingInt(sgtg2.KajOp.attach_surface), .req_id = 1 }, std.mem.asBytes(&att), &.{ slab_fd, wake }) catch return;
         slab.hdr.phys_w = @intCast(out_lw);
         slab.hdr.phys_h = @intCast(out_lh);
         slab.hdr.base_font_px = 12;
@@ -371,7 +393,6 @@ pub const Sim = struct {
         // the compositor with nothing new to draw.
         sgtg2.signalWake(wc.sg_wake);
     }
-
 
     fn pumpC2s(self: *Sim) void {
         for (&self.wcs) |*wc| {
@@ -521,7 +542,6 @@ pub const Sim = struct {
         }
     }
 
-
     fn clientsReact(self: *Sim) void {
         for (&self.wcs) |*wc| {
             if (!wc.used) continue;
@@ -636,22 +656,24 @@ pub const Sim = struct {
         if (self.blocked()) self.reach.vkbd_key_blocked += 1;
     }
 
-
     /// A tiling WM's answers to the adapter's events, as segel's Malm policy
     /// gives them: configure new windows, tile mapped ones in the area the
     /// layer shell leaves free, focus the newest.
     fn policy(self: *Sim) void {
         const c = self.comp;
         var relayout = false;
-        while (c.events.pop()) |ev| switch (ev.kind) {
-            .window_new => c.initialConfigure(ev.id, @divTrunc(out_lw, 2), out_lh, true, false),
-            .window_map => {
-                relayout = true;
-                self.focus_win = ev.id;
-            },
-            .window_unmap, .window_destroy => relayout = true,
-            else => {},
-        };
+        while (c.events.pop()) |ev| {
+            self.ipcBroadcast();
+            switch (ev.kind) {
+                .window_new => c.initialConfigure(ev.id, @divTrunc(out_lw, 2), out_lh, true, false),
+                .window_map => {
+                    relayout = true;
+                    self.focus_win = ev.id;
+                },
+                .window_unmap, .window_destroy => relayout = true,
+                else => {},
+            }
+        }
         if (!relayout) return;
         const r = c.layerReserved();
         const uw = @max(1, out_lw - r[1] - r[3]);
@@ -680,6 +702,7 @@ pub const Sim = struct {
         if (self.blocked()) self.blocked_ticks += 1 else self.blocked_ticks = 0;
         self.comp.step(0);
         self.policy();
+        self.ipcRead();
         // A key the server wrote before a grab began may still be in flight;
         // one sent while the grab held across two whole steps may not.
         self.pumpS2c(self.blocked_ticks >= 2 and self.blocked());
@@ -773,8 +796,91 @@ pub const Sim = struct {
         if (c.scene.perf.full_damage_frames != full0) self.fail(.full_repaint_on_idle_wake);
     }
 
+    /// What Malm policy's ipc-broadcast! does: one EDN line to every subscriber.
+    fn ipcBroadcast(self: *Sim) void {
+        var b: [160]u8 = undefined;
+        const line = std.fmt.bufPrint(&b, "{{:event :sim :n {d} :title \"sim-burst-0123456789abcdef-0123456789abcdef\"}}\n", .{self.ipc_seq}) catch unreachable;
+        self.ipc_seq += 1;
+        self.comp.ipc.broadcastEvent(line);
+    }
+
+    /// A burst (a workspace storm, a title spinner) big enough to fill a
+    /// stalled subscriber's 256 KB queue.
+    fn ipcBurst(self: *Sim) void {
+        for (0..self.rng.range(500, 4000)) |_| self.ipcBroadcast();
+        for (self.comp.ipc.clients) |cl| {
+            if (cl.fd >= 0 and cl.subscriber and cl.dropped_events > 0) self.reach.ipc_dropped += 1;
+        }
+    }
+
+    /// Connect and subscribe, or flip the subscriber between stalled and reading.
+    fn ipcSubscribe(self: *Sim) void {
+        const s = &self.sub;
+        if (s.fd >= 0) {
+            s.slow = !s.slow;
+            self.k.transport.setRecvCapacity(s.fd, if (s.slow) 512 else 65536);
+            return;
+        }
+        const path = self.comp.ipc.pathSlice();
+        if (self.comp.ipc.listen_fd < 0 or path.len == 0) return;
+        const fd = sys.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK, 0) catch return;
+        var addr: std.posix.sockaddr.un = .{ .family = std.posix.AF.UNIX, .path = @splat(0) };
+        @memcpy(addr.path[0..path.len], path);
+        sys.connect(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.un)) catch {
+            sys.close(fd);
+            return;
+        };
+        s.* = .{ .fd = fd, .slow = self.rng.range(0, 2) == 0 };
+        if (s.slow) self.k.transport.setRecvCapacity(fd, 512);
+        _ = sys.write(fd, ":subscribe\n") catch {};
+    }
+
+    /// Read what the subscriber may and judge each line: events in order,
+    /// a gap only where an :overflow notice counts it.
+    fn ipcRead(self: *Sim) void {
+        for (self.comp.ipc.clients) |cl| {
+            if (cl.fd >= 0 and cl.out.pending() > limits.ipc_subscriber_out_bytes_max) self.fail(.ipc_out_unbounded);
+        }
+        const s = &self.sub;
+        if (s.fd < 0 or s.slow) return;
+        while (true) {
+            if (s.len == s.buf.len) return self.fail(.ipc_event_lost);
+            const n = sys.read(s.fd, s.buf[s.len..]) catch |e| switch (e) {
+                error.WouldBlock => return,
+                else => return self.fail(.ipc_subscriber_closed),
+            };
+            if (n == 0) return self.fail(.ipc_subscriber_closed);
+            s.len += n;
+            var start: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, s.buf[0..s.len], start, '\n')) |nl| : (start = nl + 1) {
+                self.ipcLine(s.buf[start..nl]);
+            }
+            std.mem.copyForwards(u8, s.buf[0 .. s.len - start], s.buf[start..s.len]);
+            s.len -= start;
+        }
+    }
+
+    fn ipcLine(self: *Sim, line: []const u8) void {
+        const s = &self.sub;
+        const num = struct {
+            fn after(l: []const u8, key: []const u8) ?u64 {
+                const i = std.mem.indexOf(u8, l, key) orelse return null;
+                const rest = l[i + key.len ..];
+                const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+                return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
+            }
+        };
+        if (num.after(line, ":overflow :dropped ")) |d| {
+            self.reach.ipc_overflow_notice += 1;
+            if (s.next) |*nx| nx.* += d;
+        } else if (num.after(line, ":event :sim :n ")) |k| {
+            if (s.next) |nx| if (k != nx) self.fail(.ipc_event_lost);
+            s.next = k + 1;
+        }
+    }
+
     fn act(self: *Sim) void {
-        switch (self.rng.range(0, 14)) {
+        switch (self.rng.range(0, 16)) {
             0, 1 => _ = self.connect(.toplevel),
             2 => _ = self.connect(.sgtg),
             3 => _ = self.connect(.layer),
@@ -804,6 +910,8 @@ pub const Sim = struct {
                 },
             },
             12 => if (self.pick(.toplevel)) |wc| self.openPopup(wc),
+            13 => self.ipcSubscribe(),
+            14 => self.ipcBurst(),
             else => self.idleWake(),
         }
         if (self.blocked()) self.reach.sao_blocked_step += 1;
@@ -816,6 +924,7 @@ pub const Sim = struct {
 
     pub fn deinit(self: *Sim) void {
         for (&self.wcs) |*wc| if (wc.used) self.disconnect(wc);
+        if (self.sub.fd >= 0) sys.close(self.sub.fd);
         self.comp.deinit();
     }
 
@@ -840,7 +949,6 @@ pub const Sim = struct {
         return h.final();
     }
 };
-
 
 /// The compositor claims a socket and its SGTG and IPC paths under
 /// XDG_RUNTIME_DIR: a private directory keeps a test from taking a live
