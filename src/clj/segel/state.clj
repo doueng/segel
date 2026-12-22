@@ -224,6 +224,13 @@
       [:vsplit {:bottom-px (max 40 (long (or (:px pair) 200)))} top [:win (:window pair)]]
       top)))
 
+(defn- shown-rex-tab
+  "The active tab of workspace WS's tab group, or nil."
+  [st ws]
+  (some (fn [[_ m xs]] (when (map? m) (:active m)))
+        (filter #(and (vector? %) (= :tabs (first %)))
+                (tree-seq vector? seq (get-in st [:ws-trees ws])))))
+
 (defn- activate-rex-tab
   "Update workspace WS's :ws-trees and :ws-hidden in ST to show TAB-PRIMARY
   with its own splits and Tern pair from :ws-rex-tabs, atomically."
@@ -234,7 +241,8 @@
           ;; The other tabs' panes, and what was hidden for other reasons
           ;; (a window waiting for its place, one about to close, T440).
           ours (into (set tabs) (mapcat :tiled (vals layouts)))
-          hidden (into (set (mapcat :tiled (vals (dissoc layouts tab-primary))))
+          ;; A pane two tabs share shows with either.
+          hidden (into (set (remove (set tiled) (mapcat :tiled (vals (dissoc layouts tab-primary)))))
                        (remove ours (get-in st [:ws-hidden ws])))
           tree (build-rex-tree tabs tab-primary tiled below)]
       (if tree
@@ -541,6 +549,18 @@
           :else nil))
       tree)))
 
+(defn- leave-tree
+  "Window ID left WS: take it out of the workspace's tree, tabs and hidden
+  panes. When it was the active tab, its heir shows with its own panes."
+  [st ws id]
+  (let [was (shown-rex-tab st ws)
+        st (-> st
+               (update-in [:ws-trees ws] #(prune-tree % id))
+               (update-in [:ws-hidden ws] #(disj (or % #{}) id))
+               (update-in [:ws-rex-tabs ws] #(prune-rex-tabs % id)))
+        now (shown-rex-tab st ws)]
+    (if (and now (= was id)) (activate-rex-tab st ws now) st)))
+
 (declare unmap-dropdown)
 
 (defn unmap-window
@@ -551,9 +571,7 @@
           st (-> st
                  (update :windows dissoc id)
                  (update-in [:ws-order ws] #(vec (remove #{id} %)))
-                 (update-in [:ws-trees ws] #(prune-tree % id))
-                 (update-in [:ws-hidden ws] #(disj (or % #{}) id))
-                 (update-in [:ws-rex-tabs ws] #(prune-rex-tabs % id))
+                 (leave-tree ws id)
                  (update :ws-fullscreen #(if (= (get % ws) id) (dissoc % ws) %))
                  (update :awaiting dissoc id)
                  (update :pending-tags dissoc id)
@@ -643,6 +661,9 @@
                   (:hsplit :vsplit)
                   (let [[tag m a b] (split-parts node)] (make-split tag m (rec a) (rec b)))
                   node)))
+            ;; What shows already (a float, the tab that stands in for a
+            ;; floated active one, a pane two tabs share) switches no tab.
+            shows? (some #(= id (:id %)) (:windows (solve-ws st ws)))
             st' (-> st
                     (assoc :last-ws (if (= ws (:active-ws st)) (:last-ws st) (:active-ws st)))
                     (assoc :active-ws ws)
@@ -650,9 +671,10 @@
                     (note-focus ws id)
                     (assoc-in [:windows id :urgent] false)
                     (as-> s
-                      (if tab-owner
-                        (activate-rex-tab s ws tab-owner)
-                        (update-in s [:ws-trees ws] activate-in-tree))))
+                      (cond
+                        shows? s
+                        tab-owner (activate-rex-tab s ws tab-owner)
+                        :else (update-in s [:ws-trees ws] activate-in-tree))))
             fs (get-in st' [:ws-fullscreen ws])]
         ;; A window focused under another's fullscreen would take the keys
         ;; unseen: that fullscreen ends instead.
@@ -682,9 +704,7 @@
           (let [st (-> st
                        (assoc-in [:windows id :ws] ws)
                        (update-in [:ws-order old-ws] #(vec (remove #{id} %)))
-                       (update-in [:ws-trees old-ws] #(prune-tree % id))
-                       (update-in [:ws-hidden old-ws] #(disj (or % #{}) id))
-                       (update-in [:ws-rex-tabs old-ws] #(prune-rex-tabs % id))
+                       (leave-tree old-ws id)
                        ;; Its fullscreen stays behind, else it covers the old workspace.
                        (update :ws-fullscreen #(if (= (get % old-ws) id) (dissoc % old-ws) %))
                        (forget-focus old-ws id)
@@ -782,29 +802,39 @@
                 (update :dropdown assoc :shown false :leaving false)
                 give-focus-back))))
 
-(defn toggle-float [st id]
-  (if-let [w (get-in st [:windows id])]
-    (if (contains? (get-in st [:ws-hidden (:ws w)] #{}) id)
+(defn toggle-float
+  "Float ID, or tile it. A focused float that tiles out of sight (under
+  another's fullscreen, or into an inactive tab) would keep the keys unseen:
+  they go to the fullscreen window, or what else shows. A window that floats
+  into sight takes them, as one that opens there does."
+  [st id]
+  (let [{:keys [ws] :as w} (get-in st [:windows id])]
+    (if (or (nil? w) (contains? (get-in st [:ws-hidden ws]) id))
       st
-      (let [ws (:ws w)
-            st (update-in st [:windows id :floating] not)]
-        ;; The focused float that tiles under another's fullscreen would keep
-        ;; the keys unseen: they go to the fullscreen window it now hides under.
-        (let [fs (get-in st [:ws-fullscreen ws])]
-          (if (and (:floating w) (= id (:focused st)) (some? fs) (not= id fs))
-            (-> st (assoc :focused fs) (note-focus ws fs))
-            st))))
-    st))
+      (let [st' (update-in st [:windows id :floating] not)
+            f (:focused st)
+            seen? #(contains? (visible-ids %) id)
+            nf (cond
+                 (and (= f id) (not (seen? st'))) (or (get-in st [:ws-fullscreen ws]) (pick-focus st' ws))
+                 (and (seen? st') (not (seen? st)) (not (dropdown? st f))) id
+                 :else f)]
+        (if (= nf f)
+          st'
+          (cond-> (assoc st' :focused nf) nf (note-focus ws nf)))))))
 
 (defn- focus-fullscreen
   "A window that goes fullscreen has the focus on its workspace: the keys go to
-  what covers the screen."
+  what covers the screen. A hidden pane that leaves fullscreen gives it up."
   [st id]
   (let [ws (get-in st [:windows id :ws])]
-    (if (= id (get-in st [:ws-fullscreen ws]))
+    (cond
+      (= id (get-in st [:ws-fullscreen ws]))
       (cond-> (note-focus st ws id)
         (= ws (:active-ws st)) (assoc :focused id))
-      st)))
+      (and (= id (:focused st)) (not (contains? (visible-ids st) id)))
+      (let [nf (pick-focus st ws)]
+        (cond-> (assoc st :focused nf) nf (note-focus ws nf)))
+      :else st)))
 
 (defn toggle-fullscreen [st id]
   (if-let [w (get-in st [:windows id])]
@@ -822,7 +852,7 @@
     (let [ws (:ws w)]
       (cond
         on? (-> st (assoc-in [:ws-fullscreen ws] id) (focus-fullscreen id))
-        (= id (get-in st [:ws-fullscreen ws])) (update st :ws-fullscreen dissoc ws)
+        (= id (get-in st [:ws-fullscreen ws])) (-> st (update :ws-fullscreen dissoc ws) (focus-fullscreen id))
         :else st))
     st))
 
@@ -836,22 +866,30 @@
   (let [ws (:active-ws st)
         cur (:focused st)
         solved (solve-active st)
-        target (layout/neighbor-in-direction (:windows solved) cur dir)]
+        ;; Tiles swap places; a float holds none.
+        target (layout/neighbor-in-direction (remove :floating (:windows solved)) cur dir)]
     (if (and cur target)
-      (let [swap-in-vec (fn [v]
-                          (mapv #(cond (= % cur) target (= % target) cur :else %) v))
+      (let [swap #(cond (= % cur) target (= % target) cur :else %)
+            swap-in-vec #(mapv swap %)
             swap-in-tree (fn rec [node]
                            (when node
                              (case (first node)
-                               :win (let [x (second node)]
-                                      [:win (cond (= x cur) target (= x target) cur :else x)])
+                               :win [:win (swap (second node))]
                                :dwindle [:dwindle (swap-in-vec (second node))]
-                               :tabs (let [[_ m xs] node] [:tabs m (swap-in-vec xs)])
+                               :tabs (let [[_ m xs] node] [:tabs (update m :active swap) (swap-in-vec xs)])
                                (:hsplit :vsplit) (let [[t m a b] (split-parts node)] (make-split t m (rec a) (rec b)))
-                               node)))]
-        (-> st
-            (update-in [:ws-order ws] swap-in-vec)
-            (update-in [:ws-trees ws] swap-in-tree)))
+                               node)))
+            ;; Each takes the other's place in every tab, so a tab switch or a
+            ;; focus rebuilds the tree as swapped.
+            swap-in-tabs (fn [{:keys [tabs layouts]}]
+                           {:tabs (swap-in-vec tabs)
+                            :layouts (into {} (for [[t {:keys [tiled below]}] layouts]
+                                                [(swap t) (cond-> {:tiled (swap-in-vec tiled)}
+                                                            below (assoc :below (update below :window swap)))]))})]
+        (cond-> (-> st
+                    (update-in [:ws-order ws] swap-in-vec)
+                    (update-in [:ws-trees ws] swap-in-tree))
+          (get-in st [:ws-rex-tabs ws]) (update-in [:ws-rex-tabs ws] swap-in-tabs)))
       st)))
 
 (defn reconcile-rex-tabs
@@ -870,9 +908,7 @@
         valid? #(contains? (:windows st) %)
         ;; What shows now, so a spec without a valid :active (sent while
         ;; Rex's view still had the closed tab) keeps it, or its heir.
-        shown-tab (some (fn [[_ m xs]] (when (map? m) (:active m)))
-                        (filter #(and (vector? %) (= :tabs (first %)))
-                                (tree-seq vector? seq (get-in st [:ws-trees ws]))))
+        shown-tab (shown-rex-tab st ws)
         old-tabs (or (get-in st [:ws-rex-tabs ws :tabs])
                      (some (fn [n] (when (and (vector? n) (= :tabs (first n))) (nth n 2)))
                            (tree-seq vector? seq (get-in st [:ws-trees ws]))))

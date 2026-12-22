@@ -271,7 +271,7 @@
                (get-in st [:ws-fullscreen ws]) (update :fullscreen inc)
                (some :floating (vals (:windows st))) (update :floating inc)
                (seq (:ws-trees st)) (update :tabs inc)
-               (seq (:ws-rex-tabs st)) (update :tab-layouts inc)
+               (some :tabs (vals (:ws-rex-tabs st))) (update :tab-layouts inc)
                (some (fn [[_ rt]] (some :below (vals (:layouts rt)))) (:ws-rex-tabs st)) (update :below inc)
                (seq (:awaiting st)) (update :awaiting inc)
                (some seq (vals (:ws-hidden st))) (update :hidden inc)
@@ -286,7 +286,16 @@
 
 ;; ------------------------------------------------------------------ properties
 
-(def gen-run (gen/tuple gen-output gen-opts (gen/vector gen-cmd 0 40)))
+;; Half the runs start with the first few windows open: a Rex spec then names
+;; panes that exist, not mostly ids no window has.
+(def gen-start
+  (gen/frequency [[1 (gen/return [])]
+                  [1 (gen/fmap (fn [n] (mapv #(vector :map % "com.mitchellh.ghostty" "a") (take n ids)))
+                               (gen/choose 1 (count ids)))]]))
+
+(def gen-run
+  (gen/tuple gen-output gen-opts
+             (gen/fmap (fn [[start cmds]] (into start cmds)) (gen/tuple gen-start (gen/vector gen-cmd 0 40)))))
 
 (def invariants
   (prop/for-all [[output opts cmds] gen-run]
@@ -295,10 +304,9 @@
       (every? empty? (map problems sts)))))
 
 (defn law
-  "A property that F holds from every state reachable by a command list."
+  "Whether F holds from every state a run ([output opts cmds]) reaches."
   [f]
-  (prop/for-all [[output opts cmds] gen-run]
-    (every? f (run-cmds output opts cmds))))
+  (fn [[output opts cmds]] (every? f (run-cmds output opts cmds))))
 
 (def fresh-id 99)
 
@@ -460,6 +468,40 @@
                  (= (frequencies (map (juxt :class :title :ws :floating) (vals (:windows st))))
                     (frequencies (map (juxt :class :title :ws :floating) (vals (:windows rebuilt)))))))))})
 
+;; Runs the properties above shrank to, each a bug fixed since: they run first,
+;; against the invariants and every law.
+(def shrunk-runs
+  (let [term "com.mitchellh.ghostty"
+        maps (fn [& ids] (mapv #(vector :map % term "a") ids))]
+    (into {}
+          (for [[k cmds]
+                {:pane-two-tabs-share [[:map 8 term "a"] [:map 5 term "_crx_popup"] [:map 6 term "a"]
+                                       [:rex 2 [8 6] [1 5] [] false true false nil]]
+                 :float-twice-over-fullscreen [[:map-dialog 4 term 1 1] [:map-dialog 2 term 1 1] [:map 1 term "a"]
+                                               [:toggle-fullscreen 1] [:focus 4]]
+                 :hidden-pane-leaves-fullscreen [[:map 2 "dev.engstrand.RexPane" "brygga-slot 1"]
+                                                 [:toggle-fullscreen 2] [:fullscreen 2 false]]
+                 :floated-active-tab [[:map-dialog 6 term 1 1] [:map 7 term "a"] [:map 8 term "a"]
+                                      [:rex 2 [6 8] [7] [] false true false nil]]
+                 :floated-tab-tiles-back [[:map 1 term "a"] [:map 2 term "_crx_popup"]
+                                          [:rex 3 [1 2] [] [] false false false nil] [:switch 3] [:float 2]]
+                 :swap-tab-with-window (into (maps 1 2) [[:rex 1 [1] [] [] true true false nil] [:swap-dir :right]])
+                 :swap-active-tab (into (maps 1 2 8) [[:rex 1 [1 2] [8] [] false false false 0]
+                                                      [:focus 2] [:focus 8] [:swap-dir :left]])
+                 :swap-with-floated-tab (into (maps 1 2 3) [[:float 2] [:rex 1 [3 2] [] [] false false false nil]
+                                                            [:focus 1] [:swap-dir :left]])
+                 :focused-stand-in-tab (into (maps 4 1) [[:map-dialog 10 term 1 1] [:focus 4]
+                                                         [:rex 1 [10 4] [1] [] false true false nil]])
+                 :close-active-tab (into (maps 1 2 3 4) [[:rex 8 [1 3] [2 4] [] false true false nil]
+                                                         [:unmap 1] [:switch 8]])}]
+            [k [[1600 1000] {:gaps-in 0 :gaps-out 0 :smart-gaps false :tab-bar-height 12 :reserved [0 0 0 0]} cmds]]))))
+
+(def broken-shrunk-runs
+  (vec (for [[k [output opts cmds :as run]] shrunk-runs
+             [p holds?] (assoc laws :invariants (fn [_] (every? (comp empty? problems) (run-cmds output opts cmds))))
+             :when (not (holds? run))]
+         [k p])))
+
 ;; ------------------------------------------------------------------ direct pure PBTs
 
 (def prop-heir
@@ -584,7 +626,7 @@
          [:solve-workspace-tiny-and-zero prop-solve-workspace-tiny-and-zero 200]
          [:neighbor-in-direction prop-neighbor-in-direction n-tests]
          [:scale-dwindle-640x400 prop-scale-dwindle-640x400 50]]
-        (for [[k p] laws] [k p n-tests])))
+        (for [[k holds?] laws] [k (prop/for-all [run gen-run] (holds? run)) n-tests])))
 
 (def results
   (do (println "layout properties: base seed" seed "cases" n-tests)
@@ -601,8 +643,10 @@
   (println "  reach:" (update r :workspaces count) "dialogs:" @dialog-reach)
   (when-not reach-ok
     (println "  FAIL reach assertion:" r @dialog-reach))
+  (doseq [[k p] broken-shrunk-runs]
+    (println "  FAIL shrunk run" k "breaks" p))
   (doseq [res bad :when (= :invariants (:name res))]
     (println "  first broken state:" (pr-str (explain (first (get-in res [:shrunk :smallest]))))))
-  (if (or (seq bad) (not reach-ok))
-    (do (println "layout properties:" (count bad) "failed") (System/exit 1))
+  (if (or (seq bad) (seq broken-shrunk-runs) (not reach-ok))
+    (do (println "layout properties:" (+ (count bad) (count broken-shrunk-runs)) "failed") (System/exit 1))
     (println "layout properties: all pass")))
