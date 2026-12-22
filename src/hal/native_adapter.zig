@@ -367,7 +367,7 @@ pub const Compositor = struct {
         self.greeter = greeter;
         self.mode = mode;
         self.facts_off = greeter or mode == .headless or mode == .sim or sys.getenv("VIRKE_FACTS_DISABLE") != null;
-        self.sched_focus = if (mode == .headless or mode == .sim) .{ .disabled = true } else .live();
+        self.sched_focus = if (mode == .headless or mode == .sim or sys.getenv("SEGEL_DRM_CARD") != null) .{ .disabled = true } else .live();
         self.scale = if (scale > 0) scale else limits.m1_scale;
         self.scene.full_damage = true;
         self.scene.blur_enabled = true;

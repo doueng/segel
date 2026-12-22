@@ -1107,19 +1107,25 @@ pub const NativeCompositor = struct {
     }
 
     /// Initialize DRM/KMS + session (seatd, else elogind) + uevent hotplug
-    /// native compositor (bare-metal Apple M1 DCP).
+    /// native compositor (bare-metal Apple M1 DCP). With SEGEL_DRM_CARD set, that
+    /// card alone, with no session.
     pub fn initDrm(self: *NativeCompositor, cfg: Config) !void {
         try self.initCore(cfg);
         errdefer self.deinit();
 
-        self.seat = try session.Session.open(.{ .seatd_sock_path = cfg.seatd_sock_path, .dbus_sock_path = cfg.dbus_sock_path });
-        self.epollAdd(self.seat.fd());
-        self.session_active = self.seat.isActive();
+        if (try session.openNamedCard()) |fd| {
+            // No seat, so no input devices and no VT switches either.
+            self.drm = drm_dcp.DrmDevice.init(fd);
+        } else {
+            self.seat = try session.Session.open(.{ .seatd_sock_path = cfg.seatd_sock_path, .dbus_sock_path = cfg.dbus_sock_path });
+            self.epollAdd(self.seat.fd());
+            self.session_active = self.seat.isActive();
 
-        const card = cfg.drm_card_path orelse session.detectKmsCard(&self.drm_card_buf);
-        const opened = try self.seat.openDevice(card);
-        self.drm_dev_id = opened.device_id;
-        self.drm = drm_dcp.DrmDevice.init(opened.fd);
+            const card = cfg.drm_card_path orelse session.detectKmsCard(&self.drm_card_buf);
+            const opened = try self.seat.openDevice(card);
+            self.drm_dev_id = opened.device_id;
+            self.drm = drm_dcp.DrmDevice.init(opened.fd);
+        }
         self.enableSyncobj();
         const topo = self.drm.discoverTopology();
         for (topo.connectors[0..topo.connector_count]) |conn| {

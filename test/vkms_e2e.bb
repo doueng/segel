@@ -2,17 +2,11 @@
 ;; segel on vkms, a virtual DRM/KMS card: dmabuf feedback, direct scanout and
 ;; overlay-plane frames on real atomic KMS, without touching the panel.
 ;;
-;; For now it fails when a vkms card exists: the native session takes the first
-;; card with a connector and reads none of the WLR_* variables below, so the run
-;; would take the panel. What follows the failure is the test to bring back once
-;; the session can be given a card.
-;;
 ;; Finds the vkms card (/sys/class/drm/cardN under /sys/devices/faux/vkms),
 ;; reads its planes with drm_info when it is on PATH, and runs
 ;; segel --drm-eval test/vkms_e2e.clj on it with
-;;   WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/cardN  only that card, no input
-;;   WLR_RENDER_DRM_DEVICE=<GPU render node>         render on the GPU, scan out on vkms
-;;   LIBSEAT_BACKEND=noop                             open() the card; no logind, no VT
+;;   SEGEL_DRM_CARD=/dev/dri/cardN  open() that card alone; no logind, no VT, no input
+;; and its own runtime directory, away from the live session's sockets and roder.
 ;; The first process to open a card with no DRM master becomes its master, so
 ;; this needs read and write access to the card (group video) and nothing else
 ;; holding it. Keep the card off seat0 (a udev rule setting ID_SEAT), or the
@@ -24,7 +18,7 @@
 ;; primary, one overlay and no cursor plane).
 ;;
 ;; Env: SEGEL_BIN (build/segel), DMABUF_CLIENT (build/dmabuf_client),
-;;      SEGEL_RENDER_NODE (the first render node), VKMS_REQUIRED=1 fails instead of skipping.
+;;      VKMS_REQUIRED=1 fails instead of skipping.
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[cheshire.core :as json]
@@ -52,10 +46,6 @@
 (defn param [k]
   (let [f (str "/sys/module/vkms/parameters/" k)]
     (when (fs/exists? f) (str/trim (slurp f)))))
-
-(defn render-node []
-  (or (System/getenv "SEGEL_RENDER_NODE")
-      (->> (fs/glob "/dev/dri" "renderD*") (map str) sort first)))
 
 (defn planes
   "The card's planes from drm_info -j as [{:type :formats :modifiers}], or nil
@@ -91,18 +81,14 @@
     (skip! (str "no vkms card. It needs a kernel with CONFIG_DRM_VKMS=m; then load it with: " load-hint)))
   (when-not (and (fs/readable? card) (fs/writable? card))
     (skip! (str "cannot open " card " read-write; join the video group")))
-  (let [node (render-node)
-        overlay? (= "Y" (param "enable_overlay"))
+  (let [overlay? (= "Y" (param "enable_overlay"))
         cursor? (= "Y" (param "enable_cursor"))
         segel (or (System/getenv "SEGEL_BIN") "build/segel")
         client (or (System/getenv "DMABUF_CLIENT") "build/dmabuf_client")
         tmp (str (fs/create-temp-dir {:prefix "segel-vkms-"}))
         pls (planes card)
         primary-mods (seq (:modifiers (first (filter #(= "Primary" (:type %)) pls))))]
-    (when-not node (skip! "no GPU render node under /dev/dri"))
-    (println "FAILED: segel cannot be pointed at one DRM card yet, so" card "goes untested")
-    (System/exit 1)
-    (println "INFO vkms card" card "render node" node
+    (println "INFO vkms card" card
              "enable_overlay" (param "enable_overlay") "enable_cursor" (param "enable_cursor"))
     (when-let [pls (seq pls)]
       (println "INFO planes:" (str/join ", " (map #(str (:type %) " " (count (:formats %)) " formats, modifiers " (pr-str (vec (:modifiers %)))) pls)))
@@ -113,10 +99,12 @@
         (when (and overlay? (not (get types "Overlay")))
           (println "FAILED: enable_overlay=Y but drm_info shows no overlay plane:" types)
           (System/exit 1))))
-    (let [env {"WLR_BACKENDS" "drm"
-               "WLR_DRM_DEVICES" card
-               "WLR_RENDER_DRM_DEVICE" node
-               "LIBSEAT_BACKEND" "noop"
+    (fs/create-dir (str tmp "/run") {:posix-file-permissions "rwx------"})
+    (let [env {"SEGEL_DRM_CARD" card
+               "XDG_RUNTIME_DIR" (str tmp "/run")
+               "RODER_SOCKET" (str tmp "/no-roder.sock")
+               "SEGEL_SAO_SOCKET" (str tmp "/no-sao.sock")
+               "VIRKE_FACTS_DISABLE" "1"
                "XDG_CONFIG_HOME" (str tmp "/config")
                "XDG_STATE_HOME" (str tmp "/state")
                "DBUS_SESSION_BUS_ADDRESS" (str "unix:path=" tmp "/no-bus")

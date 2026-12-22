@@ -63,7 +63,8 @@
 #  18. Real KMS on vkms (test/vkms_e2e.bb): a fullscreen dma-buf client gets scanout
 #      dmabuf feedback in the card's modifiers, is scanned out directly, and its cursor
 #      goes on the overlay plane; skipped, saying how to load vkms, without a vkms card.
-#      With one it fails for now: segel cannot be pointed at one card yet
+#      With one it fails for now: the native backend composes every frame, with no
+#      direct scanout, scanout feedback tranche or overlay plane yet
 #  19. Popup properties (test/popup_props.clj): random xdg_popup trees from
 #      test/positioner_client.c on random positioners and parents, grabbing or not, are
 #      configured and mapped, placed as the positioner and its constraint adjustments

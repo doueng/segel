@@ -198,7 +198,4 @@ Quint-verified input router, and built-in overlays: tab bars, notifications,
 a launcher and window hints.")
     (license license:expat)))
 
-;; The name ~/guix asks for since before segel had only this stack.
-(define-public segel-native segel)
-
 segel

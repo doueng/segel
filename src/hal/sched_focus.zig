@@ -70,7 +70,7 @@ pub const SchedFocus = struct {
     focused_aux_tgid: u32 = 0,
     last_refresh_mhz: u32 = 60000,
     last_flags: u32 = 0,
-    /// Headless and sim segels (tests) leave the live scheduler's focus_map alone.
+    /// Headless, sim and SEGEL_DRM_CARD segels (tests) leave the live scheduler's focus_map alone.
     disabled: bool = false,
 
     /// segel's writer for the running j313-schedd, disabled when its socket's

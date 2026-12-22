@@ -904,7 +904,8 @@ pub const DrmDevice = struct {
 
             const n_conns = @min(@as(usize, res.count_connectors), topo.connectors.len);
             for (0..n_conns) |i| {
-                var modes: [16]DrmModeModeInfo = @splat(.{});
+                // The kernel copies no modes at all when they do not all fit; vkms has over 16.
+                var modes: [128]DrmModeModeInfo = @splat(.{});
                 var conn: DrmModeGetConnector = .{
                     .connector_id = conn_ids[i],
                     .modes_ptr = @intFromPtr(&modes),

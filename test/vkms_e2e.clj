@@ -1,6 +1,6 @@
 (ns vkms-e2e
-  "segel on a real DRM card, vkms, which test/vkms_e2e.bb picks and points
-  wlroots at (segel --drm-eval). The headless and nested backends have no
+  "segel on a real DRM card, vkms, which test/vkms_e2e.bb picks and names
+  in SEGEL_DRM_CARD (segel --drm-eval). The headless backend has no
   KMS planes, so only here do these paths run:
     1. dmabuf feedback: a fullscreen window gets a scanout tranche, whose
        XRGB8888 modifiers are what the card's primary plane takes (LINEAR on

@@ -1276,6 +1276,18 @@ pub fn pickKmsCard(names: []const []const u8) ?u32 {
     return best;
 }
 
+/// The one card SEGEL_DRM_CARD (`/dev/dri/cardN`) names, opened here rather
+/// than through seatd or logind: a test on a vkms card runs beside the live
+/// session, which holds the seat. The first to open a card with no DRM master
+/// becomes its master. Nonblocking, as seatd opens it: the page-flip events are
+/// read until EAGAIN. Null when the variable is unset.
+pub fn openNamedCard() !?i32 {
+    const path = sys.getenv("SEGEL_DRM_CARD") orelse return null;
+    const rc = linux.open(&(try std.posix.toPosixPath(path)), .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.OpenDeviceFailed;
+    return @intCast(rc);
+}
+
 /// `/dev/dri/cardN` of the first KMS card with a connector, else `/dev/dri/card0`.
 pub fn detectKmsCard(out: *[32]u8) []const u8 {
     const fallback = "/dev/dri/card0";
