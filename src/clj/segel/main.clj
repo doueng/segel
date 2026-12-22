@@ -619,11 +619,23 @@
           (do (swap! ui-state assoc-in [:winhints :typed] t')
               (sync-scene!)))))))
 
+(defn- tab-last-pane
+  "The pane of window ID's Rex tab that had the keyboard last, else ID. Focusing
+  the tab's own window sends the Inbox list's keys to the thread above it."
+  [id]
+  (let [st @wm
+        ws (get-in st [:windows id :ws])
+        panes (or (some (fn [[tab {:keys [tiled]}]]
+                          (when (some #{id} (cons tab tiled)) (set (cons tab tiled))))
+                        (get-in st [:ws-rex-tabs ws :layouts]))
+                  #{id})]
+    (or (some panes (rseq (get-in st [:focus-history ws] []))) id)))
+
 (defn- handle-ui-click! [click-id]
   (cond
     ;; Tab bar click: 10000 + win_id
     (and (>= click-id 10000) (< click-id 20000))
-    (focus! (- click-id 10000))
+    (focus! (tab-last-pane (- click-id 10000)))
     ;; Notification dismiss: 20000 + notif_id
     (and (>= click-id 20000) (< click-id 30000))
     (dismiss-notification! (- click-id 20000))
