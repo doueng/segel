@@ -771,6 +771,8 @@ pub const Sim = struct {
         const wc = self.pick(.sgtg) orelse return;
         if (wc.sg_writer == null or self.blocked()) return;
         self.settle(24);
+        // A client can lock the session while it settles.
+        if (self.blocked()) return;
         const c = self.comp;
         // A glide or drop-down ends on a full repaint (scene_state.malm), and a
         // flip can start one before any frame has told the adapter it glides.
