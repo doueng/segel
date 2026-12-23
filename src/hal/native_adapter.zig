@@ -526,7 +526,6 @@ pub const Compositor = struct {
         if (stats.present_lat_us) |us| self.scene.perf.recordLatency(us);
         self.scene.perf.acquire_waits = self.nc.wl.acquire_holds;
         self.syncWindows();
-        self.syncFreedSurfaces();
         self.nc.wl.replaceReactivePopups();
         self.syncPresence();
         self.applyClientRequests();
@@ -814,15 +813,6 @@ pub const Compositor = struct {
             }
             // planFrame repaints what the commit damaged; count it here.
             if (self.scene.placed(w.id) != null) self.scene.perf.client_commits += 1;
-        }
-    }
-
-    /// A surface that committed and was then freed leaves its pixels on
-    /// screen until a frame: ask for one now, not at the next wake
-    /// (damageCommits forgets the slot and damages the output in it).
-    fn syncFreedSurfaces(self: *Compositor) void {
-        for (&self.nc.wl.surfaces, 0..) |*s, i| {
-            if (!s.used and self.surf_commit_seen[i] != 0) self.scheduleAllOutputs();
         }
     }
 
@@ -2072,12 +2062,13 @@ pub const Compositor = struct {
             if (w.id != self.focused_win_id) self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 0 });
         }
         while (wl.takeFtlRequest()) |r| {
+            if (wl.toplevel(r.tl) == null) continue;
             const w = for (&self.windows) |*w| {
-                if (w.used and wl_server.ToplevelHandle.eql(w.tl, wl.toplevelHandle(r.tl_idx))) break w;
+                if (w.used and wl_server.ToplevelHandle.eql(w.tl, r.tl)) break w;
             } else continue;
             switch (r.kind) {
                 .activate => self.events.push(.{ .kind = .window_urgent, .id = w.id, .a = 1 }),
-                .close => wl.sendToplevelClose(r.tl_idx),
+                .close => wl.sendToplevelClose(r.tl.idx),
                 .fullscreen => self.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = 1 }),
                 .unfullscreen => self.events.push(.{ .kind = .window_fullscreen_req, .id = w.id, .a = 0 }),
             }

@@ -266,6 +266,7 @@ pub const ObjEntry = struct {
     kind: ObjKind = .none,
     version: u32 = 1,
     slot_idx: u16 = 0,
+    surface_gen: u48 = 0,
 };
 
 pub const ShmPool = struct {
@@ -1365,9 +1366,9 @@ pub const BellRing = struct {
     surface_obj_id: u32,
 };
 
-/// A taskbar's zwlr_foreign_toplevel_handle_v1 request for toplevel `tl_idx`.
+/// A taskbar's zwlr_foreign_toplevel_handle_v1 request for toplevel `tl`.
 pub const FtlRequest = struct {
-    tl_idx: u16,
+    tl: ToplevelHandle,
     kind: enum(u8) { activate, close, fullscreen, unfullscreen },
 };
 
@@ -1506,10 +1507,14 @@ pub const Client = struct {
     }
 
     fn addObj(self: *Client, id: u32, kind: ObjKind, version: u32, slot_idx: u16) bool {
+        return self.addObjGen(id, kind, version, slot_idx, 0);
+    }
+
+    fn addObjGen(self: *Client, id: u32, kind: ObjKind, version: u32, slot_idx: u16, surface_gen: u48) bool {
         if (!self.newIdFree(id)) return false;
         for (&self.objects) |*o| {
             if (!o.used) {
-                o.* = .{ .used = true, .id = id, .kind = kind, .version = version, .slot_idx = slot_idx };
+                o.* = .{ .used = true, .id = id, .kind = kind, .version = version, .slot_idx = slot_idx, .surface_gen = surface_gen };
                 return true;
             }
         }
@@ -1979,8 +1984,8 @@ pub const NativeWaylandServer = struct {
         for (&self.subsurfaces) |*ss| if (ss.used and ss.client_idx == ci16) {
             ss.* = .{};
         };
-        for (&self.surfaces) |*s| if (s.used and s.client_idx == ci16) {
-            s.* = .{};
+        for (&self.surfaces, 0..) |*s, si| if (s.used and s.client_idx == ci16) {
+            self.freeSurface(@intCast(si));
         };
         for (&self.buffers) |*b| if (b.used and b.client_idx == ci16) b.deinit();
         for (&self.dmabuf_params) |*dp| if (dp.used and dp.client_idx == ci16) dp.deinit();
@@ -3569,6 +3574,15 @@ pub const NativeWaylandServer = struct {
         }
     }
 
+    /// Release surface slot `si`: clear the slot, detach roles/protocol state,
+    /// and notify `commit_hook` (.none) so GPU/CPU buffers are freed and outputs dirty.
+    fn freeSurface(self: *NativeWaylandServer, si: u16) void {
+        if (si >= self.surfaces.len or !self.surfaces[si].used) return;
+        self.surfaces[si] = .{};
+        self.forgetSurface(si);
+        self.commit_hook.call(si, .none);
+    }
+
     /// A destroyed wl_surface takes its sync surface, feedback, inhibitors
     /// and lock surfaces with it.
     fn forgetSurface(self: *NativeWaylandServer, surface_idx: u16) void {
@@ -4089,7 +4103,7 @@ pub const NativeWaylandServer = struct {
         const o = cl.findObj(id) orelse return null;
         if (o.kind != .xdg_toplevel or o.slot_idx >= self.toplevels.len) return null;
         const tl = &self.toplevels[o.slot_idx];
-        return if (tl.used) tl else null;
+        return if (tl.used and tl.gen == o.surface_gen) tl else null;
     }
 
     /// Hold surface `idx`'s frame callbacks: presence_managed and a hidden
@@ -4112,9 +4126,32 @@ pub const NativeWaylandServer = struct {
     }
 
     fn surfaceIdxOf(self: *NativeWaylandServer, cl: *Client, id: u32) ?u16 {
-        _ = self;
         const o = cl.findObj(id) orelse return null;
-        return if (o.kind == .surface) o.slot_idx else null;
+        if (o.kind != .surface or o.slot_idx >= self.surfaces.len) return null;
+        const s = &self.surfaces[o.slot_idx];
+        return if (s.used and s.gen == o.surface_gen) o.slot_idx else null;
+    }
+
+    /// Resolve `obj_id` on client `ci` as an object of `kind` referencing a live
+    /// surface owned by `ci` with matching generation.
+    fn resolveSurface(self: *NativeWaylandServer, ci: usize, obj_id: u32, kind: ObjKind) ?u16 {
+        const cl = &self.clients[ci];
+        const o = cl.findObj(obj_id) orelse return null;
+        if (o.kind != kind or o.slot_idx >= self.surfaces.len) return null;
+        const s = &self.surfaces[o.slot_idx];
+        if (!s.used or s.client_idx != ci or s.gen != o.surface_gen) return null;
+        return o.slot_idx;
+    }
+
+    /// Resolve `obj_id` on client `ci` as an object of `kind` referencing a live
+    /// toplevel owned by `ci` with matching generation.
+    fn resolveToplevel(self: *NativeWaylandServer, ci: usize, obj_id: u32, kind: ObjKind) ?u16 {
+        const cl = &self.clients[ci];
+        const o = cl.findObj(obj_id) orelse return null;
+        if (o.kind != kind or o.slot_idx >= self.toplevels.len) return null;
+        const tl = &self.toplevels[o.slot_idx];
+        if (!tl.used or tl.client_idx != ci or tl.gen != o.surface_gen) return null;
+        return o.slot_idx;
     }
 
     /// Find the toplevel tagged `tag` (kaj's pane id), if any.
@@ -4355,6 +4392,7 @@ pub const NativeWaylandServer = struct {
         const kind = obj.kind;
         const slot_idx = obj.slot_idx;
         const obj_ver = obj.version;
+        const obj_gen = obj.surface_gen;
         var pos: usize = 0;
 
         switch (kind) {
@@ -4516,7 +4554,7 @@ pub const NativeWaylandServer = struct {
                     for (&self.surfaces, 0..) |*s, si| {
                         if (!s.used) {
                             s.* = .{ .used = true, .client_idx = @intCast(ci), .obj_id = sid, .gen = self.nextGen() };
-                            _ = cl.addObj(sid, .surface, obj_ver, @intCast(si));
+                            _ = cl.addObjGen(sid, .surface, obj_ver, @intCast(si), s.gen);
                             break;
                         }
                     }
@@ -4539,11 +4577,11 @@ pub const NativeWaylandServer = struct {
                     const ssid = readU32(body, &pos) orelse return;
                     const surf_id = readU32(body, &pos) orelse return;
                     const parent_id = readU32(body, &pos) orelse return;
-                    const s_obj = cl.findObj(surf_id) orelse return;
-                    const p_obj = cl.findObj(parent_id) orelse return;
+                    const s_idx = self.resolveSurface(ci, surf_id, .surface) orelse return;
+                    const p_idx = self.resolveSurface(ci, parent_id, .surface) orelse return;
                     // A new subsurface goes on top of its siblings.
                     var top: i32 = 0;
-                    for (self.subsurfaces) |o| if (o.used and o.parent_surface_idx == p_obj.slot_idx) {
+                    for (self.subsurfaces) |o| if (o.used and o.parent_surface_idx == p_idx) {
                         top = @max(top, o.z_order + 1);
                     };
                     for (&self.subsurfaces, 0..) |*ss, ssi| {
@@ -4551,8 +4589,8 @@ pub const NativeWaylandServer = struct {
                             ss.* = .{
                                 .used = true,
                                 .client_idx = @intCast(ci),
-                                .surface_idx = s_obj.slot_idx,
-                                .parent_surface_idx = p_obj.slot_idx,
+                                .surface_idx = s_idx,
+                                .parent_surface_idx = p_idx,
                                 .z_order = top,
                             };
                             _ = cl.addObj(ssid, .subsurface, 1, @intCast(ssi));
@@ -4675,20 +4713,21 @@ pub const NativeWaylandServer = struct {
                 }
             },
             .surface => {
-                if (slot_idx >= self.surfaces.len) return;
-                const surf = &self.surfaces[slot_idx];
+                const si = self.resolveSurface(ci, obj_id, .surface) orelse {
+                    if (opcode == 0) destroyObj(cl, obj_id);
+                    return;
+                };
+                const surf = &self.surfaces[si];
                 switch (opcode) {
                     0 => { // destroy
                         self.sendBufferRelease(ci, surf.held_buffer);
-                        surf.* = .{};
-                        self.forgetSurface(slot_idx);
-                        self.commit_hook.call(slot_idx, .none);
+                        self.freeSurface(si);
                         destroyObj(cl, obj_id);
                     },
                     1 => { // attach(buffer, x, y)
                         surf.pending.buffer_obj_id = readU32(body, &pos) orelse return;
                         surf.pending.attached = true;
-                        if (self.syncSurfaceFor(slot_idx)) |ss| ss.pending_attach = surf.pending.buffer_obj_id != 0;
+                        if (self.syncSurfaceFor(si)) |ss| ss.pending_attach = surf.pending.buffer_obj_id != 0;
                     },
                     2, 9 => { // damage / damage_buffer(x, y, w, h)
                         const dx = readI32(body, &pos) orelse return;
@@ -4714,12 +4753,12 @@ pub const NativeWaylandServer = struct {
                     },
                     6 => switch (blk: {
                         for (self.toplevels) |tl| {
-                            if (tl.used and tl.surface_idx == slot_idx) surf.pending.acked_serial = tl.acked_serial;
+                            if (tl.used and tl.surface_idx == si) surf.pending.acked_serial = tl.acked_serial;
                         }
-                        break :blk self.commitSync(cl, slot_idx);
+                        break :blk self.commitSync(cl, si);
                     }) { // commit
                         .reject, .hold => {},
-                        .apply => |rel| self.applyCommit(ci, slot_idx, takePending(surf), rel),
+                        .apply => |rel| self.applyCommit(ci, si, takePending(surf), rel),
                     },
                     8 => { // set_buffer_scale(scale)
                         surf.pending.buffer_scale = @max(readI32(body, &pos) orelse 1, 1);
@@ -4742,8 +4781,8 @@ pub const NativeWaylandServer = struct {
                 2 => { // get_xdg_surface(id, surface)
                     const xsid = readU32(body, &pos) orelse return;
                     const surf_obj_id = readU32(body, &pos) orelse return;
-                    const surf_obj = cl.findObj(surf_obj_id) orelse return;
-                    _ = cl.addObj(xsid, .xdg_surface, obj_ver, surf_obj.slot_idx);
+                    const si = self.resolveSurface(ci, surf_obj_id, .surface) orelse return;
+                    _ = cl.addObjGen(xsid, .xdg_surface, obj_ver, si, self.surfaces[si].gen);
                 },
                 3 => { // pong(serial)
                     cl.last_pong_serial = readU32(body, &pos) orelse return;
@@ -4783,6 +4822,7 @@ pub const NativeWaylandServer = struct {
                 0 => destroyObj(cl, obj_id),
                 1 => { // get_toplevel(id)
                     const tid = readU32(body, &pos) orelse return;
+                    const si = self.resolveSurface(ci, obj_id, .xdg_surface) orelse return;
                     if (self.overShare(ci, .toplevel)) return noMemory(cl, "no toplevel slot left for this client");
                     for (&self.toplevels, 0..) |*tl, ti| {
                         if (!tl.used) {
@@ -4790,11 +4830,11 @@ pub const NativeWaylandServer = struct {
                                 .used = true,
                                 .gen = self.nextGen(),
                                 .client_idx = @intCast(ci),
-                                .surface_idx = slot_idx,
+                                .surface_idx = si,
                                 .xdg_surface_id = obj_id,
                                 .toplevel_id = tid,
                             };
-                            _ = cl.addObj(tid, .xdg_toplevel, obj_ver, @intCast(ti));
+                            _ = cl.addObjGen(tid, .xdg_toplevel, obj_ver, @intCast(ti), tl.gen);
                             break;
                         }
                     }
@@ -4803,11 +4843,12 @@ pub const NativeWaylandServer = struct {
                     const ppid = readU32(body, &pos) orelse return;
                     const parent_xs_id = readU32(body, &pos) orelse return;
                     const pos_id = readU32(body, &pos) orelse return;
+                    const si = self.resolveSurface(ci, obj_id, .xdg_surface) orelse return;
                     const pos_obj = cl.findObj(pos_id) orelse return;
                     if (pos_obj.kind != .xdg_positioner or pos_obj.slot_idx >= self.positioners.len) return;
                     const ps = &self.positioners[pos_obj.slot_idx];
                     const parent_surf_idx: u16 = if (parent_xs_id != 0)
-                        (if (cl.findObj(parent_xs_id)) |po| po.slot_idx else 0)
+                        (self.resolveSurface(ci, parent_xs_id, .xdg_surface) orelse return)
                     else
                         0;
                     for (&self.popups, 0..) |*pp, pi| {
@@ -4815,7 +4856,7 @@ pub const NativeWaylandServer = struct {
                             pp.* = .{
                                 .used = true,
                                 .client_idx = @intCast(ci),
-                                .surface_idx = slot_idx,
+                                .surface_idx = si,
                                 .parent_surface_idx = parent_surf_idx,
                                 .xdg_surface_id = obj_id,
                                 .popup_id = ppid,
@@ -4827,14 +4868,13 @@ pub const NativeWaylandServer = struct {
                     }
                 },
                 3 => { // set_window_geometry(x, y, w, h)
-                    if (slot_idx < self.surfaces.len) {
-                        const gx = readI32(body, &pos) orelse return;
-                        const gy = readI32(body, &pos) orelse return;
-                        const gw = readI32(body, &pos) orelse return;
-                        const gh = readI32(body, &pos) orelse return;
-                        self.surfaces[slot_idx].pending.window_geom = .{ .x = gx, .y = gy, .w = gw, .h = gh };
-                        self.surfaces[slot_idx].pending.has_window_geom = true;
-                    }
+                    const si = self.resolveSurface(ci, obj_id, .xdg_surface) orelse return;
+                    const gx = readI32(body, &pos) orelse return;
+                    const gy = readI32(body, &pos) orelse return;
+                    const gw = readI32(body, &pos) orelse return;
+                    const gh = readI32(body, &pos) orelse return;
+                    self.surfaces[si].pending.window_geom = .{ .x = gx, .y = gy, .w = gw, .h = gh };
+                    self.surfaces[si].pending.has_window_geom = true;
                 },
                 4 => { // ack_configure(serial)
                     const ser = readU32(body, &pos) orelse return;
@@ -4850,13 +4890,16 @@ pub const NativeWaylandServer = struct {
                 else => {},
             },
             .xdg_toplevel => {
-                if (slot_idx >= self.toplevels.len) return;
-                const tl = &self.toplevels[slot_idx];
+                const ti = self.resolveToplevel(ci, obj_id, .xdg_toplevel) orelse {
+                    if (opcode == 0) destroyObj(cl, obj_id);
+                    return;
+                };
+                const tl = &self.toplevels[ti];
                 const log_w = @divTrunc(self.output_w, @max(self.output_scale, 1));
                 const log_h = @divTrunc(self.output_h, @max(self.output_scale, 1));
                 switch (opcode) {
                     0 => { // destroy
-                        if (tl.ftl_listed) self.ftlUnlist(slot_idx);
+                        if (tl.ftl_listed) self.ftlUnlist(ti);
                         tl.* = .{};
                         destroyObj(cl, obj_id);
                     },
@@ -4974,14 +5017,12 @@ pub const NativeWaylandServer = struct {
                         }
                     } else {
                         if (self.cursorHiddenBy(ci)) self.cursor_none_client = null;
-                        if (cl.findObj(surf)) |so| {
-                            if (so.kind == .surface and so.slot_idx < self.surfaces.len) {
-                                self.cursor_mode = .surface;
-                                self.cursor_surface_idx = so.slot_idx;
-                                self.cursor_surface_client = @intCast(ci);
-                                self.cursor_hotspot_x = hx;
-                                self.cursor_hotspot_y = hy;
-                            }
+                        if (self.resolveSurface(ci, surf, .surface)) |si| {
+                            self.cursor_mode = .surface;
+                            self.cursor_surface_idx = si;
+                            self.cursor_surface_client = @intCast(ci);
+                            self.cursor_hotspot_x = hx;
+                            self.cursor_hotspot_y = hy;
                         }
                     }
                 },
@@ -5017,8 +5058,8 @@ pub const NativeWaylandServer = struct {
                 1 => { // get_viewport(id, surface)
                     const vid = readU32(body, &pos) orelse return;
                     const surf_id = readU32(body, &pos) orelse return;
-                    const s_obj = cl.findObj(surf_id) orelse return;
-                    _ = cl.addObj(vid, .viewport, 1, s_obj.slot_idx);
+                    const si = self.resolveSurface(ci, surf_id, .surface) orelse return;
+                    _ = cl.addObjGen(vid, .viewport, 1, si, self.surfaces[si].gen);
                 },
                 else => {},
             },
@@ -5026,18 +5067,16 @@ pub const NativeWaylandServer = struct {
                 switch (opcode) {
                     0 => destroyObj(cl, obj_id),
                     1 => { // set_source(x, y, w, h: fixed)
-                        if (slot_idx < self.surfaces.len) {
-                            self.surfaces[slot_idx].pending.viewport_src[0] = readI32(body, &pos) orelse return;
-                            self.surfaces[slot_idx].pending.viewport_src[1] = readI32(body, &pos) orelse return;
-                            self.surfaces[slot_idx].pending.viewport_src[2] = readI32(body, &pos) orelse return;
-                            self.surfaces[slot_idx].pending.viewport_src[3] = readI32(body, &pos) orelse return;
-                        }
+                        const si = self.resolveSurface(ci, obj_id, .viewport) orelse return;
+                        self.surfaces[si].pending.viewport_src[0] = readI32(body, &pos) orelse return;
+                        self.surfaces[si].pending.viewport_src[1] = readI32(body, &pos) orelse return;
+                        self.surfaces[si].pending.viewport_src[2] = readI32(body, &pos) orelse return;
+                        self.surfaces[si].pending.viewport_src[3] = readI32(body, &pos) orelse return;
                     },
                     2 => { // set_destination(w, h)
-                        if (slot_idx < self.surfaces.len) {
-                            self.surfaces[slot_idx].pending.viewport_dst_w = readI32(body, &pos) orelse return;
-                            self.surfaces[slot_idx].pending.viewport_dst_h = readI32(body, &pos) orelse return;
-                        }
+                        const si = self.resolveSurface(ci, obj_id, .viewport) orelse return;
+                        self.surfaces[si].pending.viewport_dst_w = readI32(body, &pos) orelse return;
+                        self.surfaces[si].pending.viewport_dst_h = readI32(body, &pos) orelse return;
                     },
                     else => {},
                 }
@@ -5047,8 +5086,8 @@ pub const NativeWaylandServer = struct {
                 1 => { // get_fractional_scale(id, surface)
                     const fid = readU32(body, &pos) orelse return;
                     const surf_id = readU32(body, &pos) orelse return;
-                    const s_obj = cl.findObj(surf_id) orelse return;
-                    if (!cl.addObj(fid, .fractional_scale, 1, s_obj.slot_idx)) return;
+                    const si = self.resolveSurface(ci, surf_id, .surface) orelse return;
+                    if (!cl.addObjGen(fid, .fractional_scale, 1, si, self.surfaces[si].gen)) return;
                     var w: WlWriter = .{};
                     w.putU32(self.output_scale_120);
                     cl.queueTx(w.finish(fid, 0)); // preferred_scale = opcode 0
@@ -5063,8 +5102,8 @@ pub const NativeWaylandServer = struct {
                 1 => { // get_toplevel_decoration(id, toplevel)
                     const did = readU32(body, &pos) orelse return;
                     const tid = readU32(body, &pos) orelse return;
-                    const t_obj = cl.findObj(tid) orelse return;
-                    if (!cl.addObj(did, .xdg_toplevel_decoration, 1, t_obj.slot_idx)) return;
+                    const ti = self.resolveToplevel(ci, tid, .xdg_toplevel) orelse return;
+                    if (!cl.addObjGen(did, .xdg_toplevel_decoration, 1, ti, self.toplevels[ti].gen)) return;
                     var w: WlWriter = .{};
                     w.putU32(2); // SERVER_SIDE
                     cl.queueTx(w.finish(did, 0)); // configure = opcode 0
@@ -5074,6 +5113,7 @@ pub const NativeWaylandServer = struct {
             .xdg_toplevel_decoration => switch (opcode) {
                 0 => destroyObj(cl, obj_id),
                 1, 2 => { // set_mode / unset_mode -> always enforce SSD (mode = 2)
+                    if (self.resolveToplevel(ci, obj_id, .xdg_toplevel_decoration) == null) return;
                     var w: WlWriter = .{};
                     w.putU32(2);
                     cl.queueTx(w.finish(obj_id, 0));
@@ -5088,14 +5128,14 @@ pub const NativeWaylandServer = struct {
                     const on_layer = readU32(body, &pos) orelse return;
                     const out_slot: u8 = if (cl.findObj(out_obj)) |o| (if (o.kind == .output and self.outputActive(o.slot_idx)) @intCast(o.slot_idx) else 0) else 0;
                     const ns = readString(body, &pos) orelse return;
-                    const s_obj = cl.findObj(surf_id) orelse return;
+                    const si = self.resolveSurface(ci, surf_id, .surface) orelse return;
                     for (&self.layer_surfaces, 0..) |*ls, lsi| {
                         if (!ls.used) {
                             ls.* = .{
                                 .used = true,
                                 .gen = self.nextGen(),
                                 .client_idx = @intCast(ci),
-                                .surface_idx = s_obj.slot_idx,
+                                .surface_idx = si,
                                 .obj_id = lsid,
                                 .layer = on_layer,
                                 .output_slot = out_slot,
@@ -5984,7 +6024,10 @@ pub const NativeWaylandServer = struct {
                 else => {},
             },
             .shortcuts_inhibitor => if (opcode == 0) {
-                if (slot_idx < self.shortcut_inhibitors.len and self.shortcut_inhibitors[slot_idx].obj_id == obj_id)
+                if (slot_idx < self.shortcut_inhibitors.len and
+                    self.shortcut_inhibitors[slot_idx].used and
+                    self.shortcut_inhibitors[slot_idx].client_idx == ci and
+                    self.shortcut_inhibitors[slot_idx].obj_id == obj_id)
                     self.shortcut_inhibitors[slot_idx] = .{};
                 destroyObj(cl, obj_id);
             },
@@ -6010,9 +6053,10 @@ pub const NativeWaylandServer = struct {
             .ftl_handle => switch (opcode) {
                 7 => destroyObj(cl, obj_id),
                 4, 5, 8, 9 => { // activate(seat), close, set_fullscreen(output), unset_fullscreen
-                    if (slot_idx >= self.toplevels.len or !self.toplevels[slot_idx].used) return;
+                    const h = self.toplevelHandle(slot_idx) orelse return;
+                    if (h.gen != obj_gen) return;
                     if (self.ftl_request_count == self.ftl_requests.len) return;
-                    self.ftl_requests[self.ftl_request_count] = .{ .tl_idx = slot_idx, .kind = switch (opcode) {
+                    self.ftl_requests[self.ftl_request_count] = .{ .tl = h, .kind = switch (opcode) {
                         4 => .activate,
                         5 => .close,
                         8 => .fullscreen,
@@ -6162,7 +6206,7 @@ pub const NativeWaylandServer = struct {
         const hid = cl.allocServerId();
         // A handle speaks its manager's version (parent, v3, only from 3).
         const mgr_ver = if (cl.findObj(mgr_id)) |o| o.version else 1;
-        if (!cl.addObj(hid, kind, mgr_ver, ti)) return;
+        if (!cl.addObjGen(hid, kind, mgr_ver, ti, self.toplevels[ti].gen)) return;
         var w: WlWriter = .{};
         w.putU32(hid);
         cl.queueTx(w.finish(mgr_id, 0)); // toplevel(new_id)
@@ -6270,7 +6314,7 @@ pub const NativeWaylandServer = struct {
         for (&self.clients) |*cl| {
             if (!cl.used) continue;
             for (cl.objects) |o| {
-                if (!o.used or o.slot_idx != t16) continue;
+                if (!o.used or o.slot_idx != t16 or o.surface_gen != tl.gen) continue;
                 if (o.kind == .ftl_handle) self.ftlSendState(cl, o.id, .ftl_handle, tl, names, state, outputs != was_outputs, was_outputs);
                 if (o.kind == .ext_ftl_handle and names) self.ftlSendState(cl, o.id, .ext_ftl_handle, tl, true, false, false, 0xff);
             }
@@ -6288,6 +6332,7 @@ pub const NativeWaylandServer = struct {
                 var w: WlWriter = .{};
                 cl.queueTx(w.finish(o.id, if (o.kind == .ftl_handle) 6 else 0)); // closed
                 o.slot_idx = FTL_INERT;
+                o.surface_gen = 0;
             }
             _ = cl.flushTx();
         }

@@ -10194,12 +10194,13 @@ test "property: an attached SGTG v2 surface stays on its own window, at its late
         }
     };
     const tags = [PANES][]const u8{ "kaj-pane-1", "kaj-pane-2", "kaj-pane-3" };
-    // Not a pane's tag: a title equal to one binds on purpose.
-    const titles = [_][]const u8{ "", "tern", "kaj-pane-", "kaj-pane-1048576", "\u{e5}\u{e4}\u{f6}" };
+    // Includes a live pane's tag: a browser tab titled "kaj-pane-1" from another
+    // PID must not hijack a Kaj pane's SGTG v2 surface.
+    const titles = [_][]const u8{ "", "tern", "kaj-pane-", "kaj-pane-1", "kaj-pane-1048576", "\u{e5}\u{e4}\u{f6}" };
     const other_pids = [_]u32{ 0, 1, me - 1, me + 1 }; // 0: the kernel gave none
     const sizes = [_]u16{ 1, 2, 39, 80, 208, sgtg2.MAX_CELLS / 80 };
     const Op = enum { open_pane, open_other, retitle, close, attach, detach, resize };
-    var reach: struct { stolen_id: usize = 0, resized: usize = 0, by_id: usize = 0, late_window: usize = 0 } = .{};
+    var reach: struct { stolen_id: usize = 0, stolen_title: usize = 0, resized: usize = 0, by_id: usize = 0, late_window: usize = 0 } = .{};
     var next_id: u64 = 1;
     for (0..cfg.cases) |case| {
         errdefer cfg.noteFail(case);
@@ -10245,6 +10246,7 @@ test "property: an attached SGTG v2 surface stays on its own window, at its late
                 },
                 .retitle => {
                     wins[any].title = titles[rnd.uintLessThan(usize, titles.len)];
+                    if (any >= PANES and std.mem.eql(u8, wins[any].title, tags[0]) and attached[0] and wins[0].id != 0) reach.stolen_title += 1;
                     wins[any].bind(pool);
                 },
                 .close => {
@@ -10294,6 +10296,7 @@ test "property: an attached SGTG v2 surface stays on its own window, at its late
     // Reach: another process's window reused a live pane's id, a live pane
     // resized, an untagged pane bound by id, a window came after its surface.
     try std.testing.expect(reach.stolen_id > cfg.cases / 4);
+    try std.testing.expect(reach.stolen_title > cfg.cases / 10);
     try std.testing.expect(reach.resized > cfg.cases / 4);
     try std.testing.expect(reach.by_id > cfg.cases / 4);
     try std.testing.expect(reach.late_window > cfg.cases / 20);
@@ -10545,4 +10548,187 @@ test "wl_subsurface: place_above and place_below move a subsurface next to the s
         }
     }
     try std.testing.expect(reach_below > 0 and reach_above_below_side > 0 and reach_parent_ref > 0);
+}
+
+test "wl_server: cleanupClient frees surfaces via commit_hook and closes cross-client/slot-reuse identity holes" {
+    const wl_server = @import("native/wl_server.zig");
+    const sgtg2_pool = @import("render/sgtg2_pool.zig");
+    const linux = std.os.linux;
+
+    // 1. Disconnecting client invokes commit_hook(.none) for each owned surface (no GPU/CPU leak).
+    {
+        var t = try WlT.init();
+        defer t.deinit();
+        const HookLog = struct {
+            freed_mask: u128 = 0,
+            calls: usize = 0,
+            fn onCommit(ctx: ?*anyopaque, si: u16, buf: wl_server.CommittedBuffer) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                if (buf == .none and si < 128) {
+                    self.freed_mask |= @as(u128, 1) << @intCast(si);
+                    self.calls += 1;
+                }
+            }
+        };
+        var log: HookLog = .{};
+        t.srv.commit_hook = .{ .ctx = @ptrCast(&log), .func = HookLog.onCommit };
+        const a = try t.connect();
+        t.bind(a, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.req(a, 3, 0, &.{10}); // create_surface(10)
+        t.req(a, 3, 0, &.{11}); // create_surface(11)
+        t.step();
+        const s0 = t.srv.surfaceIdxFor(t.cis[a], 10) orelse return error.NoSurface;
+        const s1 = t.srv.surfaceIdxFor(t.cis[a], 11) orelse return error.NoSurface;
+        _ = linux.close(t.fds[a]);
+        t.fds[a] = -1;
+        t.step();
+        try std.testing.expectEqual(@as(usize, 2), log.calls);
+        try std.testing.expect((log.freed_mask & (@as(u128, 1) << @intCast(s0))) != 0);
+        try std.testing.expect((log.freed_mask & (@as(u128, 1) << @intCast(s1))) != 0);
+        try std.testing.expect(!t.srv.surfaces[s0].used and !t.srv.surfaces[s1].used);
+    }
+
+    // 2. Inert xdg_surface / viewport / xdg_toplevel_decoration cannot mutate a reused slot of another client.
+    {
+        var t = try WlT.init();
+        defer t.deinit();
+        const a = try t.connect();
+        const b = try t.connect();
+        t.bind(a, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.bind(a, wl_server.GlobalId.xdg_wm_base, "xdg_wm_base", 2, 4);
+        t.bind(a, wl_server.GlobalId.viewporter, "wp_viewporter", 1, 5);
+        t.bind(a, wl_server.GlobalId.xdg_decoration_manager, "zxdg_decoration_manager_v1", 1, 6);
+        t.req(a, 3, 0, &.{10}); // wl_surface(10) -> slot 0
+        t.req(a, 4, 2, &.{ 11, 10 }); // xdg_surface(11)
+        t.req(a, 11, 1, &.{12}); // xdg_toplevel(12)
+        t.req(a, 5, 1, &.{ 13, 10 }); // wp_viewport(13)
+        t.req(a, 6, 1, &.{ 14, 12 }); // xdg_toplevel_decoration(14)
+        t.step();
+        const sa = t.srv.surfaceIdxFor(t.cis[a], 10) orelse return error.NoSurface;
+        // Client A destroys wl_surface and xdg_toplevel, retaining inert xdg_surface(11), viewport(13), decoration(14).
+        t.req(a, 12, 0, &.{}); // xdg_toplevel.destroy
+        t.req(a, 10, 0, &.{}); // wl_surface.destroy -> frees slot `sa`
+        t.step();
+        // Client B allocates a new surface and toplevel, reusing slot `sa`.
+        t.bind(b, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.bind(b, wl_server.GlobalId.xdg_wm_base, "xdg_wm_base", 2, 4);
+        t.req(b, 3, 0, &.{20});
+        t.req(b, 4, 2, &.{ 21, 20 });
+        t.req(b, 21, 1, &.{22});
+        t.step();
+        const sb = t.srv.surfaceIdxFor(t.cis[b], 20) orelse return error.NoSurface;
+        try std.testing.expectEqual(sa, sb);
+        var msgs: [32]WlT.Msg = undefined;
+        _ = t.drain(a, &msgs);
+        // Client A attempts to mutate slot `sb` through inert xdg_surface(11), viewport(13), decoration(14).
+        t.req(a, 11, 3, &.{ 7, 8, 99, 88 }); // set_window_geometry
+        t.req(a, 11, 1, &.{30}); // get_toplevel on inert xdg_surface
+        t.req(a, 13, 1, &.{ 256, 256, 2560, 2560 }); // viewport.set_source
+        t.req(a, 13, 2, &.{ 321, 654 }); // viewport.set_destination
+        t.req(a, 14, 1, &.{1}); // decoration.set_mode on inert toplevel
+        t.step();
+        const s = &t.srv.surfaces[sb];
+        try std.testing.expect(!s.pending.has_window_geom);
+        try std.testing.expectEqual(@as(i32, -1), s.pending.viewport_dst_w);
+        try std.testing.expectEqual(@as(i32, -1), s.pending.viewport_dst_h);
+        try std.testing.expectEqual(@as(i32, -256), s.pending.viewport_src[2]);
+        // Inert xdg_surface must not have spawned a toplevel pointing at B's surface.
+        var tl_count: usize = 0;
+        for (t.srv.toplevels) |tl| if (tl.used and tl.surface_idx == sb) {
+            tl_count += 1;
+            try std.testing.expectEqual(@as(u16, @intCast(t.cis[b])), tl.client_idx);
+        };
+        try std.testing.expectEqual(@as(usize, 1), tl_count);
+        // Inert decoration must not emit configure.
+        const n = t.drain(a, &msgs);
+        try std.testing.expect(WlT.find(msgs[0..n], 14, 0) == null);
+    }
+
+    // 3. shortcuts_inhibitor destroy checks client_idx (inert inhibitor cannot destroy another client's).
+    {
+        var t = try WlT.init();
+        defer t.deinit();
+        const a = try t.connect();
+        const b = try t.connect();
+        t.bind(a, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.bind(a, wl_server.GlobalId.seat, "wl_seat", 5, 4);
+        t.bind(a, wl_server.GlobalId.shortcuts_inhibit_manager, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1, 5);
+        t.req(a, 3, 0, &.{10});
+        t.req(a, 5, 1, &.{ 42, 10, 4 }); // inhibit_shortcuts(id=42)
+        t.step();
+        // A destroys its surface (clearing slot 0 in shortcut_inhibitors), keeping inhibitor obj 42 inert.
+        t.req(a, 10, 0, &.{});
+        t.step();
+        // B creates an inhibitor with the SAME obj_id=42 -> reuses slot 0.
+        t.bind(b, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.bind(b, wl_server.GlobalId.seat, "wl_seat", 5, 4);
+        t.bind(b, wl_server.GlobalId.shortcuts_inhibit_manager, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1, 5);
+        t.req(b, 3, 0, &.{10});
+        t.req(b, 5, 1, &.{ 42, 10, 4 });
+        t.step();
+        try std.testing.expect(t.srv.shortcut_inhibitors[0].used);
+        try std.testing.expectEqual(@as(u16, @intCast(t.cis[b])), t.srv.shortcut_inhibitors[0].client_idx);
+        // A destroys its inert inhibitor 42 -> B's slot 0 must survive!
+        t.req(a, 42, 0, &.{});
+        t.step();
+        try std.testing.expect(t.srv.shortcut_inhibitors[0].used);
+        try std.testing.expectEqual(@as(u16, @intCast(t.cis[b])), t.srv.shortcut_inhibitors[0].client_idx);
+    }
+
+    // 4. FtlRequest captures ToplevelHandle (slot+gen) at queue time, not consume time.
+    {
+        var t = try WlT.init();
+        defer t.deinit();
+        const app = try t.connect();
+        const bar = try t.connect();
+        t.toplevel(app, 10);
+        t.bind(bar, wl_server.GlobalId.ftl_manager, "zwlr_foreign_toplevel_manager_v1", 3, 5);
+        t.step();
+        const tl_h1 = t.srv.toplevelHandle(0) orelse return error.NoToplevel;
+        t.srv.ftlSync(0, true, false, 1);
+        var msgs: [32]WlT.Msg = undefined;
+        const n = t.drain(bar, &msgs);
+        const hmsg = WlT.find(msgs[0..n], 5, 0) orelse return error.NoFtlHandle;
+        const hid = WlT.u32At(hmsg, 0);
+        // Bar requests close on tl_h1.
+        t.req(bar, hid, 5, &.{});
+        t.step();
+        // Before consumer drains FtlRequest, app closes tl_h1 and opens a new toplevel in slot 0!
+        t.req(app, 12, 0, &.{}); // destroy toplevel
+        t.req(app, 11, 0, &.{});
+        t.req(app, 10, 0, &.{});
+        t.toplevel(app, 20);
+        t.step();
+        const tl_h2 = t.srv.toplevelHandle(0) orelse return error.NoToplevel;
+        try std.testing.expect(tl_h1.gen != tl_h2.gen);
+        const req = t.srv.takeFtlRequest() orelse return error.NoFtlRequest;
+        try std.testing.expect(wl_server.ToplevelHandle.eql(req.tl, tl_h1));
+        try std.testing.expect(t.srv.toplevel(req.tl) == null);
+    }
+
+    // 5. SGTG v2 bindWindow: an already-bound surface (even with wl_surface_id == 0) cannot be
+    //    rebound by a different PID's title match.
+    {
+        const gpa = std.testing.allocator;
+        const pool = try gpa.create(sgtg2_pool.Sgtg2Pool);
+        defer gpa.destroy(pool);
+        pool.* = .{};
+        pool.surfaces[0] = .{
+            .used = true,
+            .surface_id = 77,
+            .owner_client = 0,
+            .tag_len = 10,
+        };
+        @memcpy(pool.surfaces[0].tag[0..10], "kaj-pane-1");
+        pool.clients[0] = .{ .used = true, .pid = 1001 };
+        // Initial bind by window 10 (pid 1001) via tag.
+        pool.bindWindow(10, sgtg2_pool.surfaceKey(1001, 5), "kaj-pane-1");
+        try std.testing.expectEqual(@as(u64, 10), pool.surfaces[0].win_id);
+        // Browser window 20 (pid 2002) sets title "kaj-pane-1" -> must NOT hijack!
+        pool.bindWindow(20, sgtg2_pool.surfaceKey(2002, 9), "kaj-pane-1");
+        try std.testing.expectEqual(@as(u64, 10), pool.surfaces[0].win_id);
+        // Unknown-pid window 30 (key 0) sets title "kaj-pane-1" -> must NOT hijack!
+        pool.bindWindow(30, 0, "kaj-pane-1");
+        try std.testing.expectEqual(@as(u64, 10), pool.surfaces[0].win_id);
+    }
 }

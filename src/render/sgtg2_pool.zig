@@ -53,6 +53,7 @@ pub const SurfaceEntry = struct {
     used: bool = false,
     surface_id: u64 = 0,
     win_id: u64 = 0,
+    bound_pid: u32 = 0,
     wl_surface_key: u64 = 0,
     owner_client: usize = MAX_CLIENTS,
     tag: [32]u8 = @splat(0),
@@ -480,14 +481,33 @@ pub const Sgtg2Pool = struct {
     }
 
     /// Bind a Wayland window to an attached SGTG v2 surface by surfaceKey (0: unknown) or tag string.
+    /// An already-bound surface (or one whose producer named a wl_surface_key) cannot be hijacked
+    /// via title/tag match from a different PID.
     pub fn bindWindow(self: *Sgtg2Pool, win_id: u64, wl_surface_key: u64, tag: []const u8) void {
+        const win_pid: u32 = @truncate(wl_surface_key >> 32);
         for (&self.surfaces) |*s| {
             if (!s.used) continue;
             const id_match = (wl_surface_key != 0 and s.wl_surface_key == wl_surface_key);
             const tag_match = (tag.len > 0 and s.tag_len > 0 and std.mem.eql(u8, s.tag[0..s.tag_len], tag));
-            if (id_match or tag_match) {
+            if (id_match) {
                 if (s.win_id != win_id) {
                     s.win_id = win_id;
+                    s.bound_pid = win_pid;
+                    s.needs_repaint = true;
+                }
+            } else if (tag_match) {
+                const owner_pid: u32 = if (s.owner_client < MAX_CLIENTS and self.clients[s.owner_client].used)
+                    self.clients[s.owner_client].pid
+                else
+                    0;
+                if (s.wl_surface_key != 0 and owner_pid != 0 and win_pid != owner_pid) continue;
+                if (s.wl_surface_key != 0 and wl_surface_key != 0 and wl_surface_key != s.wl_surface_key) continue;
+                if (s.win_id != 0 and s.win_id != win_id) {
+                    if (win_pid == 0 or (win_pid != owner_pid and win_pid != s.bound_pid)) continue;
+                }
+                if (s.win_id != win_id) {
+                    s.win_id = win_id;
+                    s.bound_pid = win_pid;
                     s.needs_repaint = true;
                 }
             }
@@ -498,6 +518,7 @@ pub const Sgtg2Pool = struct {
         for (&self.surfaces) |*s| {
             if (s.used and s.win_id == win_id) {
                 s.win_id = 0;
+                s.bound_pid = 0;
             }
         }
     }
