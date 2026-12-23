@@ -2,7 +2,7 @@
 
 (ns clj-tests
   "Unit and property tests for segel's pure Clojure policy, layout solver,
-  declarative Rex tab groups, key chord parser, Dusk UI ranking, SQLite FTS5
+  declarative Kaj tab groups, key chord parser, Dusk UI ranking, SQLite FTS5
   clipboard/keylog, and hyprctl JSON compatibility."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
@@ -38,14 +38,14 @@
       (is (= {:id 2 :x 0 :y 0 :w 1600 :h 1000 :radius 0 :fullscreen true}
              (select-keys (first windows) [:id :x :y :w :h :radius :fullscreen]))))))
 
-(deftest declarative-rex-tabs-test
-  (testing "Rex tab group renders 18px tab bar and shows only active tab + tiled panes beside it"
+(deftest declarative-kaj-tabs-test
+  (testing "Kaj tab group renders 18px tab bar and shows only active tab + tiled panes beside it"
     (let [st (-> (fx/rules-state)
-                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "tab-1"})
-                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "tab-2"})
-                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "tab-3"})
-                 (state/map-window {:id 4 :class "dev.engstrand.RexPane" :title "side-pane"})
-                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 2 :tiled [4] :focus 2}))
+                 (state/map-window {:id 1 :class "dev.engstrand.KajPane" :title "tab-1"})
+                 (state/map-window {:id 2 :class "dev.engstrand.KajPane" :title "tab-2"})
+                 (state/map-window {:id 3 :class "dev.engstrand.KajPane" :title "tab-3"})
+                 (state/map-window {:id 4 :class "dev.engstrand.KajPane" :title "side-pane"})
+                 (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 2 3] :active 2 :tiled [4] :focus 2}))
           {:keys [windows tab-bars]} (state/solve-active st)]
       (is (= 2 (count windows)))
       (is (= #{2 4} (set (map :id windows))))
@@ -58,22 +58,22 @@
             solved2 (state/solve-active st2)]
         (is (= #{3 4} (set (map :id (:windows solved2)))))
         (is (= 3 (:active (first (:tab-bars solved2))))))
-      ;; A non-Rex window mapped onto the same workspace tiles beside Rex, while hidden panes stay hidden!
+      ;; A non-Kaj window mapped onto the same workspace tiles beside Kaj, while hidden panes stay hidden!
       (let [st3 (-> st
-                    (state/map-window {:id 5 :class "dev.engstrand.RexPane" :title "hidden-pane"})
-                    (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 2 :tiled [4] :hidden [5] :focus 2})
+                    (state/map-window {:id 5 :class "dev.engstrand.KajPane" :title "hidden-pane"})
+                    (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 2 3] :active 2 :tiled [4] :hidden [5] :focus 2})
                     (state/map-window {:id 6 :class "com.mitchellh.ghostty" :title "Ghostty"}))
             vis3 (set (map :id (:windows (state/solve-active st3))))]
         (is (= #{2 4 6} vis3))
         (is (not (contains? vis3 5)))))))
 
-(deftest rex-pair-below-test
-  (testing "T415: a Tern pair's bottom pane stacks under the Rex tab group at its height, with the gap between"
+(deftest kaj-pair-below-test
+  (testing "T415: a Tern pair's bottom pane stacks under the Kaj tab group at its height, with the gap between"
     (let [st (-> (fx/rules-state)
-                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "shell"})
-                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "varv"})
-                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "varv list"})
-                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :below {:window 3 :px 200} :focus 2}))
+                 (state/map-window {:id 1 :class "dev.engstrand.KajPane" :title "shell"})
+                 (state/map-window {:id 2 :class "dev.engstrand.KajPane" :title "varv"})
+                 (state/map-window {:id 3 :class "dev.engstrand.KajPane" :title "varv list"})
+                 (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :below {:window 3 :px 200} :focus 2}))
           {:keys [windows tab-bars]} (state/solve-active st)
           by-id (into {} (map (juxt :id identity)) windows)
           top (by-id 2) bottom (by-id 3)]
@@ -85,36 +85,36 @@
       (is (= 5 (- (:y bottom) (+ (:y top) (:h top)))) "the inner gap between them")
       (is (= 200 (:h bottom)))
       (testing "another tab: the pair's pane hides with its tab"
-        (let [st2 (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 1 :hidden [3] :focus 1})]
+        (let [st2 (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1 2] :active 1 :hidden [3] :focus 1})]
           (is (= #{1} (set (map :id (:windows (state/solve-active st2))))))))
       (testing "without :below the pane tiles beside the group, as before"
-        (let [st3 (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :focus 2})
+        (let [st3 (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :focus 2})
               ws (into {} (map (juxt :id identity)) (:windows (state/solve-active st3)))]
           (is (< (:x (ws 2)) (:x (ws 3))))))
       (testing "a tiny window never squeezes the top below a third"
-        (let [st4 (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :below {:window 3 :px 5000} :focus 2})
+        (let [st4 (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1 2] :active 2 :tiled [3] :below {:window 3 :px 5000} :focus 2})
               ws (into {} (map (juxt :id identity)) (:windows (state/solve-active st4)))]
           (is (>= (:h (ws 2)) 300)))))))
 
-(deftest rex-tab-open-and-close-are-one-step-test
+(deftest kaj-tab-open-and-close-are-one-step-test
   (testing "T440: a pane window the hub has not placed waits hidden, then shows as its tab at once"
     (let [base (-> (fx/rules-state)
-                   (state/set-rule {:name "brygga-await" :class #"^dev\.engstrand\.RexPane$" :title #"^brygga-slot " :await-place true})
-                   (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "1 a"})
-                   (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "2 b"})
-                   (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2] :active 1 :focus 1
+                   (state/set-rule {:name "kaj-await" :class #"^dev\.engstrand\.KajPane$" :title #"^kaj-slot " :await-place true})
+                   (state/map-window {:id 1 :class "dev.engstrand.KajPane" :title "1 a"})
+                   (state/map-window {:id 2 :class "dev.engstrand.KajPane" :title "2 b"})
+                   (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 2] :active 1 :focus 1
                                               :tab-layouts {1 {:tiled []} 2 {:tiled []}}
                                               :labels {1 "1 a" 2 "2 b"}}))
-          st (state/map-window base {:id 3 :class "dev.engstrand.RexPane" :title "brygga-slot 77" :at 1000})]
+          st (state/map-window base {:id 3 :class "dev.engstrand.KajPane" :title "kaj-slot 77" :at 1000})]
       (is (= [1] (mapv :id (:windows (state/solve-active st)))) "not tiled beside the tabs")
       (is (= 1 (:focused st)) "nor focused")
       (is (= (select-keys (first (:windows (state/solve-active base))) [:x :y :w :h])
-             (select-keys (state/predict-window base {:id 3 :class "dev.engstrand.RexPane" :title "brygga-slot 77"}) [:x :y :w :h]))
+             (select-keys (state/predict-window base {:id 3 :class "dev.engstrand.KajPane" :title "kaj-slot 77"}) [:x :y :w :h]))
           "it draws its first frame at the tab group's size")
       ;; A reconcile made before the hub knew it keeps it waiting.
-      (let [st' (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 2 :focus 2 :tab-layouts {1 {:tiled []} 2 {:tiled []}}})]
+      (let [st' (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1 2] :active 2 :focus 2 :tab-layouts {1 {:tiled []} 2 {:tiled []}}})]
         (is (= [2] (mapv :id (:windows (state/solve-active st'))))))
-      (let [st' (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2 3] :active 3 :focus 3
+      (let [st' (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1 2 3] :active 3 :focus 3
                                               :tab-layouts {1 {:tiled []} 2 {:tiled []} 3 {:tiled []}}
                                               :labels {1 "1 a" 2 "2 b" 3 "3 ~"}})]
         (is (= [3] (mapv :id (:windows (state/solve-active st')))))
@@ -125,12 +125,12 @@
       (is (= [1] (mapv :id (:windows (state/solve-active (state/release-awaiting st 2000 1500))))))))
   (testing "T440: a spec without an active tab (sent as the active one closed) shows its right neighbour"
     (let [st (-> (fx/rules-state)
-                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "1 a"})
-                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "2 b"})
-                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "3 c"})
-                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 2 :focus 2
+                 (state/map-window {:id 1 :class "dev.engstrand.KajPane" :title "1 a"})
+                 (state/map-window {:id 2 :class "dev.engstrand.KajPane" :title "2 b"})
+                 (state/map-window {:id 3 :class "dev.engstrand.KajPane" :title "3 c"})
+                 (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 2 3] :active 2 :focus 2
                                             :tab-layouts {1 {:tiled []} 2 {:tiled []} 3 {:tiled []}}}))
-          st' (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 3] :hidden [2] :active nil :focus nil
+          st' (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1 3] :hidden [2] :active nil :focus nil
                                             :tab-layouts {1 {:tiled []} 3 {:tiled []}}
                                             :labels {1 "1 a" 3 "2 c"}})]
       (is (= [3] (mapv :id (:windows (state/solve-active st')))))
@@ -144,15 +144,15 @@
     (is (= 1 (state/heir [1 2 3] 1 [1 3])))
     (is (= 4 (state/heir [1 2 3] 9 [4])))))
 
-(deftest rex-per-tab-layouts-atomic-switch-test
+(deftest kaj-per-tab-layouts-atomic-switch-test
   (testing "Per-tab :tab-layouts preconfigure each tab at its own rect and switch atomically on focus-window"
     (let [st (-> (fx/rules-state)
-                 (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "1 shell"})
-                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "2 varv"})
-                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "varv list"})
-                 (state/map-window {:id 4 :class "dev.engstrand.RexPane" :title "3 split-l"})
-                 (state/map-window {:id 5 :class "dev.engstrand.RexPane" :title "split-r"})
-                 (state/reconcile-rex-tabs
+                 (state/map-window {:id 1 :class "dev.engstrand.KajPane" :title "1 shell"})
+                 (state/map-window {:id 2 :class "dev.engstrand.KajPane" :title "2 varv"})
+                 (state/map-window {:id 3 :class "dev.engstrand.KajPane" :title "varv list"})
+                 (state/map-window {:id 4 :class "dev.engstrand.KajPane" :title "3 split-l"})
+                 (state/map-window {:id 5 :class "dev.engstrand.KajPane" :title "split-r"})
+                 (state/reconcile-kaj-tabs
                   {:workspace 1 :tabs [1 2 4] :active 2 :tiled [3] :hidden [5]
                    :below {:window 3 :px 200} :focus 2
                    :tab-layouts {1 {:tiled []}
@@ -184,7 +184,7 @@
         (is (= #{4 5} (set (keys vis4))) "Tab 4's full split layout activates atomically")
         (is (= (select-keys (hid2 4) [:w :h]) (select-keys (vis4 4) [:w :h])) "Tab 4 left needs zero resize")
         (is (= (select-keys (hid2 5) [:w :h]) (select-keys (vis4 5) [:w :h])) "Tab 4 right needs zero resize"))
-      ;; Unmapping a pair bottom pane cleans :ws-rex-tabs cleanly.
+      ;; Unmapping a pair bottom pane cleans :ws-kaj-tabs cleanly.
       (let [st-u (state/unmap-window st 3)
             st-u2 (state/focus-window (state/focus-window st-u 1) 2)]
         (is (= #{2} (set (map :id (:windows (state/solve-active st-u2))))))))))
@@ -212,7 +212,7 @@
                  (state/map-window {:id 1 :class "com.mitchellh.ghostty" :title "A"})
                  (state/map-window {:id 2 :class "com.mitchellh.ghostty" :title "B"})
                  (state/map-window {:id 3 :class "com.mitchellh.ghostty" :title "C"})
-                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2 3] :active 1 :focus 1}))
+                 (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 2 3] :active 1 :focus 1}))
           tree (get-in st [:ws-trees 1])
           closed (-> st
                      (state/map-window {:id 9 :class "dev.engstrand.VarvPopup" :title "varv"})
@@ -225,18 +225,18 @@
                      (state/unmap-window 1)
                      (state/unmap-window 9))]
           (is (= 2 (:focused st)))))))
-  (testing "set-rule with :no-focus maps windows without stealing focus, and reconcile-rex-tabs respects :ours? and :hidden"
+  (testing "set-rule with :no-focus maps windows without stealing focus, and reconcile-kaj-tabs respects :ours? and :hidden"
     (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "google-chrome" :title "Chrome"})
-                 (state/set-rule {:name "brygga-home" :class #"^dev\.engstrand\.RexPane$" :workspace 1 :no-focus true})
-                 (state/map-window {:id 2 :class "dev.engstrand.RexPane" :title "tab-1"})
-                 (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "hidden-pane"}))]
+                 (state/set-rule {:name "kaj-home" :class #"^dev\.engstrand\.KajPane$" :workspace 1 :no-focus true})
+                 (state/map-window {:id 2 :class "dev.engstrand.KajPane" :title "tab-1"})
+                 (state/map-window {:id 3 :class "dev.engstrand.KajPane" :title "hidden-pane"}))]
       (is (= 1 (:focused st)))
-      (let [st2 (state/reconcile-rex-tabs st {:workspace 1 :tabs [2] :active 2 :hidden [3] :focus 2 :ours? false})]
+      (let [st2 (state/reconcile-kaj-tabs st {:workspace 1 :tabs [2] :active 2 :hidden [3] :focus 2 :ours? false})]
         (is (= 1 (:focused st2)))
-        ;; Chrome (1) stays visible beside Rex tab (2), while hidden Rex pane (3) stays hidden.
+        ;; Chrome (1) stays visible beside Kaj tab (2), while hidden Kaj pane (3) stays hidden.
         (is (= #{1 2} (set (map :id (:windows (state/solve-active st2)))))))
-      (let [st3 (state/reconcile-rex-tabs st {:workspace 1 :tabs [2] :active 2 :hidden [3] :focus 2 :ours? false :raise? true})]
+      (let [st3 (state/reconcile-kaj-tabs st {:workspace 1 :tabs [2] :active 2 :hidden [3] :focus 2 :ours? false :raise? true})]
         (is (= 2 (:focused st3)))))))
 
 (deftest chord-parser-and-leader-trie-test
@@ -247,11 +247,11 @@
   (is (= {:mods 0 :keycode 190} (keys/parse-chord "F20")))
   (is (= {:mods 0 :keycode 120} (keys/parse-chord "XF86LaunchA")))
   (let [reg (keys/register-leader-tree
-             (keys/make-registry) :local-rex
-             {:title "Rex"
+             (keys/make-registry) :local-kaj
+             {:title "Kaj"
               :keys [["w" {:title "Window" :keys [["h" {:label "Left" :fn identity}]]}]
                      ["," {:label "Buffer" :fn identity}]]})]
-    (is (= 1 (get-in reg [:leader-roots :local-rex])))
+    (is (= 1 (get-in reg [:leader-roots :local-kaj])))
     (is (= 4 (count (:leader-nodes reg)))))
   (testing "init.clj can rebind a default: a chord bound again replaces the first"
     (let [reg (-> (keys/make-registry)
@@ -471,11 +471,11 @@
           st2 (assoc-in st [:ws-trees 1] [:hsplit {:ratio 0.7} [:win nil] [:dwindle [1]]])]
       (is (= [1] (map :id (:windows (state/solve-active st)))))
       (is (= [1] (map :id (:windows (state/solve-active st2)))))))
-  (testing "A Rex tab made to float shows once, floating"
+  (testing "A Kaj tab made to float shows once, floating"
     (let [st (-> (fx/rules-state)
                  (state/map-window {:id 1 :class "a"})
                  (state/map-window {:id 2 :class "b"})
-                 (state/reconcile-rex-tabs {:workspace 1 :tabs [1 2] :active 2 :tiled [] :focus 2})
+                 (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 2] :active 2 :tiled [] :focus 2})
                  (state/toggle-float 2))
           ids (map :id (:windows (state/solve-active st)))]
       (is (= ids (distinct ids)))
@@ -484,7 +484,7 @@
 (deftest smoothness-regressions-test
   ;; Found by test/smooth_e2e.clj (day-in-the-life scenarios).
   (let [st (-> (fx/rules-state)
-               (state/map-window {:id 1 :class "dev.engstrand.RexPane" :title "tab-1"})
+               (state/map-window {:id 1 :class "dev.engstrand.KajPane" :title "tab-1"})
                (state/map-window {:id 2 :class "google-chrome" :title "Inbox"}))]
     (testing "A client's fullscreen request sets the state it names; asking twice does not toggle"
       (let [on (-> st (state/set-fullscreen 1 true) (state/set-fullscreen 1 true))]
@@ -493,8 +493,8 @@
         (is (= 1 (get-in (state/set-fullscreen on 2 false) [:ws-fullscreen 1]))
             "another window leaving fullscreen does not end this one's")))
     (testing "A new window's initial size is the rect it maps at, so it opens without a resize"
-      (let [r (state/predict-window st {:id 3 :class "dev.engstrand.RexPane" :title "tab-2"})
-            mapped (state/map-window st {:id 3 :class "dev.engstrand.RexPane" :title "tab-2"})
+      (let [r (state/predict-window st {:id 3 :class "dev.engstrand.KajPane" :title "tab-2"})
+            mapped (state/map-window st {:id 3 :class "dev.engstrand.KajPane" :title "tab-2"})
             actual (some #(when (= 3 (:id %)) %) (:windows (state/solve-active mapped)))]
         (is (= (select-keys actual [:w :h]) (select-keys r [:w :h])))
         (is (pos? (:w r)))))
@@ -506,9 +506,9 @@
         (is (= [1582 982] [(:w r) (:h r)]) "alone on workspace 4")))
     (testing "Windows that do not show are sized for where they will show"
       (let [st2 (-> st
-                    (state/map-window {:id 3 :class "dev.engstrand.RexPane" :title "tab-2"})
+                    (state/map-window {:id 3 :class "dev.engstrand.KajPane" :title "tab-2"})
                     (state/move-to-workspace 2 2)
-                    (state/reconcile-rex-tabs {:workspace 1 :tabs [1 3] :active 1 :focus 1}))
+                    (state/reconcile-kaj-tabs {:workspace 1 :tabs [1 3] :active 1 :focus 1}))
             hidden (into {} (map (juxt :id identity)) (state/hidden-placements st2))
             shown (into {} (map (juxt :id identity)) (:windows (state/solve-active st2)))]
         (is (= #{2 3} (set (keys hidden))) "Chrome on workspace 2 and the inactive tab")
@@ -576,17 +576,17 @@
     (testing "A window moved onto the shown workspace with nothing focused takes the focus"
       (let [st (-> (fx/rules-state)
                    (state/map-window {:id 6 :class "foot"})
-                   (state/reconcile-rex-tabs {:workspace 2 :tabs [6] :active 6 :focus 6 :ours? false})
+                   (state/reconcile-kaj-tabs {:workspace 2 :tabs [6] :active 6 :focus 6 :ours? false})
                    (state/move-to-workspace 6 1))]
         (is (= 6 (:focused st)))))
     (testing "Focus never stays on an inactive tab or a hidden pane"
-      (let [tabbed (state/reconcile-rex-tabs st {:workspace 1 :tabs [1 2] :active 1 :focus 1 :ours? false})
-            hidden (state/reconcile-rex-tabs st {:workspace 1 :tiled [1] :hidden [2] :ours? false})]
+      (let [tabbed (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1 2] :active 1 :focus 1 :ours? false})
+            hidden (state/reconcile-kaj-tabs st {:workspace 1 :tiled [1] :hidden [2] :ours? false})]
         (is (= 1 (:focused tabbed)))
         (is (= 1 (:focused hidden)))
         (is (= 1 (:focused (state/focus-window hidden 2))) "a hidden pane does not take the focus")))
     (testing "A window named both a tab and tiled gets one place"
-      (let [st (state/reconcile-rex-tabs st {:workspace 1 :tabs [1] :tiled [1 2] :active 1 :focus 1})]
+      (let [st (state/reconcile-kaj-tabs st {:workspace 1 :tabs [1] :tiled [1 2] :active 1 :focus 1})]
         (is (= [1 2] (sort (map :id (:windows (state/solve-active st))))))))
     (testing "Floating windows stack in open order, focused on top, whatever opens elsewhere"
       (let [st (reduce #(state/map-window %1 {:id %2 :class "dev.engstrand.VarvPopup"}) st (range 10 18))
@@ -645,7 +645,7 @@
   (testing "smart-gaps removes gaps and corner radius only for a solo tiled window with no tab bar or floats"
     (let [solo (layout/solve-workspace [:win 1] [] nil [1600 1000] {:smart-gaps true})
           split (layout/solve-workspace [:dwindle [1 2]] [] nil [1600 1000] {:smart-gaps true})
-          tabbed (layout/solve-workspace [:tabs {:id :rex :active 1} [1]] [] nil [1600 1000] {:smart-gaps true})
+          tabbed (layout/solve-workspace [:tabs {:id :kaj :active 1} [1]] [] nil [1600 1000] {:smart-gaps true})
           with-float (layout/solve-workspace [:win 1] [{:id 2 :w 400 :h 300}] nil [1600 1000] {:smart-gaps true})]
       (is (= [{:id 1 :x 0 :y 0 :w 1600 :h 1000 :radius 0 :border-w 0 :opacity 1.0 :floating false :fullscreen false}]
              (:windows solo)))
@@ -679,7 +679,7 @@
     (let [st (-> (fx/rules-state)
                  (state/set-rule {:name "glass-all" :glass true})
                  (state/set-rule {:name "chrome-opaque" :class #"^google-chrome" :glass false})
-                 (state/map-window {:id 1 :class "com.mitchellh.ghostty" :title "rex"})
+                 (state/map-window {:id 1 :class "com.mitchellh.ghostty" :title "kaj"})
                  (state/map-window {:id 2 :class "google-chrome" :title "Chrome"}))
           glass-of (fn [st] (into {} (map (juxt :id :glass)) (:windows (state/solve-active st))))]
       (is (= {1 true 2 nil} (glass-of st)))
@@ -727,18 +727,18 @@
 (deftest pre-map-toplevel-tag-and-await-place-test
   (testing "update-tag before map-window persists via :pending-tags and triggers :tag await-place rule"
     (let [st (-> (fx/rules-state)
-                 (state/set-rule {:name "brygga-await-tag"
-                                  :class #"^dev\.engstrand\.RexPane$"
-                                  :tag #"^brygga-slot "
+                 (state/set-rule {:name "kaj-await-tag"
+                                  :class #"^dev\.engstrand\.KajPane$"
+                                  :tag #"^kaj-slot "
                                   :await-place true})
-                 (state/update-tag 42 "brygga-slot s-7")
-                 (state/map-window {:id 42 :class "dev.engstrand.RexPane" :title "zsh"}))]
-      (is (= "brygga-slot s-7" (get-in st [:windows 42 :tag])))
+                 (state/update-tag 42 "kaj-slot s-7")
+                 (state/map-window {:id 42 :class "dev.engstrand.KajPane" :title "zsh"}))]
+      (is (= "kaj-slot s-7" (get-in st [:windows 42 :tag])))
       (is (nil? (get-in st [:pending-tags 42])))
       (is (contains? (:awaiting st) 42))
       (is (empty? (:windows (state/solve-active st))))
       ;; Reconciling places the window and clears :awaiting.
-      (let [st2 (state/reconcile-rex-tabs st {:workspace 1 :tabs [42] :active 42 :tiled [] :hidden [] :focus 42 :ours? true})]
+      (let [st2 (state/reconcile-kaj-tabs st {:workspace 1 :tabs [42] :active 42 :tiled [] :hidden [] :focus 42 :ours? true})]
         (is (not (contains? (:awaiting st2) 42)))
         (is (= [42] (mapv :id (:windows (state/solve-active st2)))))))))
 

@@ -10,9 +10,9 @@ module segel {
   var winWs: int -> int               // win_id -> ws (only for mapped windows)
   var fullscreenWs: int -> int        // ws -> win_id (0 = none)
 
-  // Declarative Rex tab group on workspace 1
-  var rexTabs: Set[int]
-  var rexActiveTab: int               // 0 = none
+  // Declarative Kaj tab group on workspace 1
+  var kajTabs: Set[int]
+  var kajActiveTab: int               // 0 = none
 
   // Key router state (mirrors src/input/router.malm)
   var activeHold: int                 // 0 = none, else hold binding id
@@ -26,8 +26,8 @@ module segel {
     focused' = 0,
     winWs' = Map(),
     fullscreenWs' = Map(1 -> 0, 2 -> 0, 3 -> 0, 4 -> 0),
-    rexTabs' = Set(),
-    rexActiveTab' = 0,
+    kajTabs' = Set(),
+    kajActiveTab' = 0,
     activeHold' = 0,
     holdStarts' = 0,
     holdEnds' = 0,
@@ -46,8 +46,8 @@ module segel {
     focused' = if (ws == activeWs) w else focused,
     activeWs' = activeWs,
     fullscreenWs' = fullscreenWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeHold' = activeHold,
     holdStarts' = holdStarts,
     holdEnds' = holdEnds,
@@ -59,15 +59,15 @@ module segel {
     w.in(winWs.keys()),
     val ws = winWs.get(w)
     val nextWinWs = winWs.keys().exclude(Set(w)).mapBy(k => winWs.get(k))
-    val nextTabs = rexTabs.exclude(Set(w))
+    val nextTabs = kajTabs.exclude(Set(w))
     val remainingActive = nextWinWs.keys().filter(k => nextWinWs.get(k) == activeWs)
     all {
       winWs' = nextWinWs,
-      rexTabs' = nextTabs,
-      rexActiveTab' =
-        if (rexActiveTab == w)
+      kajTabs' = nextTabs,
+      kajActiveTab' =
+        if (kajActiveTab == w)
           if (nextTabs.size() > 0) nextTabs.fold(0, (acc, x) => if (acc == 0) x else acc) else 0
-        else rexActiveTab,
+        else kajActiveTab,
       fullscreenWs' =
         if (fullscreenWs.get(ws) == w) fullscreenWs.put(ws, 0) else fullscreenWs,
       focused' =
@@ -94,8 +94,8 @@ module segel {
       focused' = if (onTarget.size() > 0) onTarget.fold(0, (acc, x) => if (acc == 0) x else acc) else 0,
       winWs' = winWs,
       fullscreenWs' = fullscreenWs,
-      rexTabs' = rexTabs,
-      rexActiveTab' = rexActiveTab,
+      kajTabs' = kajTabs,
+      kajActiveTab' = kajActiveTab,
       activeHold' = activeHold,
       holdStarts' = holdStarts,
       holdEnds' = holdEnds,
@@ -104,11 +104,11 @@ module segel {
     }
   }
 
-  action addToRexTabs(w: int): bool = all {
+  action addToKajTabs(w: int): bool = all {
     w.in(winWs.keys()),
     winWs.get(w) == 1,
-    rexTabs' = rexTabs.union(Set(w)),
-    rexActiveTab' = w,
+    kajTabs' = kajTabs.union(Set(w)),
+    kajActiveTab' = w,
     focused' = if (activeWs == 1) w else focused,
     activeWs' = activeWs,
     winWs' = winWs,
@@ -126,8 +126,8 @@ module segel {
     activeWs' = activeWs,
     focused' = focused,
     winWs' = winWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeHold' = activeHold,
     holdStarts' = holdStarts,
     holdEnds' = holdEnds,
@@ -145,8 +145,8 @@ module segel {
     focused' = focused,
     winWs' = winWs,
     fullscreenWs' = fullscreenWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeLeader' = activeLeader,
     overlayOpen' = overlayOpen,
   }
@@ -160,8 +160,8 @@ module segel {
     focused' = focused,
     winWs' = winWs,
     fullscreenWs' = fullscreenWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeLeader' = activeLeader,
     overlayOpen' = overlayOpen,
   }
@@ -174,8 +174,8 @@ module segel {
     focused' = focused,
     winWs' = winWs,
     fullscreenWs' = fullscreenWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeHold' = activeHold,
     holdStarts' = holdStarts,
     holdEnds' = holdEnds,
@@ -190,8 +190,8 @@ module segel {
     focused' = focused,
     winWs' = winWs,
     fullscreenWs' = fullscreenWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeHold' = activeHold,
     holdStarts' = holdStarts,
     holdEnds' = holdEnds,
@@ -205,8 +205,8 @@ module segel {
     focused' = focused,
     winWs' = winWs,
     fullscreenWs' = fullscreenWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeHold' = activeHold,
     holdStarts' = holdStarts,
     holdEnds' = holdEnds,
@@ -220,8 +220,8 @@ module segel {
     focused' = focused,
     winWs' = winWs,
     fullscreenWs' = fullscreenWs,
-    rexTabs' = rexTabs,
-    rexActiveTab' = rexActiveTab,
+    kajTabs' = kajTabs,
+    kajActiveTab' = kajActiveTab,
     activeHold' = activeHold,
     holdStarts' = holdStarts,
     holdEnds' = holdEnds,
@@ -236,7 +236,7 @@ module segel {
     nondet ws = oneOf(WS_IDS)
     switchWorkspace(ws),
     nondet w = oneOf(WIN_IDS)
-    addToRexTabs(w),
+    addToKajTabs(w),
     toggleFullscreen,
     nondet hk = oneOf(HOLD_KEYS)
     holdPress(hk),
@@ -256,8 +256,8 @@ module segel {
       focused.in(winWs.keys()) and winWs.get(focused) == activeWs
 
   val tabsValid: bool =
-    rexTabs.forall(w => w.in(winWs.keys()) and winWs.get(w) == 1) and
-    (if (rexActiveTab == 0) rexTabs.size() == 0 else rexActiveTab.in(rexTabs))
+    kajTabs.forall(w => w.in(winWs.keys()) and winWs.get(w) == 1) and
+    (if (kajActiveTab == 0) kajTabs.size() == 0 else kajActiveTab.in(kajTabs))
 
   val fullscreenValid: bool =
     WS_IDS.forall(ws =>

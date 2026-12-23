@@ -5,7 +5,7 @@
   Runs inside `segel --headless-eval` on a real 2560x1600@1.6 headless output
   with real Wayland SHM xdg-shell clients, verifying:
     1. Exact M1 logical geometry (1600x1000 @ 1.6x) and Wayland/IPC sockets
-    2. Real multi-client tiling, declarative Rex tab groups, and fullscreen scanout
+    2. Real multi-client tiling, declarative Kaj tab groups, and fullscreen scanout
     3. Command Palette open latency (< 2 ms gate) and Kawase blurred rendering
     4. Hold-to-talk release-once and Doom leader modifier safety through Zig router
     5. Live `segel ctl` IPC round-trip and hyprctl JSON compatibility
@@ -64,9 +64,9 @@
     (assert! (not (str/blank? wl-sock)) "WAYLAND_DISPLAY empty")
     (assert! (not (str/blank? ipc-sock)) "SEGEL_SOCKET empty")
 
-    ;; 1. Spawn 3 real Wayland clients (2 Rex panes + Chrome)
-    (let [c1 (p/process [client-bin "dev.engstrand.RexPane" "tab-1" "89b4fa"] {:extra-env env})
-          c2 (p/process [client-bin "dev.engstrand.RexPane" "tab-2" "a6e3a1"] {:extra-env env})
+    ;; 1. Spawn 3 real Wayland clients (2 Kaj panes + Chrome)
+    (let [c1 (p/process [client-bin "dev.engstrand.KajPane" "tab-1" "89b4fa"] {:extra-env env})
+          c2 (p/process [client-bin "dev.engstrand.KajPane" "tab-2" "a6e3a1"] {:extra-env env})
           c3 (p/process [client-bin "google-chrome" "GitHub" "f38ba8"] {:extra-env env})]
       (try
         (assert! (pump-until! #(= 3 (count (vm/windows))) 4000)
@@ -82,8 +82,8 @@
               [w1 w2 w3] (map :id ws)
               b-before (:barriers (vm/perf))]
 
-          ;; 2. Reconcile declarative Rex tabs (2 tabs + 1 tiled window beside them)
-          (vm/reconcile-rex! {:workspace 1 :tabs [w1 w2] :active w1 :tiled [w3] :focus w1})
+          ;; 2. Reconcile declarative Kaj tabs (2 tabs + 1 tiled window beside them)
+          (vm/reconcile-kaj! {:workspace 1 :tabs [w1 w2] :active w1 :tiled [w3] :focus w1})
           (pump-until! #(> (:barriers (vm/perf)) b-before) 200)
           (core/screenshot! "/tmp/segel-e2e-tabs.ppm")
           (assert! (core/render-now!) "tabs render-now! failed")
@@ -140,13 +140,13 @@
 
               ;; 5. Leader trie + bare modifier safety (Shift_L never cancels!)
               (fx/install-term-leader! vm/keyreg)
-              (vm/focus! w1) ;; dev.engstrand.RexPane
-              (core/inject-key! 4 57 true)   ;; Alt+Space -> enter :local-rex
+              (vm/focus! w1) ;; dev.engstrand.KajPane
+              (core/inject-key! 4 57 true)   ;; Alt+Space -> enter :local-kaj
               (pump-until! #(some? (:leader-panel @vm/ui-state)) 200)
-              (assert! (= "Rex" (:title (:leader-panel @vm/ui-state))) "leader panel did not open for RexPane")
+              (assert! (= "Kaj" (:title (:leader-panel @vm/ui-state))) "leader panel did not open for KajPane")
               (core/inject-key! 1 42 true)   ;; Bare Shift_L press -> MUST NOT cancel!
               (pump-until! #(constantly false) 20)
-              (assert! (= "Rex" (:title (:leader-panel @vm/ui-state))) "bare Shift cancelled leader panel!")
+              (assert! (= "Kaj" (:title (:leader-panel @vm/ui-state))) "bare Shift cancelled leader panel!")
               (core/inject-key! 0 1 true)    ;; Escape -> cancel cleanly
               (pump-until! #(nil? (:leader-panel @vm/ui-state)) 200)
               (assert! (nil? (:leader-panel @vm/ui-state)) "Escape did not cancel leader panel")
@@ -206,9 +206,9 @@
                   (pump-until! #(= w2 (vm/focused)) 200)
                   (assert! (= w2 (vm/focused)) (str "tab bar click did not focus w2, focused=" (vm/focused)))))
 
-              ;; 6c. Interactive IPC overlay requests (Rex palette + token hints)
+              ;; 6c. Interactive IPC overlay requests (Kaj palette + token hints)
               (let [req (pr-str [:request {:op :request :name :palette
-                                           :args {:prompt "Tab:" :free false :source "Rex"
+                                           :args {:prompt "Tab:" :free false :source "Kaj"
                                                   :entries [{:label "1 shell" :value "0"}
                                                             {:label "2 varv" :value "1"}]}}])
                     proc (p/process [segel-bin "ctl" req] {:extra-env env :out :string :err :string})]

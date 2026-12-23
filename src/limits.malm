@@ -67,7 +67,7 @@
 ;; Maximum depth of a leader key sequence (e.g., Alt+Space w h).
 (defconst ^usize leader-depth-max 8)
 
-;; Maximum app-specific key routing rules (Chrome, Rex, Ghostty, etc.).
+;; Maximum app-specific key routing rules (Chrome, Kaj, Ghostty, etc.).
 (defconst ^usize app-routes-max 64)
 
 ;; Maximum UI SDF quads (cards, pills, borders, shadows, progress bars) per frame.

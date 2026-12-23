@@ -54,7 +54,7 @@
   ok?)
 
 ;; Every spawn! a binding makes is recorded instead of run: no real mux-tab,
-;; rex, wpctl or Chrome may start from a test (they would reach the live session).
+;; kaj, wpctl or Chrome may start from a test (they would reach the live session).
 (def spawned (atom []))
 (alter-var-root #'defaults/spawn! (constantly (fn [& cmd] (swap! spawned conj (vec cmd)) nil)))
 
@@ -260,9 +260,9 @@
       (check! (zero? (:size-flaps ws)) "a window's size flapped on workspace switches")
       (check! (<= (get-in ws [:layouts :max]) 1) "a workspace switch committed more than one layout")
       (check! (ok? ws) (str "focus disagrees after switching: " (:focus ws))))
-    (let [rt (:rex-tab-switch m) se (:super-enter m)]
-      (check! (zero? (get-in rt [:mismatch-frames :sum])) "Rex tab switch showed a stretched tab")
-      (check! (<= (get-in rt [:layouts :max]) 1) "a Rex tab switch committed more than one layout")
+    (let [rt (:kaj-tab-switch m) se (:super-enter m)]
+      (check! (zero? (get-in rt [:mismatch-frames :sum])) "Kaj tab switch showed a stretched tab")
+      (check! (<= (get-in rt [:layouts :max]) 1) "a Kaj tab switch committed more than one layout")
       (check! (<= (get-in se [:layouts :max]) 1) "Super+Enter's focus then reconcile showed an intermediate layout")
       (check! (zero? (:flicker-through-other-tab se)) "Super+Enter flickered through another tab")
       (check! (ok? rt) (str "focus disagrees after tab switches: " (:focus rt))))
@@ -311,9 +311,9 @@
   (println "smooth: segel" (core/output-size))
   (def kbd (attach-keyboard!))
   ;; 1. Morning: a terminal, Chrome, a second terminal (open time, first frame size).
-  (let [[t1 o1] (open-window! [] "dev.engstrand.RexPane" "tab-1" "89b4fa" 25)
+  (let [[t1 o1] (open-window! [] "dev.engstrand.KajPane" "tab-1" "89b4fa" 25)
         [ch o2] (open-window! [t1] "google-chrome" "Inbox - Chrome" "f38ba8" 60)
-        [t2 o3] (open-window! [t1 ch] "dev.engstrand.RexPane" "tab-2" "a6e3a1" 25)
+        [t2 o3] (open-window! [t1 ch] "dev.engstrand.KajPane" "tab-2" "a6e3a1" 25)
         all [t1 ch t2]]
     (record! :open [o1 o2 o3])
     (shot! "01-three-windows")
@@ -341,21 +341,21 @@
                            :focus (focus-agrees? all)}))
     (press! 4 2) (pump! 50)
 
-    ;; 3. Rex tabs: put both terminals in one tab group, then switch tabs the way
+    ;; 3. Kaj tabs: put both terminals in one tab group, then switch tabs the way
     ;;    brygga does (one reconcile per switch), and with Super+Enter's
     ;;    focus-then-reconcile.
     (let [a (window-of t1) b (window-of t2)]
-      (vm/reconcile-rex! {:workspace 1 :tabs [a b] :active a :tiled [] :focus a})
+      (vm/reconcile-kaj! {:workspace 1 :tabs [a b] :active a :tiled [] :focus a})
       (pump-until! #(settled? all) 1000)
-      (shot! "02-rex-tabs")
+      (shot! "02-kaj-tabs")
       (let [runs (vec (for [i (range 10)]
                         (let [to (if (even? i) b a)]
-                          (measure! all #(vm/reconcile-rex! {:workspace 1 :tabs [a b] :active to :tiled [] :focus to})))))
+                          (measure! all #(vm/reconcile-kaj! {:workspace 1 :tabs [a b] :active to :tiled [] :focus to})))))
             via-focus (vec (for [i (range 6)]
                              (let [to (if (even? i) b a)]
                                (measure! all #(do (vm/focus! to)
-                                                  (vm/reconcile-rex! {:workspace 1 :tabs [a b] :active to :tiled [] :focus to}))))))]
-        (record! :rex-tab-switch {:input-to-frame-ms (summary runs :input-to-frame-ms)
+                                                  (vm/reconcile-kaj! {:workspace 1 :tabs [a b] :active to :tiled [] :focus to}))))))]
+        (record! :kaj-tab-switch {:input-to-frame-ms (summary runs :input-to-frame-ms)
                                   :settle-ms (summary runs :settle-ms)
                                   :configures (summary runs :configures)
                                   :mismatch-frames (summary runs :mismatch-frames)

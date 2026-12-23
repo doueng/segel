@@ -64,7 +64,7 @@ pub const leader_nodes_max: usize = 256;
 /// Maximum depth of a leader key sequence (e.g., Alt+Space w h).
 pub const leader_depth_max: usize = 8;
 
-/// Maximum app-specific key routing rules (Chrome, Rex, Ghostty, etc.).
+/// Maximum app-specific key routing rules (Chrome, Kaj, Ghostty, etc.).
 pub const app_routes_max: usize = 64;
 
 /// Maximum UI SDF quads (cards, pills, borders, shadows, progress bars) per frame.

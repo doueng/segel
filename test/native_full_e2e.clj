@@ -89,7 +89,7 @@
 (assert! (not (str/blank? (core/socket-name))) "Wayland socket is listening")
 (assert! (not (str/blank? (core/ipc-path))) "IPC socket is listening")
 
-(let [a (spawn! "dev.engstrand.RexPane" "pane-a" "89b4fa" "kaj-pane-7")
+(let [a (spawn! "dev.engstrand.KajPane" "pane-a" "89b4fa" "kaj-pane-7")
       b (spawn! "google-chrome" "pane-b" "f38ba8" nil)]
   (try
     (assert! (pump-until! #(and (by-title "pane-a") (by-title "pane-b")) 5000)

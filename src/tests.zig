@@ -119,13 +119,13 @@ test "leader trie never cancels on modifier presses and tolerates Alt held" {
     try r.addLeaderNode(.{ .id = 1, .parent_id = 0, .kind = .root });
     try r.addLeaderNode(.{ .id = 2, .parent_id = 1, .keycode = 17, .mods = 0, .kind = .prefix });
     try r.addLeaderNode(.{ .id = 3, .parent_id = 2, .keycode = 35, .mods = 0, .kind = .leaf, .action_id = 99 });
-    try r.addAppRoute("dev.engstrand.RexPane", Mod.alt, 57, .leader, 0, 0, 1, 0);
+    try r.addAppRoute("dev.engstrand.KajPane", Mod.alt, 57, .leader, 0, 0, 1, 0);
 
-    try std.testing.expectEqual(router_mod.Decision{ .leader_enter = 1 }, r.process("dev.engstrand.RexPane", Mod.alt, 57, true, false));
-    try std.testing.expectEqual(router_mod.Decision.swallow, r.process("dev.engstrand.RexPane", Mod.shift, Key.lshift, true, false));
+    try std.testing.expectEqual(router_mod.Decision{ .leader_enter = 1 }, r.process("dev.engstrand.KajPane", Mod.alt, 57, true, false));
+    try std.testing.expectEqual(router_mod.Decision.swallow, r.process("dev.engstrand.KajPane", Mod.shift, Key.lshift, true, false));
     try std.testing.expectEqual(@as(?u16, 1), r.active_leader);
-    try std.testing.expectEqual(router_mod.Decision{ .leader_enter = 2 }, r.process("dev.engstrand.RexPane", Mod.alt, 17, true, false));
-    try std.testing.expectEqual(router_mod.Decision{ .leader_fire = 99 }, r.process("dev.engstrand.RexPane", 0, 35, true, false));
+    try std.testing.expectEqual(router_mod.Decision{ .leader_enter = 2 }, r.process("dev.engstrand.KajPane", Mod.alt, 17, true, false));
+    try std.testing.expectEqual(router_mod.Decision{ .leader_fire = 99 }, r.process("dev.engstrand.KajPane", 0, 35, true, false));
     try std.testing.expectEqual(@as(?u16, null), r.active_leader);
 }
 
@@ -136,7 +136,7 @@ test "app-scoped remap in chrome vs passthrough elsewhere" {
         router_mod.Decision{ .remap_send = .{ .mods = Mod.ctrl | Mod.shift, .keycode = 35 } },
         r.process("google-chrome", Mod.ctrl, 38, true, false),
     );
-    try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.RexPane", Mod.ctrl, 38, true, false));
+    try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.KajPane", Mod.ctrl, 38, true, false));
 }
 
 test "escape hatch bypasses overlay grab and session lock" {
@@ -2320,7 +2320,7 @@ test "Malm-generated router routes as the hand-written Zig it replaced" {
     const S = struct {
         const classes = [_][]const u8{
             "",                                                                   "a",
-            "google-chrome",                                                      "dev.engstrand.RexPane",
+            "google-chrome",                                                      "dev.engstrand.KajPane",
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccx",
@@ -3642,7 +3642,7 @@ test "PBT: Router behavioral invariants (multi-hold release, repeat app-routes, 
     {
         var r = Router{};
         try r.addAppRoute("google-chrome", Mod.ctrl, 38, .remap, Mod.ctrl | Mod.shift, 35, 0, 0);
-        try r.addAppRoute("dev.engstrand.Rex", Mod.alt, 57, .pass, 0, 0, 0, 0);
+        try r.addAppRoute("dev.engstrand.Kaj", Mod.alt, 57, .pass, 0, 0, 0, 0);
         try r.addAppRoute("", Mod.alt, 57, .action, 0, 0, 0, 77);
         // Global repeating binding on Alt+Space (should NOT hijack :pass route on repeat!)
         try r.addBinding(.{ .id = 88, .mods = Mod.alt, .keycode = 57, .repeating = true });
@@ -3651,9 +3651,9 @@ test "PBT: Router behavioral invariants (multi-hold release, repeat app-routes, 
         try std.testing.expectEqual(router_mod.Decision{ .remap_send = .{ .mods = Mod.ctrl | Mod.shift, .keycode = 35 } }, r.process("google-chrome", Mod.ctrl, 38, true, false));
         try std.testing.expectEqual(router_mod.Decision.swallow, r.process("google-chrome", Mod.ctrl, 38, true, true));
 
-        // Rex :pass route press -> forward; repeat -> forward (NOT global bind 88!)
-        try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.Rex", Mod.alt, 57, true, false));
-        try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.Rex", Mod.alt, 57, true, true));
+        // Kaj :pass route press -> forward; repeat -> forward (NOT global bind 88!)
+        try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.Kaj", Mod.alt, 57, true, false));
+        try std.testing.expectEqual(router_mod.Decision.forward, r.process("dev.engstrand.Kaj", Mod.alt, 57, true, true));
 
         // Catch-all :action route press -> bind_fire 77; repeat -> swallow (NOT global bind 88!)
         try std.testing.expectEqual(router_mod.Decision{ .bind_fire = 77 }, r.process("other", Mod.alt, 57, true, false));
@@ -3664,7 +3664,7 @@ test "PBT: Router behavioral invariants (multi-hold release, repeat app-routes, 
     var reach_fwd_rel: usize = 0;
     var reach_con_rel: usize = 0;
     var reach_escape: usize = 0;
-    const classes = [_][]const u8{ "google-chrome", "dev.engstrand.Rex", "foot" };
+    const classes = [_][]const u8{ "google-chrome", "dev.engstrand.Kaj", "foot" };
     const r = try std.testing.allocator.create(Router);
     defer std.testing.allocator.destroy(r);
 
@@ -3675,7 +3675,7 @@ test "PBT: Router behavioral invariants (multi-hold release, repeat app-routes, 
         try r.addBinding(.{ .id = 2, .mods = Mod.super, .keycode = 32, .kind = .hold });
         try r.addBinding(.{ .id = 3, .mods = Mod.alt, .keycode = 3, .kind = .press });
         try r.addAppRoute("google-chrome", Mod.ctrl, 38, .remap, Mod.ctrl | Mod.shift, 35, 0, 0);
-        try r.addAppRoute("dev.engstrand.Rex", Mod.alt, 57, .pass, 0, 0, 0, 0);
+        try r.addAppRoute("dev.engstrand.Kaj", Mod.alt, 57, .pass, 0, 0, 0, 0);
 
         // Track what the client actually saw pressed for keycodes 0..127
         var client_down: [128]bool = @splat(false);

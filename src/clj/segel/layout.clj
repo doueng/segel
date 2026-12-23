@@ -6,7 +6,7 @@
     [:hsplit {:ratio 0.55} left right]
     [:vsplit {:ratio 0.5}  top bottom]
     [:vsplit {:bottom-px 180} top bottom]   ; bottom keeps 180 px, top the rest
-    [:tabs   {:id :rex :active id :bar-height 18} [id1 id2 id3]]
+    [:tabs   {:id :kaj :active id :bar-height 18} [id1 id2 id3]]
     [:dwindle [id1 id2 id3 ...]]
 
   Solving takes (tree, bounds, opts) -> {:windows [...] :tab-bars [...]}

@@ -75,7 +75,7 @@
   (let [st @wm
         solved (state/solve-active st)
         ui-s @ui-state
-        ;; The Rex tab bar reads the labels of the reconcile that set its
+        ;; The Kaj tab bar reads the labels of the reconcile that set its
         ;; tabs, so its members, active tab and numbers change together.
         labels (apply merge (vals (:ws-tab-labels st)))
         tree (ui/build-ui-tree
@@ -250,17 +250,17 @@
   (when-let [id (:focused @wm)]
     (core/close! id)))
 
-(defn reconcile-rex!
-  "Declarative Rex tab-group reconciliation callable directly over segel.sock."
+(defn reconcile-kaj!
+  "Declarative Kaj tab-group reconciliation callable directly over segel.sock."
   [spec]
   (let [prev (:focused @wm)]
-    (swap! wm state/reconcile-rex-tabs spec)
+    (swap! wm state/reconcile-kaj-tabs spec)
     (sync-scene!)
     (broadcast-focus-if-changed! prev)
     :ok))
 
-(defn reconcile-rex-auto!
-  "Single-round-trip atomic Rex reconciliation: resolves `home` workspace and
+(defn reconcile-kaj-auto!
+  "Single-round-trip atomic Kaj reconciliation: resolves `home` workspace and
   `ours?` focus ownership directly from live segel state inside one transaction,
   eliminating multi-RTT hyprctl queries and TOCTOU races."
   [{:keys [known ours remembered raise? tabs tiled] :as spec}]
@@ -285,20 +285,10 @@
                            (and (nil? f)
                                 (some #(= (:active-ws st) (get-in wins-map [% :ws])) ours-set))))
         prev f]
-    (swap! wm state/reconcile-rex-tabs (assoc spec :workspace ws :ours? ours?))
+    (swap! wm state/reconcile-kaj-tabs (assoc spec :workspace ws :ours? ours?))
     (sync-scene!)
     (broadcast-focus-if-changed! prev)
     {:ok true :home (str ws)}))
-
-(defn reconcile-kaj!
-  "Declarative Kaj tab-group reconciliation callable directly over segel.sock."
-  [spec]
-  (reconcile-rex! spec))
-
-(defn reconcile-kaj-auto!
-  "Single-round-trip atomic Kaj reconciliation (native SGTG v2 / Kaj panes)."
-  [spec]
-  (reconcile-rex-auto! spec))
 
 (defn set-layout!
   "Set an explicit declarative layout tree for workspace WS (defaults to active)."
@@ -639,14 +629,14 @@
               (sync-scene!)))))))
 
 (defn- tab-last-pane
-  "The pane of window ID's Rex tab that had the keyboard last, else ID. Focusing
+  "The pane of window ID's Kaj tab that had the keyboard last, else ID. Focusing
   the tab's own window sends the Inbox list's keys to the thread above it."
   [id]
   (let [st @wm
         ws (get-in st [:windows id :ws])
         panes (or (some (fn [[tab {:keys [tiled]}]]
                           (when (some #{id} (cons tab tiled)) (set (cons tab tiled))))
-                        (get-in st [:ws-rex-tabs ws :layouts]))
+                        (get-in st [:ws-kaj-tabs ws :layouts]))
                   #{id})]
     (or (some panes (rseq (get-in st [:focus-history ws] []))) id)))
 
@@ -781,7 +771,7 @@
 ;; segel keeps restore.edn beside segel.db: where every window is (state/snapshot),
 ;; written when that changes, so a crash leaves it too. A segel that
 ;; segel-session started again (SEGEL_RESTARTED) reads it: windows whose
-;; programs come back (Rex panes via mux-terminal, Chrome via relaunch-on-restart!)
+;; programs come back (Kaj panes via mux-terminal, Chrome via relaunch-on-restart!)
 ;; go back to their workspaces, as long as they map within restore-ms.
 
 (def restore-ms 120000)
@@ -1016,7 +1006,7 @@
 
       :window-title
       (do (swap! wm state/update-title id text)
-          ;; When reconcile-rex! owns this window's tab label, skip redundant
+          ;; When reconcile-kaj! owns this window's tab label, skip redundant
           ;; UI rebuilds caused by async OSC-2 title updates.
           (when-not (some #(contains? % id) (vals (:ws-tab-labels @wm)))
             (sync-scene!)))

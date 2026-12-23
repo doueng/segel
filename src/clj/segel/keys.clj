@@ -135,7 +135,7 @@
 (defn register-leader-tree
   "Compile a declarative leader menu tree into flat Zig trie nodes + which-key display rows.
   Spec format:
-    {:title \"Rex\"
+    {:title \"Kaj\"
      :keys [[\"w\" {:title \"Window\" :keys [[\"h\" {:label \"Focus left\" :fn ...}]]}]
             [\",\" {:label \"Switch buffer\" :fn ...}]]}"
   [reg root-key spec]
@@ -188,8 +188,8 @@
 (defn register-app-route
   "Register an app-scoped key route:
     {:class \"google-chrome\" :chord \"CTRL+L\" :remap \"CTRL+SHIFT+H\"}
-    {:class \"dev.engstrand.RexPane\" :chord \"ALT+SPACE\" :leader :local-rex}
-    {:class \"dev.engstrand.Rex\" :chord \"ALT+SPACE\" :pass true}
+    {:class \"dev.engstrand.KajPane\" :chord \"ALT+SPACE\" :leader :local-kaj}
+    {:class \"dev.engstrand.Kaj\" :chord \"ALT+SPACE\" :pass true}
     {:class \"\" :chord \"ALT+SPACE\" :fn open-palette!}
   A route for the same class and chord registered earlier is replaced, and a
   route for one class wins over a class \"\" route for every class."

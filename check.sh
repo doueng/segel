@@ -11,14 +11,14 @@
 #      itself (guix build -f guix.scm: baseline aarch64-linux-gnu.<glibc>, vendored PCRE2,
 #      SQLite and zlib, Mesa its only library, sources as guix.scm selects them, the
 #      deps/snabb checkout), so green means make switch can build segel
-#   3. Clojure unit & integration tests (layout, Rex tabs, rules, SQLite FTS5, hyprctl compat)
+#   3. Clojure unit & integration tests (layout, Kaj tabs, rules, SQLite FTS5, hyprctl compat)
 #   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
 #   5. Headless real-Wayland E2E (3 real xdg-shell SHM clients, 2560x1600@1.6, screenshots,
 #      Command Palette < 2 ms, hold-to-talk, leader trie, segel ctl IPC, perf & RSS)
 #   6. Session regressions on a private D-Bus (test/session_repro.sh): Chrome-style early
 #      decoration/maximize, late pointer, spawn child exit, late and lost session bus
 #   7. Day-in-the-life smoothness (test/smooth_e2e.clj): opening windows, workspace and
-#      Rex tab switches, leader/palette/hints, title churn, hidden animation, fullscreen
+#      Kaj tab switches, leader/palette/hints, title churn, hidden animation, fullscreen
 #      requests, hotplug; gates on stretched frames, stray keys, focus and layout churn
 #   8. Proportions at 2560x1600 @ 1.6 (test/aspect_e2e.bb): the wallpaper covers the panel
 #      as Dusk's :fit :cover does under Hyprland, and a fractional-scale client's circle

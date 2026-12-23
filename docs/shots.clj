@@ -73,7 +73,7 @@
 
 ;; 2. A tab group beside a tiled window.
 (def d (term! "notes" "printf 'A second tab in the same group.\\n'"))
-(vm/reconcile-rex! {:workspace 1 :tabs [a d] :active a :tiled [b c] :focus a})
+(vm/reconcile-kaj! {:workspace 1 :tabs [a d] :active a :tiled [b c] :focus a})
 (shot! "tabs")
 
 ;; 3. The Command Palette.

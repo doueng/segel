@@ -1,7 +1,7 @@
 ;; Generative properties of segel's pure window model (segel.state + segel.layout),
 ;; in the style of xmonad's QuickCheck suite over its StackSet: random command
 ;; sequences (map, unmap, focus, workspace switch and move, float, fullscreen,
-;; directional focus and swap, Rex tab reconciles with :tab-layouts/:below/:active nil,
+;; directional focus and swap, Kaj tab reconciles with :tab-layouts/:below/:active nil,
 ;; awaiting/release-awaiting, 3-element split trees, title churn) on random outputs
 ;; (landscape, portrait, square, small) and varied :opts, with invariants checked after
 ;; every step, algebraic laws, direct layout/solve-node & neighbor-in-direction PBTs,
@@ -26,7 +26,7 @@
 ;; ------------------------------------------------------------------ commands
 
 (def ids (range 1 11))
-(def classes ["com.mitchellh.ghostty" "google-chrome" "jetbrains-idea" "dev.engstrand.VarvPopup" "dev.engstrand.RexPane"])
+(def classes ["com.mitchellh.ghostty" "google-chrome" "jetbrains-idea" "dev.engstrand.VarvPopup" "dev.engstrand.KajPane"])
 
 (def gen-id (gen/elements ids))
 (def gen-ws (gen/choose 1 10))
@@ -57,7 +57,7 @@
 (def gen-cmd
   (gen/frequency
    [[6 (gen/tuple (gen/return :map) gen-id (gen/elements classes)
-                  (gen/elements ["a" "_crx_popup" "b" "brygga-slot 1"]))]
+                  (gen/elements ["a" "_crx_popup" "b" "kaj-slot 1"]))]
     [3 (gen/tuple (gen/return :unmap) gen-id)]
     [3 (gen/tuple (gen/return :focus) gen-id)]
     [2 (gen/tuple (gen/return :switch) gen-ws-boundary)]
@@ -67,7 +67,7 @@
     [1 (gen/tuple (gen/return :toggle-fullscreen) gen-id)]
     [2 (gen/tuple (gen/return :focus-dir) gen-dir)]
     [2 (gen/tuple (gen/return :swap-dir) gen-dir)]
-    [2 (gen/tuple (gen/return :rex) gen-ws-boundary
+    [2 (gen/tuple (gen/return :kaj) gen-ws-boundary
                   (gen/vector gen-id 0 3)
                   (gen/vector gen-id 0 2)
                   (gen/vector gen-id 0 2)
@@ -84,8 +84,8 @@
 (defn make-initial [output opts]
   (-> (fx/rules-state output)
       (update :opts merge opts)
-      (state/set-rule {:name "brygga-await" :class #"^dev\.engstrand\.RexPane$"
-                       :title #"^brygga-slot " :await-place true})
+      (state/set-rule {:name "kaj-await" :class #"^dev\.engstrand\.KajPane$"
+                       :title #"^kaj-slot " :await-place true})
       (state/set-rule {:name "popup-warm" :class #"^dev\.engstrand\.VarvPopup$"
                        :title #"^varv: warm" :stash true})))
 
@@ -104,7 +104,7 @@
     :toggle-fullscreen (state/toggle-fullscreen st a)
     :focus-dir (state/focus-direction st a)
     :swap-dir (state/swap-direction st a)
-    :rex (let [tabs b
+    :kaj (let [tabs b
                tiled c
                hidden d
                ours? e
@@ -120,7 +120,7 @@
                                               (cond-> {:tiled tiled} below (assoc :below below))
                                               {:tiled (if (and (= i 1) (> (count tiled) 1)) [(second tiled)] [])})])
                                        tabs)))]
-           (state/reconcile-rex-tabs
+           (state/reconcile-kaj-tabs
             st
             (cond-> {:workspace a :tabs tabs :active active :tiled tiled :hidden hidden
                      :focus (when-not nil-active? (first tabs)) :ours? ours?}
@@ -134,7 +134,7 @@
                        (if (>= (count cands) 2)
                          (-> st
                              (assoc-in [:ws-trees ws] [b [:win (first cands)] [:win (second cands)]])
-                             (update :ws-rex-tabs dissoc ws))
+                             (update :ws-kaj-tabs dissoc ws))
                          st))
     :release-awaiting (state/release-awaiting st (+ 1000 a) 1500)
     :title (state/update-title st a b)
@@ -271,8 +271,8 @@
                (get-in st [:ws-fullscreen ws]) (update :fullscreen inc)
                (some :floating (vals (:windows st))) (update :floating inc)
                (seq (:ws-trees st)) (update :tabs inc)
-               (some :tabs (vals (:ws-rex-tabs st))) (update :tab-layouts inc)
-               (some (fn [[_ rt]] (some :below (vals (:layouts rt)))) (:ws-rex-tabs st)) (update :below inc)
+               (some :tabs (vals (:ws-kaj-tabs st))) (update :tab-layouts inc)
+               (some (fn [[_ rt]] (some :below (vals (:layouts rt)))) (:ws-kaj-tabs st)) (update :below inc)
                (seq (:awaiting st)) (update :awaiting inc)
                (some seq (vals (:ws-hidden st))) (update :hidden inc)
                (< vw vh) (update :portrait inc)
@@ -286,7 +286,7 @@
 
 ;; ------------------------------------------------------------------ properties
 
-;; Half the runs start with the first few windows open: a Rex spec then names
+;; Half the runs start with the first few windows open: a Kaj spec then names
 ;; panes that exist, not mostly ids no window has.
 (def gen-start
   (gen/frequency [[1 (gen/return [])]
@@ -403,7 +403,7 @@
                    (= (select-keys p [:w :h]) (select-keys r [:w :h])))))
    ;; Non-vacuous hidden-placement oracle: every window in hidden-placements MUST
    ;; actually show when focused, with the exact [w h] predicted!
-   ;; A stashed window shows by unstash, a fullscreen pane Rex hides (focus-window
+   ;; A stashed window shows by unstash, a fullscreen pane Kaj hides (focus-window
    ;; leaves those hidden) by a switch to its workspace, the rest by focus.
    :hidden-placement-is-final
    (law (fn [st] (every? (fn [{:keys [id w h]}]
@@ -476,23 +476,23 @@
     (into {}
           (for [[k cmds]
                 {:pane-two-tabs-share [[:map 8 term "a"] [:map 5 term "_crx_popup"] [:map 6 term "a"]
-                                       [:rex 2 [8 6] [1 5] [] false true false nil]]
+                                       [:kaj 2 [8 6] [1 5] [] false true false nil]]
                  :float-twice-over-fullscreen [[:map-dialog 4 term 1 1] [:map-dialog 2 term 1 1] [:map 1 term "a"]
                                                [:toggle-fullscreen 1] [:focus 4]]
-                 :hidden-pane-leaves-fullscreen [[:map 2 "dev.engstrand.RexPane" "brygga-slot 1"]
+                 :hidden-pane-leaves-fullscreen [[:map 2 "dev.engstrand.KajPane" "kaj-slot 1"]
                                                  [:toggle-fullscreen 2] [:fullscreen 2 false]]
                  :floated-active-tab [[:map-dialog 6 term 1 1] [:map 7 term "a"] [:map 8 term "a"]
-                                      [:rex 2 [6 8] [7] [] false true false nil]]
+                                      [:kaj 2 [6 8] [7] [] false true false nil]]
                  :floated-tab-tiles-back [[:map 1 term "a"] [:map 2 term "_crx_popup"]
-                                          [:rex 3 [1 2] [] [] false false false nil] [:switch 3] [:float 2]]
-                 :swap-tab-with-window (into (maps 1 2) [[:rex 1 [1] [] [] true true false nil] [:swap-dir :right]])
-                 :swap-active-tab (into (maps 1 2 8) [[:rex 1 [1 2] [8] [] false false false 0]
+                                          [:kaj 3 [1 2] [] [] false false false nil] [:switch 3] [:float 2]]
+                 :swap-tab-with-window (into (maps 1 2) [[:kaj 1 [1] [] [] true true false nil] [:swap-dir :right]])
+                 :swap-active-tab (into (maps 1 2 8) [[:kaj 1 [1 2] [8] [] false false false 0]
                                                       [:focus 2] [:focus 8] [:swap-dir :left]])
-                 :swap-with-floated-tab (into (maps 1 2 3) [[:float 2] [:rex 1 [3 2] [] [] false false false nil]
+                 :swap-with-floated-tab (into (maps 1 2 3) [[:float 2] [:kaj 1 [3 2] [] [] false false false nil]
                                                             [:focus 1] [:swap-dir :left]])
                  :focused-stand-in-tab (into (maps 4 1) [[:map-dialog 10 term 1 1] [:focus 4]
-                                                         [:rex 1 [10 4] [1] [] false true false nil]])
-                 :close-active-tab (into (maps 1 2 3 4) [[:rex 8 [1 3] [2 4] [] false true false nil]
+                                                         [:kaj 1 [10 4] [1] [] false true false nil]])
+                 :close-active-tab (into (maps 1 2 3 4) [[:kaj 8 [1 3] [2 4] [] false true false nil]
                                                          [:unmap 1] [:switch 8]])}]
             [k [[1600 1000] {:gaps-in 0 :gaps-out 0 :smart-gaps false :tab-bar-height 12 :reserved [0 0 0 0]} cmds]]))))
 

@@ -42,7 +42,7 @@
 
     ;; 2. Enable :smart-gaps and spawn 1 client: must get full [0 0 1600 1000] radius 0.
     (swap! vm/wm assoc-in [:opts :smart-gaps] true)
-    (let [c1 (p/process [client-bin "dev.engstrand.RexPane" "solo" "89b4fa"] {:extra-env env})]
+    (let [c1 (p/process [client-bin "dev.engstrand.KajPane" "solo" "89b4fa"] {:extra-env env})]
       (try
         (assert! (pump-until! #(= 1 (count (vm/windows))) 4000) "c1 did not map")
         (pump-until! #(pos? (:barriers (core/perf))) 300)

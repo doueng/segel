@@ -16,7 +16,7 @@
   ([size] (reduce state/set-rule (state/initial-state size) example-rules)))
 
 (def term-leader
-  {:title "Rex"
+  {:title "Kaj"
    :keys [["SPC" {:label "Palette" :fn (constantly nil)}]
           ["w" {:title "Window"
                 :keys [["h" {:label "Focus left" :fn (constantly nil)}]
@@ -25,10 +25,10 @@
                 :keys [["n" {:label "New tab" :fn (constantly nil)}]]}]]})
 
 (defn install-term-leader!
-  "Alt+Space in a dev.engstrand.RexPane window opens term-leader, as a user's
+  "Alt+Space in a dev.engstrand.KajPane window opens term-leader, as a user's
   init.clj sets it up. Takes segel.main's keyreg atom."
   [keyreg]
   (swap! keyreg #(-> %
-                     (keys/register-leader-tree :local-rex term-leader)
-                     (keys/register-app-route {:class "dev.engstrand.RexPane" :chord "ALT+SPACE" :leader :local-rex})))
+                     (keys/register-leader-tree :local-kaj term-leader)
+                     (keys/register-app-route {:class "dev.engstrand.KajPane" :chord "ALT+SPACE" :leader :local-kaj})))
   (keys/sync-to-zig! @keyreg))
