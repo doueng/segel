@@ -63,13 +63,13 @@ pub const Dirs = struct {
                 self.len += 1;
             } else |_| {}
         }
-        const defaults = [_]anyerror![]const u8{
-            paths.run(paths.system_fonts),
-            paths.run(paths.system_profile ++ "/share/fonts"),
+        const defaults = [_][]const u8{
+            paths.system_fonts_truetype,
+            paths.system_fonts,
             "/usr/share/fonts",
         };
         for (defaults) |d| {
-            self.list[self.len] = d catch continue;
+            self.list[self.len] = d;
             self.len += 1;
         }
         return self.list[0..self.len];

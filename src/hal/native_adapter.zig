@@ -50,25 +50,6 @@ pub const EventQueue = types.EventQueue;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-/// Where advanceClock stopped the clock of motions, frames and barriers, in
-/// us; null while it runs.
-var held_us: ?i64 = null;
-
-pub fn nowUs() i64 {
-    return held_us orelse @intCast(@divTrunc(sys.nanoTimestamp(), 1_000));
-}
-
-fn nowMs() i64 {
-    return @divTrunc(nowUs(), 1_000);
-}
-
-/// Stop the clock, if it still runs, and move it `ms` on. On a loaded machine
-/// a real clock skips most of an animation between two frames, so a test that
-/// looks at the frames must own the time they are drawn for.
-pub fn advanceClock(ms: u31) void {
-    held_us = nowUs() + @as(i64, ms) * 1_000;
-}
-
 fn copyInto(dst: []u8, len: *usize, src: []const u8) bool {
     const n = @min(src.len, dst.len);
     if (len.* == n and std.mem.eql(u8, dst[0..n], src[0..n])) return false;
@@ -242,6 +223,10 @@ pub const Compositor = struct {
 
     /// j313_sched boosts the focused client and segel by this map.
     sched_focus: sched_focus_mod.SchedFocus = .{},
+    sched_focus_fd: i32 = -1,
+    /// Where advanceClock stopped the clock of motions, frames and barriers, in
+    /// us; null while it runs (owned per-Compositor and reset in init/deinit).
+    held_us: ?i64 = null,
 
     next_win_id: u64 = 1,
     focused_win_id: u64 = 0,
@@ -364,6 +349,21 @@ pub const Compositor = struct {
         return self.wl_claim.path();
     }
 
+    pub fn nowUs(self: *const Compositor) i64 {
+        return self.held_us orelse @intCast(@divTrunc(sys.nanoTimestamp(), 1_000));
+    }
+
+    fn nowMs(self: *const Compositor) i64 {
+        return @divTrunc(self.nowUs(), 1_000);
+    }
+
+    /// Stop the clock, if it still runs, and move it `ms` on. On a loaded machine
+    /// a real clock skips most of an animation between two frames, so a test that
+    /// looks at the frames must own the time they are drawn for.
+    pub fn advanceClock(self: *Compositor, ms: u31) void {
+        self.held_us = self.nowUs() + @as(i64, ms) * 1_000;
+    }
+
     pub fn init(self: *Compositor, mode: BackendMode, head_w: i32, head_h: i32, scale: f32) !void {
         const greeter = self.greeter;
         self.* = .{};
@@ -382,11 +382,13 @@ pub const Compositor = struct {
         self.ipc.listen_fd = -1;
         for (&self.ipc.clients) |*cl| cl.fd = -1;
         self.dbus.next_id = 1;
-        self.roder = roder_mod.RoderClient.init(roder_mod.socketPath(mode, sys.getenv("RODER_SOCKET"), sys.getenv("WAYLAND_DISPLAY") != null));
+        var roder_pbuf: [std.posix.PATH_MAX]u8 = undefined;
+        self.roder = roder_mod.RoderClient.init(roder_mod.socketPath(&roder_pbuf, mode, sys.getenv("RODER_SOCKET"), sys.getenv("WAYLAND_DISPLAY") != null));
         self.gpu.atlas.init();
 
         const sock_path = try self.pickSocket();
         errdefer self.wl_claim.release();
+        var sao_pbuf: [std.posix.PATH_MAX]u8 = undefined;
         var cfg: nc_mod.Config = .{
             .output_w = head_w,
             .output_h = head_h,
@@ -395,7 +397,7 @@ pub const Compositor = struct {
             .wayland_sock_path = sock_path,
             .render = if (native_options.native_gpu) .gpu else .soft,
             .text = false,
-            .sao_sock_path = sao_mod.socketPath(mode, self.greeter, sys.getenv("SEGEL_SAO_SOCKET")),
+            .sao_sock_path = sao_mod.socketPath(&sao_pbuf, mode, self.greeter, sys.getenv("SEGEL_SAO_SOCKET")),
         };
         switch (mode) {
             .headless, .sim => self.nc.initHeadless(cfg) catch |err| {
@@ -456,17 +458,22 @@ pub const Compositor = struct {
         _ = unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
         _ = unsetenv("SWAYSOCK");
         self.dbus_wanted = !self.greeter and ((mode != .headless and mode != .sim) or sys.getenv("SEGEL_DBUS") != null);
-        self.cursor_last_move_ms = nowMs();
+        self.cursor_last_move_ms = self.nowMs();
         self.running = true;
     }
 
     pub fn deinit(self: *Compositor) void {
         self.running = false;
+        self.held_us = null;
         if (self.roder_ungrabbed) {
             self.roder_ungrabbed = false;
             self.roder.setGrab(true);
         }
         self.ipcUnwatchAll();
+        if (self.nc.epoll_fd >= 0 and self.sched_focus_fd >= 0) {
+            _ = linux.epoll_ctl(self.nc.epoll_fd, linux.EPOLL.CTL_DEL, self.sched_focus_fd, null);
+        }
+        self.sched_focus_fd = -1;
         self.ipc.stop();
         self.dbus.close();
         self.greetdClose();
@@ -482,9 +489,24 @@ pub const Compositor = struct {
         self.gpu.wp_rgb = null;
     }
 
+    fn schedFocusWatch(self: *Compositor) void {
+        const ep = self.nc.epoll_fd;
+        if (ep < 0) return;
+        const want = self.sched_focus.maps.conn;
+        if (want == self.sched_focus_fd) return;
+        if (self.sched_focus_fd >= 0) _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, self.sched_focus_fd, null);
+        self.sched_focus_fd = -1;
+        if (want >= 0 and epollAdd(ep, want)) self.sched_focus_fd = want;
+    }
+
     fn syncSchedFocus(self: *Compositor) void {
         const pid = self.nc.wl.focusedClientPid();
-        if (pid != self.sched_focus.focused_tgid) self.sched_focus.setFocus(pid, 0);
+        if (pid != self.sched_focus.focused_tgid) {
+            self.sched_focus.setFocus(pid, 0);
+        } else if (self.sched_focus.maps.conn >= 0) {
+            self.sched_focus.poll();
+        }
+        self.schedFocusWatch();
     }
 
     /// The scanout mode's refresh in mHz, from its pixel clock as the DRM
@@ -511,7 +533,7 @@ pub const Compositor = struct {
     pub fn step(self: *Compositor, timeout_ms: i32) void {
         if (!self.running) return;
         var wait: i32 = if (self.events.len() > 0 or self.ipc.busy) 0 else timeout_ms;
-        if (self.scene.msUntilDeadline(nowMs())) |left| wait = @min(wait, @as(i32, @intCast(@min(left + 1, 1000))));
+        if (self.scene.msUntilDeadline(self.nowMs())) |left| wait = @min(wait, @as(i32, @intCast(@min(left + 1, 1000))));
         if (self.animating) wait = @min(wait, 8);
         if (self.nc.sao.state == .settling) wait = @min(wait, 50);
         for (self.windows) |w| {
@@ -535,7 +557,7 @@ pub const Compositor = struct {
         // client exit); following the server's focused client here catches all.
         self.syncSchedFocus();
 
-        const now = nowMs();
+        const now = self.nowMs();
         self.ipc.acceptPending(now);
         self.ipc.drainClients(self, onIpcLine, now);
         self.ipcWatch();
@@ -544,7 +566,7 @@ pub const Compositor = struct {
         if (self.dbus_wanted) self.dbus.tick(now, @ptrCast(self), onDbusNotification, onDbusNotificationClose);
         self.initialConfigureFallback(now);
         if (self.scene.checkBarrierTimeout(now)) {
-            self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
+            self.scene.perf.last_flip_wait_us = self.nowUs() - self.scene.perf.staged_at_us;
             self.layoutFlipped();
         }
         self.idle_inhibited = self.nc.wl.idleInhibited();
@@ -562,7 +584,7 @@ pub const Compositor = struct {
     fn layoutFlipped(self: *Compositor) void {
         self.applyStagedTransaction();
         self.syncSuspendedStates();
-        self.updatePointerFocus(timeMs());
+        self.updatePointerFocus(self.timeMs());
         self.scheduleAllOutputs();
     }
 
@@ -763,7 +785,7 @@ pub const Compositor = struct {
             if (!w.announced and (tl.initial_committed or tl.configured)) {
                 w.announced = true;
                 w.awaiting_initial = !tl.configured;
-                w.created_ms = nowMs();
+                w.created_ms = self.nowMs();
                 var ev = Event{ .kind = .window_new, .id = w.id, .a = @intFromBool(wl.isDialog(tl)) };
                 ev.setText(w.appIdSlice());
                 ev.setExtra(w.titleSlice());
@@ -783,7 +805,7 @@ pub const Compositor = struct {
                 const has_buffer = surf.current.buffer_obj_id != 0;
                 if (!w.mapped and has_buffer and tl.configured and !w.awaiting_initial) {
                     w.mapped = true;
-                    w.mapped_us = nowUs();
+                    w.mapped_us = self.nowUs();
                     w.shown_us = 0;
                     var ev = Event{ .kind = .window_map, .id = w.id };
                     ev.setText(w.appIdSlice());
@@ -800,12 +822,12 @@ pub const Compositor = struct {
                     wl.dismissPopupsOf(tl.surface_idx);
                     if (self.ptr_win == w.id) {
                         self.ptr_win = 0;
-                        self.updatePointerFocus(timeMs());
+                        self.updatePointerFocus(self.timeMs());
                     }
                     self.events.push(.{ .kind = .window_unmap, .id = w.id });
                 }
                 if (self.scene.onClientCommit(w.id, tl.acked_serial)) {
-                    self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
+                    self.scene.perf.last_flip_wait_us = self.nowUs() - self.scene.perf.staged_at_us;
                     self.layoutFlipped();
                 }
                 // planFrame repaints what the commit damaged; count it here.
@@ -836,7 +858,7 @@ pub const Compositor = struct {
         if (self.focused_win_id == wid) self.focused_win_id = 0;
         if (self.ptr_win == wid) self.ptr_win = 0;
         w.* = .{};
-        self.updatePointerFocus(timeMs());
+        self.updatePointerFocus(self.timeMs());
         self.events.push(.{ .kind = .window_destroy, .id = wid });
         self.scheduleAllOutputs();
     }
@@ -1003,8 +1025,8 @@ pub const Compositor = struct {
             }
         }
         self.flushClients();
-        self.scene.perf.staged_at_us = nowUs();
-        self.scene.stageLayout(placed, barriers[0..b_len], nowMs());
+        self.scene.perf.staged_at_us = self.nowUs();
+        self.scene.stageLayout(placed, barriers[0..b_len], self.nowMs());
         if (!self.scene.has_pending) {
             self.scene.perf.last_flip_wait_us = 0;
             self.layoutFlipped();
@@ -1128,9 +1150,9 @@ pub const Compositor = struct {
     /// UI tree over them.
     fn onCompose(ctx: *anyopaque) void {
         const self: *Compositor = @ptrCast(@alignCast(ctx));
-        self.frame_start_us = nowUs();
+        self.frame_start_us = self.nowUs();
         self.scene.perf.recordFrameStart(self.frame_start_us);
-        const now = nowMs();
+        const now = self.nowMs();
         const gliding = self.scene.tickMotion(now);
         const springing = self.scene.tickUi(now, self.scale);
         self.animating = gliding or springing;
@@ -1149,7 +1171,7 @@ pub const Compositor = struct {
                 p.h = @intFromFloat(@round(pw.draw.h));
             }
             if (self.getWindowById(pw.win_id)) |w| {
-                if (w.mapped and w.shown_us == 0) w.shown_us = nowUs();
+                if (w.mapped and w.shown_us == 0) w.shown_us = self.nowUs();
             }
             wins[n] = p;
             n += 1;
@@ -1551,7 +1573,7 @@ pub const Compositor = struct {
     }
 
     fn afterFrame(self: *Compositor, rep: nc_mod.FrameReport) void {
-        const dt: i64 = nowUs() - self.frame_start_us;
+        const dt: i64 = self.nowUs() - self.frame_start_us;
         self.scene.perf.recordFrame(@intCast(std.math.clamp(dt, 0, std.math.maxInt(u32))), false);
         self.emitFrameFact(@intCast(std.math.clamp(dt, 0, std.math.maxInt(u32))));
         const p = &self.scene.perf;
@@ -1582,7 +1604,7 @@ pub const Compositor = struct {
     fn emitFrameFact(self: *Compositor, draw_us: u32) void {
         if (self.facts_off) return;
         const vrefresh: u32 = if (self.nc.out.pipe) |pipe| pipe.mode.vrefresh else 0;
-        const s = self.frame_sampler.observe(nowUs(), draw_us, frame_facts.budgetUs(vrefresh)) orelse return;
+        const s = self.frame_sampler.observe(self.nowUs(), draw_us, frame_facts.budgetUs(vrefresh)) orelse return;
         if (self.facts_ring == null) {
             var pbuf: [256]u8 = undefined;
             const path = facts.wire.defaultRingPath(&pbuf, "segel") catch return;
@@ -1608,14 +1630,14 @@ pub const Compositor = struct {
             if (m.share != null and self.nc.wl.outputActive(i)) _ = m.render(null);
         }
         self.afterFrame(report);
-        if (self.nc.drm.fd < 0) _ = self.nc.wl.presentFeedback(@intCast(nowUs() * 1000), 0, self.nc.frame_count, 0);
+        if (self.nc.drm.fd < 0) _ = self.nc.wl.presentFeedback(@intCast(self.nowUs() * 1000), 0, self.nc.frame_count, 0);
         return true;
     }
 
     // ---- input ----
 
-    fn timeMs() u32 {
-        return @truncate(@as(u64, @intCast(@max(0, nowMs()))));
+    fn timeMs(self: *const Compositor) u32 {
+        return @truncate(@as(u64, @intCast(@max(0, self.nowMs()))));
     }
 
     /// NativeCompositor's input step: every evdev and virtual-pointer event.
@@ -1659,7 +1681,7 @@ pub const Compositor = struct {
         }
         // On tickIdle's clock (monotonic): a wall-clock stamp lies years ahead of it, so nothing ever idled.
         self.nc.wl.notifyActivity(nc_mod.monoMs());
-        const t = timeMs();
+        const t = self.timeMs();
         for (events) |ev| switch (ev) {
             .key => |k| {
                 const forwarded = self.dispatchKeyDecision(k.mods, k.evdev_code, k.pressed, false, t, k.keysym, k.codepoint);
@@ -1738,7 +1760,7 @@ pub const Compositor = struct {
     fn releaseForwardedKeys(ctx: *anyopaque, old: ?usize) void {
         const self: *Compositor = @ptrCast(@alignCast(ctx));
         const wl = &self.nc.wl;
-        const t = timeMs();
+        const t = self.timeMs();
         for (self.forwarded_keys[0..self.forwarded_keys_len]) |fk| {
             if (wl.client(fk.client) != null) wl.sendKeyboardKey(fk.client.?.idx, t, fk.keycode, false);
             _ = self.nc.sgtg2.forwardInput(fk.win_id, .{
@@ -1848,7 +1870,7 @@ pub const Compositor = struct {
         const wl = &self.nc.wl;
         const ci = wl.keyboardClient() orelse return;
         const m = wlMods(mods);
-        const t = timeMs();
+        const t = self.timeMs();
         wl.sendKeyboardModifiers(ci, m[0], 0, wl.mods_locked, 0);
         wl.sendKeyboardKey(ci, t, keycode, true);
         wl.sendKeyboardKey(ci, t, keycode, false);
@@ -1862,7 +1884,7 @@ pub const Compositor = struct {
     }
 
     pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {
-        _ = self.dispatchKeyDecision(mods, keycode, pressed, false, timeMs(), 0, 0);
+        _ = self.dispatchKeyDecision(mods, keycode, pressed, false, self.timeMs(), 0, 0);
     }
 
     pub fn injectEvdevEvents(self: *Compositor, kind: evdev.DeviceKind, events: []const evdev.InputEvent) ?usize {
@@ -1891,7 +1913,7 @@ pub const Compositor = struct {
     }
 
     fn showCursor(self: *Compositor) void {
-        self.cursor_last_move_ms = nowMs();
+        self.cursor_last_move_ms = self.nowMs();
         self.cursor_hidden = false;
         self.cursor_reveal_dist = 0.0;
     }
@@ -1902,7 +1924,7 @@ pub const Compositor = struct {
             self.cursor_reveal_dist += @sqrt(dx * dx + dy * dy);
             if (self.cursor_reveal_dist > 0 and self.cursor_reveal_dist >= self.cursor_reveal_min) self.showCursor();
         } else {
-            self.cursor_last_move_ms = nowMs();
+            self.cursor_last_move_ms = self.nowMs();
         }
     }
 
@@ -2174,17 +2196,17 @@ pub const Compositor = struct {
 
     pub fn injectPointerMotion(self: *Compositor, lx: f64, ly: f64) void {
         self.showCursor();
-        self.moveCursor(@floatCast(lx), @floatCast(ly), timeMs());
+        self.moveCursor(@floatCast(lx), @floatCast(ly), self.timeMs());
         self.scheduleAllOutputs();
     }
 
     pub fn injectPointerButton(self: *Compositor, button: u32, pressed: bool) void {
-        self.handlePointerButton(timeMs(), button, pressed);
+        self.handlePointerButton(self.timeMs(), button, pressed);
     }
 
     pub fn injectTap(self: *Compositor, fingers: u32) ?u32 {
         const button = self.touchpad.tapButton(fingers) orelse return null;
-        const t = timeMs();
+        const t = self.timeMs();
         self.handlePointerButton(t, button, true);
         self.handlePointerButton(t +% 1, button, false);
         return button;
@@ -2193,9 +2215,9 @@ pub const Compositor = struct {
     pub fn injectScroll(self: *Compositor, dy: f64) bool {
         const ci = self.nc.wl.pointerClient() orelse return true;
         if (dy == 0) {
-            self.nc.wl.sendPointerAxisStopBundle(ci, timeMs(), @intFromEnum(evdev.ScrollSource.finger), true, false);
+            self.nc.wl.sendPointerAxisStopBundle(ci, self.timeMs(), @intFromEnum(evdev.ScrollSource.finger), true, false);
         } else {
-            self.nc.wl.sendPointerAxisBundle(ci, timeMs(), @intFromEnum(evdev.ScrollSource.finger), self.nc.natural_scroll, 0, @floatCast(dy), 0, 0);
+            self.nc.wl.sendPointerAxisBundle(ci, self.timeMs(), @intFromEnum(evdev.ScrollSource.finger), self.nc.natural_scroll, 0, @floatCast(dy), 0, 0);
         }
         return true;
     }
@@ -2208,7 +2230,7 @@ pub const Compositor = struct {
         };
         if (kind == .hold and phase == .update) return false;
         const ci = self.nc.wl.pointerClient() orelse return true;
-        const t = timeMs();
+        const t = self.timeMs();
         switch (phase) {
             .begin => self.nc.wl.sendGestureBegin(ci, g, t, self.ptrSurfaceId(), fingers),
             .update => self.nc.wl.sendGestureUpdate(ci, g, t, @floatCast(dx), @floatCast(dy), @floatCast(scale), @floatCast(rotation)),

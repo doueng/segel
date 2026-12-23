@@ -779,8 +779,7 @@ fn exitNow(status: u8) noreturn {
 /// The $PATH of a process that has none: Guix's system profile, then /bin and /usr/bin.
 fn defaultPath(buf: []u8) []const u8 {
     const fhs = "/bin:/usr/bin";
-    const guix = paths.run(paths.system_profile ++ "/bin") catch return fhs;
-    return std.fmt.bufPrint(buf, "{s}:" ++ fhs, .{guix}) catch fhs;
+    return std.fmt.bufPrint(buf, "{s}:" ++ fhs, .{paths.system_bin}) catch fhs;
 }
 
 /// execvp(3) in system calls: FILE as a path when it has a slash, else the
@@ -1318,7 +1317,7 @@ fn perfF(args: []Value) E!Value {
 /// The clock frame-times and perf use, in us, so tests can line them up.
 fn clockUsF(args: []Value) E!Value {
     try arity(args, 0, "clock-us");
-    return Value.makeFix(@intCast(comp_mod.nowUs()));
+    return Value.makeFix(@intCast(comp.nowUs()));
 }
 
 /// (advance-clock! ms): from the first call that clock stands still, and each
@@ -1327,7 +1326,7 @@ fn advanceClockF(args: []Value) E!Value {
     try arity(args, 1, "advance-clock!");
     if (comp.mode != .headless) return fail("advance-clock!: only with --headless", .{});
     const ms = std.math.cast(u31, try asInt(args[0], "advance-clock!")) orelse return fail("advance-clock!: ms out of range", .{});
-    comp_mod.advanceClock(ms);
+    comp.advanceClock(ms);
     return .nil;
 }
 

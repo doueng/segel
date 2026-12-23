@@ -96,8 +96,7 @@ pub fn loadDefault(alloc: std.mem.Allocator, scale: f32) ?Image {
             while (it.next()) |dir| if (loadFrom(alloc, home, dir, theme, target)) |img| return img;
         } else {
             for (default_dirs) |dir| if (loadFrom(alloc, home, dir, theme, target)) |img| return img;
-            const guix_dir = paths.run(paths.system_profile ++ "/share/icons") catch continue;
-            if (loadFrom(alloc, home, guix_dir, theme, target)) |img| return img;
+            if (loadFrom(alloc, home, paths.system_icons, theme, target)) |img| return img;
         }
     }
     return null;

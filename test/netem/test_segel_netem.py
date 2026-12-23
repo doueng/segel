@@ -23,7 +23,7 @@ import pytest
 from hegel import generators as gs
 
 from segel_netem import wire
-from segel_netem.actions import HANG_S, IPC_GARBAGE, MALFORMED, SEGEL_OPS, World, dump_case, load_case, unless_starved, wait_for
+from segel_netem.actions import HANG_S, IPC_GARBAGE, MALFORMED, SEGEL_OPS, World, dump_case, load_case, wait_for
 from segel_netem.segel import ctl
 from segel_netem.shaper import Profile
 
@@ -123,7 +123,7 @@ def play(tc, name, actions_gen, max_actions):
             tc.note(f'seed={seed} worst clean ctl {w.worst_ctl * 1000:.0f} ms; segel log tail:\n{w.segel.tail(15)}')
             w.close()
 
-    unless_starved(case)
+    case()
 
 
 # Small, quick actions: the smoke property.
@@ -184,7 +184,7 @@ def test_ipc_replies_arrive_whole(tc):
         finally:
             w.close()
 
-    unless_starved(case)
+    case()
 
 
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)
@@ -207,7 +207,7 @@ def test_ipc_serves_with_idle_peers(tc):
         finally:
             w.close()
 
-    unless_starved(case)
+    case()
 
 
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)
@@ -255,7 +255,7 @@ def test_ipc_burst_is_served(tc):
         finally:
             w.close()
 
-    unless_starved(case)
+    case()
 
 
 @hegel.test(test_cases=max(1, CASES // 2), suppress_health_check=SLOW)
@@ -288,7 +288,7 @@ def test_mass_disconnect_converges(tc):
         finally:
             w.close()
 
-    unless_starved(case)
+    case()
 
 
 @hegel.test(test_cases=max(1, CASES // 3), suppress_health_check=SLOW)
@@ -312,7 +312,7 @@ def test_no_growth_over_laps(tc):
             tc.note(f'seed={seed} lap RSS {getattr(w, "lap_rss", None)} fds {getattr(w, "lap_fds", None)}')
             w.close()
 
-    unless_starved(case)
+    case()
 
 
 # -- regressions: every past finding (repros/), replayed ----------------
@@ -333,7 +333,7 @@ def test_repro(case):
         finally:
             w.close()
 
-    unless_starved(case)
+    case()
 
 
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)

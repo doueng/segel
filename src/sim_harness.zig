@@ -1568,4 +1568,16 @@ test "T748: wrapping serialPending and dialog resize reporting across activation
         saw_320 = true;
     };
     try std.testing.expect(saw_320);
+
+    // 3. held_us is owned per Compositor (not process-global) and resets cleanly on deinit.
+    comp.advanceClock(250);
+    try std.testing.expect(comp.held_us != null);
+    const other = try alloc.create(na.Compositor);
+    defer alloc.destroy(other);
+    other.* = .{};
+    try std.testing.expect(other.held_us == null);
+    comp.deinit();
+    try std.testing.expect(comp.held_us == null);
+    // Re-init for outer defer comp.deinit() to be a safe no-op.
+    try comp.init(.sim, 1600, 1000, 1.0);
 }

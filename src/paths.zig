@@ -1,23 +1,38 @@
-//! segel's system paths, all resolved here through virke's runtime_ctx:
-//! $VIRKE_SANDBOX moves every one of them under a sandbox directory, so a test
-//! or headless segel started with it cannot reach the running system's sockets.
+//! segel's system paths.
+//!
+//! Mutable runtime sockets under `/run` resolve through virke's `runtime_ctx`
+//! into a caller-provided buffer so `$VIRKE_SANDBOX` isolates test and
+//! headless runs from live daemons without global mutable state.
+//!
+//! Immutable Guix OS profile assets (`/run/current-system/profile/...`:
+//! fonts, icons, binaries) remain unprefixed so `$VIRKE_SANDBOX` never breaks
+//! font or cursor loading.
 const std = @import("std");
 const runtime_ctx = @import("runtime_ctx");
 
-/// Guix's system profile, relative to /run (for `run`).
-pub const system_profile = "current-system/profile";
-/// The system profile's TrueType fonts, relative to /run.
-pub const system_fonts = system_profile ++ "/share/fonts/truetype";
+/// Immutable Guix system profile directories (never `$VIRKE_SANDBOX`-prefixed).
+pub const system_profile: [:0]const u8 = "/run/current-system/profile";
+pub const system_bin: [:0]const u8 = system_profile ++ "/bin";
+pub const system_icons: [:0]const u8 = system_profile ++ "/share/icons";
+pub const system_fonts: [:0]const u8 = system_profile ++ "/share/fonts";
+pub const system_fonts_truetype: [:0]const u8 = system_profile ++ "/share/fonts/truetype";
 
-/// `rel` under /run (or the sandbox's /run). An error, never a live path, when
-/// $VIRKE_SANDBOX is not a usable directory name.
-/// The result lives as long as the process, since callers keep it in configs
-/// and clients; the environment does not change, so each call writes the same bytes.
-pub fn run(comptime rel: []const u8) runtime_ctx.Error![:0]const u8 {
-    const S = struct {
-        // Names the instance: without a use of rel, all of them would share one buffer.
-        const for_rel = rel;
-        var buf: [std.posix.PATH_MAX]u8 = undefined;
-    };
-    return runtime_ctx.Ctx.fromEnv().pathZ(&S.buf, .run, S.for_rel);
+/// Resolve runtime path `rel` under `/run` (or `$VIRKE_SANDBOX/run`) into
+/// caller-owned `buf`. Returns an error, never a live path, when
+/// `$VIRKE_SANDBOX` is not a usable directory name.
+pub fn run(buf: []u8, rel: []const u8) runtime_ctx.Error![:0]const u8 {
+    return runtime_ctx.Ctx.fromEnv().pathZ(buf, .run, rel);
+}
+
+test "paths: immutable Guix profile assets stay unprefixed while runtime sockets use caller buffer" {
+    try std.testing.expectEqualStrings("/run/current-system/profile/share/fonts/truetype", system_fonts_truetype);
+    try std.testing.expectEqualStrings("/run/current-system/profile/share/icons", system_icons);
+    try std.testing.expectEqualStrings("/run/current-system/profile/bin", system_bin);
+    var b1: [std.posix.PATH_MAX]u8 = undefined;
+    var b2: [std.posix.PATH_MAX]u8 = undefined;
+    const p1 = try run(&b1, "roder.sock");
+    const p2 = try run(&b2, "biogate/sao.sock");
+    try std.testing.expect(std.mem.endsWith(u8, p1, "/run/roder.sock"));
+    try std.testing.expect(std.mem.endsWith(u8, p2, "/run/biogate/sao.sock"));
+    try std.testing.expect(p1.ptr != p2.ptr);
 }

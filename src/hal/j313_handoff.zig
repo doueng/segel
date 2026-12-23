@@ -274,10 +274,12 @@ pub const Client = struct {
 
     fn connect(self: *Client) bool {
         const addr = sockAddr(self.path) orelse return false;
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
         if (!ok(rc)) return false;
         const s: i32 = @intCast(rc);
-        if (!ok(linux.connect(s, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
+        const crc = linux.connect(s, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
+        const err = linux.errno(crc);
+        if (err != .SUCCESS and err != .INPROGRESS) {
             closeFd(s);
             return false;
         }

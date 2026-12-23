@@ -108,7 +108,8 @@ pub const SeatdClient = struct {
     }
 
     pub fn connect(sock_path_opt: ?[]const u8) !SeatdClient {
-        const path = sock_path_opt orelse sys.getenv("SEATD_SOCK") orelse try paths.run("seatd.sock");
+        var pbuf: [std.posix.PATH_MAX]u8 = undefined;
+        const path = sock_path_opt orelse sys.getenv("SEATD_SOCK") orelse try paths.run(&pbuf, "seatd.sock");
         var z: [108]u8 = @splat(0);
         if (path.len >= z.len) return error.NameTooLong;
         @memcpy(z[0..path.len], path);
@@ -688,7 +689,8 @@ pub const ElogindClient = struct {
     /// `DBUS_SYSTEM_BUS_ADDRESS`-style override `sock_path_opt`), authenticate
     /// and say Hello.
     pub fn connect(sock_path_opt: ?[]const u8) !ElogindClient {
-        const path = sock_path_opt orelse try paths.run("dbus/system_bus_socket");
+        var pbuf: [std.posix.PATH_MAX]u8 = undefined;
+        const path = sock_path_opt orelse try paths.run(&pbuf, "dbus/system_bus_socket");
         var z: [108]u8 = @splat(0);
         if (path.len >= z.len) return error.NameTooLong;
         @memcpy(z[0..path.len], path);

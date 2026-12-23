@@ -45,20 +45,6 @@ class TooSlow(InvariantBroken):
     """segel answered, but later than it promises."""
 
 
-def unless_starved(play, tries=3):
-    """Run play(), a whole case in a fresh World. Another process hogging the
-    CPU makes segel late as well as a bug does, but a case's actions and seed
-    make a bug late every time: a TooSlow case fails only when it is too slow
-    on each of its tries. Every other broken invariant fails at once."""
-    for i in range(tries):
-        try:
-            return play()
-        except TooSlow as e:
-            if i == tries - 1:
-                raise
-            print(f'too slow, try {i + 1} of {tries}: {e}', flush=True)
-
-
 def read_to_eof(s, timeout):
     """Bytes read from s until EOF or timeout seconds in all, and whether
     EOF came."""

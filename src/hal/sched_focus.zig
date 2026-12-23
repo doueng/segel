@@ -62,8 +62,11 @@ pub const SchedFocus = struct {
     /// focus_map's fd, handed over by j313-schedd's map socket. The daemon's
     /// connection closing is how a respawn shows, so no pin path or inode is
     /// compared (a re-pinned map can reuse the old inode number).
-    /// The empty path names no daemon; live() sets the real one.
-    maps: handoff.Client = .{ .path = "", .want = handoff.Slot.focus_map.bit() },
+    /// Non-blocking (`wait_ms = 0`): never stall the 120 Hz render thread.
+    /// The empty path names no daemon; live() sets the real one into `path_buf`.
+    path_buf: [std.posix.PATH_MAX]u8 = @splat(0),
+    has_path_buf: bool = false,
+    maps: handoff.Client = .{ .path = "", .want = handoff.Slot.focus_map.bit(), .wait_ms = 0 },
     ptr: ?*volatile FocusMap = null,
     compositor_tgid: u32 = 0,
     focused_tgid: u32 = 0,
@@ -77,14 +80,29 @@ pub const SchedFocus = struct {
     /// path cannot be resolved.
     pub fn live() SchedFocus {
         var self: SchedFocus = .{};
-        if (paths.run(handoff.socket_run_path)) |path| self.maps.path = path else |_| self.disabled = true;
+        if (paths.run(&self.path_buf, handoff.socket_run_path)) |_| {
+            self.has_path_buf = true;
+        } else |_| {
+            self.disabled = true;
+        }
         return self;
     }
 
-    /// One poll(0) a frame while attached; a connect at most every probe
-    /// interval while j313-schedd is down.
+    /// Drive a pending non-blocking handshake or disconnect wakeup from epoll,
+    /// republishing the current focus if a new generation just attached.
+    pub fn poll(self: *SchedFocus) void {
+        if (self.disabled) return;
+        const had_ptr = self.ptr != null;
+        const now = monoNs();
+        self.ensureMapped(now);
+        if (!had_ptr and self.ptr != null) self.publishCurrent(now);
+    }
+
+    /// One poll(0) a frame while attached; a non-blocking connect at most every
+    /// probe interval while j313-schedd is down.
     fn ensureMapped(self: *SchedFocus, now_ns: u64) void {
         if (self.disabled) return;
+        if (self.has_path_buf) self.maps.path = @ptrCast(&self.path_buf);
         if (self.compositor_tgid == 0) {
             const p = linux.getpid();
             if (p > 0) self.compositor_tgid = @intCast(p);
@@ -104,6 +122,21 @@ pub const SchedFocus = struct {
                 self.ptr = @ptrFromInt(mrc);
             },
         }
+    }
+
+    fn publishCurrent(self: *SchedFocus, now: u64) void {
+        const ptr = self.ptr orelse return;
+        const eff_refresh = @max(self.last_refresh_mhz, 60000);
+        const period_ns: u64 = 1_000_000_000_000 / @as(u64, eff_refresh);
+        ptr.publish(.{
+            .compositor_tgid = self.compositor_tgid,
+            .focused_tgid = self.focused_tgid,
+            .focused_aux_tgid = self.focused_aux_tgid,
+            .frame_start_ns = now,
+            .next_vblank_ns = now + period_ns,
+            .refresh_mhz = eff_refresh,
+            .flags = self.last_flags,
+        });
     }
 
     pub fn setFocus(self: *SchedFocus, tgid: u32, aux_tgid: u32) void {
@@ -181,6 +214,10 @@ test "FocusMap ABI layout and seqlock publish" {
     try t.expectEqual(@as(u32, 999), page.focused_tgid);
     try t.expectEqual(@as(u64, 26_666_666), page.next_vblank_ns);
     try t.expectEqual(focus_flag_animating, page.flags);
+
+    // SchedFocus must never stall the render thread with a blocking wait_ms.
+    const sf_default: SchedFocus = .{};
+    try t.expectEqual(@as(i32, 0), sf_default.maps.wait_ms);
 }
 
 // Map-following DST against a real handoff socket and real files.

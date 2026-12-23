@@ -20,12 +20,12 @@ pub const SaoState = core.SaoState;
 /// hands its one SAO slot, with the trust phrase and every prompt, to the first
 /// live peer, so a test segel on that path whenever the session segel restarts
 /// would keep the user's prompts where nobody sees them.
-pub fn socketPath(mode: types.BackendMode, greeter: bool, env: ?[]const u8) ?[]const u8 {
+pub fn socketPath(buf: []u8, mode: types.BackendMode, greeter: bool, env: ?[]const u8) ?[]const u8 {
     if (greeter) return null;
     if (env) |path| return path;
     // Exhaustive, so a new mode must decide whether it is the user's session.
     return switch (mode) {
-        .auto => paths.run("biogate/sao.sock") catch null,
+        .auto => paths.run(buf, "biogate/sao.sock") catch null,
         .headless, .sim => null,
     };
 }
@@ -33,9 +33,10 @@ pub fn socketPath(mode: types.BackendMode, greeter: bool, env: ?[]const u8) ?[]c
 test "regression: a headless or sim segel with no SEGEL_SAO_SOCKET stays off the live SAO socket" {
     // Workers' headless segels used to fall back to /run/biogate/sao.sock and took the
     // user's Touch ID prompts from the session segel every few seconds.
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
     for (std.enums.values(types.BackendMode)) |mode| {
         if (mode == .auto) continue;
-        try std.testing.expect(socketPath(mode, false, null) == null);
+        try std.testing.expect(socketPath(&buf, mode, false, null) == null);
     }
 }
 

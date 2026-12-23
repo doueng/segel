@@ -3857,8 +3857,8 @@ test "font fallback scan finds a face for a glyph the primary font lacks in syml
     const scan = @import("render/font_scan.zig");
     const paths = @import("paths.zig");
     // Guix profiles expose fonts only as symlinks into /gnu/store; the scanner must follow them.
-    const dir = try paths.run(paths.system_fonts);
-    const probe = try paths.run(paths.system_fonts ++ "/DejaVuSansMono.ttf");
+    const dir = paths.system_fonts_truetype;
+    const probe = paths.system_fonts_truetype ++ "/DejaVuSansMono.ttf";
     const pf = scan.loadFontFile(probe) orelse return; // host without DejaVu: nothing to check
     defer scan.destroy(pf);
     if (!pf.hasChar(0x25D0)) return;
@@ -3874,7 +3874,7 @@ test "Pure Zig/Malm TrueType rasterizer, GSUB emoji shaper, and CBDT PNG colour 
     const gpa = std.testing.allocator;
 
     // Test real JetBrainsMono-Regular.ttf if present on host
-    if (sys.open(try paths.run(paths.system_fonts ++ "/JetBrainsMono-Regular.ttf"), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
+    if (sys.open(paths.system_fonts_truetype ++ "/JetBrainsMono-Regular.ttf", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
         defer sys.close(fd);
         const st = try sys.fstat(fd);
         const bytes = try gpa.alloc(u8, @intCast(st.size));
@@ -3901,7 +3901,7 @@ test "Pure Zig/Malm TrueType rasterizer, GSUB emoji shaper, and CBDT PNG colour 
     } else |_| {}
 
     // Test real NotoColorEmoji.ttf GSUB ZWJ/flag/keycap shaping + CBDT PNG decode
-    if (sys.open(try paths.run(paths.system_fonts ++ "/NotoColorEmoji.ttf"), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
+    if (sys.open(paths.system_fonts_truetype ++ "/NotoColorEmoji.ttf", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
         defer sys.close(fd);
         const st = try sys.fstat(fd);
         const bytes = try gpa.alloc(u8, @intCast(st.size));
@@ -10849,4 +10849,8 @@ test "wl_server: batched syncKeyboardClaims, nested grabbing popup surface-first
         try std.testing.expect(WlT.find(msgs[0..n2], 5, 2) != null);
         try std.testing.expect(WlT.find(msgs[0..n2], 6, 2) != null);
     }
+}
+
+comptime {
+    _ = @import("paths.zig");
 }

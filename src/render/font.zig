@@ -347,13 +347,11 @@ pub const FontAtlas = struct {
     }
 
     fn openFirstFontStrict(candidates: Candidates) ?*ttf.FontFace {
-        if (paths.run(paths.system_fonts)) |dir| {
-            for (candidates.guix) |name| {
-                var buf: [std.posix.PATH_MAX]u8 = undefined;
-                const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch continue;
-                if (loadFontFile(path)) |f| return f;
-            }
-        } else |_| {}
+        for (candidates.guix) |name| {
+            var buf: [std.posix.PATH_MAX]u8 = undefined;
+            const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ paths.system_fonts_truetype, name }) catch continue;
+            if (loadFontFile(path)) |f| return f;
+        }
         for (candidates.fhs) |path| {
             if (loadFontFile(path)) |f| return f;
         }

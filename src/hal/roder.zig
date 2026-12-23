@@ -18,10 +18,10 @@ pub fn pathSlice(self: *const RoderClient) []const u8 {
 /// segel push its own focus into the user's roder, which remaps keys per app:
 /// a test's Kaj or Ghostty window made Cmd+W in the user's Chrome the
 /// terminal's Ctrl+Shift+W, closing the window (T624).
-pub fn socketPath(mode: types.BackendMode, env: ?[]const u8, outer_wayland: bool) []const u8 {
+pub fn socketPath(buf: []u8, mode: types.BackendMode, env: ?[]const u8, outer_wayland: bool) []const u8 {
     if (env) |path| return path;
     return switch (mode) {
-        .auto => if (outer_wayland) "" else paths.run("roder.sock") catch "",
+        .auto => if (outer_wayland) "" else paths.run(buf, "roder.sock") catch "",
         .headless, .sim => "",
     };
 }
@@ -32,8 +32,10 @@ test "socketPath: only the login session falls back to /run/roder.sock" {
     for ([_]types.BackendMode{ .auto, .headless, .sim }) |mode| {
         for ([_]?[]const u8{ null, "/tmp/x/roder.sock" }) |env| {
             for ([_]bool{ false, true }) |outer| {
-                const got = socketPath(mode, env, outer);
-                const want: []const u8 = if (env) |e| e else if (mode == .auto and !outer) try paths.run("roder.sock") else "";
+                var got_buf: [std.posix.PATH_MAX]u8 = undefined;
+                var want_buf: [std.posix.PATH_MAX]u8 = undefined;
+                const got = socketPath(&got_buf, mode, env, outer);
+                const want: []const u8 = if (env) |e| e else if (mode == .auto and !outer) try paths.run(&want_buf, "roder.sock") else "";
                 try std.testing.expectEqualStrings(want, got);
             }
         }
