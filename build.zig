@@ -326,14 +326,20 @@ pub fn build(b: *std.Build) void {
 }
 
 /// Gives `mod`, whose "sys" import is already set, virke's malm_rt (the
-/// generated Malm modules' runtime) and runtime_ctx (src/paths.zig).
+/// generated Malm modules' runtime), runtime_ctx (src/paths.zig), and
+/// j313_handoff (src/hal/sched_focus.zig).
 /// runtime_ctx is built on that same sys, because snabb brings its own
 /// instance and one binary cannot hold sys twice.
 fn addVirkeShared(b: *std.Build, mod: *std.Build.Module, virke: *std.Build.Dependency) void {
     mod.addImport("malm_rt", virke.module("malm_rt"));
-    mod.addImport("runtime_ctx", b.createModule(.{
+    const rctx = b.createModule(.{
         .root_source_file = virke.path("src/runtime_ctx.zig"),
         .imports = &.{.{ .name = "sys", .module = mod.import_table.get("sys").? }},
+    });
+    mod.addImport("runtime_ctx", rctx);
+    mod.addImport("j313_handoff", b.createModule(.{
+        .root_source_file = virke.path("src/j313_handoff.zig"),
+        .imports = &.{.{ .name = "runtime_ctx", .module = rctx }},
     }));
 }
 

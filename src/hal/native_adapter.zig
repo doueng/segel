@@ -492,7 +492,7 @@ pub const Compositor = struct {
     fn schedFocusWatch(self: *Compositor) void {
         const ep = self.nc.epoll_fd;
         if (ep < 0) return;
-        const want = self.sched_focus.maps.conn;
+        const want = self.sched_focus.maps.fd();
         if (want == self.sched_focus_fd) return;
         if (self.sched_focus_fd >= 0) _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, self.sched_focus_fd, null);
         self.sched_focus_fd = -1;
@@ -503,7 +503,7 @@ pub const Compositor = struct {
         const pid = self.nc.wl.focusedClientPid();
         if (pid != self.sched_focus.focused_tgid) {
             self.sched_focus.setFocus(pid, 0);
-        } else if (self.sched_focus.maps.conn >= 0) {
+        } else if (self.sched_focus.maps.fd() >= 0) {
             self.sched_focus.poll();
         }
         self.schedFocusWatch();

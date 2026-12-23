@@ -2,10 +2,9 @@
 //!
 //! Writes segel's compositor PID, focused Wayland client PID, and vblank
 //! deadline into j313-schedd's focus_map via 3 atomic stores (~15 ns) on the
-//! 60/120 Hz render thread, plus one poll(0) on the daemon's map socket.
-//! Degrades to a no-op if j313-schedd is not running and attaches when it
-//! starts. j313_handoff.zig is a byte-identical copy of the guix repo's
-//! desktop/build/j313-sched/src/handoff.zig (its checks.edn compares them).
+//! 60/120 Hz render thread, watching the daemon's map socket via virke's
+//! non-blocking `j313_handoff` module. Degrades to a no-op if j313-schedd is
+//! not running and attaches when it starts.
 const std = @import("std");
 const linux = std.os.linux;
 
@@ -49,8 +48,8 @@ comptime {
     if (@offsetOf(FocusMap, "next_vblank_ns") != 24) @compileError("FocusMap.next_vblank_ns offset mismatch");
 }
 
-const handoff = @import("j313_handoff.zig");
-const paths = @import("../paths.zig");
+const handoff = @import("j313_handoff");
+const runtime_ctx = @import("runtime_ctx");
 
 fn monoNs() u64 {
     var ts: linux.timespec = undefined;
@@ -63,10 +62,7 @@ pub const SchedFocus = struct {
     /// connection closing is how a respawn shows, so no pin path or inode is
     /// compared (a re-pinned map can reuse the old inode number).
     /// Non-blocking (`wait_ms = 0`): never stall the 120 Hz render thread.
-    /// The empty path names no daemon; live() sets the real one into `path_buf`.
-    path_buf: [std.posix.PATH_MAX]u8 = @splat(0),
-    has_path_buf: bool = false,
-    maps: handoff.Client = .{ .path = "", .want = handoff.Slot.focus_map.bit(), .wait_ms = 0 },
+    maps: handoff.Client = .{ .want = handoff.Slot.focus_map.bit(), .wait_ms = 0 },
     ptr: ?*volatile FocusMap = null,
     compositor_tgid: u32 = 0,
     focused_tgid: u32 = 0,
@@ -80,8 +76,8 @@ pub const SchedFocus = struct {
     /// path cannot be resolved.
     pub fn live() SchedFocus {
         var self: SchedFocus = .{};
-        if (paths.run(&self.path_buf, handoff.socket_run_path)) |_| {
-            self.has_path_buf = true;
+        if (handoff.Client.initCtx(runtime_ctx.Ctx.fromEnv(), handoff.Slot.focus_map.bit())) |client| {
+            self.maps = client;
         } else |_| {
             self.disabled = true;
         }
@@ -98,11 +94,10 @@ pub const SchedFocus = struct {
         if (!had_ptr and self.ptr != null) self.publishCurrent(now);
     }
 
-    /// One poll(0) a frame while attached; a non-blocking connect at most every
-    /// probe interval while j313-schedd is down.
+    /// Advances the non-blocking handoff client; steady-state epoll wakeups
+    /// call poll() only when the socket becomes readable/closed.
     fn ensureMapped(self: *SchedFocus, now_ns: u64) void {
         if (self.disabled) return;
-        if (self.has_path_buf) self.maps.path = @ptrCast(&self.path_buf);
         if (self.compositor_tgid == 0) {
             const p = linux.getpid();
             if (p > 0) self.compositor_tgid = @intCast(p);
@@ -116,7 +111,7 @@ pub const SchedFocus = struct {
             .attached, .new_generation => {
                 self.unmap();
                 const prot: u32 = 0x1 | 0x2; // PROT_READ | PROT_WRITE
-                const mrc = linux.mmap(null, page_size, @bitCast(prot), .{ .TYPE = .SHARED }, self.maps.fd(.focus_map), 0);
+                const mrc = linux.mmap(null, page_size, @bitCast(prot), .{ .TYPE = .SHARED }, self.maps.mapFd(.focus_map), 0);
                 // Not mappable: drop the fds and try again after a probe interval.
                 if (linux.errno(mrc) != .SUCCESS) return self.maps.reset();
                 self.ptr = @ptrFromInt(mrc);
@@ -228,7 +223,88 @@ test "FocusMap ABI layout and seqlock publish" {
 // probe interval.
 test "focus_map writes follow j313-schedd respawns and republish the focus (seeded DST on a real handoff socket)" {
     const t = std.testing;
-    const Fake = handoff.testing.FakeDaemon;
+    const marker_off: u64 = 8192;
+    const Fake = struct {
+        const Self = @This();
+        dir: [96:0]u8 = @splat(0),
+        sock: [128:0]u8 = @splat(0),
+        paths: [handoff.slot_count][128:0]u8 = @splat(@splat(0)),
+        fds: [handoff.slot_count]i32 = @splat(-1),
+        server: ?handoff.Server = null,
+        generation: u64 = 0,
+
+        fn init(self: *Self, tag: []const u8, seed: u64) !void {
+            const d = try std.fmt.bufPrintSentinel(&self.dir, "/tmp/{s}-{d}-{d}", .{ tag, linux.getpid(), seed }, 0);
+            _ = linux.mkdir(d, 0o700);
+            _ = try std.fmt.bufPrintSentinel(&self.sock, "{s}/maps.sock", .{d}, 0);
+            for (&self.paths, 0..) |*p, i| _ = try std.fmt.bufPrintSentinel(p, "{s}/map{d}", .{ d, i }, 0);
+        }
+        fn up(self: *const Self) bool {
+            return self.server != null;
+        }
+        fn ino(path: [*:0]const u8) ?u64 {
+            var st: linux.Statx = undefined;
+            if (!handoff.ok(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &st))) return null;
+            return st.ino;
+        }
+        fn startFresh(self: *Self) void {
+            for (&self.paths) |*p| {
+                _ = linux.unlink(p);
+                const rc = linux.open(p, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+                if (!handoff.ok(rc)) @panic("create stand-in map");
+                _ = linux.ftruncate(@intCast(rc), page_size);
+                handoff.closeFd(@intCast(rc));
+            }
+            self.launch();
+        }
+        fn startSameIdentity(self: *Self) void {
+            if (ino(&self.paths[0]) == null) return self.startFresh();
+            self.launch();
+        }
+        fn launch(self: *Self) void {
+            self.generation += 1;
+            for (&self.paths, &self.fds) |*p, *f| {
+                const rc = linux.open(p, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+                if (!handoff.ok(rc)) @panic("open stand-in map");
+                f.* = @intCast(rc);
+                const g = self.generation;
+                _ = linux.pwrite(f.*, std.mem.asBytes(&g), 8, marker_off);
+            }
+            self.server = .{
+                .generation = self.generation,
+                .fds = self.fds,
+                .user_uid = linux.getuid(),
+                .user_grant = handoff.all_slots,
+                .path = &self.sock,
+            };
+            self.server.?.start() catch @panic("fake daemon listen");
+        }
+        fn stop(self: *Self, crash: bool) void {
+            if (self.server) |*s| {
+                if (crash) {
+                    for (&s.conns) |c| handoff.closeFd(c);
+                    handoff.closeFd(s.listen_fd);
+                } else s.stop();
+            }
+            self.server = null;
+            for (&self.fds) |*f| {
+                handoff.closeFd(f.*);
+                f.* = -1;
+            }
+        }
+        fn pump(self: *Self) void {
+            if (self.server) |*s| s.pump();
+        }
+        fn liveFd(self: *const Self, slot: handoff.Slot) i32 {
+            return self.fds[@intFromEnum(slot)];
+        }
+        fn deinit(self: *Self) void {
+            self.stop(false);
+            for (&self.paths) |*p| _ = linux.unlink(p);
+            _ = linux.unlink(&self.sock);
+            _ = linux.rmdir(&self.dir);
+        }
+    };
     const pid: u32 = @intCast(linux.getpid());
     var reach_respawn_followed: usize = 0;
     var reach_same_identity_followed: usize = 0;
@@ -286,7 +362,7 @@ test "focus_map writes follow j313-schedd respawns and republish the focus (seed
                         try t.expectEqual(d.generation, sf.maps.generation);
                         const page: [*]const volatile u8 = @ptrCast(p);
                         var g: u64 = 0;
-                        for (std.mem.asBytes(&g), 0..) |*b, i| b.* = page[handoff.testing.marker_off + i];
+                        for (std.mem.asBytes(&g), 0..) |*b, i| b.* = page[marker_off + i];
                         try t.expectEqual(d.generation, g);
                         // Republish: the live map holds the whole focus state.
                         var bytes: [@sizeOf(FocusMap)]u8 = undefined;
