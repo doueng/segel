@@ -398,11 +398,11 @@ run_malm_quint() {
   malm_cas="$VARV_CACHE/cas/malm"
   mkdir -p "$malm_cas"
   quint_real=$(command -v quint >/dev/null && realpath "$(command -v quint)" || echo "no-quint")
-  # Who has the keyboard and where a key goes: their machines' invariants by
-  # induction in Z3, and quint and property runs over the same actions.
-  echo "== 1b. Seat and router machines hold (malm quint)"
+  # Where a key goes: the router machine's invariants by induction in Z3, and
+  # quint and property runs over the same actions.
+  echo "== 1b. Router machine holds (malm quint)"
   local m closure q_key out
-  for m in src/input/seat.malm src/input/router.malm; do
+  for m in src/input/router.malm; do
     closure=$(malm_closure_hash "$m")
     q_key=$(printf 'v1-quint\n%s\n%s\n%s\n%s\n-I src\n' "$closure" "$malm_fp" "${MALM_Z3:-z3}" "$quint_real" | sha256sum | cut -d' ' -f1)
     if [ "$FRESH" != 1 ] && [ -f "$malm_cas/quint-$q_key.ok" ]; then

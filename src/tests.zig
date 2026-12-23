@@ -10732,3 +10732,121 @@ test "wl_server: cleanupClient frees surfaces via commit_hook and closes cross-c
         try std.testing.expectEqual(@as(u64, 10), pool.surfaces[0].win_id);
     }
 }
+
+comptime {
+    _ = @import("input/seat.zig");
+}
+
+test "wl_server: batched syncKeyboardClaims, nested grabbing popup surface-first destroy, and multi-wl_keyboard" {
+    const wl_server = @import("native/wl_server.zig");
+    var msgs: [64]WlT.Msg = undefined;
+
+    // 1. Batched syncKeyboardClaims emits at most ONE leave + ONE enter when multiple claims change.
+    {
+        var t = try WlT.init();
+        defer t.deinit();
+        const a = try t.connect();
+        const b = try t.connect();
+        t.bind(a, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.bind(a, wl_server.GlobalId.seat, "wl_seat", 5, 4);
+        t.req(a, 4, 1, &.{5}); // wl_keyboard(5)
+        t.req(a, 3, 0, &.{10}); // surface(10)
+        t.req(a, 3, 0, &.{11}); // surface(11)
+        t.bind(b, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.bind(b, wl_server.GlobalId.seat, "wl_seat", 5, 4);
+        t.req(b, 4, 1, &.{5}); // wl_keyboard(5)
+        t.req(b, 3, 0, &.{20}); // surface(20)
+        t.step();
+        const ha10 = t.srv.surfaceOf(t.cis[a], 10) orelse return error.NoSurface;
+        const ha11 = t.srv.surfaceOf(t.cis[a], 11) orelse return error.NoSurface;
+        const hb20 = t.srv.surfaceOf(t.cis[b], 20) orelse return error.NoSurface;
+        // Start with exclusive = ha10, on_demand = ha11, window = hb20.
+        t.srv.syncKeyboardClaims(ha10, ha11, hb20);
+        _ = t.drain(a, &msgs);
+        _ = t.drain(b, &msgs);
+        // Drop exclusive AND on_demand while switching window -> single leave on A, single enter on B (no intermediate enter on ha11!).
+        t.srv.syncKeyboardClaims(null, null, hb20);
+        const na = t.drain(a, &msgs);
+        var a_enters: usize = 0;
+        var a_leaves: usize = 0;
+        for (msgs[0..na]) |m| if (m.obj == 5) {
+            if (m.op == 1) a_enters += 1;
+            if (m.op == 2) a_leaves += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 0), a_enters);
+        try std.testing.expectEqual(@as(usize, 1), a_leaves);
+        const nb = t.drain(b, &msgs);
+        var b_enters: usize = 0;
+        for (msgs[0..nb]) |m| if (m.obj == 5 and m.op == 1) {
+            b_enters += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 1), b_enters);
+    }
+
+    // 2. Nested grabbing popup destroyed surface-first hands keyboard back to parent grabbing popup.
+    {
+        var t = try WlT.init();
+        defer t.deinit();
+        const a = try t.connect();
+        t.toplevel(a, 10);
+        t.bind(a, wl_server.GlobalId.seat, "wl_seat", 5, 6);
+        t.req(a, 6, 1, &.{7}); // wl_keyboard(7)
+        // Parent grabbing popup P1 (surface 20, xdg_surface 21, xdg_popup 22).
+        t.req(a, 4, 1, &.{30}); // create_positioner(30)
+        t.req(a, 30, 1, &.{ 100, 100 }); // set_size
+        t.req(a, 30, 2, &.{ 0, 0, 10, 10 }); // set_anchor_rect
+        t.req(a, 3, 0, &.{20}); // surface(20)
+        t.req(a, 4, 2, &.{ 21, 20 }); // xdg_surface(21)
+        t.req(a, 21, 2, &.{ 22, 11, 30 }); // get_popup(22, parent=11, pos=30)
+        // Child grabbing popup P2 (surface 40, xdg_surface 41, xdg_popup 42) parented to P1 (21).
+        t.req(a, 3, 0, &.{40}); // surface(40)
+        t.req(a, 4, 2, &.{ 41, 40 }); // xdg_surface(41)
+        t.req(a, 41, 2, &.{ 42, 21, 30 }); // get_popup(42, parent=21, pos=30)
+        t.step();
+        const win_h = t.srv.surfaceOf(t.cis[a], 10) orelse return error.NoSurface;
+        const p1_h = t.srv.surfaceOf(t.cis[a], 20) orelse return error.NoSurface;
+        const p2_h = t.srv.surfaceOf(t.cis[a], 40) orelse return error.NoSurface;
+        t.srv.claimKeyboard(.window, win_h);
+        // Grab P1, then grab P2.
+        t.req(a, 22, 1, &.{ 6, 1 });
+        t.req(a, 42, 1, &.{ 6, 2 });
+        t.step();
+        try std.testing.expect(wl_server.SurfaceHandle.eql(t.srv.keyboardFocus(), p2_h));
+        _ = t.drain(a, &msgs);
+        // Destroy P2's wl_surface BEFORE P2's xdg_popup!
+        t.req(a, 40, 0, &.{}); // wl_surface.destroy(40)
+        t.step();
+        try std.testing.expect(wl_server.SurfaceHandle.eql(t.srv.keyboardFocus(), p1_h));
+        const n = t.drain(a, &msgs);
+        const ent = WlT.find(msgs[0..n], 7, 1) orelse return error.NoEnterForParentPopup;
+        try std.testing.expectEqual(@as(u32, 20), WlT.u32At(ent, 1));
+    }
+
+    // 3. Multi-wl_keyboard client: secondary wl_keyboard receives enter (+ modifiers) without
+    //    re-entering primary, and subsequent leave goes to both.
+    {
+        var t = try WlT.init();
+        defer t.deinit();
+        const a = try t.connect();
+        t.bind(a, wl_server.GlobalId.compositor, "wl_compositor", 4, 3);
+        t.bind(a, wl_server.GlobalId.seat, "wl_seat", 5, 4);
+        t.req(a, 4, 1, &.{5}); // primary wl_keyboard(5)
+        t.req(a, 3, 0, &.{10}); // surface(10)
+        t.step();
+        const h10 = t.srv.surfaceOf(t.cis[a], 10) orelse return error.NoSurface;
+        t.srv.claimKeyboard(.window, h10);
+        _ = t.drain(a, &msgs);
+        // Bind secondary wl_keyboard(6) while surface 10 already has keyboard focus.
+        t.req(a, 4, 1, &.{6});
+        t.step();
+        const n1 = t.drain(a, &msgs);
+        try std.testing.expect(WlT.find(msgs[0..n1], 6, 1) != null); // secondary got enter
+        try std.testing.expect(WlT.find(msgs[0..n1], 6, 4) != null); // secondary got modifiers
+        try std.testing.expect(WlT.find(msgs[0..n1], 5, 1) == null); // primary did NOT get duplicate enter
+        // Leave goes to BOTH wl_keyboard objects.
+        t.srv.claimKeyboard(.window, null);
+        const n2 = t.drain(a, &msgs);
+        try std.testing.expect(WlT.find(msgs[0..n2], 5, 2) != null);
+        try std.testing.expect(WlT.find(msgs[0..n2], 6, 2) != null);
+    }
+}

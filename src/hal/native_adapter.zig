@@ -921,14 +921,16 @@ pub const Compositor = struct {
     }
 
     /// What layer surfaces and the focused window claim of the keyboard, to
-    /// the seat (input/seat.malm), which decides who has it.
+    /// the seat (input/seat.zig), which decides who has it in one atomic batch.
     fn syncKeyboard(self: *Compositor) void {
         const wl = &self.nc.wl;
         const click = wl.layer(self.kb_layer_click);
-        wl.claimKeyboard(.exclusive, self.exclusiveLayer());
-        wl.claimKeyboard(.on_demand, if (click) |ls| if (ls.keyboard_interactivity == 2) wl.surfaceHandle(ls.surface_idx) else null else null);
         const w = self.getWindowById(self.focused_win_id);
-        wl.claimKeyboard(.window, if (w) |win| self.surfaceHandle(win) else null);
+        wl.syncKeyboardClaims(
+            self.exclusiveLayer(),
+            if (click) |ls| if (ls.keyboard_interactivity == 2) wl.surfaceHandle(ls.surface_idx) else null else null,
+            if (w) |win| self.surfaceHandle(win) else null,
+        );
         self.publishFocus(w);
     }
 
@@ -1751,8 +1753,6 @@ pub const Compositor = struct {
         if (active == self.roder_ungrabbed) return;
         self.roder_ungrabbed = active;
         self.roder.setGrab(!active);
-        // With nobody focused no focus moved, and no release hook ran.
-        if (active) self.endHolds();
         self.flushClients();
     }
 
@@ -1780,7 +1780,7 @@ pub const Compositor = struct {
     fn dispatchKeyDecision(self: *Compositor, mods: u8, keycode: u32, pressed: bool, is_repeat: bool, time_ms: u32, keysym: u32, codepoint: u32) bool {
         const rmods = mods & (router_mod.Mod.shift | router_mod.Mod.ctrl | router_mod.Mod.alt | router_mod.Mod.super);
         self.nc.wl.syncShortcutsInhibit();
-        self.router.overlay_grab = self.nc.wl.seat.overlay;
+        std.debug.assert(self.router.overlay_grab == self.nc.wl.seat.overlay);
         const decision = if (self.nc.wl.shortcutsInhibited())
             self.router.processInhibited(rmods, keycode, pressed)
         else
@@ -1841,6 +1841,7 @@ pub const Compositor = struct {
     /// A palette, window hints or HUD takes the keys (or stops).
     pub fn setOverlayGrab(self: *Compositor, on: bool) void {
         self.nc.wl.setOverlay(on);
+        self.router.overlay_grab = self.nc.wl.seat.overlay;
     }
 
     pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {

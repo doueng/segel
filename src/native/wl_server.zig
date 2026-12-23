@@ -15,7 +15,7 @@ const evdev = @import("../input/evdev.zig");
 const keymap = @import("../input/keymap_malm.zig");
 const xkb_text = @import("xkb_text.zig");
 const presence = @import("../hal/presence.zig");
-const seat_mod = @import("../input/seat_malm.zig");
+const seat_mod = @import("../input/seat.zig");
 const event_since = @import("wl_event_since.zig");
 
 pub const MAX_CLIENTS = 32;
@@ -2069,6 +2069,16 @@ pub const NativeWaylandServer = struct {
         self.moveFocus(self.seat.claim(level, SurfaceHandle.bits(h)));
     }
 
+    /// Update exclusive layer, on-demand layer, and window claims in one atomic
+    /// transition (at most one `wl_keyboard.leave` and one `wl_keyboard.enter`).
+    pub fn syncKeyboardClaims(self: *NativeWaylandServer, exclusive: ?SurfaceHandle, on_demand: ?SurfaceHandle, window: ?SurfaceHandle) void {
+        self.moveFocus(self.seat.syncClaims(
+            SurfaceHandle.bits(exclusive),
+            SurfaceHandle.bits(on_demand),
+            SurfaceHandle.bits(window),
+        ));
+    }
+
     /// `h` lost the role it claimed the keyboard by.
     fn forgetClaims(self: *NativeWaylandServer, h: ?SurfaceHandle) void {
         self.moveFocus(self.seat.forget(SurfaceHandle.bits(h)));
@@ -2095,14 +2105,22 @@ pub const NativeWaylandServer = struct {
         if (self.surface(@as(SurfaceHandle, @bitCast(t.enter)))) |s| self.emitKeyboardEnter(s.client_idx, s.obj_id);
     }
 
-    /// Withdraw the claims of freed surfaces, highest first, so that the
-    /// focus moves at most once to a live one.
+    /// Withdraw the claims of freed surfaces and refresh the lock surface
+    /// atomically in one transition. If a dead grabbing popup is replaced by
+    /// `popup_fallback`, hand the popup claim to it in the same batch.
     fn dropDeadClaims(self: *NativeWaylandServer) void {
+        self.dropDeadClaimsWithPopup(null, false);
+    }
+
+    fn dropDeadClaimsWithPopup(self: *NativeWaylandServer, popup_fallback: ?SurfaceHandle, replace_popup: bool) void {
+        var b = self.seat.beginBatch();
         for ([_]u64{ self.seat.lock_surface, self.seat.popup, self.seat.exclusive, self.seat.on_demand, self.seat.window }) |c| {
             const h: SurfaceHandle = @bitCast(c);
-            if (c != 0 and self.surface(h) == null) self.forgetClaims(h);
+            if (c != 0 and self.surface(h) == null) b.clearSurface(c);
         }
-        self.claimLockSurface();
+        if (replace_popup) b.setClaim(.popup, SurfaceHandle.bits(popup_fallback));
+        b.setClaim(.lock, SurfaceHandle.bits(if (self.lockSurfaceIdx()) |si| self.surfaceHandle(si) else null));
+        self.moveFocus(b.commit());
     }
 
     fn claimLockSurface(self: *NativeWaylandServer) void {
@@ -2759,16 +2777,28 @@ pub const NativeWaylandServer = struct {
         self.popup_gen +%= 1;
     }
 
+    /// Nearest live, undismissed grabbing popup at or above `start_surface_idx`.
+    fn parentGrabbingPopup(self: *const NativeWaylandServer, start_surface_idx: u16) ?SurfaceHandle {
+        var cur = start_surface_idx;
+        var depth: u8 = 0;
+        while (depth < 16) : (depth += 1) {
+            const pi = self.popupOfSurface(cur) orelse return null;
+            const o = self.popups[pi];
+            if (o.grabbed and !o.done_sent) {
+                if (self.surfaceHandle(o.surface_idx)) |h| return h;
+            }
+            cur = o.parent_surface_idx;
+        }
+        return null;
+    }
+
     /// Popup `pp`'s grab is over (dismissed or destroyed): the grab it was
     /// nested in, if any, holds the keyboard again.
     fn popupLetsGo(self: *NativeWaylandServer, pp: XdgPopup) void {
+        if (!pp.grabbed) return;
         const h = self.surfaceHandle(pp.surface_idx) orelse return;
-        if (!pp.grabbed or self.seat.popup != SurfaceHandle.bits(h)) return;
-        const under: ?SurfaceHandle = if (self.popupOfSurface(pp.parent_surface_idx)) |pi| blk: {
-            const o = self.popups[pi];
-            break :blk if (o.grabbed and !o.done_sent) self.surfaceHandle(o.surface_idx) else null;
-        } else null;
-        self.claimKeyboard(.popup, under);
+        if (self.seat.popup != SurfaceHandle.bits(h)) return;
+        self.claimKeyboard(.popup, self.parentGrabbingPopup(pp.parent_surface_idx));
     }
 
     /// xdg_popup.grab: the popup takes the keyboard from its client's surface.
@@ -2852,25 +2882,48 @@ pub const NativeWaylandServer = struct {
 
     /// wl_keyboard.enter and the modifiers that must follow it. A client
     /// without a keyboard hears them when it makes one (get_keyboard).
-    fn emitKeyboardEnter(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32) void {
-        const cl = &self.clients[ci];
-        const kbd_id = cl.findFirstObjOfKind(.keyboard) orelse return;
+    fn emitKeyboardEnterObj(self: *NativeWaylandServer, cl: *Client, kbd_id: u32, surface_obj_id: u32) void {
         var w: WlWriter = .{};
         w.putU32(self.nextSerial());
         w.putU32(surface_obj_id);
         w.putU32Array(&.{});
         cl.queueTx(w.finish(kbd_id, 1)); // wl_keyboard.enter = opcode 1
-        self.sendKeyboardModifiers(ci, self.mods_depressed, 0, self.mods_locked, 0);
+        var mw: WlWriter = .{};
+        mw.putU32(self.nextSerial());
+        mw.putU32(self.mods_depressed);
+        mw.putU32(0);
+        mw.putU32(self.mods_locked);
+        mw.putU32(0);
+        cl.queueTx(mw.finish(kbd_id, 4)); // wl_keyboard.modifiers = opcode 4
+    }
+
+    fn emitKeyboardEnter(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32) void {
+        const cl = &self.clients[ci];
+        var any = false;
+        for (cl.objects) |o| {
+            if (!o.used or o.kind != .keyboard) continue;
+            var w: WlWriter = .{};
+            w.putU32(self.nextSerial());
+            w.putU32(surface_obj_id);
+            w.putU32Array(&.{});
+            cl.queueTx(w.finish(o.id, 1)); // wl_keyboard.enter = opcode 1
+            any = true;
+        }
+        if (any) self.sendKeyboardModifiers(ci, self.mods_depressed, 0, self.mods_locked, 0);
     }
 
     fn emitKeyboardLeave(self: *NativeWaylandServer, ci: usize, surface_obj_id: u32) void {
         const cl = &self.clients[ci];
-        const kbd_id = cl.findFirstObjOfKind(.keyboard) orelse return;
-        var w: WlWriter = .{};
-        w.putU32(self.nextSerial());
-        w.putU32(surface_obj_id);
-        cl.queueTx(w.finish(kbd_id, 2)); // wl_keyboard.leave = opcode 2
-        _ = cl.flushTx();
+        var any = false;
+        for (cl.objects) |o| {
+            if (!o.used or o.kind != .keyboard) continue;
+            var w: WlWriter = .{};
+            w.putU32(self.nextSerial());
+            w.putU32(surface_obj_id);
+            cl.queueTx(w.finish(o.id, 2)); // wl_keyboard.leave = opcode 2
+            any = true;
+        }
+        if (any) _ = cl.flushTx();
     }
 
     pub fn sendKeyboardKey(self: *NativeWaylandServer, ci: usize, time_ms: u32, key: u32, pressed: bool) void {
@@ -3595,8 +3648,19 @@ pub const NativeWaylandServer = struct {
         for (&self.toplevels) |*tl| if (tl.used and tl.surface_idx == surface_idx) {
             tl.surface_idx = INERT_SURFACE;
         };
+        var popup_fallback: ?SurfaceHandle = null;
+        var replace_popup = false;
         for (&self.popups) |*pp| if (pp.used) {
-            if (pp.surface_idx == surface_idx) pp.surface_idx = INERT_SURFACE;
+            if (pp.surface_idx == surface_idx) {
+                if (pp.grabbed and !pp.done_sent and self.seat.popup != 0) {
+                    const cur: SurfaceHandle = @bitCast(self.seat.popup);
+                    if (cur.idx == surface_idx) {
+                        replace_popup = true;
+                        popup_fallback = self.parentGrabbingPopup(pp.parent_surface_idx);
+                    }
+                }
+                pp.surface_idx = INERT_SURFACE;
+            }
             if (pp.parent_surface_idx == surface_idx) pp.parent_surface_idx = INERT_SURFACE;
         };
         for (&self.layer_surfaces) |*ls| if (ls.used and ls.surface_idx == surface_idx) {
@@ -3616,7 +3680,7 @@ pub const NativeWaylandServer = struct {
         for (&self.shortcut_inhibitors) |*ih| if (ih.used and ih.surface_idx == surface_idx) {
             ih.* = .{};
         };
-        self.dropDeadClaims();
+        self.dropDeadClaimsWithPopup(popup_fallback, replace_popup);
     }
 
     /// linux-drm-syncobj on commit: a newly attached buffer needs both points
@@ -3879,14 +3943,18 @@ pub const NativeWaylandServer = struct {
 
     fn emitKeyboardKey(self: *NativeWaylandServer, ci: usize, time_ms: u32, key: u32, pressed: bool) void {
         const cl = &self.clients[ci];
-        const kbd_id = cl.findFirstObjOfKind(.keyboard) orelse return;
-        var w: WlWriter = .{};
-        w.putU32(self.nextSerial());
-        w.putU32(time_ms);
-        w.putU32(key);
-        w.putU32(if (pressed) 1 else 0);
-        cl.queueTx(w.finish(kbd_id, 3)); // wl_keyboard.key = opcode 3
-        _ = cl.flushTx();
+        var any = false;
+        for (cl.objects) |o| {
+            if (!o.used or o.kind != .keyboard) continue;
+            var w: WlWriter = .{};
+            w.putU32(self.nextSerial());
+            w.putU32(time_ms);
+            w.putU32(key);
+            w.putU32(if (pressed) 1 else 0);
+            cl.queueTx(w.finish(o.id, 3)); // wl_keyboard.key = opcode 3
+            any = true;
+        }
+        if (any) _ = cl.flushTx();
     }
 
     /// The surface the locked session shows: a live locker's lock surface.
@@ -4025,15 +4093,19 @@ pub const NativeWaylandServer = struct {
 
     fn emitKeyboardModifiers(self: *NativeWaylandServer, ci: usize, depressed: u32, latched: u32, locked: u32, group: u32) void {
         const cl = &self.clients[ci];
-        const kbd_id = cl.findFirstObjOfKind(.keyboard) orelse return;
-        var w: WlWriter = .{};
-        w.putU32(self.nextSerial());
-        w.putU32(depressed);
-        w.putU32(latched);
-        w.putU32(locked);
-        w.putU32(group);
-        cl.queueTx(w.finish(kbd_id, 4)); // wl_keyboard.modifiers = opcode 4
-        _ = cl.flushTx();
+        var any = false;
+        for (cl.objects) |o| {
+            if (!o.used or o.kind != .keyboard) continue;
+            var w: WlWriter = .{};
+            w.putU32(self.nextSerial());
+            w.putU32(depressed);
+            w.putU32(latched);
+            w.putU32(locked);
+            w.putU32(group);
+            cl.queueTx(w.finish(o.id, 4)); // wl_keyboard.modifiers = opcode 4
+            any = true;
+        }
+        if (any) _ = cl.flushTx();
     }
 
     /// zwp_pointer_gestures_v1: which gesture object a begin/update/end goes to.
@@ -4992,8 +5064,9 @@ pub const NativeWaylandServer = struct {
                     rw.putI32(self.repeat_rate);
                     rw.putI32(self.repeat_delay);
                     cl.queueTx(rw.finish(kid, 5)); // wl_keyboard.repeat_info = opcode 5
-                    if (self.surface(self.keyboardFocus())) |s| if (s.client_idx == ci and cl.findFirstObjOfKind(.keyboard) == kid) {
-                        self.emitKeyboardEnter(ci, s.obj_id);
+                    if (self.surface(self.keyboardFocus())) |s| if (s.client_idx == ci) {
+                        self.emitKeyboardEnterObj(cl, kid, s.obj_id);
+                        _ = cl.flushTx();
                     };
                 },
                 3 => destroyObj(cl, obj_id), // release

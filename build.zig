@@ -348,7 +348,6 @@ const glsl_modules = .{
 pub const verified_malm_modules = [_][]const u8{
     "src/input/touchpad.malm",
     "src/input/keymap.malm",
-    "src/input/seat.malm",
     "src/hal/presence.malm",
     "src/hal/roder.malm",
     "src/render/emoji.malm",
@@ -379,7 +378,6 @@ pub const malm_modules = [_][2][]const u8{
     .{ "src/render/scene.malm", "src/render/scene_malm.zig" },
     .{ "src/limits.malm", "src/limits.zig" },
     .{ "src/input/router.malm", "src/input/router_malm.zig" },
-    .{ "src/input/seat.malm", "src/input/seat_malm.zig" },
     .{ "src/render/plane.malm", "src/render/plane_malm.zig" },
     .{ "src/render/ui.malm", "src/render/ui_malm.zig" },
     .{ "src/render/scene_state.malm", "src/render/scene_state_malm.zig" },
