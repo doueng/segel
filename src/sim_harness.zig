@@ -1446,3 +1446,126 @@ test "Stage 2: roder.malm focus socket handles EPIPE disconnect & reconnect via 
     const n4 = try k.transport.recv(acc4, &buf);
     try std.testing.expectEqualStrings("grab\n", buf[0..n4]);
 }
+
+test "T748: wrapping serialPending and dialog resize reporting across activation configures and late dialog constraints" {
+    // 1. Wrapping serialPending handles u32 wrap-around cleanly.
+    try std.testing.expect(!na.Compositor.serialPending(0, 0));
+    try std.testing.expect(na.Compositor.serialPending(1, 0));
+    try std.testing.expect(!na.Compositor.serialPending(1, 1));
+    try std.testing.expect(!na.Compositor.serialPending(1, 2));
+    try std.testing.expect(na.Compositor.serialPending(1, 0xffff_ffff));
+    try std.testing.expect(!na.Compositor.serialPending(0xffff_ffff, 1));
+
+    // 2. Late set_parent / min==max re-evaluates w.dialog on commit, and drawn-size changes
+    //    report :window_size even when an activation-only configure is in flight.
+    const alloc = std.testing.allocator;
+    const k = try sim.SimKernel.init(alloc, .{
+        .root_seed = 0x748,
+        .profile = sim.FaultProfile.clean(),
+        .trace_capacity = 64,
+    });
+    defer k.deinit();
+    k.bind();
+    defer k.unbind();
+
+    const comp = try alloc.create(na.Compositor);
+    defer alloc.destroy(comp);
+    try comp.init(.sim, 1600, 1000, 1.0);
+    defer comp.deinit();
+
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &sv));
+    defer _ = linux.close(sv[1]);
+    _ = comp.nc.wl.addClientFd(sv[0]) orelse return error.NoSlot;
+
+    const sendReq = struct {
+        fn raw(fd: i32, obj: u32, op: u16, words: []const u32) void {
+            var w: wls.WlWriter = .{};
+            for (words) |v| w.putU32(v);
+            const b = w.finish(obj, op);
+            _ = linux.sendto(fd, b.ptr, b.len, linux.MSG.NOSIGNAL, null, 0);
+        }
+        fn bindGlobal(fd: i32, reg_id: u32, gname: u32, iface: []const u8, ver: u32, new_id: u32) void {
+            var w: wls.WlWriter = .{};
+            w.putU32(gname);
+            w.putString(iface);
+            w.putU32(ver);
+            w.putU32(new_id);
+            const b = w.finish(reg_id, 0);
+            _ = linux.sendto(fd, b.ptr, b.len, linux.MSG.NOSIGNAL, null, 0);
+        }
+        fn sendFd(fd: i32, bytes: []const u8, pass_fd: i32) void {
+            var iov = [_]std.posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+            const CmsgHdr = extern struct { len: usize, level: i32, type: i32 };
+            var cbuf: [@sizeOf(CmsgHdr) + @sizeOf(i32) + 8]u8 align(@alignOf(CmsgHdr)) = @splat(0);
+            const hdr: *CmsgHdr = @ptrCast(&cbuf);
+            hdr.* = .{ .len = @sizeOf(CmsgHdr) + @sizeOf(i32), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
+            @memcpy(cbuf[@sizeOf(CmsgHdr) .. @sizeOf(CmsgHdr) + @sizeOf(i32)], std.mem.asBytes(&pass_fd));
+            const msg = linux.msghdr_const{
+                .name = null,
+                .namelen = 0,
+                .iov = &iov,
+                .iovlen = 1,
+                .control = &cbuf,
+                .controllen = @sizeOf(CmsgHdr) + @sizeOf(i32),
+                .flags = 0,
+            };
+            _ = linux.sendmsg(fd, &msg, linux.MSG.NOSIGNAL);
+        }
+    };
+
+    sendReq.raw(sv[1], 1, 1, &.{2}); // get_registry(2)
+    sendReq.bindGlobal(sv[1], 2, wls.GlobalId.compositor, "wl_compositor", 4, 3);
+    sendReq.bindGlobal(sv[1], 2, wls.GlobalId.xdg_wm_base, "xdg_wm_base", 2, 4);
+    sendReq.bindGlobal(sv[1], 2, wls.GlobalId.shm, "wl_shm", 1, 5);
+    const pool_fd = memfd(600 * 600 * 4);
+    defer _ = linux.close(pool_fd);
+    {
+        var w: wls.WlWriter = .{};
+        w.putU32(6);
+        w.putU32(600 * 600 * 4);
+        sendReq.sendFd(sv[1], w.finish(5, 0), pool_fd); // create_pool(6)
+    }
+    sendReq.raw(sv[1], 6, 0, &.{ 7, 0, 200, 150, 200 * 4, 0 }); // buffer(7): 200x150
+    sendReq.raw(sv[1], 6, 0, &.{ 8, 0, 320, 240, 320 * 4, 0 }); // buffer(8): 320x240
+    sendReq.raw(sv[1], 3, 0, &.{10}); // surface(10)
+    sendReq.raw(sv[1], 4, 2, &.{ 11, 10 }); // xdg_surface(11)
+    sendReq.raw(sv[1], 11, 1, &.{12}); // xdg_toplevel(12)
+    sendReq.raw(sv[1], 10, 6, &.{}); // initial commit
+    comp.step(0);
+    var wid: u64 = 0;
+    while (comp.events.pop()) |ev| if (ev.kind == .window_new) {
+        wid = ev.id;
+    };
+    try std.testing.expect(wid != 0);
+    comp.initialConfigure(wid, 0, 0, false, false);
+    const tl0 = &comp.nc.wl.toplevels[0];
+    // Map without set_parent or min/max (not a dialog at map time).
+    sendReq.raw(sv[1], 11, 4, &.{tl0.last_configure_serial}); // ack_configure
+    sendReq.raw(sv[1], 10, 1, &.{ 7, 0, 0 }); // attach 200x150
+    sendReq.raw(sv[1], 10, 6, &.{}); // commit
+    comp.step(0);
+    while (comp.events.pop()) |_| {}
+    // Set parent after first map and commit -> w.dialog becomes true and reports 200x150!
+    sendReq.raw(sv[1], 12, 1, &.{99}); // xdg_toplevel.set_parent(99)
+    sendReq.raw(sv[1], 10, 6, &.{}); // commit
+    comp.step(0);
+    var saw_200 = false;
+    while (comp.events.pop()) |ev| if (ev.kind == .window_size and ev.id == wid and ev.a == 200 and ev.b == 150) {
+        saw_200 = true;
+    };
+    try std.testing.expect(saw_200);
+    // Trigger an unrelated activation configure (leaves resize_serial untouched) and DO NOT ack it.
+    comp.focusWindow(wid);
+    try std.testing.expect(na.Compositor.configureInFlight(&comp.windows[0], tl0));
+    try std.testing.expect(!na.Compositor.resizeInFlight(&comp.windows[0], tl0));
+    // Client draws new size 320x240 while activation configure is still in flight -> must report :window_size!
+    sendReq.raw(sv[1], 10, 1, &.{ 8, 0, 0 });
+    sendReq.raw(sv[1], 10, 6, &.{});
+    comp.step(0);
+    var saw_320 = false;
+    while (comp.events.pop()) |ev| if (ev.kind == .window_size and ev.id == wid and ev.a == 320 and ev.b == 240) {
+        saw_320 = true;
+    };
+    try std.testing.expect(saw_320);
+}

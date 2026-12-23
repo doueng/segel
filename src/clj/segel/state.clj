@@ -684,6 +684,34 @@
           st'))
       st)))
 
+(defn focus-tab
+  "Activate TAB-ID's tab first, then focus the most recently focused non-floating
+  pane owned by that tab (else TAB-ID). Activating first ensures switching to a
+  tab still switches even when its last-focused pane is already visible
+  (floating or shared with another tab)."
+  [st tab-id]
+  (if-let [w0 (get-in st [:windows tab-id])]
+    (let [ws (:ws w0)
+          tab-owner (kaj-tab-owner st ws tab-id)]
+      (if tab-owner
+        (let [st1 (activate-kaj-tab st ws tab-owner)
+              {:keys [tiled]} (get-in st1 [:ws-kaj-tabs ws :layouts tab-owner])
+              hidden (get-in st1 [:ws-hidden ws] #{})
+              owned (cons tab-owner tiled)
+              non-float? (fn [id]
+                           (when-let [w (get-in st1 [:windows id])]
+                             (and (= ws (:ws w))
+                                  (not (:floating w))
+                                  (not (contains? hidden id)))))
+              cands (set (filter non-float? owned))
+              target (or (some cands (rseq (get-in st1 [:focus-history ws] [])))
+                         (when (non-float? tab-owner) tab-owner)
+                         (first (filter non-float? tiled))
+                         tab-owner)]
+          (focus-window st1 target))
+        (focus-window st tab-id)))
+    st))
+
 (defn switch-workspace [st ws]
   (let [ws (max 1 (min 10 (long ws)))]
     (if (= ws (:active-ws st))
@@ -813,10 +841,11 @@
       st
       (let [st' (update-in st [:windows id :floating] not)
             f (:focused st)
-            seen? #(contains? (visible-ids %) id)
+            vis (visible-ids st)
+            vis' (visible-ids st')
             nf (cond
-                 (and (= f id) (not (seen? st'))) (or (get-in st [:ws-fullscreen ws]) (pick-focus st' ws))
-                 (and (seen? st') (not (seen? st)) (not (dropdown? st f))) id
+                 (and f (not (contains? vis' f))) (or (get-in st [:ws-fullscreen ws]) (pick-focus st' ws))
+                 (and (contains? vis' id) (not (contains? vis id)) (not (dropdown? st f))) id
                  :else f)]
         (if (= nf f)
           st'

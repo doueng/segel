@@ -60,6 +60,7 @@
                   (gen/elements ["a" "_crx_popup" "b" "kaj-slot 1"]))]
     [3 (gen/tuple (gen/return :unmap) gen-id)]
     [3 (gen/tuple (gen/return :focus) gen-id)]
+    [2 (gen/tuple (gen/return :focus-tab) gen-id)]
     [2 (gen/tuple (gen/return :switch) gen-ws-boundary)]
     [2 (gen/tuple (gen/return :move) gen-id gen-ws-boundary)]
     [2 (gen/tuple (gen/return :float) gen-id)]
@@ -97,6 +98,7 @@
     :draw (state/update-size st a b c)
     :unmap (state/unmap-window st a)
     :focus (state/focus-window st a)
+    :focus-tab (state/focus-tab st a)
     :switch (state/switch-workspace st a)
     :move (state/move-to-workspace st a b)
     :float (state/toggle-float st a)
@@ -601,6 +603,55 @@
                      (range 1 (inc n)))]
       (empty? (problems st)))))
 
+(def focus-tab-reach (atom {:shared-pane 0 :floating-pane 0 :recent-non-floating 0}))
+
+(def prop-focus-tab-activates-and-picks-non-floating
+  ;; Switching to a Kaj tab via state/focus-tab ALWAYS activates that tab first
+  ;; (even if its most recently focused pane is floating or shared with the
+  ;; currently active tab) and focuses its most recent non-floating pane.
+  (prop/for-all [share-pane? gen/boolean
+                 float-pane? gen/boolean
+                 focus-seq (gen/vector (gen/elements [1 2 3 4]) 1 8)]
+    (let [ws 1
+          st0 (reduce (fn [s id] (state/map-window s {:id id :class "dev.engstrand.KajPane" :title (str "p" id)}))
+                      (state/initial-state [1600 1000])
+                      [1 2 3 4])
+          tab1-tiled (if share-pane? [3] [])
+          tab2-tiled [3 4]
+          st1 (if float-pane? (state/toggle-float st0 4) st0)
+          st2 (state/reconcile-kaj-tabs
+               st1
+               {:workspace ws
+                :tabs [1 2]
+                :active 1
+                :tiled tab1-tiled
+                :focus 1
+                :tab-layouts {1 {:tiled tab1-tiled}
+                              2 {:tiled tab2-tiled}}})
+          st3 (reduce state/focus-window st2 focus-seq)
+          ;; Ensure tab 1 is active before we switch to tab 2.
+          st4 (state/focus-tab st3 1)
+          ;; Focus pane 4 (or shared pane 3) so it sits at the tip of focus-history.
+          st5 (cond-> st4
+                float-pane? (state/focus-window 4)
+                (and share-pane? (not float-pane?)) (state/focus-window 3))
+          st6 (state/focus-tab st5 2)
+          active-tab (some (fn [[_ m _]] (when (map? m) (:active m)))
+                           (filter #(and (vector? %) (= :tabs (first %)))
+                                   (tree-seq vector? seq (get-in st6 [:ws-trees ws]))))
+          non-floating-owned (set (remove #(get-in st6 [:windows % :floating]) [2 3 4]))
+          expected-focus (or (some non-floating-owned (rseq (get-in st5 [:focus-history ws] []))) 2)]
+      (swap! focus-tab-reach
+             #(cond-> %
+                (and share-pane? (= 2 active-tab)) (update :shared-pane inc)
+                (and float-pane? (= 2 active-tab) (not= 4 (:focused st6))) (update :floating-pane inc)
+                (and (not= 2 expected-focus) (= expected-focus (:focused st6))) (update :recent-non-floating inc)))
+      (and (empty? (problems st6))
+           (= ws (:active-ws st6))
+           (= 2 active-tab)
+           (= expected-focus (:focused st6))
+           (not (get-in st6 [:windows (:focused st6) :floating]))))))
+
 ;; ------------------------------------------------------------------ runner
 
 (defn check [idx k p & {:keys [cases] :or {cases n-tests}}]
@@ -625,7 +676,8 @@
          [:solve-node-bounds prop-solve-node-bounds n-tests]
          [:solve-workspace-tiny-and-zero prop-solve-workspace-tiny-and-zero 200]
          [:neighbor-in-direction prop-neighbor-in-direction n-tests]
-         [:scale-dwindle-640x400 prop-scale-dwindle-640x400 50]]
+         [:scale-dwindle-640x400 prop-scale-dwindle-640x400 50]
+         [:focus-tab prop-focus-tab-activates-and-picks-non-floating n-tests]]
         (for [[k holds?] laws] [k (prop/for-all [run gen-run] (holds? run)) n-tests])))
 
 (def results
@@ -638,9 +690,10 @@
                     (pos? (:hidden r)) (pos? (:portrait r)) (pos? (:small-out r))
                     (pos? (:smart-gaps r)) (pos? (:reserved r)) (pos? (:split3 r)) (>= (count (:workspaces r)) 5)
                     (pos? (:stashed r)) (pos? (:stashed-over-fullscreen r))
-                    (every? pos? (vals @dialog-reach)))
+                    (every? pos? (vals @dialog-reach))
+                    (every? pos? (vals @focus-tab-reach)))
       bad (remove :pass? results)]
-  (println "  reach:" (update r :workspaces count) "dialogs:" @dialog-reach)
+  (println "  reach:" (update r :workspaces count) "dialogs:" @dialog-reach "focus-tab:" @focus-tab-reach)
   (when-not reach-ok
     (println "  FAIL reach assertion:" r @dialog-reach))
   (doseq [[k p] broken-shrunk-runs]

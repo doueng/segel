@@ -93,7 +93,7 @@ pub const Window = struct {
     tag_len: usize = 0,
     mapped_us: i64 = 0,
     shown_us: i64 = 0,
-    /// A dialog when it mapped (wl_server isDialog), and the size last reported of it.
+    /// Whether wl.isDialog(tl) held on the latest commit, and the size last reported of it.
     dialog: bool = false,
     reported: [2]i32 = .{ 0, 0 },
     /// window_new is out; its initial configure is Clojure's until it answers.
@@ -106,6 +106,8 @@ pub const Window = struct {
     last_w: i32 = 0,
     last_h: i32 = 0,
     last_serial: u32 = 0,
+    /// Serial of the latest configure that changed width or height (activation-only configures do not bump this).
+    resize_serial: u32 = 0,
     has_preconfig: bool = false,
     preconfig_w: i32 = 0,
     preconfig_h: i32 = 0,
@@ -774,45 +776,48 @@ pub const Compositor = struct {
             }
             // A toplevel whose wl_surface went first shows nothing.
             const surf: *const wl_server.Surface = wl.surface(wl.surfaceHandle(tl.surface_idx)) orelse &.{};
-            if (surf.commit_count == w.commit_seen) continue;
-            w.commit_seen = surf.commit_count;
-            const has_buffer = surf.current.buffer_obj_id != 0;
-            if (!w.mapped and has_buffer and tl.configured and !w.awaiting_initial) {
-                w.mapped = true;
-                w.mapped_us = nowUs();
-                w.shown_us = 0;
-                var ev = Event{ .kind = .window_map, .id = w.id };
-                ev.setText(w.appIdSlice());
-                ev.setExtra(w.titleSlice());
-                // A dialog maps with the size it drew: its float's size.
+            const committed = surf.commit_count != w.commit_seen;
+            if (committed) {
+                w.commit_seen = surf.commit_count;
                 w.dialog = wl.isDialog(tl);
-                if (w.dialog) {
-                    w.reported = self.windowDrawnSize(w.id);
-                    ev.a = @intCast(w.reported[0]);
-                    ev.b = @intCast(w.reported[1]);
+                const has_buffer = surf.current.buffer_obj_id != 0;
+                if (!w.mapped and has_buffer and tl.configured and !w.awaiting_initial) {
+                    w.mapped = true;
+                    w.mapped_us = nowUs();
+                    w.shown_us = 0;
+                    var ev = Event{ .kind = .window_map, .id = w.id };
+                    ev.setText(w.appIdSlice());
+                    ev.setExtra(w.titleSlice());
+                    // A dialog maps with the size it drew: its float's size.
+                    if (w.dialog) {
+                        w.reported = self.windowDrawnSize(w.id);
+                        ev.a = @intCast(w.reported[0]);
+                        ev.b = @intCast(w.reported[1]);
+                    }
+                    self.events.push(ev);
+                } else if (w.mapped and !has_buffer) {
+                    w.mapped = false;
+                    wl.dismissPopupsOf(tl.surface_idx);
+                    if (self.ptr_win == w.id) {
+                        self.ptr_win = 0;
+                        self.updatePointerFocus(timeMs());
+                    }
+                    self.events.push(.{ .kind = .window_unmap, .id = w.id });
                 }
-                self.events.push(ev);
-            } else if (w.mapped and !has_buffer) {
-                w.mapped = false;
-                wl.dismissPopupsOf(tl.surface_idx);
-                if (self.ptr_win == w.id) {
-                    self.ptr_win = 0;
-                    self.updatePointerFocus(timeMs());
+                if (self.scene.onClientCommit(w.id, tl.acked_serial)) {
+                    self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
+                    self.layoutFlipped();
                 }
-                self.events.push(.{ .kind = .window_unmap, .id = w.id });
-            } else if (w.mapped and w.dialog and !configureInFlight(w, tl)) {
+                // planFrame repaints what the commit damaged; count it here.
+                if (self.scene.placed(w.id) != null) self.scene.perf.client_commits += 1;
+            }
+            if (w.mapped and w.dialog and !resizeInFlight(w, tl)) {
                 const drawn = self.windowDrawnSize(w.id);
                 if (drawn[0] > 0 and drawn[1] > 0 and !std.mem.eql(i32, &drawn, &w.reported)) {
                     w.reported = drawn;
                     self.events.push(.{ .kind = .window_size, .id = w.id, .a = @intCast(drawn[0]), .b = @intCast(drawn[1]) });
                 }
             }
-            if (self.scene.onClientCommit(w.id, tl.acked_serial)) {
-                self.scene.perf.last_flip_wait_us = nowUs() - self.scene.perf.staged_at_us;
-                self.layoutFlipped();
-            }
-            // planFrame repaints what the commit damaged; count it here.
-            if (self.scene.placed(w.id) != null) self.scene.perf.client_commits += 1;
         }
     }
 
@@ -839,17 +844,29 @@ pub const Compositor = struct {
     /// Configure WIN's toplevel at W x H with its tl states as set; its serial.
     fn configure(self: *Compositor, w: *Window, tl: *wl_server.Toplevel, width: i32, height: i32) u32 {
         _ = tl;
+        const size_changed = width > 0 and height > 0 and (width != w.last_w or height != w.last_h);
         const serial = self.nc.wl.configureToplevel(if (w.tl) |h| h.idx else return 0, width, height);
         if (width > 0 and height > 0) {
             w.last_w = width;
             w.last_h = height;
         }
-        if (serial != 0) w.last_serial = serial;
+        if (serial != 0) {
+            w.last_serial = serial;
+            if (size_changed) w.resize_serial = serial;
+        }
         return serial;
     }
 
-    fn configureInFlight(w: *const Window, tl: *const wl_server.Toplevel) bool {
-        return w.last_serial != 0 and tl.acked_serial < w.last_serial;
+    pub fn serialPending(last: u32, acked: u32) bool {
+        return last != 0 and @as(i32, @bitCast(last -% acked)) > 0;
+    }
+
+    pub fn configureInFlight(w: *const Window, tl: *const wl_server.Toplevel) bool {
+        return serialPending(w.last_serial, tl.acked_serial);
+    }
+
+    pub fn resizeInFlight(w: *const Window, tl: *const wl_server.Toplevel) bool {
+        return serialPending(w.resize_serial, tl.acked_serial);
     }
 
     /// The size a window drew itself at, logical: the part of its surface
