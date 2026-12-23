@@ -237,7 +237,7 @@ ensure_segel_env() {
   key=$({ sha256sum "$zig_scm"; printf '%s\n' "$guix_ref" "${GUIX_PKGS[@]}"; } | sha256sum | cut -d' ' -f1)
   cache_file="$VARV_CACHE/tools/segel-env-$key.sh"
   if [ "$FRESH" != 1 ] && [ -f "$cache_file" ]; then
-    first_dir=$(sed -n 's/^export PATH="\([^:"]*\)".*/\1/p; s/^export PATH="\([^:"]*\):.*/\1/p' "$cache_file" | head -n 1)
+    first_dir=$(sed -n 's/^export PATH="\([^:$"]*\).*/\1/p' "$cache_file" | head -n 1)
     if [ -n "$first_dir" ] && [ -d "$first_dir" ]; then
       SEGEL_ENV_SH="$cache_file"
       return
@@ -271,7 +271,10 @@ resolve_z3() {
     export MALM_Z3
     return
   fi
-  local cache_file="$VARV_CACHE/tools/z3-path"
+  local guix_ref z3_key cache_file
+  guix_ref=$(readlink -f "$HOME/.config/guix/current" 2>/dev/null || readlink -f "$(command -v guix 2>/dev/null || echo guix)")
+  z3_key=$(printf '%s\n' "$guix_ref" | sha256sum | cut -d' ' -f1)
+  cache_file="$VARV_CACHE/tools/z3-$z3_key"
   if [ "$FRESH" != 1 ] && [ -f "$cache_file" ]; then
     found=$(cat "$cache_file")
     if [ -x "$found" ]; then
