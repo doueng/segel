@@ -143,14 +143,38 @@
 # layouts that waited out the barrier in gate 7, map-to-tiled and close-to-retiled
 # budgets and layout timeouts in gate 11, the greeter's keypress-to-frame median
 # (two 60 Hz frames) in gate 22, and glass's GPU budget in gate 25.
+# --fast (Tier 1): snabb-only, parinfer, gate 0, wl_event_since, Malm freshness +
+#   cached malm-verify, zig build test (Debug), zig build native-test (Debug),
+#   and Clojure unit tests (Debug build-fast/segel). Skips ReleaseSafe,
+#   check-allocations, guix build, Quint TLC, and the 27 E2E suites.
+# --fresh / FRESH=1: bypass tool, guix-env, and Malm proof caches.
+# SEGEL_E2E_JOBS=N (default 3; forced to 1 when perf): concurrency for isolated
+#   headless E2E gates in full ./check.sh.
 # ./check.sh build only builds build/segel (gate 2), as test/netem/run.bb does when missing.
 # ./check.sh guix only runs gate 2's Guix recipe build.
 set -euo pipefail
 cd "$(dirname "$0")"
+
+export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig}"
+VARV_CACHE="${VARV_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/varv}"
+
+FAST_MODE=0
+FRESH="${FRESH:-0}"
+SUBCMD=""
+export SEGEL_PERF=
+for arg in "$@"; do
+  case "$arg" in
+    --fast) FAST_MODE=1 ;;
+    --fresh) FRESH=1 ;;
+    perf) export SEGEL_PERF=1 ;;
+    build|guix) SUBCMD="$arg" ;;
+    *) echo 'usage: ./check.sh [--fast] [--fresh] [perf|build|guix]'; exit 2 ;;
+  esac
+done
+
 echo '== snabb only (snabb-only: no Python, no bb)'
 # snabb-only comes from ~/guix (desktop/bin); elsewhere this step is skipped.
 if command -v snabb-only >/dev/null; then snabb-only; else echo 'SKIPPED: no snabb-only on PATH'; fi
-
 
 # Never touch the user's live Wayland session or live roder daemon!
 unset WAYLAND_DISPLAY SEGEL_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
@@ -158,26 +182,249 @@ export RODER_SOCKET="/tmp/segel-test-roder-$$.sock"
 # Nor your ~/.config/segel/init.clj: the gates run on segel's defaults.
 export XDG_CONFIG_HOME="/tmp/segel-check-config-$$"
 
-if [ ! -e deps/snabb ] && [ -d ../snabb ]; then
-  mkdir -p deps
-  ln -sfn "$PWD/../snabb" deps/snabb
-fi
+# deps/{snabb,virke} link sibling checkouts (also from .jj-workspaces/*).
+for dep in snabb virke; do
+  if [ ! -e "deps/$dep" ]; then
+    for d in "../$dep" "../../../$dep" "$HOME/projects/$dep"; do
+      if [ -d "$d" ]; then mkdir -p deps && ln -sfn "$(cd "$d" && pwd)" "deps/$dep"; break; fi
+    done
+  fi
+done
+
+resolve_zig() {
+  if [ -n "${ZIG:-}" ]; then
+    ZIG_BIN="$ZIG"
+    return
+  fi
+  local zig_scm="${1:-}"
+  if [ -n "$zig_scm" ] && [ -e "$zig_scm" ] && command -v guix >/dev/null; then
+    local scm_real hash cache_file cached
+    scm_real=$(realpath "$zig_scm")
+    hash=$(sha256sum "$scm_real" | cut -d' ' -f1)
+    cache_file="$VARV_CACHE/tools/zig-$hash"
+    if [ "$FRESH" != 1 ] && [ -f "$cache_file" ]; then
+      cached=$(cat "$cache_file")
+      if [ -x "$cached" ]; then
+        ZIG_BIN="$cached"
+        return
+      fi
+    fi
+    cached=$(guix shell -e "(load \"$scm_real\")" -- sh -c 'command -v zig')
+    if [ -x "$cached" ]; then
+      mkdir -p "$(dirname "$cache_file")"
+      local tmp="$cache_file.tmp.$$"
+      printf '%s\n' "$cached" > "$tmp" && mv -f "$tmp" "$cache_file"
+      ZIG_BIN="$cached"
+      return
+    fi
+  fi
+  ZIG_BIN=$(command -v zig)
+}
+resolve_zig "$PWD/deps/snabb/zig.scm"
+zig() { "$ZIG_BIN" "$@"; }
 
 # Zig 0.17.1 comes from snabb's zig.scm, since Guix packages Zig only up to 0.16.
+# Cache the guix shell --search-paths output so check.sh does not re-enter
+# Guile + guix-daemon 30+ times across gates.
 GUIX_PKGS=(glslang wayland wayland-protocols wlr-protocols libxkbcommon mesa freetype fontconfig harfbuzz font-google-noto-emoji libjpeg-turbo libdrm dbus libnotify pkg-config pipewire wireplumber)
+SEGEL_ENV_SH=""
+ensure_segel_env() {
+  [ -n "$SEGEL_ENV_SH" ] && return
+  if ! command -v guix >/dev/null || [ ! -e deps/snabb/zig.scm ]; then return; fi
+  local zig_scm guix_ref key cache_file first_dir tmp
+  zig_scm=$(realpath "$PWD/deps/snabb/zig.scm")
+  guix_ref=$(readlink -f "$HOME/.config/guix/current" 2>/dev/null || readlink -f "$(command -v guix)")
+  key=$({ sha256sum "$zig_scm"; printf '%s\n' "$guix_ref" "${GUIX_PKGS[@]}"; } | sha256sum | cut -d' ' -f1)
+  cache_file="$VARV_CACHE/tools/segel-env-$key.sh"
+  if [ "$FRESH" != 1 ] && [ -f "$cache_file" ]; then
+    first_dir=$(sed -n 's/^export PATH="\([^:"]*\)".*/\1/p; s/^export PATH="\([^:"]*\):.*/\1/p' "$cache_file" | head -n 1)
+    if [ -n "$first_dir" ] && [ -d "$first_dir" ]; then
+      SEGEL_ENV_SH="$cache_file"
+      return
+    fi
+  fi
+  mkdir -p "$(dirname "$cache_file")"
+  tmp="$cache_file.tmp.$$"
+  guix shell -e "(load \"$zig_scm\")" "${GUIX_PKGS[@]}" --search-paths > "$tmp"
+  mv -f "$tmp" "$cache_file"
+  SEGEL_ENV_SH="$cache_file"
+}
 run_in_env() {
-  if command -v guix >/dev/null; then
-    guix shell -e "(load \"$PWD/deps/snabb/zig.scm\")" "${GUIX_PKGS[@]}" -- "$@"
+  ensure_segel_env
+  if [ -n "$SEGEL_ENV_SH" ]; then
+    (
+      # shellcheck disable=SC1090
+      . "$SEGEL_ENV_SH"
+      "$@"
+    )
   else
     "$@"
   fi
 }
 
-export SEGEL_PERF=
-if [ "${1:-}" = perf ]; then export SEGEL_PERF=1
-elif [ -n "${1:-}" ] && [ "$1" != build ] && [ "$1" != guix ]; then echo 'usage: ./check.sh [perf|build|guix]'; exit 2; fi
+resolve_z3() {
+  if [ -n "${MALM_Z3:-}" ] && [ -x "$MALM_Z3" ]; then return; fi
+  local found
+  found=$(command -v z3 || true)
+  if [ -n "$found" ] && [ -x "$found" ]; then
+    MALM_Z3=$(realpath "$found")
+    export MALM_Z3
+    return
+  fi
+  local cache_file="$VARV_CACHE/tools/z3-path"
+  if [ "$FRESH" != 1 ] && [ -f "$cache_file" ]; then
+    found=$(cat "$cache_file")
+    if [ -x "$found" ]; then
+      MALM_Z3="$found"
+      export MALM_Z3
+      return
+    fi
+  fi
+  if command -v guix >/dev/null; then
+    found=$(guix shell z3 -- sh -c 'command -v z3' 2>/dev/null || true)
+    if [ -n "$found" ] && [ -x "$found" ]; then
+      MALM_Z3=$(realpath "$found")
+      export MALM_Z3
+      mkdir -p "$(dirname "$cache_file")"
+      local tmp="$cache_file.tmp.$$"
+      printf '%s\n' "$MALM_Z3" > "$tmp" && mv -f "$tmp" "$cache_file"
+    fi
+  fi
+}
 
-if [ "${1:-}" = build ]; then
+malm_closure_hash() {
+  local root="$1"
+  local -A seen=()
+  local queue=("$(realpath "$root")")
+  local files=()
+  while [ "${#queue[@]}" -gt 0 ]; do
+    local cur="${queue[0]}"
+    queue=("${queue[@]:1}")
+    [ -n "${seen[$cur]:-}" ] && continue
+    seen[$cur]=1
+    files+=("$cur")
+    local dir dep cand
+    dir=$(dirname "$cur")
+    while IFS= read -r dep; do
+      [ -z "$dep" ] && continue
+      cand="$dir/$dep"
+      if [ -f "$cand" ]; then
+        queue+=("$(realpath "$cand")")
+      elif [ -f "src/$dep" ]; then
+        queue+=("$(realpath "src/$dep")")
+      fi
+    done < <(sed -n 's/^[[:space:]]*(use[[:space:]]*"\([^"]*\.malm\)".*/\1/p' "$cur")
+  done
+  printf '%s\n' "${files[@]}" | LC_ALL=C sort | while IFS= read -r f; do
+    printf '%s ' "$(basename "$f")"
+    sha256sum < "$f"
+  done | sha256sum | cut -d' ' -f1
+}
+
+malm_compiler_fp() {
+  local bin_real malm_src
+  bin_real=$(realpath "$1")
+  malm_src="$(dirname "$bin_real")/../src/malm"
+  {
+    printf '%s\n' "$bin_real"
+    command -v snabb >/dev/null && realpath "$(command -v snabb)"
+    if [ -d "$malm_src" ]; then
+      find "$malm_src" -type f -name '*.clj' | LC_ALL=C sort | while IFS= read -r f; do
+        printf '%s ' "$(basename "$f")"
+        sha256sum < "$f"
+      done
+    fi
+  } | sha256sum | cut -d' ' -f1
+}
+
+malm_cmd=${MALM:-$(command -v malm || true)}
+[ -z "$malm_cmd" ] && [ -x ../malm/bin/malm ] && malm_cmd=$PWD/../malm/bin/malm
+[ -z "$malm_cmd" ] && [ -x ../../../malm/bin/malm ] && malm_cmd=$PWD/../../../malm/bin/malm
+[ -z "$malm_cmd" ] && [ -x "$HOME/projects/malm/bin/malm" ] && malm_cmd=$HOME/projects/malm/bin/malm
+
+run_malm_checks() {
+  echo "== 1a. Malm modules match their sources (malm emit-module)"
+  if [ -z "$malm_cmd" ]; then
+    echo "SKIPPED: no malm (set MALM, or put projects/malm beside segel)"
+    return 0
+  fi
+  resolve_z3
+  local malm_fp malm_cas
+  malm_fp=$(malm_compiler_fp "$malm_cmd")
+  malm_cas="$VARV_CACHE/cas/malm"
+  mkdir -p "$malm_cas"
+  while read -r src gen; do
+    local closure emit_key fresh
+    closure=$(malm_closure_hash "$src")
+    emit_key=$(printf 'v1-emit\n%s\n%s\n%s\n--rt malm_rt\n' "$closure" "$([ -f "$gen" ] && sha256sum < "$gen" || echo missing)" "$malm_fp" | sha256sum | cut -d' ' -f1)
+    if [ "$FRESH" != 1 ] && [ -f "$malm_cas/emit-$emit_key.ok" ]; then
+      echo "$gen matches $src (cached)"
+    else
+      fresh=$(mktemp)
+      "$malm_cmd" emit-module "$src" -o "$fresh" --rt malm_rt
+      if ! diff -u "$gen" "$fresh"; then
+        rm -f "$fresh"
+        echo "FAIL: $gen is stale; run zig build malm -Dmalm=$malm_cmd"
+        exit 1
+      fi
+      rm -f "$fresh"
+      echo "$gen matches $src"
+      touch "$malm_cas/emit-$emit_key.ok"
+    fi
+  done < <(sed -n 's/^ *\.{ "\(src\/[^"]*\.malm\)", "\(src\/[^"]*\.zig\)" },$/\1 \2/p' build.zig)
+
+  # build.zig's verified_malm_modules: cached per-module Z3 verification
+  # (an :ensures Z3 refutes, or a cast or overflow trap it can reach).
+  echo "== 1b. Malm proofs hold (cached per-module malm verify)"
+  while IFS= read -r src; do
+    [ -z "$src" ] && continue
+    local closure ver_key
+    closure=$(malm_closure_hash "$src")
+    ver_key=$(printf 'v1-verify\n%s\n%s\n%s\n%s\n-I src --manifest\n' "$closure" "$malm_fp" "${MALM_Z3:-z3}" "${MALM_Z3_RLIMIT:-}" | sha256sum | cut -d' ' -f1)
+    if [ "$FRESH" != 1 ] && [ -f "$malm_cas/verify-$ver_key.ok" ]; then
+      echo "  ok   verify $src (cached)"
+    else
+      "$malm_cmd" verify "$src" -I src --manifest
+      touch "$malm_cas/verify-$ver_key.ok"
+    fi
+  done < <(sed -n '/^pub const verified_malm_modules/,/^};/s/^ *"\(src\/[^"]*\.malm\)",$/\1/p' build.zig)
+}
+
+run_malm_quint() {
+  if [ -z "$malm_cmd" ]; then return 0; fi
+  resolve_z3
+  local malm_fp malm_cas quint_real
+  malm_fp=$(malm_compiler_fp "$malm_cmd")
+  malm_cas="$VARV_CACHE/cas/malm"
+  mkdir -p "$malm_cas"
+  quint_real=$(command -v quint >/dev/null && realpath "$(command -v quint)" || echo "no-quint")
+  # Who has the keyboard and where a key goes: their machines' invariants by
+  # induction in Z3, and quint and property runs over the same actions.
+  echo "== 1b. Seat and router machines hold (malm quint)"
+  local m closure q_key out
+  for m in src/input/seat.malm src/input/router.malm; do
+    closure=$(malm_closure_hash "$m")
+    q_key=$(printf 'v1-quint\n%s\n%s\n%s\n%s\n-I src\n' "$closure" "$malm_fp" "${MALM_Z3:-z3}" "$quint_real" | sha256sum | cut -d' ' -f1)
+    if [ "$FRESH" != 1 ] && [ -f "$malm_cas/quint-$q_key.ok" ]; then
+      echo "  ok   quint $m (cached)"
+    else
+      out=$("$malm_cmd" quint "$m" -I src) || { echo "$out"; exit 1; }
+      echo "$out" | tail -n 3
+      case $out in *quint:OK*smt-inductive:PROVED*pbt:PASS*) ;; *) echo "FAIL: $m: want quint:OK smt-inductive:PROVED pbt:PASS"; exit 1 ;; esac
+      touch "$malm_cas/quint-$q_key.ok"
+    fi
+  done
+}
+
+run_parinfer_check() {
+  echo '== parinfer-stable'
+  local pi="${PARINFER_BB:-}"
+  [ -z "$pi" ] && [ -f "$HOME/guix/desktop/build/checks/parinfer.bb" ] && pi="$HOME/guix/desktop/build/checks/parinfer.bb"
+  if [ -n "$pi" ] && [ -f "$pi" ]; then snabb "$pi" --root .
+  else echo 'SKIPPED: no parinfer.bb'; fi
+}
+
+if [ "$SUBCMD" = build ]; then
   run_in_env zig build -p build --release -Dstrip=true
   exit
 fi
@@ -192,7 +439,7 @@ guix_recipe_build() {
   fi
 }
 
-if [ "${1:-}" = guix ]; then
+if [ "$SUBCMD" = guix ]; then
   guix_recipe_build
   exit
 fi
@@ -210,6 +457,37 @@ if grep -nE '"/tmp' test/*.clj test/*_e2e.bb test/fake_greetd.bb; then
   exit 1
 fi
 
+if [ "$FAST_MODE" = 1 ]; then
+  run_parinfer_check
+
+  echo "== 1a. Event versions match the protocol XML (src/native/wl_event_since.sh)"
+  run_in_env src/native/wl_event_since.sh | diff -u src/native/wl_event_since.zig - ||
+    { echo "FAIL: src/native/wl_event_since.zig is stale; src/native/wl_event_since.sh says how to make it"; exit 1; }
+
+  run_malm_checks
+
+  echo "== 1. Zig unit & invariant tests (Debug)"
+  SEGEL_TOUCH_CORPUS=$(mktemp -d /tmp/segel-touch-corpus-XXXXXX)
+  export SEGEL_TOUCH_CORPUS
+  snabb test/touch_corpus.bb build "$SEGEL_TOUCH_CORPUS"
+  zig build test
+  for m in test/sim_mutants/T*.diff; do
+    patch -s -R -p1 --dry-run < "$m" > /dev/null || { echo "$m no longer reverts cleanly: refresh it from the fix"; exit 1; }
+  done
+  rm -rf "$SEGEL_TOUCH_CORPUS"
+  unset SEGEL_TOUCH_CORPUS
+
+  echo "== 1e. Pure Zig+Malm native tests (Debug, link_libc = false)"
+  zig build native-test
+
+  echo "== 3. Clojure unit, layout, FTS5 & compat tests (Debug build/fast/segel)"
+  zig build -p build/fast -Dnative_gpu=false -Dimage=false
+  ./build/fast/segel --eval '(load-file "test/clj_tests.clj")'
+
+  echo "== segel fast checks pass"
+  exit 0
+fi
+
 # Screenshots and logs of the gates; kept when one fails.
 OUT=$(mktemp -d /tmp/segel-check-XXXXXX)
 trap '[ $? -ne 0 ] || rm -rf "$OUT"' EXIT
@@ -221,13 +499,14 @@ echo "== 1. Zig unit & invariant tests"
 SEGEL_TOUCH_CORPUS=$(mktemp -d /tmp/segel-touch-corpus-XXXXXX)
 export SEGEL_TOUCH_CORPUS
 snabb test/touch_corpus.bb build "$SEGEL_TOUCH_CORPUS"
-run_in_env zig build test
+zig build test
 # test/sim_mutate.sh (about 10 min, by hand) reverts these landed fixes to prove
 # the DST catches them; a fix that no longer reverts cleanly would prove nothing.
 for m in test/sim_mutants/T*.diff; do
   patch -s -R -p1 --dry-run < "$m" > /dev/null || { echo "$m no longer reverts cleanly: refresh it from the fix"; exit 1; }
 done
 rm -rf "$SEGEL_TOUCH_CORPUS"
+unset SEGEL_TOUCH_CORPUS
 
 # The version gate's table (wl_server.eventSince) against the protocol XML of
 # the packages this environment brings.
@@ -235,51 +514,18 @@ echo "== 1a. Event versions match the protocol XML (src/native/wl_event_since.sh
 run_in_env src/native/wl_event_since.sh | diff -u src/native/wl_event_since.zig - ||
   { echo "FAIL: src/native/wl_event_since.zig is stale; src/native/wl_event_since.sh says how to make it"; exit 1; }
 
-# build.zig's malm_modules: each generated module against a fresh malm
-# emit-module of its source (T503). malm is $MALM, else on PATH, else
-# ../malm (projects/malm beside segel); without one the gate is skipped.
-echo "== 1a. Malm modules match their sources (malm emit-module)"
-malm_cmd=${MALM:-$(command -v malm || true)}
-[ -z "$malm_cmd" ] && [ -x ../malm/bin/malm ] && malm_cmd=$PWD/../malm/bin/malm
-[ -z "$malm_cmd" ] && [ -x "$HOME/projects/malm/bin/malm" ] && malm_cmd=$HOME/projects/malm/bin/malm
-if [ -n "$malm_cmd" ]; then
-  sed -n 's/^ *\.{ "\(src\/[^"]*\.malm\)", "\(src\/[^"]*\.zig\)" },$/\1 \2/p' build.zig |
-    while read -r src gen; do
-      fresh=$(mktemp)
-      "$malm_cmd" emit-module "$src" -o "$fresh" --rt malm_rt
-      if ! diff -u "$gen" "$fresh"; then
-        rm -f "$fresh"
-        echo "FAIL: $gen is stale; run zig build malm -Dmalm=$malm_cmd"
-        exit 1
-      fi
-      rm -f "$fresh"
-      echo "$gen matches $src"
-    done
-  # build.zig's verified_malm_modules: malm verify fails on a counterexample
-  # (an :ensures Z3 refutes, or a cast or overflow trap it can reach).
-  echo "== 1b. Malm proofs hold (zig build malm-verify)"
-  run_in_env zig build malm-verify -Dmalm="$malm_cmd"
-  # Who has the keyboard and where a key goes: their machines' invariants by
-  # induction in Z3, and quint and property runs over the same actions.
-  echo "== 1b. Seat and router machines hold (malm quint)"
-  for m in src/input/seat.malm src/input/router.malm; do
-    out=$("$malm_cmd" quint "$m" -I src) || { echo "$out"; exit 1; }
-    echo "$out" | tail -n 3
-    case $out in *quint:OK*smt-inductive:PROVED*pbt:PASS*) ;; *) echo "FAIL: $m: want quint:OK smt-inductive:PROVED pbt:PASS"; exit 1 ;; esac
-  done
-else
-  echo "SKIPPED: no malm (set MALM, or put projects/malm beside segel)"
-fi
+run_malm_checks
+run_malm_quint
 
 # bench/main.zig: the scene's frame path and the key router allocate
 # nothing (counts, not times). With perf, on a P-core, no case regresses
 # against bench/baseline.json (~1 s). A deliberate change: zig build bench --
 # --save-baseline.
 echo "== 1b. Microbenchmarks allocate nothing (zig build check-allocations)"
-run_in_env zig build check-allocations
+zig build check-allocations
 if [ -n "$SEGEL_PERF" ]; then
   echo "== 1c. Microbenchmarks against bench/baseline.json (zig build perf)"
-  run_in_env zig build perf
+  zig build perf
 fi
 
 # The GLES driver compiles segel's shaders only at its first frame, so a GLSL
@@ -293,6 +539,55 @@ run_in_env zig build -p build --release -Dstrip=true
 echo "== 2b. Guix recipe build (guix build -f guix.scm)"
 guix_recipe_build
 
+# Build all Wayland protocol bindings and C test clients ONCE before E2E gates
+# (prevents redundant compilations and eliminates build/ file races during parallel E2E).
+echo "== 2b'. Build E2E protocol bindings & C test clients"
+run_in_env sh -c '
+  set -e
+  mkdir -p build
+  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
+  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
+  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
+  gen "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" xdg-decoration-unstable-v1
+  gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
+  gen "$WP/staging/xdg-activation/xdg-activation-v1.xml" xdg-activation-v1
+  gen "$WP/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml" xdg-toplevel-tag-v1
+  gen "$WP/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml" pointer-gestures-unstable-v1
+  gen "$WP/staging/cursor-shape/cursor-shape-v1.xml" cursor-shape-v1
+  gen "$WP/unstable/tablet/tablet-unstable-v2.xml" tablet-unstable-v2
+  gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
+  gen "$WP/stable/viewporter/viewporter.xml" viewporter
+  gen "$WP/staging/fractional-scale/fractional-scale-v1.xml" fractional-scale-v1
+  gen "$WP/stable/linux-dmabuf/linux-dmabuf-v1.xml" linux-dmabuf-v1
+  gen "$WP/stable/presentation-time/presentation-time.xml" presentation-time
+  gen "$WP/staging/ext-idle-notify/ext-idle-notify-v1.xml" ext-idle-notify-v1
+  gen "$WP/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml" idle-inhibit-unstable-v1
+  gen "$WP/unstable/relative-pointer/relative-pointer-unstable-v1.xml" relative-pointer-unstable-v1
+  gen "$WP/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml" pointer-constraints-unstable-v1
+  gen "$WP/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml" keyboard-shortcuts-inhibit-unstable-v1
+  gen "$WP/staging/xdg-system-bell/xdg-system-bell-v1.xml" xdg-system-bell-v1
+  gen protocols/wlr-output-power-management-unstable-v1.xml wlr-output-power-management-unstable-v1
+  gen "$WLR/unstable/wlr-foreign-toplevel-management-unstable-v1.xml" wlr-foreign-toplevel-management-unstable-v1
+  gen "$WP/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml" ext-foreign-toplevel-list-v1
+  gen "$WP/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" linux-drm-syncobj-v1
+  WL=$(pkg-config --cflags --libs wayland-client)
+  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c build/xdg-toplevel-tag-v1-client-protocol.c $WL -o build/scene_client
+  zig build-exe -O ReleaseSafe --dep sgtg2 --dep sys -Mroot=test/sgtg2_mock_inbox.zig -Msgtg2=deps/virke/src/sgtg2.zig -Msys=deps/virke/src/sys.zig -femit-bin=build/sgtg2_mock_inbox
+  zig cc -O2 -Ibuild test/pointer_probe.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c build/cursor-shape-v1-client-protocol.c build/tablet-unstable-v2-client-protocol.c $WL -o build/pointer_probe
+  zig cc -O2 -Ibuild test/wl_client.c build/xdg-shell-client-protocol.c build/xdg-decoration-unstable-v1-client-protocol.c $WL -o build/wl_client
+  zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
+  zig cc -O2 test/ctl_rtt.c -o build/ctl_rtt
+  zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
+  zig cc -O2 -Ibuild test/pattern_client.c build/xdg-shell-client-protocol.c build/viewporter-client-protocol.c build/fractional-scale-v1-client-protocol.c $WL -o build/pattern_client
+  zig cc -O2 -Ibuild test/gesture_client.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c $WL -o build/gesture_client
+  zig cc -O2 -Ibuild test/popup_client.c build/xdg-shell-client-protocol.c $WL -o build/popup_client
+  zig cc -O2 -Ibuild test/dmabuf_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm) -o build/dmabuf_client
+  zig cc -O2 -Ibuild test/positioner_client.c build/xdg-shell-client-protocol.c build/presentation-time-client-protocol.c $WL -o build/positioner_client
+  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c build/relative-pointer-unstable-v1-client-protocol.c build/pointer-constraints-unstable-v1-client-protocol.c build/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.c build/xdg-system-bell-v1-client-protocol.c build/wlr-output-power-management-unstable-v1-client-protocol.c build/wlr-foreign-toplevel-management-unstable-v1-client-protocol.c build/ext-foreign-toplevel-list-v1-client-protocol.c build/xdg-activation-v1-client-protocol.c $WL -lm -o build/presence_client
+  zig cc -O2 -Ibuild test/syncobj_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c build/linux-drm-syncobj-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm egl glesv2) -o build/syncobj_client
+'
+
 echo "== 2c. C-lib-free segel: gate 2's GPU build and a soft one link no wlroots,"
 echo "   wayland-server, libinput, xkbcommon, pixman or libdrm; a tagged client maps, tiles, focuses,"
 echo "   answers segel ctl, renders its pixels and the pointer, and closes (test/native_full_e2e.clj);"
@@ -302,18 +597,6 @@ echo "   segel-native's render smoke draws Liquid Glass alike on SoftRaster and 
 NF_DIR=$(mktemp -d /tmp/segel-native-full-XXXXXX)
 run_in_env sh -c '
   set -e
-  mkdir -p build
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen $WP/staging/xdg-activation/xdg-activation-v1.xml xdg-activation-v1
-  gen $WP/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml xdg-toplevel-tag-v1
-  gen "$WP/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml" pointer-gestures-unstable-v1
-  gen "$WP/staging/cursor-shape/cursor-shape-v1.xml" cursor-shape-v1
-  gen "$WP/unstable/tablet/tablet-unstable-v2.xml" tablet-unstable-v2
-  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c build/xdg-toplevel-tag-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/scene_client
-  zig build-exe -O ReleaseSafe --dep sgtg2 --dep sys -Mroot=test/sgtg2_mock_inbox.zig -Msgtg2=deps/virke/src/sgtg2.zig -Msys=deps/virke/src/sys.zig -femit-bin=build/sgtg2_mock_inbox
-  zig cc -O2 -Ibuild test/pointer_probe.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c build/cursor-shape-v1-client-protocol.c build/tablet-unstable-v2-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pointer_probe
   zig build -p "$1/soft" -Dnative_gpu=false --release=safe
   for gpu in false true; do
     if [ $gpu = true ]; then out=$PWD/build; else out=$1/soft; fi
@@ -338,6 +621,230 @@ run_in_env sh -c '
   "$1/native/segel-native" --headless-egl
 ' sh "$NF_DIR"
 
+echo "== 4. Quint formal verification (2,000 traces x 40 steps)"
+if command -v quint >/dev/null; then
+  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/segel.qnt | tail -n 6
+  # Idle notification with inhibitors (T399); test/idle_mbt.clj replays its traces (gate 24).
+  quint test --main=idle specs/quint/idle.qnt | tail -n 3
+  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/idle.qnt | tail -n 3
+  # xdg-activation focus rules (T399); test/activation_mbt.clj replays its traces (gate 24).
+  quint test --main=activation specs/quint/activation.qnt | tail -n 3
+  quint run --max-samples=2000 --max-steps=30 --invariant=allInvariants specs/quint/activation.qnt | tail -n 3
+  # SGTG v2 wait-free triple-buffered seqlock protocol (virke/src/sgtg2.zig, src/render/sgtg2_core.zig).
+  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/sgtg2_triple.qnt | tail -n 6
+else
+  echo "SKIPPED: quint not on PATH"
+fi
+
+# Independent headless E2E & Clojure gates: each runs in its own isolated
+# XDG_RUNTIME_DIR, XDG_CONFIG_HOME, and XDG_STATE_HOME. Bounded concurrency
+# (SEGEL_E2E_JOBS, default 3; forced to 1 when SEGEL_PERF=1).
+gate3_clj_tests() {
+  echo "== 3. Clojure unit, layout, FTS5 & compat tests"
+  run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
+}
+gate5_headless() {
+  echo "== 5. Headless real-Wayland E2E & performance gates (2560x1600 @ 1.6x)"
+  run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/headless_e2e.clj")'
+}
+gate5b_glide() {
+  echo "== 5b. Resize glides (test/glide_e2e.clj)"
+  run_in_env env SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval '(load-file "test/glide_e2e.clj")'
+}
+gate5c_tabmotion() {
+  echo "== 5c. Tab pills spring (test/tabmotion_e2e.clj, T440)"
+  run_in_env ./build/segel --headless-eval '(load-file "test/tabmotion_e2e.clj")'
+}
+gate5c_hotswap() {
+  echo "== 5c'. Live hot-swap (test/hotswap_e2e.clj, T693)"
+  if [ -n "$malm_cmd" ]; then
+    local hs
+    hs=$(mktemp -d -t segel-hotswap.XXXXXX)
+    for kind in jump fault; do mkdir -p "$hs/$kind" && cp -r src "$hs/$kind/src"; done
+    sed -i 's/^    :move (spring t)$/    :move 1.0f32/' "$hs/jump/src/render/ui_motion.malm"
+    sed -i -e 's/^(defn ^:total ^f32 ease /(defn ^f32 ease /' \
+      -e 's/^    :move (spring t)$/    :move (zig-expr f32 "@as(*const volatile f32, @ptrFromInt(0x10)).*")/' "$hs/fault/src/render/ui_motion.malm"
+    grep -q ':move 1.0f32' "$hs/jump/src/render/ui_motion.malm" && grep -q 'ptrFromInt(0x10)' "$hs/fault/src/render/ui_motion.malm" ||
+      { rm -rf "$hs"; echo 'FAIL: the ease to change is no longer ":move (spring t)" in ui_motion.malm'; exit 1; }
+    run_in_env "$malm_cmd" swap "$hs/jump/src/render/ui_motion.malm" -o "$hs/jump.so"
+    run_in_env "$malm_cmd" swap "$hs/fault/src/render/ui_motion.malm" -o "$hs/fault.so" --skip-verify
+    run_in_env env HOTSWAP_JUMP_SO="$hs/jump.so" HOTSWAP_FAULT_SO="$hs/fault.so" ./build/segel --headless-eval '(load-file "test/hotswap_e2e.clj")'
+    rm -rf "$hs"
+  else
+    echo 'SKIPPED: no malm (set MALM, or put projects/malm beside segel)'
+  fi
+}
+gate5d_dropdown() {
+  echo "== 5d. Drop-down terminal (test/dropdown_e2e.clj)"
+  run_in_env env SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval '(load-file "test/dropdown_e2e.clj")'
+}
+gate6_session_repro() {
+  echo "== 6. Session regressions (private D-Bus, headless)"
+  run_in_env test/session_repro.sh
+}
+gate7_smooth() {
+  echo "== 7. Day-in-the-life smoothness scenarios"
+  local smooth_dir
+  smooth_dir=$(mktemp -d /tmp/segel-smooth-XXXXXX)
+  set -o pipefail
+  run_in_env env XDG_STATE_HOME="$smooth_dir/state" SMOOTH_OUT="$smooth_dir" SMOOTH_GATE=1 SEGEL_SCENE_CLIENT=build/scene_client ./build/segel --headless-eval '(load-file "test/smooth_e2e.clj")' | tail -n 20
+}
+gate8_aspect() {
+  echo "== 8. Proportions at the panel's scale (wallpaper covers, circles stay circles)"
+  run_in_env env SEGEL_BIN=build/segel PATTERN_CLIENT=build/pattern_client snabb test/aspect_e2e.bb
+}
+gate9_gesture() {
+  echo "== 9. Touchpad gestures and taps reach the client"
+  run_in_env env SEGEL_BIN=build/segel GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client snabb test/gesture_e2e.bb
+}
+gate10_layout_props() {
+  echo "== 10. Layout properties (generative, in segel's runtime)"
+  run_in_env ./build/segel --eval '(load-file "test/layout_props.clj")'
+  run_in_env ./build/segel --eval '(load-file "test/dropdown_props.clj")'
+}
+gate11_tiling() {
+  echo "== 11. Tiling latency and screen-vs-model (headless, real clients, IPC)"
+  local tiling_dir
+  tiling_dir=$(mktemp -d /tmp/segel-tiling-XXXXXX)
+  mkdir -p "$tiling_dir/config"
+  run_in_env env XDG_CONFIG_HOME="$tiling_dir/config" XDG_STATE_HOME="$tiling_dir/state" TILING_OUT="$tiling_dir" TILING_GATE=1 SEGEL_SCENE_CLIENT=build/scene_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/tiling_e2e.clj")'
+}
+gate12_osd() {
+  echo "== 12. OSD shows the real volume and brightness (private PipeWire, dummy sink)"
+  run_in_env env SEGEL_BIN=build/segel snabb test/osd_e2e.bb
+}
+gate13_emoji() {
+  echo "== 13. Colour emoji, ZWJ sequences and keycaps in notifications (headless)"
+  run_in_env env SEGEL_BIN=build/segel snabb test/emoji_e2e.bb
+}
+gate13b_tabbar() {
+  echo "== 13b. Tab titles stay inside their pills, ending in an ellipsis (headless)"
+  run_in_env env SEGEL_BIN=build/segel snabb test/tabbar_e2e.bb
+}
+gate13c_hud() {
+  echo "== 13c. The HUD: pushes per opening, closes on Esc, its chord or another overlay (headless)"
+  run_in_env env SEGEL_BIN=build/segel snabb test/hud_e2e.bb
+}
+gate15_popup() {
+  echo "== 15. Right-click menus from the touchpad (xdg_popup, grabs, press and release)"
+  run_in_env env SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client snabb test/popup_e2e.bb
+}
+gate16_layer() {
+  echo "== 16. Layer-shell surfaces: slurp's region picker (test/layer_e2e.bb)"
+  SEGEL_BIN=build/segel snabb test/layer_e2e.bb
+}
+gate17_unified_mem() {
+  echo "== 17. Unified memory: smart-gaps scanout, partial damage, suspend & wallpaper cleanup"
+  run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/unified_mem_e2e.clj")'
+}
+gate19_popup_props() {
+  echo "== 19. Popup properties (random positioners and parents, headless)"
+  run_in_env env POSITIONER_CLIENT=build/positioner_client ./build/segel --headless-eval '(load-file "test/popup_props.clj")'
+}
+gate21_greeter_props() {
+  echo "== 21. Greeter properties (reducer vs a greetd and PAM model)"
+  run_in_env ./build/segel --eval '(load-file "test/greeter_props.clj")'
+}
+gate22_greeter_e2e() {
+  echo "== 22. Greeter end to end (headless segel --greeter, fake greetd, wtype, grim)"
+  local greeter_rc=0
+  SEGEL_BIN=build/segel snabb test/greeter_e2e.bb build/segel || greeter_rc=$?
+  if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$greeter_rc" -ne 0 ]; then return "$greeter_rc"; fi
+}
+gate23_reload() {
+  echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
+  run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client snabb test/reload_e2e.bb
+}
+gate24_outputs_idle_input() {
+  echo "== 24. Outputs, idle and input protocols (T399)"
+  run_in_env env PRESENCE_CLIENT=build/presence_client ./build/segel --headless-eval '(load-file "test/presence_props.clj")'
+  run_in_env env PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ./build/segel --headless-eval '(load-file "test/input_props.clj")'
+  if command -v quint >/dev/null; then
+    rm -rf build/idle-itf && mkdir -p build/idle-itf
+    quint run --mbt --seed="${SEGEL_IDLE_SEED:-399}" --n-traces=10 --max-samples=10 --max-steps=30 --invariant=allInvariants \
+      --out-itf='build/idle-itf/idle_{seq}.itf.json' specs/quint/idle.qnt > /dev/null
+    run_in_env env PRESENCE_CLIENT=build/presence_client IDLE_ITF_DIR=build/idle-itf ./build/segel --headless-eval '(load-file "test/idle_mbt.clj")'
+    rm -rf build/activation-itf && mkdir -p build/activation-itf
+    quint run --mbt --seed="${SEGEL_ACTIVATION_SEED:-399}" --n-traces=20 --max-samples=20 --max-steps=25 --invariant=allInvariants \
+      --out-itf='build/activation-itf/act_{seq}.itf.json' specs/quint/activation.qnt > /dev/null
+    run_in_env env PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ACTIVATION_ITF_DIR=build/activation-itf ./build/segel --headless-eval '(load-file "test/activation_mbt.clj")'
+  else
+    echo "SKIPPED: idle and activation model-based tests need quint"
+  fi
+}
+gate27_notify_history() {
+  echo "== 27. Notification history (private D-Bus, notify-send, restart)"
+  run_in_env env SEGEL_BIN=build/segel snabb test/notify_history_e2e.bb
+}
+
+run_e2e_parallel() {
+  local jobs="${SEGEL_E2E_JOBS:-3}"
+  [ -n "$SEGEL_PERF" ] && jobs=1
+  echo "== Running isolated headless E2E gates (SEGEL_E2E_JOBS=$jobs)"
+  local log_dir="$OUT/parallel-logs"
+  mkdir -p "$log_dir"
+  local pids=() names=() logs=() rc=0 spec name fn log rt
+  for spec in "$@"; do
+    name="${spec%%::*}"
+    fn="${spec#*::}"
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do
+      sleep 0.1
+    done
+    log="$log_dir/$name.log"
+    rt="$OUT/rt-$name"
+    mkdir -p -m 700 "$rt"
+    (
+      export XDG_RUNTIME_DIR="$rt"
+      export XDG_CONFIG_HOME="$OUT/cfg-$name"
+      export XDG_STATE_HOME="$OUT/state-$name"
+      mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+      "$fn"
+    ) >"$log" 2>&1 &
+    pids+=("$!")
+    names+=("$name")
+    logs+=("$log")
+  done
+  local i st
+  for i in "${!pids[@]}"; do
+    st=0
+    wait "${pids[$i]}" || st=$?
+    cat "${logs[$i]}"
+    if [ "$st" -ne 0 ]; then
+      echo "FAIL: parallel gate ${names[$i]} exited with $st"
+      rc=$st
+    fi
+  done
+  return "$rc"
+}
+
+run_e2e_parallel \
+  "03-clj-tests::gate3_clj_tests" \
+  "05-headless::gate5_headless" \
+  "05b-glide::gate5b_glide" \
+  "05c-tabmotion::gate5c_tabmotion" \
+  "05c-hotswap::gate5c_hotswap" \
+  "05d-dropdown::gate5d_dropdown" \
+  "06-session-repro::gate6_session_repro" \
+  "07-smooth::gate7_smooth" \
+  "08-aspect::gate8_aspect" \
+  "09-gesture::gate9_gesture" \
+  "10-layout-props::gate10_layout_props" \
+  "11-tiling::gate11_tiling" \
+  "12-osd::gate12_osd" \
+  "13-emoji::gate13_emoji" \
+  "13b-tabbar::gate13b_tabbar" \
+  "13c-hud::gate13c_hud" \
+  "15-popup::gate15_popup" \
+  "16-layer::gate16_layer" \
+  "17-unified-mem::gate17_unified_mem" \
+  "19-popup-props::gate19_popup_props" \
+  "21-greeter-props::gate21_greeter_props" \
+  "22-greeter-e2e::gate22_greeter_e2e" \
+  "23-reload::gate23_reload" \
+  "24-outputs-idle-input::gate24_outputs_idle_input" \
+  "27-notify-history::gate27_notify_history"
+
+# Sequential exclusive-resource gates (Chrome flatpak, netem, vkms, Ghostty GPU, syncobj GPU).
 echo "== 2d. Real Chrome scroll + cursor-visibility E2E (evdev injection, Google Chrome flatpak)"
 set +e
 run_in_env env SEGEL_BIN=build/segel snabb test/chrome_scroll_e2e.bb
@@ -359,139 +866,6 @@ chrome_omnibox_rc=$?
 set -e
 if [ "$chrome_omnibox_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_omnibox_rc" -ne 0 ]; then exit "$chrome_omnibox_rc"; fi
 
-echo "== 3. Clojure unit, layout, FTS5 & compat tests"
-run_in_env ./build/segel --eval '(load-file "test/clj_tests.clj")'
-
-echo "== 4. Quint formal verification (2,000 traces x 40 steps)"
-if command -v quint >/dev/null; then
-  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/segel.qnt | tail -n 6
-  # Idle notification with inhibitors (T399); test/idle_mbt.clj replays its traces (gate 24).
-  quint test --main=idle specs/quint/idle.qnt | tail -n 3
-  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/idle.qnt | tail -n 3
-  # xdg-activation focus rules (T399); test/activation_mbt.clj replays its traces (gate 24).
-  quint test --main=activation specs/quint/activation.qnt | tail -n 3
-  quint run --max-samples=2000 --max-steps=30 --invariant=allInvariants specs/quint/activation.qnt | tail -n 3
-  # SGTG v2 wait-free triple-buffered seqlock protocol (virke/src/sgtg2.zig, src/render/sgtg2_core.zig).
-  quint run --max-samples=2000 --max-steps=40 --invariant=allInvariants specs/quint/sgtg2_triple.qnt | tail -n 6
-else
-  echo "SKIPPED: quint not on PATH"
-fi
-
-echo "== 5. Headless real-Wayland E2E & performance gates (2560x1600 @ 1.6x)"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" xdg-decoration-unstable-v1
-  gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
-  WL=$(pkg-config --cflags --libs wayland-client)
-  zig cc -O2 -Ibuild test/wl_client.c build/xdg-shell-client-protocol.c build/xdg-decoration-unstable-v1-client-protocol.c $WL -o build/wl_client
-  zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
-  zig cc -O2 test/ctl_rtt.c -o build/ctl_rtt
-  HL_RT=$(mktemp -d /tmp/segel-headless-rt-XXXXXX) # own XDG_RUNTIME_DIR (0700): no wayland-N claimed in the session dir
-  XDG_RUNTIME_DIR=$HL_RT SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval "(load-file \"test/headless_e2e.clj\")"
-  rm -rf "$HL_RT"
-'
-
-echo "== 5b. Resize glides (test/glide_e2e.clj): with :resize-ms a resized window is drawn on the way"
-echo "   to its new slot, easing out, while the slot is the new one at once; :resize-ms 0 shows it at once"
-run_in_env sh -c 'SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval "(load-file \"test/glide_e2e.clj\")"'
-
-echo "== 5c. Tab pills spring (test/tabmotion_e2e.clj, T440): with :tab-ms a tab bar's pills go from where"
-echo "   they were to their new rects, a little past and back, then stop drawing; :tab-ms 0 at once"
-run_in_env sh -c './build/segel --headless-eval "(load-file \"test/tabmotion_e2e.clj\")"'
-
-echo "== 5c'. Live hot-swap (test/hotswap_e2e.clj, T693): malm swap builds .so files of ui_motion.malm with"
-echo "   a changed :move ease; loaded into the running segel, the pills move by it; one that faults rolls back"
-if [ -n "$malm_cmd" ]; then
-  hs=$(mktemp -d -t segel-hotswap.XXXXXX)
-  for kind in jump fault; do mkdir -p "$hs/$kind" && cp -r src "$hs/$kind/src"; done
-  sed -i 's/^    :move (spring t)$/    :move 1.0f32/' "$hs/jump/src/render/ui_motion.malm"
-  sed -i -e 's/^(defn ^:total ^f32 ease /(defn ^f32 ease /' \
-    -e 's/^    :move (spring t)$/    :move (zig-expr f32 "@as(*const volatile f32, @ptrFromInt(0x10)).*")/' "$hs/fault/src/render/ui_motion.malm"
-  grep -q ':move 1.0f32' "$hs/jump/src/render/ui_motion.malm" && grep -q 'ptrFromInt(0x10)' "$hs/fault/src/render/ui_motion.malm" ||
-    { echo 'FAIL: the ease to change is no longer ":move (spring t)" in ui_motion.malm'; exit 1; }
-  run_in_env "$malm_cmd" swap "$hs/jump/src/render/ui_motion.malm" -o "$hs/jump.so"
-  # The faulting ease reads a bad address on purpose: no proof would pass it.
-  run_in_env "$malm_cmd" swap "$hs/fault/src/render/ui_motion.malm" -o "$hs/fault.so" --skip-verify
-  run_in_env env HOTSWAP_JUMP_SO="$hs/jump.so" HOTSWAP_FAULT_SO="$hs/fault.so" ./build/segel --headless-eval '(load-file "test/hotswap_e2e.clj")'
-  rm -rf "$hs"
-else
-  echo 'SKIPPED: no malm (set MALM, or put projects/malm beside segel)'
-fi
-
-echo "== 5d. Drop-down terminal (test/dropdown_e2e.clj): the toggle launches its program once, it"
-echo "   springs down top-aligned at half height over a fullscreen window, focused, and back up out of sight"
-run_in_env sh -c 'SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval "(load-file \"test/dropdown_e2e.clj\")"'
-
-echo "== 6. Session regressions (private D-Bus, headless)"
-run_in_env test/session_repro.sh
-
-echo "== 7. Day-in-the-life smoothness scenarios"
-SMOOTH_DIR=$(mktemp -d /tmp/segel-smooth-XXXXXX)
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
-  gen $WP/staging/xdg-activation/xdg-activation-v1.xml xdg-activation-v1
-  gen $WP/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml xdg-toplevel-tag-v1
-  WL=$(pkg-config --cflags --libs wayland-client)
-  zig cc -O2 -Ibuild test/scene_client.c build/xdg-shell-client-protocol.c build/xdg-activation-v1-client-protocol.c build/xdg-toplevel-tag-v1-client-protocol.c $WL -o build/scene_client
-  zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $WL $(pkg-config --cflags --libs xkbcommon) -o build/vkbd_hold
-  set -o pipefail  # a failed gate must fail the check, not tail
-  XDG_STATE_HOME="$1/state" SMOOTH_OUT="$1" SMOOTH_GATE=1 SEGEL_SCENE_CLIENT=build/scene_client ./build/segel --headless-eval "(load-file \"test/smooth_e2e.clj\")" | tail -n 20
-' sh "$SMOOTH_DIR"
-
-echo "== 8. Proportions at the panel's scale (wallpaper covers, circles stay circles)"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen "$WP/stable/viewporter/viewporter.xml" viewporter
-  gen "$WP/staging/fractional-scale/fractional-scale-v1.xml" fractional-scale-v1
-  zig cc -O2 -Ibuild test/pattern_client.c build/xdg-shell-client-protocol.c build/viewporter-client-protocol.c build/fractional-scale-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/pattern_client
-  SEGEL_BIN=build/segel PATTERN_CLIENT=build/pattern_client snabb test/aspect_e2e.bb
-'
-
-echo "== 9. Touchpad gestures and taps reach the client (pinch to zoom, swipe, hold, two-finger tap right click)"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen "$WP/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml" pointer-gestures-unstable-v1
-  gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
-  WL=$(pkg-config --cflags --libs wayland-client)
-  zig cc -O2 -Ibuild test/gesture_client.c build/xdg-shell-client-protocol.c build/pointer-gestures-unstable-v1-client-protocol.c $WL -o build/gesture_client
-  zig cc -O2 -Ibuild test/vptr_client.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c $WL -o build/vptr_client
-  SEGEL_BIN=build/segel GESTURE_CLIENT=build/gesture_client VPTR_CLIENT=build/vptr_client snabb test/gesture_e2e.bb
-'
-
-echo "== 10. Layout properties (generative, in segel's runtime)"
-run_in_env ./build/segel --eval '(load-file "test/layout_props.clj")'
-run_in_env ./build/segel --eval '(load-file "test/dropdown_props.clj")'
-
-echo "== 11. Tiling latency and screen-vs-model (headless, real clients, IPC)"
-TILING_DIR=$(mktemp -d /tmp/segel-tiling-XXXXXX)
-mkdir -p "$TILING_DIR/config"
-run_in_env sh -c '
-  XDG_CONFIG_HOME="$1/config" XDG_STATE_HOME="$1/state" TILING_OUT="$1" TILING_GATE=1 SEGEL_SCENE_CLIENT=build/scene_client SEGEL_BIN=build/segel ./build/segel --headless-eval "(load-file \"test/tiling_e2e.clj\")"
-' sh "$TILING_DIR"
-
-echo "== 12. OSD shows the real volume and brightness (private PipeWire, dummy sink)"
-run_in_env env SEGEL_BIN=build/segel snabb test/osd_e2e.bb
-
-echo "== 13. Colour emoji, ZWJ sequences and keycaps in notifications (headless)"
-run_in_env env SEGEL_BIN=build/segel snabb test/emoji_e2e.bb
-
-echo "== 13b. Tab titles stay inside their pills, ending in an ellipsis (headless)"
-run_in_env env SEGEL_BIN=build/segel snabb test/tabbar_e2e.bb
-
-echo "== 13c. The HUD: pushes per opening, closes on Esc, its chord or another overlay (headless)"
-run_in_env env SEGEL_BIN=build/segel snabb test/hud_e2e.bb
-
 echo "== 14. segel under netem (Hegel properties, every repro; SEGEL_NETEM_CASES=N for a long run)"
 if ! command -v uv >/dev/null || ! command -v python3 >/dev/null; then
   echo "SKIPPED: test/netem needs uv and python3"
@@ -503,40 +877,8 @@ else
   SEGEL_BIN=build/segel snabb test/netem/run.bb self-test
 fi
 
-echo "== 15. Right-click menus from the touchpad (xdg_popup, grabs, press and release)"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  zig cc -O2 -Ibuild test/popup_client.c build/xdg-shell-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/popup_client
-  SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client snabb test/popup_e2e.bb
-'
-
-echo "== 16. Layer-shell surfaces: slurp's region picker (test/layer_e2e.bb)"
-SEGEL_BIN=build/segel snabb test/layer_e2e.bb
-
-echo "== 17. Unified memory: smart-gaps scanout, partial damage, suspend & wallpaper cleanup"
-run_in_env env SEGEL_TEST_CLIENT=build/wl_client SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/unified_mem_e2e.clj")'
-
 echo "== 18. Real KMS on vkms: dmabuf feedback, direct scanout, overlay plane"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen "$WP/stable/linux-dmabuf/linux-dmabuf-v1.xml" linux-dmabuf-v1
-  zig cc -O2 -Ibuild test/dmabuf_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm) -o build/dmabuf_client
-  SEGEL_BIN=build/segel DMABUF_CLIENT=build/dmabuf_client snabb test/vkms_e2e.bb
-'
-
-echo "== 19. Popup properties (random positioners and parents, headless)"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen "$WP/stable/presentation-time/presentation-time.xml" presentation-time
-  zig cc -O2 -Ibuild test/positioner_client.c build/xdg-shell-client-protocol.c build/presentation-time-client-protocol.c $(pkg-config --cflags --libs wayland-client) -o build/positioner_client
-  POSITIONER_CLIENT=build/positioner_client ./build/segel --headless-eval "(load-file \"test/popup_props.clj\")"
-'
+run_in_env env SEGEL_BIN=build/segel DMABUF_CLIENT=build/dmabuf_client snabb test/vkms_e2e.bb
 
 echo "== 20. Real Chrome menus and bubbles under headless segel (Google Chrome flatpak)"
 set +e
@@ -552,70 +894,10 @@ chrome_rc=$?
 set -e
 if [ "$chrome_rc" -eq 77 ]; then echo "SKIPPED: no com.google.Chrome flatpak"; elif [ "$chrome_rc" -ne 0 ]; then exit "$chrome_rc"; fi
 
-echo "== 21. Greeter properties (reducer vs a greetd and PAM model)"
-run_in_env ./build/segel --eval '(load-file "test/greeter_props.clj")'
-
-echo "== 22. Greeter end to end (headless segel --greeter, fake greetd, wtype, grim)"
-set +e
-SEGEL_BIN=build/segel snabb test/greeter_e2e.bb build/segel
-greeter_rc=$?
-set -e
-if [ "$greeter_rc" -eq 77 ]; then echo "SKIPPED: no wtype or grim"; elif [ "$greeter_rc" -ne 0 ]; then exit "$greeter_rc"; fi
-
-echo "== 23. Live reload of segel's namespaces, and restart (headless, real clients)"
-run_in_env env SEGEL_BIN=build/segel SEGEL_TEST_CLIENT=build/wl_client snabb test/reload_e2e.bb
-
-echo "== 24. Outputs, idle and input protocols (T399): enter/leave, idle-notify and xdg-activation vs their Quint models, pointer locks, shortcut inhibitors, bell, DPMS, foreign toplevels"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  WLR=$(pkg-config --variable=pkgdatadir wlr-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen "$WP/staging/ext-idle-notify/ext-idle-notify-v1.xml" ext-idle-notify-v1
-  gen "$WP/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml" idle-inhibit-unstable-v1
-  gen "$WLR/unstable/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1
-  gen "$WP/unstable/relative-pointer/relative-pointer-unstable-v1.xml" relative-pointer-unstable-v1
-  gen "$WP/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml" pointer-constraints-unstable-v1
-  gen "$WP/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml" keyboard-shortcuts-inhibit-unstable-v1
-  gen "$WP/staging/xdg-system-bell/xdg-system-bell-v1.xml" xdg-system-bell-v1
-  gen protocols/wlr-output-power-management-unstable-v1.xml wlr-output-power-management-unstable-v1
-  gen protocols/virtual-keyboard-unstable-v1.xml virtual-keyboard-unstable-v1
-  gen "$WLR/unstable/wlr-foreign-toplevel-management-unstable-v1.xml" wlr-foreign-toplevel-management-unstable-v1
-  gen "$WP/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml" ext-foreign-toplevel-list-v1
-  gen "$WP/staging/xdg-activation/xdg-activation-v1.xml" xdg-activation-v1
-  zig cc -O2 -Ibuild test/presence_client.c build/xdg-shell-client-protocol.c build/ext-idle-notify-v1-client-protocol.c build/idle-inhibit-unstable-v1-client-protocol.c build/wlr-virtual-pointer-unstable-v1-client-protocol.c build/relative-pointer-unstable-v1-client-protocol.c build/pointer-constraints-unstable-v1-client-protocol.c build/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.c build/xdg-system-bell-v1-client-protocol.c build/wlr-output-power-management-unstable-v1-client-protocol.c build/wlr-foreign-toplevel-management-unstable-v1-client-protocol.c build/ext-foreign-toplevel-list-v1-client-protocol.c build/xdg-activation-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client) -lm -o build/presence_client
-  zig cc -O2 -Ibuild test/vkbd_hold.c build/virtual-keyboard-unstable-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client xkbcommon) -o build/vkbd_hold
-  PRESENCE_CLIENT=build/presence_client ./build/segel --headless-eval "(load-file \"test/presence_props.clj\")"
-  PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ./build/segel --headless-eval "(load-file \"test/input_props.clj\")"
-'
-if command -v quint >/dev/null; then
-  rm -rf build/idle-itf && mkdir -p build/idle-itf
-  quint run --mbt --seed="${SEGEL_IDLE_SEED:-399}" --n-traces=10 --max-samples=10 --max-steps=30 --invariant=allInvariants \
-    --out-itf='build/idle-itf/idle_{seq}.itf.json' specs/quint/idle.qnt > /dev/null
-  run_in_env env PRESENCE_CLIENT=build/presence_client IDLE_ITF_DIR=build/idle-itf ./build/segel --headless-eval '(load-file "test/idle_mbt.clj")'
-  rm -rf build/activation-itf && mkdir -p build/activation-itf
-  quint run --mbt --seed="${SEGEL_ACTIVATION_SEED:-399}" --n-traces=20 --max-samples=20 --max-steps=25 --invariant=allInvariants \
-    --out-itf='build/activation-itf/act_{seq}.itf.json' specs/quint/activation.qnt > /dev/null
-  run_in_env env PRESENCE_CLIENT=build/presence_client VKBD=build/vkbd_hold ACTIVATION_ITF_DIR=build/activation-itf ./build/segel --headless-eval '(load-file "test/activation_mbt.clj")'
-else
-  echo "SKIPPED: idle and activation model-based tests need quint"
-fi
-
 echo "== 25. Liquid Glass and damage-limited redraws (real Ghostty, GPU budget)"
 run_in_env env SEGEL_BIN=build/segel POPUP_CLIENT=build/popup_client ./build/segel --headless-eval '(load-file "test/glass_e2e.clj")'
 
 echo "== 26. Explicit sync: no client buffer shown before its acquire point signals (T420)"
-run_in_env sh -c '
-  WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-  gen() { wayland-scanner client-header "$1" "build/$2-client-protocol.h" && wayland-scanner private-code "$1" "build/$2-client-protocol.c"; }
-  gen "$WP/stable/xdg-shell/xdg-shell.xml" xdg-shell
-  gen "$WP/stable/linux-dmabuf/linux-dmabuf-v1.xml" linux-dmabuf-v1
-  gen "$WP/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" linux-drm-syncobj-v1
-  zig cc -O2 -Ibuild test/syncobj_client.c build/xdg-shell-client-protocol.c build/linux-dmabuf-v1-client-protocol.c build/linux-drm-syncobj-v1-client-protocol.c $(pkg-config --cflags --libs wayland-client gbm libdrm egl glesv2) -o build/syncobj_client
-  SYNCOBJ_CLIENT=build/syncobj_client ./build/segel --headless-eval "(load-file \"test/syncobj_e2e.clj\")"
-'
-
-echo "== 27. Notification history (private D-Bus, notify-send, restart)"
-run_in_env env SEGEL_BIN=build/segel snabb test/notify_history_e2e.bb
+run_in_env env SYNCOBJ_CLIENT=build/syncobj_client ./build/segel --headless-eval '(load-file "test/syncobj_e2e.clj")'
 
 echo "== all segel checks pass"
