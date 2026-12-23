@@ -122,7 +122,8 @@
                    ^AppRoutes app-routes ^usize app-routes-len
                    ^Holds holds
                    ^(? u16) active-leader ^bool overlay-grab ^bool session-locked
-                   ^KeySet consumed ^KeySet forwarded]
+                   ^KeySet consumed ^KeySet forwarded
+                   ^bool agent-seat-active ^bool human-preempted]
   {:invariant [(<= bindings-len 512usize)
                (<= leader-nodes-len 256usize)
                (<= app-routes-len 64usize)]
@@ -132,11 +133,13 @@
               :app-routes-len 0
               :holds (array-repeat Holds (ActiveHold false 0 0 0))
               :active-leader nil :overlay-grab false :session-locked false
-              :consumed (array-repeat KeySet 0) :forwarded (array-repeat KeySet 0)}
+              :consumed (array-repeat KeySet 0) :forwarded (array-repeat KeySet 0)
+              :agent-seat-active false :human-preempted false}
    :methods {:clearBindings clear-bindings :addBinding add-binding :addLeaderNode add-leader-node
              :addAppRoute add-app-route :activeHoldCount active-hold-count
              :drainActiveHold drain-active-hold :drainHoldRelease check-hold-release
-             :processInhibited process-inhibited :process process}})
+             :processInhibited process-inhibited :process process
+             :physicalInput physical-input :admitAgent admit-agent :setAgentSeat set-agent-seat}})
 
 (defn ^:total ^void clear-bindings [^(&mut Router) r]
   {:ensures {:cleared (and (= (. r :bindings-len) 0usize)
@@ -416,6 +419,32 @@
       [:hold-end id]
       :forward)))
 
+;; The agent seat: an agent's input reaches a client only while the seat is
+;; armed and the person has touched nothing since. A disarm keeps the
+;; preempted flag, so the agent can still learn why its input was dropped.
+
+;; One evdev event from the person's keyboard, pointer or touchpad.
+(defn ^:total ^void physical-input [^(&mut Router) r]
+  {:ensures {:preempts (or (not (. (old r) :agent-seat-active)) (. r :human-preempted))
+             :idle-seat-untouched (or (. (old r) :agent-seat-active)
+                                      (= (. r :human-preempted) (. (old r) :human-preempted)))
+             :arming-kept (= (. r :agent-seat-active) (. (old r) :agent-seat-active))}}
+  (set! (. r :human-preempted) (any (. r :human-preempted) (. r :agent-seat-active))))
+
+;; Whether an agent's input event is delivered; false drops it.
+(defn ^:total ^bool admit-agent [^Router r]
+  {:ensures {:preempted-dropped (or (not (. r :human-preempted)) (not %))
+             :unarmed-dropped (or (. r :agent-seat-active) (not %))
+             :armed-admitted (or (not (. r :agent-seat-active)) (. r :human-preempted) %)}}
+  (all (. r :agent-seat-active) (not (. r :human-preempted))))
+
+(defn ^:total ^void set-agent-seat [^(&mut Router) r ^bool on]
+  {:ensures {:set (= (. r :agent-seat-active) on)
+             :arming-clears (or (not on) (not (. r :human-preempted)))
+             :disarm-keeps (or on (= (. r :human-preempted) (. (old r) :human-preempted)))}}
+  (set! (. r :agent-seat-active) on)
+  (set! (. r :human-preempted) (all (. r :human-preempted) (not on))))
+
 ;; Single-source &mut defmachine verifying Router's key-pairing disjointness
 ;; (64-bit KeySet across all 12 words = 768 keys) and lock/leader invariants.
 (defn- ^Router router-machine-init []
@@ -424,7 +453,8 @@
           (array-repeat AppRoutes (AppRoute (array-repeat ClassBuf 0u8) 0u8 0u8 0u32 :pass 0u8 0u32 0u16 0u32)) 0usize
           (array-repeat Holds (ActiveHold false 0u32 0u32 0u8))
           nil false false
-          (array-repeat KeySet 0u64) (array-repeat KeySet 0u64)))
+          (array-repeat KeySet 0u64) (array-repeat KeySet 0u64)
+          false false))
 
 (defn- ^bool router-machine-inv [^Router r]
   (all (= (bit-and (aget (. r :consumed) 0usize) (aget (. r :forwarded) 0usize)) 0u64)
@@ -468,7 +498,10 @@
              :drain drain-active-hold
              :inhibited process-inhibited
              :lock router-lock
-             :unlock router-unlock}
+             :unlock router-unlock
+             :physical physical-input
+             :agent-seat set-agent-seat}
    :domains {:press [[1 14 19 59 125 300 767] [true false]]
              :release [[1 14 19 59 125 300 767]]
-             :inhibited [[0 6 7] [1 14 19 59] [true false]]}})
+             :inhibited [[0 6 7] [1 14 19 59] [true false]]
+             :agent-seat [[true false]]}})

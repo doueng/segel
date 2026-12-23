@@ -109,6 +109,62 @@
 (defn focused [] (:focused @wm))
 (defn perf [] (core/perf))
 
+;; A co-pilot (Spejare): marks on the screen, whether the screen changed, and
+;; a seat for its input that the person's own input takes back.
+
+(defn set-annotations!
+  "Replaces the marks drawn over every window, at most 64. An op is
+  {:kind :ring :x :y :r}, {:kind :box :x :y :w :h},
+  {:kind :arrow :x1 :y1 :x2 :y2} or {:kind :label :x :y :label}, in the logical
+  px of `windows`; each takes :label and :color, a \"#rrggbb\", \"#rrggbbaa\"
+  or a u32 ARGB. They take no input, and Escape clears them. A bad op throws
+  and leaves the marks as they were."
+  [ops]
+  {:ok true :count (core/set-annotations! ops)})
+
+(defn clear-annotations! []
+  (core/set-annotations! nil)
+  {:ok true})
+
+(defn annotations [] (core/annotations))
+
+(defn frame-state
+  "What the screen shows: :frame-hash, 16 hex digits that change when windows,
+  their contents, segel's UI or the focus do, but not with the pointer or the
+  annotations; :damage-seq, how many frames were composed; :focused-window."
+  []
+  (assoc (core/frame-state)
+         :focused-window (get-in @wm [:windows (:focused @wm)])))
+
+(defn agent-seat-state
+  ":active when armed, :preempted when the person has used a key, the pointer
+  or the touchpad since."
+  []
+  (core/agent-seat-state))
+
+(defn set-agent-seat!
+  "Arms the agent seat, clearing :preempted, or disarms it. agent-key!,
+  agent-pointer! and agent-click! are dropped unless it is armed and not
+  preempted. Returns agent-seat-state."
+  [on?]
+  (core/set-agent-seat! (boolean on?)))
+
+(defn agent-key!
+  "Presses and releases an evdev keycode in the focused window with mods
+  (shift 1, ctrl 2, alt 4, super 8). False when dropped."
+  [mods keycode]
+  (core/agent-key! mods keycode))
+
+(defn agent-pointer!
+  "Moves the pointer to logical x y. False when dropped."
+  [x y]
+  (core/agent-pointer! x y))
+
+(defn agent-click!
+  "Clicks an evdev button (left 272) under the pointer. False when dropped."
+  [button]
+  (core/agent-click! button))
+
 (def await-place-ms
   "How long a window an :await-place rule holds waits for a reconcile
   before it shows anyway."

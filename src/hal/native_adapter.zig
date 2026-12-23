@@ -31,6 +31,7 @@ const evdev = @import("../input/evdev.zig");
 const keymap = @import("../input/keymap_malm.zig");
 const nc_mod = @import("native_compositor.zig");
 const dl = @import("../native/draw_list.zig");
+const annotations_mod = @import("../render/annotations.zig");
 const sao_mod = @import("../native/sao.zig");
 const xcursor = @import("../native/xcursor.zig");
 const wl_server = @import("../native/wl_server.zig");
@@ -292,6 +293,12 @@ pub const Compositor = struct {
     forwarded_keys_len: usize = 0,
 
     router: router_mod.Router = .{},
+    /// A co-pilot's marks (setAnnotations); Escape clears them.
+    annotations: annotations_mod.Annotations = .{},
+    /// Draw commands of the last frame before its marks and pointer.
+    content_len: usize = 0,
+    /// Frames composed.
+    damage_seq: u64 = 0,
     scene: scene_mod.Scene = .{},
     staged_ui_tree: ui_mod.UiTree = .{},
     has_staged_ui: bool = false,
@@ -426,6 +433,8 @@ pub const Compositor = struct {
         self.nc.wl.popup_bounds = .{ .ctx = @ptrCast(self), .func = popupBounds };
         self.nc.wl.release_hook = .{ .ctx = @ptrCast(self), .func = releaseForwardedKeys };
         self.nc.policy = .{ .ctx = @ptrCast(self), .input = onInput, .compose = onCompose };
+        self.nc.evdev_mgr.on_physical_ctx = @ptrCast(self);
+        self.nc.evdev_mgr.on_physical = onPhysical;
         self.nc.sgtg2.init(self.socketName(), self.nc.sgtg2_watcher.watcher());
         self.nc.cursor_x = @as(f32, @floatFromInt(self.logicalW())) / 2;
         self.nc.cursor_y = @as(f32, @floatFromInt(self.logicalH())) / 2;
@@ -1194,6 +1203,9 @@ pub const Compositor = struct {
         self.nc.out.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.scale, sc.corner_radius, surface_of, &sc.ui_tree, look);
         const cursor = self.cursorBox(self.scale);
         const cursor_sig = self.cursorSig();
+        self.content_len = self.nc.out.list.len;
+        self.damage_seq += 1;
+        self.composeAnnotations(&self.nc.out, self.scale);
         self.composeCursor(&self.nc.out.list, self.scale);
         self.nc.out.composeSao(&self.nc.sao, self.scale, look.cards);
         if (!rectEql(cursor, self.cursor_drawn) or cursor_sig != self.cursor_drawn_sig) {
@@ -1208,9 +1220,42 @@ pub const Compositor = struct {
         for (self.nc.mirrors[1..], 1..) |*m, i| {
             if (m.share == null or !self.nc.wl.outputActive(i)) continue;
             m.composeWith(&self.nc.wl, &self.nc.sgtg2, wins[0..n], self.nc.mirror_scale[i], sc.corner_radius, surface_of, &sc.ui_tree, look);
+            self.composeAnnotations(m, self.nc.mirror_scale[i]);
             self.composeCursor(&m.list, self.nc.mirror_scale[i]);
             m.composeSao(&self.nc.sao, self.nc.mirror_scale[i], look.cards);
         }
+    }
+
+    /// Over windows, layers and segel's UI, under the pointer and the SAO.
+    /// Never over a lock screen, which shows only its own surface.
+    fn composeAnnotations(self: *const Compositor, out: *nc_mod.OutputRenderer, scale: f32) void {
+        if (!out.locked) out.list.addAnnotations(self.annotations.items(), scale, out.atlas);
+    }
+
+    pub fn setAnnotations(self: *Compositor, list: []const annotations_mod.Annotation) void {
+        if (list.len == 0 and self.annotations.len == 0) return;
+        self.annotations.set(list);
+        self.scheduleAllOutputs();
+    }
+
+    /// Identity of what the screen shows, without the pointer and the marks,
+    /// so neither moves it. Commits and window placements not yet composed
+    /// count too: a proposal made on the old frame is stale at once.
+    pub fn frameHash(self: *const Compositor) u64 {
+        const Commits = struct {
+            wl: *const wl_server.NativeWaylandServer,
+            pub fn of(c: @This(), i: u16) u64 {
+                return if (i < c.wl.surfaces.len) c.wl.surfaces[i].commit_count else 0;
+            }
+        };
+        var h = std.hash.Wyhash.init(self.nc.out.list.contentHash(self.content_len, Commits{ .wl = &self.nc.wl }));
+        for (self.scene.active_wins[0..self.scene.active_len]) |w| {
+            h.update(std.mem.asBytes(&w.win_id));
+            h.update(std.mem.asBytes(&[_]i32{ w.x, w.y, w.w, w.h }));
+        }
+        h.update(std.mem.asBytes(&self.focused_win_id));
+        h.update(&.{ @intFromBool(self.nc.wl.seat.locked), @intFromBool(self.nc.wl.seat.sao) });
+        return h.final();
     }
 
     /// Damage-limited redraws: add
@@ -1640,6 +1685,45 @@ pub const Compositor = struct {
         return @truncate(@as(u64, @intCast(@max(0, self.nowMs()))));
     }
 
+    /// The person touched an input device: an armed agent seat is preempted
+    /// at once, and Escape takes the marks down. The key still goes where
+    /// keys go, since the marks take no input.
+    fn onPhysical(ctx: ?*anyopaque, ie: evdev.InputEvent) void {
+        const self: *Compositor = @ptrCast(@alignCast(ctx.?));
+        self.router.physicalInput();
+        if (ie.type == evdev.EV_KEY and ie.code == router_mod.Key.esc and ie.value == 1) self.setAnnotations(&.{});
+    }
+
+    /// The agent's input goes only where a virtual keyboard's would reach a
+    /// client: not to a lock screen, the SAO or an open overlay.
+    fn agentAdmitted(self: *Compositor) bool {
+        return self.router.admitAgent() and self.nc.wl.seat.route(.virtual) == .focus;
+    }
+
+    /// Press and release of KEYCODE with MODS; false when dropped.
+    pub fn agentKey(self: *Compositor, mods: u8, keycode: u32) bool {
+        if (!self.agentAdmitted() or self.nc.wl.keyboardClient() == null) return false;
+        self.sendSyntheticKey(mods, keycode);
+        return true;
+    }
+
+    pub fn agentPointer(self: *Compositor, x: f32, y: f32) bool {
+        if (!self.agentAdmitted()) return false;
+        self.showCursor();
+        self.moveCursor(x, y, self.timeMs());
+        return true;
+    }
+
+    /// Press and release of BUTTON where the pointer is. One call, so a
+    /// preemption never leaves the button held.
+    pub fn agentClick(self: *Compositor, button: u32) bool {
+        if (!self.agentAdmitted()) return false;
+        const t = self.timeMs();
+        self.handlePointerButton(t, button, true);
+        self.handlePointerButton(t +% 1, button, false);
+        return true;
+    }
+
     /// NativeCompositor's input step: every evdev and virtual-pointer event.
     fn onInput(ctx: *anyopaque, events: []const evdev.EmittedEvent) void {
         const self: *Compositor = @ptrCast(@alignCast(ctx));
@@ -1883,7 +1967,13 @@ pub const Compositor = struct {
         self.router.overlay_grab = self.nc.wl.seat.overlay;
     }
 
+    /// The inject* calls stand in for the person's devices, so they preempt too.
+    fn injectedPhysical(self: *Compositor, etype: u16, code: u32, pressed: bool) void {
+        onPhysical(@ptrCast(self), .{ .type = etype, .code = @truncate(code), .value = @intFromBool(pressed) });
+    }
+
     pub fn injectKey(self: *Compositor, mods: u8, keycode: u32, pressed: bool) void {
+        self.injectedPhysical(evdev.EV_KEY, keycode, pressed);
         _ = self.dispatchKeyDecision(mods, keycode, pressed, false, self.timeMs(), 0, 0);
     }
 
@@ -2195,17 +2285,20 @@ pub const Compositor = struct {
     }
 
     pub fn injectPointerMotion(self: *Compositor, lx: f64, ly: f64) void {
+        self.injectedPhysical(evdev.EV_REL, 0, false);
         self.showCursor();
         self.moveCursor(@floatCast(lx), @floatCast(ly), self.timeMs());
         self.scheduleAllOutputs();
     }
 
     pub fn injectPointerButton(self: *Compositor, button: u32, pressed: bool) void {
+        self.injectedPhysical(evdev.EV_KEY, button, pressed);
         self.handlePointerButton(self.timeMs(), button, pressed);
     }
 
     pub fn injectTap(self: *Compositor, fingers: u32) ?u32 {
         const button = self.touchpad.tapButton(fingers) orelse return null;
+        self.injectedPhysical(evdev.EV_KEY, button, true);
         const t = self.timeMs();
         self.handlePointerButton(t, button, true);
         self.handlePointerButton(t +% 1, button, false);
@@ -2213,6 +2306,7 @@ pub const Compositor = struct {
     }
 
     pub fn injectScroll(self: *Compositor, dy: f64) bool {
+        self.injectedPhysical(evdev.EV_ABS, 0, false);
         const ci = self.nc.wl.pointerClient() orelse return true;
         if (dy == 0) {
             self.nc.wl.sendPointerAxisStopBundle(ci, self.timeMs(), @intFromEnum(evdev.ScrollSource.finger), true, false);
@@ -2229,6 +2323,7 @@ pub const Compositor = struct {
             .hold => .hold,
         };
         if (kind == .hold and phase == .update) return false;
+        self.injectedPhysical(evdev.EV_ABS, 0, false);
         const ci = self.nc.wl.pointerClient() orelse return true;
         const t = self.timeMs();
         switch (phase) {

@@ -28,6 +28,8 @@ const limits = @import("limits.zig");
 const scene_mod = @import("render/scene.zig");
 const roder_mod = @import("hal/roder.zig");
 const ipc_mod = @import("bridge/ipc.zig");
+const evdev = @import("input/evdev.zig");
+const annotations = @import("render/annotations.zig");
 const sim_options = @import("sim_options");
 
 const na = @import("hal/native_adapter.zig");
@@ -237,6 +239,8 @@ pub const Sim = struct {
     wcs: [max_wc]Wc = @splat(.{}),
     violation: Violation = .none,
     reach: Reach = .{},
+    /// Presses clients were sent, by evdev code.
+    presses: [256]u32 = @splat(0),
     blocked_ticks: u32 = 0,
     /// True only while pumping what one pointer move sent: the layout and
     /// cursor it was mapped against are still the ones the oracle reads.
@@ -551,6 +555,7 @@ pub const Sim = struct {
                 if (wc.kb_focus == 0) self.fail(.key_without_enter);
                 if (still_blocked and wc.role != .locker) self.fail(.key_during_grab);
                 self.reach.vkbd_key_delivered += 1;
+                if (arg(body, 3) == 1) self.presses[arg(body, 2) & 255] += 1;
             },
             else => {},
         };
@@ -1293,6 +1298,197 @@ fn cursorSeed(seed: u64, reach: *CursorReach) !void {
         if (comp.cursor_hidden != (hid != .no)) {
             std.debug.print("segel cursor: seed {d} step {d} op {d} timeout {d} idle {d} ms locked {}: model {s}, compositor hidden {}\n", .{ seed, step, op, timeout, idle_ms, locked, @tagName(hid), comp.cursor_hidden });
             return error.CursorVisibilityWrong;
+        }
+    }
+}
+
+const SeatReach = struct {
+    agent_key_delivered: u64 = 0,
+    agent_pointer_moved: u64 = 0,
+    agent_click: u64 = 0,
+    dropped_preempted: u64 = 0,
+    dropped_unarmed: u64 = 0,
+    dropped_blocked: u64 = 0,
+    preempted_by_key: u64 = 0,
+    preempted_by_pointer: u64 = 0,
+    preempted_by_still_finger: u64 = 0,
+    preempted_while_blocked: u64 = 0,
+    /// The agent acted right after the person, with no step between them.
+    raced_same_step: u64 = 0,
+    sync_ignored: u64 = 0,
+    virtual_ignored: u64 = 0,
+    rearmed: u64 = 0,
+    marks_cleared: u64 = 0,
+    marks_kept: u64 = 0,
+};
+
+const code_agent: u16 = 30;
+const code_person: u16 = 31;
+const code_virtual: u16 = 48;
+const code_esc: u16 = 1;
+
+/// One random race for the seat on the real compositor: the person's raw
+/// evdev events, the agent's calls, a client's virtual keyboard, a grab and
+/// marks, with zero or more steps between them. The model knows the promise:
+/// the agent's input lands exactly while the seat is armed, untouched since,
+/// and no grab is up.
+fn seatSeed(seed: u64, reach: *SeatReach) !void {
+    privateRuntimeDir();
+    const k = try sim.SimKernel.init(std.testing.allocator, .{ .root_seed = seed, .profile = sim.FaultProfile.clean(), .trace_capacity = 64 });
+    defer k.deinit();
+    k.bind();
+    defer k.unbind();
+    const comp = try std.heap.page_allocator.create(na.Compositor);
+    defer std.heap.page_allocator.destroy(comp);
+    comp.* = .{};
+    const s = try std.heap.page_allocator.create(Sim);
+    defer std.heap.page_allocator.destroy(s);
+    try s.init(k, comp, seed);
+    defer s.deinit();
+    _ = s.connect(.toplevel);
+    s.settle(40);
+    const wc = s.typing() orelse return error.NoFocusedClient;
+
+    var rng = s.rng.fork("seat");
+    var weights: [9]u64 = undefined;
+    for (&weights) |*w| w.* = rng.range(0, 6);
+    weights[0] += 1;
+    weights[3] += 1;
+    var total: u64 = 0;
+    for (weights) |w| total += w;
+
+    var active = false;
+    var preempted = false;
+    var marks: usize = 0;
+    var touched = false;
+    var agent_presses: u32 = 0;
+    for (0..rng.range(1, 80)) |step| {
+        var roll = rng.range(0, total);
+        var op: usize = 0;
+        while (roll >= weights[op]) : (op += 1) roll -= weights[op];
+        const seat = comp.nc.wl.seat;
+        const blocked = seat.locked or seat.sao or seat.overlay;
+        const lands = active and !preempted and !blocked;
+        // tick only samples the grab, so one that ends and is retaken between
+        // two ticks would look unbroken, and a key let through in the gap a leak.
+        if (!s.blocked()) s.blocked_ticks = 0;
+        var ok = true;
+        switch (op) {
+            0 => {
+                if (active and preempted) reach.rearmed += 1;
+                comp.router.setAgentSeat(true);
+                active = true;
+                preempted = false;
+            },
+            1 => if (rng.range(0, 3) == 0) {
+                comp.router.setAgentSeat(false);
+                active = false;
+            },
+            2 => {
+                const E = evdev.InputEvent;
+                const what = rng.range(0, 5);
+                const ms: i64 = @intCast(rng.range(0, 1000));
+                const code: u16 = if (rng.range(0, 3) == 0) code_esc else code_person;
+                const down: E = .{ .tv_usec = ms, .type = evdev.EV_KEY, .code = code, .value = 1 };
+                const up: E = .{ .tv_usec = ms, .type = evdev.EV_KEY, .code = code, .value = 0 };
+                const syn: E = .{ .tv_usec = ms, .type = evdev.EV_SYN };
+                const rel: E = .{ .tv_usec = ms, .type = evdev.EV_REL, .code = evdev.REL_X, .value = 1 };
+                // ABS_MT_SLOT: a finger the decoder has nothing to say about.
+                const still: E = .{ .tv_usec = ms, .type = evdev.EV_ABS, .code = 0x2f, .value = 0 };
+                switch (what) {
+                    0 => _ = comp.injectEvdevEvents(.keyboard, &.{ down, syn, up, syn }),
+                    1 => _ = comp.injectEvdevEvents(.keyboard, &.{ up, syn }),
+                    2 => _ = comp.injectEvdevEvents(.mouse, &.{ rel, syn }),
+                    3 => {
+                        const n = comp.injectEvdevEvents(.touchpad, &.{ still, syn });
+                        if (n == 0 and active and !preempted) reach.preempted_by_still_finger += 1;
+                    },
+                    else => {
+                        _ = comp.injectEvdevEvents(.keyboard, &.{syn});
+                        if (active and !preempted) reach.sync_ignored += 1;
+                    },
+                }
+                if (what < 4) {
+                    if (active and !preempted) {
+                        if (what < 2) reach.preempted_by_key += 1 else reach.preempted_by_pointer += 1;
+                        if (blocked) reach.preempted_while_blocked += 1;
+                    }
+                    if (active) preempted = true;
+                    touched = true;
+                }
+                if (what == 0 and code == code_esc) {
+                    if (marks > 0) reach.marks_cleared += 1;
+                    marks = 0;
+                } else if (marks > 0) reach.marks_kept += 1;
+            },
+            3 => {
+                ok = comp.agentKey(0, code_agent) == lands;
+                if (lands) {
+                    agent_presses += 1;
+                    reach.agent_key_delivered += 1;
+                }
+            },
+            4 => {
+                const before = [2]f32{ comp.nc.cursor_x, comp.nc.cursor_y };
+                const to = [2]f32{ @floatFromInt(rng.range(0, out_lw)), @floatFromInt(rng.range(0, out_lh)) };
+                ok = comp.agentPointer(to[0], to[1]) == lands;
+                const want = if (lands) to else before;
+                ok = ok and comp.nc.cursor_x == want[0] and comp.nc.cursor_y == want[1];
+                if (lands) reach.agent_pointer_moved += 1;
+            },
+            5 => {
+                const seq = comp.ptr_buttons;
+                ok = comp.agentClick(0x110) == lands and comp.ptr_buttons == seq;
+                if (lands) reach.agent_click += 1;
+            },
+            6 => {
+                s.virtualKey(wc, code_virtual);
+                s.settle(2);
+                touched = false;
+                if (active and !preempted) reach.virtual_ignored += 1;
+            },
+            7 => switch (rng.range(0, 2)) {
+                0 => comp.setOverlayGrab(!comp.nc.wl.seat.overlay),
+                else => if (comp.nc.wl.seat.sao) s.saoEnd() else s.saoShow(),
+            },
+            else => {
+                marks = @intCast(rng.range(0, 65));
+                comp.setAnnotations(@as([64]annotations.Annotation, @splat(.{ .kind = .ring, .p = .{ 50, 50, 20, 0 } }))[0..marks]);
+            },
+        }
+        if (op >= 3 and op <= 5) {
+            if (touched and active) reach.raced_same_step += 1;
+            if (!lands) {
+                if (!active) reach.dropped_unarmed += 1 else if (preempted) reach.dropped_preempted += 1 else reach.dropped_blocked += 1;
+            }
+        }
+        if (rng.range(0, 2) == 0) {
+            s.settle(1);
+            touched = false;
+        }
+        if (!ok or s.violation != .none or comp.router.agent_seat_active != active or comp.router.human_preempted != preempted or comp.annotations.len != marks) {
+            std.debug.print("segel seat: seed {d} step {d} op {d}: model active {} preempted {} lands {} marks {d}; compositor active {} preempted {} marks {d}, call as modelled {}, wire {s}\n", .{ seed, step, op, active, preempted, lands, marks, comp.router.agent_seat_active, comp.router.human_preempted, comp.annotations.len, ok, @tagName(s.violation) });
+            return error.SeatWrong;
+        }
+    }
+    s.settle(8);
+    if (s.presses[code_agent] != agent_presses) {
+        std.debug.print("segel seat: seed {d}: {d} agent keys landed, clients were sent {d}\n", .{ seed, agent_presses, s.presses[code_agent] });
+        return error.SeatWrong;
+    }
+}
+
+test "agent seat: any evdev event preempts it at once and only an armed, untouched seat's input lands (T820)" {
+    // -Dsim-seed-base=N -Dsim-seeds=1 replays the seed a failure prints.
+    var reach: SeatReach = .{};
+    const n = @as(u64, sim_options.seeds) * 8;
+    for (0..n) |i| try seatSeed(sim_options.seed_base + i, &reach);
+    std.debug.print("segel seat reach over {d} seeds: {any}\n", .{ n, reach });
+    if (sim_options.seeds < dst_reach_min_seeds) return;
+    inline for (@typeInfo(SeatReach).@"struct".field_names) |f| {
+        if (@field(reach, f) == 0) {
+            std.debug.print("segel seat: unreached {s}\n", .{f});
+            return error.Unreached;
         }
     }
 }

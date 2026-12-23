@@ -144,6 +144,13 @@ pub const m1_scale_den: u32 = 5;
 pub const m1_logical_width: i32 = 1600;
 pub const m1_logical_height: i32 = 1000;
 
+/// Annotations a co-pilot may show at once (render/annotations.zig).
+pub const annotations_max: usize = 64;
+
+/// A label is a short hint inside a mark's fixed buffer, so setting marks
+/// never allocates; longer text is refused rather than cut mid-character.
+pub const annotation_label_bytes_max: usize = 128;
+
 /// Cursor inactivity auto-hide timeout (ms), matching hyprland.lua.
 pub const cursor_hide_ms: i64 = 2000;
 

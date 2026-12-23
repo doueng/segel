@@ -12,7 +12,7 @@
  *   commit W H                           (every buffer it commits)
  *   kbd enter | kbd leave | key CODE STATE
  * and takes commands on stdin, one per line:
- *   title T | fs | unfs | quit
+ *   title T | fs | unfs | quit | paint RRGGBB (redraw in place)
  *   size WxH (as SCENE_FIXED: draw at another fixed size)
  *   anim (draw on every frame callback, as a playing video does) | count
  *     (prints `frames N`, the frame callbacks it has had)
@@ -256,6 +256,7 @@ static void command(struct app *a, char *line) {
         return;
     }
     if (strncmp(line, "size ", 5) == 0) { if (fix_size(a, line + 5)) draw(a); return; }
+    if (strncmp(line, "paint ", 6) == 0) { a->color = (uint32_t)strtoul(line + 6, NULL, 16); draw(a); return; }
     if (strncmp(line, "title ", 6) == 0) xdg_toplevel_set_title(a->toplevel, line + 6);
     else if (strcmp(line, "fs") == 0) xdg_toplevel_set_fullscreen(a->toplevel, NULL);
     else if (strcmp(line, "unfs") == 0) xdg_toplevel_unset_fullscreen(a->toplevel);

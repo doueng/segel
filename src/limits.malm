@@ -149,6 +149,13 @@
 (defconst ^i32 m1-logical-width 1600)
 (defconst ^i32 m1-logical-height 1000)
 
+;; Annotations a co-pilot may show at once (render/annotations.zig).
+(defconst ^usize annotations-max 64)
+
+;; A label is a short hint inside a mark's fixed buffer, so setting marks
+;; never allocates; longer text is refused rather than cut mid-character.
+(defconst ^usize annotation-label-bytes-max 128)
+
 ;; Cursor inactivity auto-hide timeout (ms), matching hyprland.lua.
 (defconst ^i64 cursor-hide-ms 2000)
 

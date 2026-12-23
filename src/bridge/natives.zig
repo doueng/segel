@@ -23,6 +23,7 @@ const evdev_mod = @import("../input/evdev.zig");
 const router_mod = @import("../input/router.zig");
 const scene_mod = @import("../render/scene.zig");
 const ui_mod = @import("../render/ui.zig");
+const annotations_mod = @import("../render/annotations.zig");
 const db_mod = @import("db.zig");
 const greetd_mod = @import("greetd.zig");
 const codecs = @import("codecs_malm.zig");
@@ -582,6 +583,134 @@ fn injectButtonF(args: []Value) E!Value {
     const pressed = asBool(args[1]);
     comp.injectPointerButton(btn, pressed);
     return .nil;
+}
+
+/// "#rrggbb", "#rrggbbaa" or a u32 ARGB, where one without alpha is opaque.
+fn annotationColor(v: Value) ?u32 {
+    if (v == .nil) return annotations_mod.default_color;
+    if (v.isFix()) {
+        const argb = std.math.cast(u32, v.fix()) orelse return null;
+        return if (argb >> 24 == 0) argb | 0xff000000 else argb;
+    }
+    if (!v.is(.string)) return null;
+    const s = api.str.bytesOf(v);
+    const hex = if (s.len > 0 and s[0] == '#') s[1..] else s;
+    for (hex) |ch| if (!std.ascii.isHex(ch)) return null;
+    const n = std.fmt.parseInt(u32, hex, 16) catch return null;
+    return switch (hex.len) {
+        6 => 0xff000000 | n,
+        8 => std.math.rotr(u32, n, 8),
+        else => null,
+    };
+}
+
+const annotation_points = std.enums.EnumArray(annotations_mod.Kind, []const []const u8).init(.{
+    .ring = &.{ "x", "y", "r" },
+    .box = &.{ "x", "y", "w", "h" },
+    .arrow = &.{ "x1", "y1", "x2", "y2" },
+    .label = &.{ "x", "y" },
+});
+
+fn parseAnnotation(m: Value) E!annotations_mod.Annotation {
+    const name = "set-annotations!";
+    var a: annotations_mod.Annotation = .{};
+    const kind = try asBytes(try mapGet(m, "kind"), name);
+    a.kind = std.meta.stringToEnum(annotations_mod.Kind, kind) orelse
+        return fail("segel.core/{s}: :kind must be :ring, :box, :arrow or :label", .{name});
+    for (annotation_points.get(a.kind), 0..) |key, i| a.p[i] = try asFloat(try mapGet(m, key), name);
+    a.argb = annotationColor(try mapGet(m, "color")) orelse
+        return fail("segel.core/{s}: :color must be #rrggbb, #rrggbbaa or a u32 ARGB", .{name});
+    const text = try mapGet(m, "label");
+    if (text != .nil) a.setLabel(try asBytes(text, name)) catch
+        return fail("segel.core/{s}: :label must be UTF-8 of at most {d} bytes", .{ name, limits.annotation_label_bytes_max });
+    if (!a.valid()) return fail("segel.core/{s}: a {s} needs finite coordinates and a size or text", .{ name, @tagName(a.kind) });
+    return a;
+}
+
+/// (set-annotations! ops): replaces the marks on the screen, all or, when an
+/// op is bad, none. Returns how many show.
+fn setAnnotationsF(args: []Value) E!Value {
+    try arity(args, 1, "set-annotations!");
+    var list: [limits.annotations_max]annotations_mod.Annotation = undefined;
+    var n: usize = 0;
+    var s = try api.seq.seq(args[0]);
+    while (s != .nil) : (s = try api.seq.next(s)) {
+        if (n == list.len) return fail("segel.core/set-annotations!: more than {d} annotations", .{list.len});
+        list[n] = try parseAnnotation(try api.seq.first(s));
+        n += 1;
+    }
+    comp.setAnnotations(list[0..n]);
+    return Value.makeFix(@intCast(n));
+}
+
+fn annotationsF(args: []Value) E!Value {
+    try arity(args, 0, "annotations");
+    var items: [limits.annotations_max]Value = undefined;
+    for (comp.annotations.items(), 0..) |*a, i| {
+        var kvs: [14]Value = undefined;
+        kvs[0] = try kwV("kind");
+        kvs[1] = try kwV(@tagName(a.kind));
+        kvs[2] = try kwV("color");
+        kvs[3] = Value.makeFix(a.argb);
+        var k: usize = 4;
+        for (annotation_points.get(a.kind), 0..) |key, j| {
+            kvs[k] = try kwV(key);
+            kvs[k + 1] = try dblV(a.p[j]);
+            k += 2;
+        }
+        if (a.label_len > 0) {
+            kvs[k] = try kwV("label");
+            kvs[k + 1] = try strV(a.label());
+            k += 2;
+        }
+        items[i] = try api.coll.mapFromKvs(kvs[0..k], false);
+    }
+    return api.coll.vectorFrom(items[0..comp.annotations.len]);
+}
+
+fn frameStateF(args: []Value) E!Value {
+    try arity(args, 0, "frame-state");
+    var buf: [16]u8 = undefined;
+    const hex = std.fmt.bufPrint(&buf, "{x:0>16}", .{comp.frameHash()}) catch unreachable;
+    return api.coll.mapFromKvs(&.{
+        try kwV("frame-hash"), try strV(hex),
+        try kwV("damage-seq"), Value.makeFix(@intCast(comp.damage_seq)),
+    }, false);
+}
+
+fn agentSeatStateF(args: []Value) E!Value {
+    try arity(args, 0, "agent-seat-state");
+    return api.coll.mapFromKvs(&.{
+        try kwV("active"),    if (comp.router.agent_seat_active) Value.true else Value.false,
+        try kwV("preempted"), if (comp.router.human_preempted) Value.true else Value.false,
+    }, false);
+}
+
+fn setAgentSeatF(args: []Value) E!Value {
+    try arity(args, 1, "set-agent-seat!");
+    comp.router.setAgentSeat(asBool(args[0]));
+    return agentSeatStateF(&.{});
+}
+
+fn agentKeyF(args: []Value) E!Value {
+    try arity(args, 2, "agent-key!");
+    const mods: u8 = @intCast(try asInt(args[0], "agent-key!") & 0xff);
+    const code = std.math.cast(u32, try asInt(args[1], "agent-key!")) orelse return .false;
+    return if (comp.agentKey(mods, code)) .true else .false;
+}
+
+fn agentPointerF(args: []Value) E!Value {
+    try arity(args, 2, "agent-pointer!");
+    const x = try asFloat(args[0], "agent-pointer!");
+    const y = try asFloat(args[1], "agent-pointer!");
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return fail("segel.core/agent-pointer!: expected finite numbers", .{});
+    return if (comp.agentPointer(x, y)) .true else .false;
+}
+
+fn agentClickF(args: []Value) E!Value {
+    try arity(args, 1, "agent-click!");
+    const button = std.math.cast(u32, try asInt(args[0], "agent-click!")) orelse return .false;
+    return if (comp.agentClick(button)) .true else .false;
 }
 
 /// (inject-evdev! dev-kind [[ms type code value] ...]): feed raw Linux
@@ -1434,6 +1563,14 @@ pub fn define() !void {
     try defN(n, "send-key!", sendKeyF);
     try defN(n, "inject-pointer!", injectPointerF);
     try defN(n, "inject-button!", injectButtonF);
+    try defN(n, "set-annotations!", setAnnotationsF);
+    try defN(n, "annotations", annotationsF);
+    try defN(n, "frame-state", frameStateF);
+    try defN(n, "agent-seat-state", agentSeatStateF);
+    try defN(n, "set-agent-seat!", setAgentSeatF);
+    try defN(n, "agent-key!", agentKeyF);
+    try defN(n, "agent-pointer!", agentPointerF);
+    try defN(n, "agent-click!", agentClickF);
     try defN(n, "inject-evdev!", injectEvdevF);
     try defN(n, "tick-input-deadlines!", tickInputDeadlinesF);
     try defN(n, "dump-input-trace!", dumpInputTraceF);

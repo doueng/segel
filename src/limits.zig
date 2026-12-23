@@ -68,5 +68,7 @@ pub const m1_scale_num: u32 = 8;
 pub const m1_scale_den: u32 = 5;
 pub const m1_logical_width: i32 = 1600;
 pub const m1_logical_height: i32 = 1000;
+pub const annotations_max: usize = 64;
+pub const annotation_label_bytes_max: usize = 128;
 pub const cursor_hide_ms: i64 = 2000;
 pub const perf_ring_max: usize = 256;

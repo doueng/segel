@@ -10854,3 +10854,63 @@ test "wl_server: batched syncKeyboardClaims, nested grabbing popup surface-first
 comptime {
     _ = @import("paths.zig");
 }
+
+test "annotations: however many marks show, the biogate prompt over them is drawn whole" {
+    const dl = @import("native/draw_list.zig");
+    const sao = @import("native/sao.zig");
+    const font = @import("render/font.zig");
+    const marks_mod = @import("render/annotations.zig");
+    const cap = @import("hal/native_compositor.zig").MAX_DRAW_CMDS;
+    const gpa = std.heap.page_allocator;
+    const cmds = try gpa.alloc(dl.Cmd, cap);
+    defer gpa.free(cmds);
+    const alone_cmds = try gpa.alloc(dl.Cmd, cap);
+    defer gpa.free(alone_cmds);
+    const atlas = try gpa.create(font.FontAtlas);
+    defer gpa.destroy(atlas);
+    atlas.* = .{};
+    atlas.init();
+    defer atlas.deinit();
+    const text: ?*font.FontAtlas = if (atlas.isReady()) atlas else null;
+
+    var cut: usize = 0;
+    var whole: usize = 0;
+    for (0..200) |seed| {
+        errdefer std.debug.print("annotations over a prompt: seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        const scale: f32 = if (rnd.boolean()) 1.6 else 1.0;
+        var list = dl.DrawList.init(cmds, 2560, 1600, .{});
+        const content = if (rnd.boolean()) 0 else rnd.uintAtMost(usize, cap - dl.annotation_reserve);
+        for (0..content) |_| list.addRect(.{ .rect = .{ .x = 0, .y = 0, .w = 9, .h = 9 }, .fill = .{ .a = 1 }, .clip = list.output() });
+
+        var marks: [limits.annotations_max]marks_mod.Annotation = @splat(.{});
+        const n = rnd.uintAtMost(usize, marks.len);
+        const arrows_only = rnd.boolean();
+        for (marks[0..n]) |*m| {
+            m.kind = if (arrows_only) .arrow else rnd.enumValue(marks_mod.Kind);
+            for (&m.p) |*v| v.* = 1 + rnd.float(f32) * 1500;
+            const label: [limits.annotation_label_bytes_max]u8 = @splat('m');
+            if (m.kind == .label or rnd.boolean()) try m.setLabel(label[0..rnd.intRangeAtMost(usize, 1, label.len)]);
+            try std.testing.expect(m.valid());
+        }
+        try std.testing.expectEqual(content, list.len);
+        list.addAnnotations(marks[0..n], scale, text);
+        if (list.dropped > 0) cut += 1 else if (n > 0) whole += 1;
+
+        var ctrl: sao.SaoController = .{};
+        // Longer than every field it is clamped to.
+        const long: [200]u8 = @splat('w');
+        ctrl.handleLine("SHOW 42 " ++ long ++ " danger deadbeef " ++ long ++ " " ++ long ++ long);
+        try std.testing.expect(ctrl.blocksUntrustedIo());
+        const before = list.len;
+        const lost = list.dropped;
+        ctrl.renderIntoDrawListEx(&list, text, null, scale);
+        var alone = dl.DrawList.init(alone_cmds, 2560, 1600, .{});
+        ctrl.renderIntoDrawListEx(&alone, text, null, scale);
+        try std.testing.expectEqual(lost, list.dropped);
+        try std.testing.expectEqual(alone.len, list.len - before);
+        for (alone.items(), list.items()[before..]) |want, got| try std.testing.expect(std.meta.eql(want, got));
+    }
+    try std.testing.expect(cut > 0 and whole > 0);
+}

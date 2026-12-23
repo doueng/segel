@@ -17,6 +17,8 @@
 #   4. Quint formal model check (2,000 traces x 40 steps, all safety invariants)
 #   5. Headless real-Wayland E2E (3 real xdg-shell SHM clients, 2560x1600@1.6, screenshots,
 #      Command Palette < 2 ms, hold-to-talk, leader trie, segel ctl IPC, perf & RSS)
+#  5e. A co-pilot's marks on the screen, frame hash and agent seat, over segel ctl
+#      (test/copilot_props.clj); the DST in gate 1 races the seat against the person
 #   6. Session regressions on a private D-Bus (test/session_repro.sh): Chrome-style early
 #      decoration/maximize, late pointer, spawn child exit, late and lost session bus
 #   7. Day-in-the-life smoothness (test/smooth_e2e.clj): opening windows, workspace and
@@ -654,6 +656,10 @@ gate5b_glide() {
   echo "== 5b. Resize glides (test/glide_e2e.clj)"
   run_in_env env SEGEL_TEST_CLIENT=build/wl_client ./build/segel --headless-eval '(load-file "test/glide_e2e.clj")'
 }
+gate5e_copilot() {
+  echo "== 5e. Co-pilot marks, frame state and agent seat over segel ctl (test/copilot_props.clj)"
+  run_in_env env SEGEL_BIN=build/segel SEGEL_SCENE_CLIENT=build/scene_client COPILOT_OUT="$OUT/copilot" ./build/segel --headless-eval '(load-file "test/copilot_props.clj")'
+}
 gate5c_tabmotion() {
   echo "== 5c. Tab pills spring (test/tabmotion_e2e.clj, T440)"
   run_in_env ./build/segel --headless-eval '(load-file "test/tabmotion_e2e.clj")'
@@ -827,6 +833,7 @@ run_e2e_parallel \
   "05c-tabmotion::gate5c_tabmotion" \
   "05c-hotswap::gate5c_hotswap" \
   "05d-dropdown::gate5d_dropdown" \
+  "05e-copilot::gate5e_copilot" \
   "06-session-repro::gate6_session_repro" \
   "07-smooth::gate7_smooth" \
   "08-aspect::gate8_aspect" \

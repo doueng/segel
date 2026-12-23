@@ -720,6 +720,10 @@ pub const EvdevManager = struct {
     on_add: ?HotplugHook = null,
     on_remove_ctx: ?*anyopaque = null,
     on_remove: ?HotplugHook = null,
+    /// Hears each raw key, relative or absolute event before it is decoded.
+    /// A finger that moves nothing emits no event but is still the person's.
+    on_physical_ctx: ?*anyopaque = null,
+    on_physical: ?*const fn (ctx: ?*anyopaque, ie: InputEvent) void = null,
     /// Rolling flight-recorder ring buffer (page-allocated lazily; zero stack bloat).
     trace_ring: ?*[TRACE_CAP]TraceRecord = null,
     trace_head: usize = 0,
@@ -961,6 +965,11 @@ pub const EvdevManager = struct {
         out: []EmittedEvent,
     ) usize {
         if (idx >= MAX_DEVICES or !self.slots[idx].used) return 0;
+        // Before drop_virtual: roder grabs the real keyboard, so the person's
+        // keys may arrive only on its uinput device.
+        if (self.on_physical) |hook| for (raw_events) |ie| {
+            if (ie.type == EV_KEY or ie.type == EV_REL or ie.type == EV_ABS) hook(self.on_physical_ctx, ie);
+        };
         if (self.drop_virtual and self.slots[idx].dev.is_virtual) {
             self.slots[idx].dev.km = .{};
             return 0;

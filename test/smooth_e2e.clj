@@ -144,10 +144,13 @@
   (some->> @(:log c) (filter (fn [[_ l]] (str/starts-with? l "commit"))) last first))
 
 (defn settled?
-  "No layout waits on a client and every visible client drew its rect's size."
+  "No layout waits on a client and every visible client drew its rect's size.
+  The model must have the output's size first: until its change is handled, the
+  layout for the old output still looks settled."
   [clients]
   (let [rects (visible-rects)]
-    (and (not (:layout-pending (core/perf)))
+    (and (= (:output @vm/wm) (vec (take 2 (core/output-size))))
+         (not (:layout-pending (core/perf)))
          (every? (fn [c]
                    (let [id (window-of c) r (get rects id)]
                      (or (nil? r) (nil? id)

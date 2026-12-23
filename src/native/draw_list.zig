@@ -11,6 +11,7 @@ const sgtg2 = @import("sgtg2");
 const sgtg2_core = @import("../render/sgtg2_core.zig");
 const font = @import("../render/font.zig");
 const ui = @import("../render/ui.zig");
+const annotations = @import("../render/annotations.zig");
 const geo = @import("../render/scene_malm.zig");
 const limits = @import("../limits.zig");
 const math = @import("draw_list_math_malm.zig");
@@ -166,6 +167,14 @@ pub const arrow_h: f32 = arrow_rows.len;
 pub fn arrowUnit(target_px: f32) f32 {
     return @max(1, @floor(target_px * 0.8 / arrow_h));
 }
+
+/// Dots in one straight piece of an annotation arrow.
+const arrow_dots_max = 128;
+/// Commands the marks leave free: the biogate prompt and the pointer are
+/// drawn after them, and a full list would drop those instead.
+pub const annotation_reserve = 4096;
+/// An annotation label's height and its gap to the mark, in logical px.
+const annotation_label_h = 28;
 
 pub const Cmd = union(enum) {
     rect: RectCmd,
@@ -579,6 +588,135 @@ pub const DrawList = struct {
             .color_glyph = g.color,
             .clip = clip,
         });
+    }
+
+    /// A co-pilot's marks over everything drawn so far. Each costs a bounded
+    /// number of commands: at most arrow_dots_max dots a segment and a label.
+    pub fn addAnnotations(self: *DrawList, list: []const annotations.Annotation, scale: f32, atlas: ?*font.FontAtlas) void {
+        const all = self.cmds;
+        self.cmds = all[0..@max(self.len, all.len -| annotation_reserve)];
+        defer self.cmds = all;
+        for (list) |*a| {
+            const color = Color.fromArgb(a.argb);
+            const x = a.p[0] * scale;
+            const y = a.p[1] * scale;
+            const pt = 3 * scale;
+            var at: [2]f32 = .{ x, y };
+            switch (a.kind) {
+                .ring => {
+                    const r = a.p[2] * scale;
+                    self.addRect(.{ .rect = .{ .x = x - r, .y = y - r, .w = 2 * r, .h = 2 * r }, .radius = r, .border_w = @min(pt, r), .fill = .{}, .border = color, .clip = self.output() });
+                    at = .{ x - r, y - r - annotation_label_h * scale };
+                },
+                .box => {
+                    self.addRect(.{ .rect = .{ .x = x, .y = y, .w = a.p[2] * scale, .h = a.p[3] * scale }, .radius = 6 * scale, .border_w = pt, .fill = .{}, .border = color, .clip = self.output() });
+                    at = .{ x, y - annotation_label_h * scale };
+                },
+                .arrow => {
+                    const tip: [2]f32 = .{ a.p[2] * scale, a.p[3] * scale };
+                    const len = std.math.hypot(tip[0] - x, tip[1] - y);
+                    if (len > 0) {
+                        const ux = (tip[0] - x) / len;
+                        const uy = (tip[1] - y) / len;
+                        const barb = @min(20 * scale, len);
+                        const dot = 5 * scale;
+                        self.addDots(at, tip, dot, dot, color);
+                        for ([_]f32{ 1, -1 }) |side| {
+                            // 30 degrees off the shaft: at 45 a diagonal arrow's
+                            // head is level and plumb, and reads as a corner.
+                            const bx = ux * 0.866 - side * uy * 0.5;
+                            const by = uy * 0.866 + side * ux * 0.5;
+                            self.addDots(.{ tip[0] - bx * barb, tip[1] - by * barb }, tip, dot / 2, dot, color);
+                        }
+                    }
+                },
+                .label => {},
+            }
+            if (a.label_len > 0) self.addAnnotationLabel(a.label(), at, scale, color, atlas);
+        }
+    }
+
+    /// Dots of diameter `d` from `from` up to and including `to`, `gap` apart
+    /// or as far as arrow_dots_max of them must be. The list has no slanted
+    /// line, and a shader for one would serve only arrows.
+    fn addDots(self: *DrawList, from: [2]f32, to: [2]f32, gap: f32, d: f32, color: Color) void {
+        const len = std.math.hypot(to[0] - from[0], to[1] - from[1]);
+        const n: usize = @intFromFloat(std.math.clamp(@floor(len / gap), 1, arrow_dots_max));
+        for (0..n + 1) |i| {
+            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
+            self.addRect(.{
+                .rect = .{ .x = from[0] + (to[0] - from[0]) * t - d / 2, .y = from[1] + (to[1] - from[1]) * t - d / 2, .w = d, .h = d },
+                .radius = d / 2,
+                .fill = color,
+                .clip = self.output(),
+            });
+        }
+    }
+
+    /// `text` in a dark pill with its top left at `at`, moved to stay on the output.
+    fn addAnnotationLabel(self: *DrawList, text: []const u8, at: [2]f32, scale: f32, color: Color, atlas: ?*font.FontAtlas) void {
+        const a = atlas orelse return;
+        const out = self.output();
+        const size = 13 * scale;
+        const px: u16 = @intFromFloat(@max(8.0, @round(size)));
+        const pad = 8 * scale;
+        var w: f32 = 0;
+        var measure = a.layout(text, px, true);
+        while (measure.next()) |p| w = @max(w, p.pen_x + p.g.advance_x);
+        const h = (annotation_label_h - 4) * scale;
+        const box_w = @min(w + 2 * pad, out.w);
+        const x = @round(std.math.clamp(at[0], 0, out.w - box_w));
+        const y = @round(std.math.clamp(at[1], 0, @max(out.h - h, 0)));
+        self.addRect(.{
+            .rect = .{ .x = x, .y = y, .w = box_w, .h = h },
+            .radius = h / 2,
+            .border_w = scale,
+            .fill = .{ .r = 0.08, .g = 0.09, .b = 0.11, .a = 0.94 },
+            .border = color,
+            .clip = out,
+        });
+        const clip: Rect = .{ .x = x, .y = y, .w = @max(box_w - pad, 0), .h = h };
+        const base_y = @round(y + h * 0.5 + size * 0.35);
+        var it = a.layout(text, px, true);
+        while (it.next()) |p| {
+            if (p.pen_x > box_w) break;
+            self.addGlyphInfo(p.g, @round(x + pad + p.pen_x), base_y, .{ .r = 0.95, .g = 0.95, .b = 0.96, .a = 1 }, clip);
+        }
+    }
+
+    /// A hash of what the first `n` commands draw. `commits` maps a surface
+    /// index to its commit count: a client's pixels may be in GPU memory, so
+    /// a new commit is what says they changed. Clips are left out, because
+    /// limitTo cuts them to each frame's damage.
+    pub fn contentHash(self: *const DrawList, n: usize, commits: anytype) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&[_]u32{ self.width, self.height }));
+        for (self.cmds[0..@min(n, self.len)]) |cmd| switch (cmd) {
+            .rect => |c| {
+                hashFloats(&h, 1, c.rect, .{ c.radius, c.border_w, c.fill.r, c.fill.g, c.fill.b, c.fill.a, c.border.r, c.border.g, c.border.b, c.border.a });
+            },
+            .texture => |c| {
+                hashFloats(&h, 2, c.rect, .{ c.uv[0], c.uv[1], c.uv[2], c.uv[3], c.radius, c.opacity });
+                const src: [2]u64 = switch (c.src) {
+                    .surface => |i| .{ i, commits.of(i) },
+                    .gl => |g| .{ g.name, 1 << 62 },
+                    .wallpaper => .{ 0, 1 << 63 },
+                    .cursor => .{ 1, 1 << 63 },
+                    .cursor_atlas => .{ 2, 1 << 63 },
+                };
+                h.update(std.mem.asBytes(&src));
+            },
+            .glyph => |c| hashFloats(&h, 3, c.rect, .{ c.uv[0], c.uv[1], c.uv[2], c.uv[3], c.color.r, c.color.g, c.color.b, c.color.a }),
+            .glass => |c| hashFloats(&h, 4, c.rect, .{ c.radius, c.opacity }),
+        };
+        return h.final();
+    }
+
+    fn hashFloats(h: *std.hash.Wyhash, tag: u32, r: Rect, rest: anytype) void {
+        const more: [rest.len]f32 = rest;
+        h.update(std.mem.asBytes(&tag));
+        h.update(std.mem.asBytes(&[_]f32{ r.x, r.y, r.w, r.h }));
+        h.update(std.mem.asBytes(&more));
     }
 
     fn addSgtg2Images(self: *DrawList, surface_id: u64, imgs: []const sgtg2.ImagePlacement, layer: u8, win: Rect, scroll_x: f32, scroll_y: f32, opacity: f32, images: ImageLookup) void {

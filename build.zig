@@ -354,6 +354,7 @@ const glsl_modules = .{
 pub const verified_malm_modules = [_][]const u8{
     "src/input/touchpad.malm",
     "src/input/keymap.malm",
+    "src/input/router.malm",
     "src/hal/presence.malm",
     "src/hal/roder.malm",
     "src/render/emoji.malm",
