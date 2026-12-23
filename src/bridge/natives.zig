@@ -1318,7 +1318,17 @@ fn perfF(args: []Value) E!Value {
 /// The clock frame-times and perf use, in us, so tests can line them up.
 fn clockUsF(args: []Value) E!Value {
     try arity(args, 0, "clock-us");
-    return Value.makeFix(@intCast(@divTrunc(sys.nanoTimestamp(), 1_000)));
+    return Value.makeFix(@intCast(comp_mod.nowUs()));
+}
+
+/// (advance-clock! ms): from the first call that clock stands still, and each
+/// call moves it ms on. Headless only: a session would freeze.
+fn advanceClockF(args: []Value) E!Value {
+    try arity(args, 1, "advance-clock!");
+    if (comp.mode != .headless) return fail("advance-clock!: only with --headless", .{});
+    const ms = std.math.cast(u31, try asInt(args[0], "advance-clock!")) orelse return fail("advance-clock!: ms out of range", .{});
+    comp_mod.advanceClock(ms);
+    return .nil;
 }
 
 /// Start times (us, oldest first) of the last frames, for pacing checks.
@@ -1446,6 +1456,7 @@ pub fn define() !void {
     try defN(n, "perf", perfF);
     try defN(n, "frame-times", frameTimesF);
     try defN(n, "clock-us", clockUsF);
+    try defN(n, "advance-clock!", advanceClockF);
     try defN(n, "db-open!", db_mod.dbOpenF);
     try defN(n, "db-exec!", db_mod.dbExecF);
     try defN(n, "db-query", db_mod.dbQueryF);

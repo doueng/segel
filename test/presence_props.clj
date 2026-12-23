@@ -18,6 +18,8 @@
 ;;
 ;; PRESENCE_CLIENT (default build/presence_client), PROPS_N (default 25) cases,
 ;; PROPS_SEED (default 399). Exits 1 on a failure, after shrinking it.
+(load-file "test/patience.clj")
+
 (ns presence-props
   (:require [babashka.process :as p]
             [clojure.string :as str]
@@ -26,7 +28,8 @@
             [clojure.test.check.properties :as prop]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]))
 
 (def client-bin (or (System/getenv "PRESENCE_CLIENT") "build/presence_client"))
 (def n-tests (parse-long (or (System/getenv "PROPS_N") "25")))
@@ -46,9 +49,7 @@
   (doseq [ev (core/step! 2)] (vm/handle-event! ev))
   (drain!))
 
-(defn pump! [ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop [] (step!) (when (< (System/currentTimeMillis) d) (recur)))))
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (def counter (atom 0))
 
@@ -68,10 +69,7 @@
            :rdr (java.io.BufferedReader. (java.io.InputStreamReader. (:out proc)))
            :send! (fn [s] (.write w (str s "\n")) (.flush w))}]
     (swap! clients conj c)
-    (let [d (+ (System/currentTimeMillis) 5000)]
-      (loop [] (step!)
-        (when (and (not (and (some #{"ready"} @(:lines c)) (win-id* title))) (< (System/currentTimeMillis) d)) (recur))))
-    (when-not (and (some #{"ready"} @(:lines c)) (win-id* title))
+    (when-not (patience/until step! #(and (some #{"ready"} @(:lines c)) (win-id* title)))
       (close! c)
       (throw (ex-info (str "presence client " title " timed out before ready") {:title title :lines @(:lines c)})))
     c))
@@ -128,14 +126,11 @@
          {:client (:title c) :expected e :entered (:entered o) :bad (:bad o)})))
 
 (defn settle!
-  "Pump until every client agrees with the model (or 1.5 s pass)."
+  "Pump until every client agrees with the model; the mismatches left."
   []
   (pump! 60)
-  (let [d (+ (System/currentTimeMillis) 1500)]
-    (loop []
-      (step!)
-      (let [m (mismatches)]
-        (if (and (seq m) (< (System/currentTimeMillis) d)) (recur) m)))))
+  (patience/until step! #(empty? (mismatches)))
+  (mismatches))
 
 ;; ------------------------------------------------------------------ steps
 

@@ -29,6 +29,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from .segel import die_with_parent
+from .wire import wait_for
+
 
 @dataclass
 class Profile:
@@ -311,8 +314,22 @@ class KernelNetem:
         self.listen_path, self.target_path, self.port = listen_path, target_path, port
         sh = lambda *a: subprocess.run(a, check=True, capture_output=True)
         # A child netns, held open by a sleeping process we can nsenter.
-        self.holder = subprocess.Popen(['unshare', '-n', 'sleep', 'infinity'])
-        time.sleep(0.1)
+        self.holder = subprocess.Popen(['unshare', '-n', 'sleep', 'infinity'], preexec_fn=die_with_parent)
+        self.client = self.server = self._timer = self.profile = None
+        self._closed = False
+        self._lock = threading.Lock()
+        try:
+            self._link(sh, profile)
+        except BaseException:
+            self.close()
+            raise
+
+    def _link(self, sh, profile):
+        listen_path, port = self.listen_path, self.port
+        # Before unshare has run, the holder's netns is still this one, and
+        # moving vn1 there leaves both ends on this side.
+        here_ns = os.stat('/proc/self/ns/net').st_ino
+        wait_for(lambda: os.stat(f'/proc/{self.holder.pid}/ns/net').st_ino != here_ns)
         self.ns = ['nsenter', '-t', str(self.holder.pid), '-n']
         sh('ip', 'link', 'add', 'vn0', 'type', 'veth', 'peer', 'name', 'vn1')
         sh('ip', 'link', 'set', 'vn1', 'netns', str(self.holder.pid))
@@ -328,19 +345,16 @@ class KernelNetem:
         for pre in ([], self.ns):
             subprocess.run(pre + ['sh', '-c', 'echo 1000 > /proc/sys/net/ipv4/tcp_rto_max_ms'],
                            capture_output=True)
-        self.profile = None
-        self._timer = None
-        self._closed = False
-        self._lock = threading.Lock()
         self.set_profile(profile)
         here = os.path.dirname(os.path.abspath(__file__))
         relay = [os.environ.get('PYTHON', 'python3'), '-I', os.path.join(here, 'relay.py')]
-        self.server = subprocess.Popen(relay + ['tcp2unix', f'10.77.0.1:{port}', target_path])
-        self.client = subprocess.Popen(self.ns + relay + ['unix2tcp', listen_path, f'10.77.0.1:{port}'])
-        for _ in range(50):
-            if os.path.exists(listen_path):
-                break
-            time.sleep(0.05)
+        self.server = subprocess.Popen(relay + ['tcp2unix', f'10.77.0.1:{port}', self.target_path],
+                                       stdout=subprocess.PIPE, preexec_fn=die_with_parent)
+        self.client = subprocess.Popen(self.ns + relay + ['unix2tcp', listen_path, f'10.77.0.1:{port}'],
+                                       stdout=subprocess.PIPE, preexec_fn=die_with_parent)
+        for p in (self.server, self.client):
+            if p.stdout.readline() != b'listening\n':
+                raise RuntimeError('a netem relay died before it listened')
 
     def _cancel_timer(self):
         if self._timer is not None:
@@ -388,7 +402,9 @@ class KernelNetem:
         with self._lock:
             self._closed = True
             self._cancel_timer()
-        for p in (self.client, self.server, self.holder):
+        for p in filter(None, (self.client, self.server, self.holder)):
             p.kill()
             p.wait()
+            if p.stdout:
+                p.stdout.close()
         subprocess.run(['ip', 'link', 'del', 'vn0'], capture_output=True)

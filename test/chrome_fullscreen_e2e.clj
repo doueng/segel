@@ -9,24 +9,26 @@
 ;; fade it out after a few seconds. Writes CHROME_OUT/facts.edn.
 ;;
 ;; Chrome is killed by the pids that carry this run's profile dir, never by name.
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns chrome-fullscreen-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]))
 
-(def out (or (System/getenv "CHROME_OUT") "/tmp/segel-chrome-fullscreen"))
+(def out (scratch/dir "CHROME_OUT"))
 (def vkbd (or (System/getenv "VKBD") "build/vkbd_hold"))
-(fs/create-dirs out)
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
-(defn pump! [ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) d) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
+
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path) "DISPLAY" ""})
 (def wl-log (str out "/chrome.err"))
@@ -40,10 +42,7 @@
 
 (def kb (p/process [vkbd] {:extra-env env :err :inherit}))
 (def kb-ready (future (.readLine (java.io.BufferedReader. (java.io.InputStreamReader. (:out kb))))))
-(let [d (+ (System/currentTimeMillis) 5000)]
-  (loop []
-    (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-    (when (and (not (realized? kb-ready)) (< (System/currentTimeMillis) d)) (recur))))
+(patience/until step! #(realized? kb-ready))
 
 (def chrome
   (p/process ["flatpak" "run" "--env=WAYLAND_DEBUG=1" "com.google.Chrome"
@@ -64,10 +63,7 @@
 (defn move! [x y] (core/inject-pointer! (double x) (double y)) (pump! 80))
 (defn click! [btn] (core/inject-button! btn true) (pump! 60) (core/inject-button! btn false) (pump! 150))
 
-(let [d (+ (System/currentTimeMillis) 20000)]
-  (loop []
-    (pump! 200)
-    (when (and (empty? (core/scene-windows)) (< (System/currentTimeMillis) d)) (recur))))
+(patience/until step! #(seq (core/scene-windows)))
 (pump! 4000)
 (def win (first (core/scene-windows)))
 (swap! facts assoc :window win :output (core/output-size))

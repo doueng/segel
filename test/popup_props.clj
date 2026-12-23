@@ -40,6 +40,8 @@
 ;; cases, PROPS_SEED (default 363). Exits 1 on a failure, after test.check
 ;; shrinks it to a smallest tree. PROPS_CASE='{:popups [...] :end :close}'
 ;; replays one printed case and shows the client's log.
+(load-file "test/patience.clj")
+
 (ns popup-props
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
@@ -49,7 +51,8 @@
             [clojure.test.check.properties :as prop]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]))
 
 (def client-bin (or (System/getenv "POSITIONER_CLIENT") "build/positioner_client"))
 (def n-tests (parse-long (or (System/getenv "PROPS_N") "40")))
@@ -72,11 +75,7 @@
   (doseq [ev (core/step! 2)] (vm/handle-event! ev))
   (drain!))
 
-(defn pump! [ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (step!)
-      (when (< (System/currentTimeMillis) d) (recur)))))
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path)})
 
@@ -95,12 +94,8 @@
 (defn wait-line
   "Pump until client C has logged a line matching RE after index FROM; the
   match or nil."
-  [c re from ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (step!)
-      (or (some #(re-matches re %) (drop from @(:lines c)))
-          (when (< (System/currentTimeMillis) d) (recur))))))
+  [c re from]
+  (patience/until step! #(some (fn [l] (re-matches re l)) (drop from @(:lines c)))))
 
 (defn window-of [c]
   (let [id (some #(when (= (:title c) (:title %)) (:id %)) (vm/windows))]
@@ -305,7 +300,7 @@
     (when grab
       (let [from (count @(:lines c))]
         (click-at! [(+ (:x win) (quot (:w win) 2)) (+ (:y win) (quot (:h win) 2))])
-        (when-not (wait-line c #"button \d+" from 1000) (bad! :no-button-serial))))
+        (when-not (wait-line c #"button \d+" from) (bad! :no-button-serial))))
     (doseq [[i spec] (map-indexed vector popups)
             :let [id (inc i)
                   parents (into [0] (keys @placed))
@@ -317,10 +312,10 @@
                   from (count @(:lines c))]]
       (send! (str/join " " (concat ["popup" id parent ax ay aw ah] (map pos [:w :h :anchor :gravity :adj :ox :oy])
                                     [(if grab 1 0) (if (:reactive spec) 1 0)])))
-      (if-let [[_ x y w h] (wait-line c (re-pattern (str "configure " id " (-?\\d+) (-?\\d+) (\\d+) (\\d+)")) from 2000)]
+      (if-let [[_ x y w h] (wait-line c (re-pattern (str "configure " id " (-?\\d+) (-?\\d+) (\\d+) (\\d+)")) from)]
         (do (swap! placed assoc id {:rel (mapv parse-long [x y w h]) :pos pos :parent parent})
             (swap! placed absolutes win)
-            (when-not (wait-line c (re-pattern (str "mapped " id " .*")) from 2000)
+            (when-not (wait-line c (re-pattern (str "mapped " id " .*")) from)
               (bad! :not-mapped id)))
         (bad! :not-configured id pos)))
     ;; Subsurfaces: ids after the popups', so every colour differs.
@@ -332,7 +327,7 @@
                   rel [(quot (* (:fx spec) pw) 100) (quot (* (:fy spec) ph) 100) (:w spec) (:h spec)]
                   from (count @(:lines c))]]
       (send! (str/join " " (concat ["sub" id parent] rel [(if (:below spec) 1 0)])))
-      (if (wait-line c (re-pattern (str "sub " id)) from 2000)
+      (if (wait-line c (re-pattern (str "sub " id)) from)
         (swap! sub-specs assoc id {:parent parent :rel rel :below (:below spec)})
         (bad! :sub-not-made id)))
     (pump! 200)
@@ -352,8 +347,8 @@
               ah (max 1 (quot (* (:fh repos-spec) (- ph ay)) 100))
               rpos (merge repos-spec {:ax ax :ay ay :aw aw :ah ah :reactive (:reactive (:pos (@placed 1)))})]
           (send! (str/join " " (concat ["move" 1 ax ay aw ah] (map rpos [:w :h :anchor :gravity :adj :ox :oy]))))
-          (if (wait-line c #"repositioned 1 \d+" from 2000)
-            (if-let [[_ x y w h] (wait-line c #"configure 1 (-?\d+) (-?\d+) (\d+) (\d+)" from 2000)]
+          (if (wait-line c #"repositioned 1 \d+" from)
+            (if-let [[_ x y w h] (wait-line c #"configure 1 (-?\d+) (-?\d+) (\d+) (\d+)" from)]
               (do (swap! reach update :reposition inc)
                   (swap! placed assoc-in [1 :rel] (mapv parse-long [x y w h]))
                   (swap! placed assoc-in [1 :pos] rpos)
@@ -368,7 +363,7 @@
         (let [from (count @(:lines c))
               ida (:id win) idb (:id (window-of @b))]
           (vm/set-layout! [:hsplit {:ratio (/ ratio 100.0)} [:win idb] [:win ida]])
-          (wait-line c #"toplevel \d+ \d+" from 2000)
+          (wait-line c #"toplevel \d+ \d+" from)
           (pump! 300)
           (let [win2 (window-of c)]
             (when (= (mapv win [:x :y :w :h]) (mapv win2 [:x :y :w :h])) (bad! :relayout-did-not-move win win2))
@@ -435,9 +430,9 @@
               :let [from (count @(:lines c))
                     tag (fn [w] (re-pattern (str prefix w (when id (str " " id)))))]]
         (send! (if id (str cmd " " id) cmd))
-        (when-not (wait-line c (tag "frame") from 1000)
+        (when-not (wait-line c (tag "frame") from)
           (bad! :no-frame what id))
-        (let [fb (wait-line c (re-pattern (str prefix "(presented|discarded)" (when id (str " " id)))) from 1000)]
+        (let [fb (wait-line c (re-pattern (str prefix "(presented|discarded)" (when id (str " " id)))) from)]
           (when-not (= "presented" (second fb))
             (bad! :not-presented what id (or (second fb) :no-feedback)))))
       ;; dismissed
@@ -456,7 +451,7 @@
           :focus-away (do (vm/focus! (:id (window-of @b))) (pump! 100))
           :click-outside (click-at! spot))
         (doseq [id ids]
-          (when-not (wait-line c (re-pattern (str "closed " id)) from 2000)
+          (when-not (wait-line c (re-pattern (str "closed " id)) from)
             (bad! :not-closed id end)))
         (when (not= end :close)
           (doseq [id ids]
@@ -464,7 +459,7 @@
               (bad! :not-dismissed id end))))
         (doseq [[id {:keys [parent]}] @sub-specs :when (zero? parent)] (send! (str "unsub " id)))
         (doseq [id (keys @sub-specs)]
-          (when-not (wait-line c (re-pattern (str "unsubbed " id)) from 2000)
+          (when-not (wait-line c (re-pattern (str "unsubbed " id)) from)
             (bad! :sub-not-gone id)))
         (pump! 150)
         (let [st (popup-state)]
@@ -472,7 +467,7 @@
         (when relayout
           (let [from (count @(:lines c))]
             (vm/set-layout! [:hsplit {:ratio 0.5} [:win (:id win)] [:win (:id (window-of @b))]])
-            (wait-line c #"toplevel \d+ \d+" from 2000)
+            (wait-line c #"toplevel \d+ \d+" from)
             (pump! 300)))
         ;; Scan ONLY this case's log lines so an earlier case's error never poisons shrinking!
         (when-let [e (some #(when (str/starts-with? % "error") %) (drop case-from @(:lines c)))]
@@ -482,7 +477,7 @@
 ;; ------------------------------------------------------------------ run
 
 (defn up! [c]
-  (or (wait-line c #"toplevel \d+ \d+" 0 5000)
+  (or (wait-line c #"toplevel \d+ \d+" 0)
       (do (println "popup properties:" (:title c) "never drew") (System/exit 1))))
 
 (pump! 200)
@@ -528,11 +523,11 @@
         from (count @(:lines c))]
     ((:send! c) "popup 1 0 10 10 20 20 100 80 8 8 63 0 0")
     ((:send! c) "popup 2 1 10 10 20 20 100 80 8 8 63 0 0")
-    (wait-line c #"mapped 2 .*" from 2000)
+    (wait-line c #"mapped 2 .*" from)
     (pump! 100)
     (let [before (popup-state)]
       ((:send! c) "unmap")
-      (let [done? (and (wait-line c #"done 2" from 2000) (wait-line c #"done 1" from 2000))]
+      (let [done? (and (wait-line c #"done 2" from) (wait-line c #"done 1" from))]
         (pump! 150)
         (let [after (popup-state)
               ok (and (= 2 (:popups before)) done? (= {:popups 0 :grab false} after))]

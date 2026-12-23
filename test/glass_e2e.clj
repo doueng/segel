@@ -20,24 +20,26 @@
 ;;    along the top and left edges, not a white outline.
 ;;
 ;;   SEGEL_BIN=build/segel ./build/segel --headless-eval '(load-file "test/glass_e2e.clj")'
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns glass-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]))
 
-(def out-dir (or (System/getenv "GLASS_OUT") "/tmp/segel-glass"))
-(fs/create-dirs out-dir)
+(def out-dir (scratch/dir "GLASS_OUT"))
 (def popup-bin (or (System/getenv "POPUP_CLIENT") "build/popup_client"))
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
-(defn pump! [ms]
-  (let [deadline (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) deadline) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
+
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (defn fail! [& msg]
   (println "GLASS FAIL:" (apply str msg))
@@ -63,7 +65,7 @@
     (dotimes [y h]
       (dotimes [x w]
         (let [i (* 3 (+ x (* y w)))
-              v (fn [k] (unchecked-byte (int (+ 128 (* 120 (Math/sin (+ (* x k 0.013) (* y 0.021) (* k 1.7)))))))) ]
+              v (fn [k] (unchecked-byte (int (+ 128 (* 120 (Math/sin (+ (* x k 0.013) (* y 0.021) (* k 1.7))))))))]
           (aset px i (v 1)) (aset px (+ i 1) (v 2)) (aset px (+ i 2) (if (zero? (mod (quot x 40) 2)) (unchecked-byte 200) (v 3))))))
     (with-open [o (java.io.FileOutputStream. ppm)]
       (.write o (.getBytes (str "P6\n" w " " h "\n255\n")))

@@ -15,32 +15,29 @@
 ;; After each step it records the client logs' lengths, the cursor, segel's
 ;; popup and grab state and, while a menu should show, a screenshot. Writes
 ;; POPUP_OUT/facts.edn.
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns popup-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]))
 
-(def out-dir (or (System/getenv "POPUP_OUT") "/tmp/segel-popup"))
+(def out-dir (scratch/dir "POPUP_OUT"))
 (def client-bin (or (System/getenv "POPUP_CLIENT") "build/popup_client"))
-(fs/create-dirs out-dir)
 
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
-(defn pump! [ms]
-  (let [deadline (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) deadline) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
 
-(defn pump-until! [pred timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (or (pred)
-          (if (< (System/currentTimeMillis) deadline) (recur) false)))))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 (def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path)})
 
@@ -97,9 +94,9 @@
 
 (pump! 200)
 (def proc-a (spawn! :a))
-(pump-until! #(logged? :a "commit") 5000)
+(pump-until! #(logged? :a "commit"))
 (def proc-b (spawn! :b))
-(pump-until! #(logged? :b "commit") 5000)
+(pump-until! #(logged? :b "commit"))
 (pump! 500)
 (def ra (win-rect :a))
 (def rb (win-rect :b))

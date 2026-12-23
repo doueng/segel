@@ -24,8 +24,8 @@
 (require '[babashka.fs :as fs] '[cheshire.core :as json])
 
 (def env #(or (System/getenv %1) %2))
-(def sock (env "FAKE_GREETD_SOCK" "/tmp/fake-greetd.sock"))
-(def log-file (env "FAKE_GREETD_LOG" "/tmp/fake-greetd.log"))
+(def sock (System/getenv "FAKE_GREETD_SOCK"))
+(def log-file (System/getenv "FAKE_GREETD_LOG"))
 (def password (env "FAKE_PASSWORD" "hunter2"))
 (def delay-ms (parse-long (env "FAKE_AUTH_DELAY_MS" "300")))
 (def extra-prompt (System/getenv "FAKE_EXTRA_PROMPT"))

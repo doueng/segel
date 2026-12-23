@@ -107,11 +107,12 @@
   (doseq [pr @procs] (deref pr 3000 nil))
   (try (fs/delete-tree dir) (catch Exception _ nil)))
 
+(load-file (str (babashka.fs/path (babashka.fs/parent *file*) "patience.clj")))
 (defn wait-for-test-sink! []
   (loop [n 0]
     (let [out (:out (wpctl "inspect" "@DEFAULT_AUDIO_SINK@"))]
       (cond (str/includes? out (str "node.name = \"" sink "\"")) true
-            (> n 100) false
+            (> (* 100 n) segel.patience/hang-ms) false
             :else (do (Thread/sleep 100) (recur (inc n)))))))
 
 ;; Each step: a key and the level it must leave, or a level set from outside.

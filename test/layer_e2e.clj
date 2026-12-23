@@ -5,24 +5,26 @@
 ;; configure it, draw it over the screen, and give it the pointer, so a drag
 ;; on the cursor's signals selects a region and slurp prints it. Writes
 ;; LAYER_OUT/facts.edn and two screenshots, before and during.
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns layer-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]))
 
-(def out-dir (or (System/getenv "LAYER_OUT") "/tmp/segel-layer"))
+(def out-dir (scratch/dir "LAYER_OUT"))
 (def slurp-bin (or (System/getenv "SLURP") "slurp"))
-(fs/create-dirs out-dir)
 
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
-(defn pump! [ms]
-  (let [deadline (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) deadline) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
+
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (defn shot! [what]
   (let [path (str out-dir "/" what ".ppm")]
@@ -46,8 +48,7 @@
   (core/inject-pointer! (+ 100.0 (* i 20.0)) (+ 100.0 (* i 11.0)))
   (pump! 30))
 (core/inject-button! 272 false)
-(let [deadline (+ (System/currentTimeMillis) 5000)]
-  (while (and (p/alive? proc) (< (System/currentTimeMillis) deadline)) (pump! 50)))
+(patience/until step! #(not (p/alive? proc)))
 (when (p/alive? proc) (p/destroy proc))
 (def r (deref proc 2000 nil))
 (pump! 300)
@@ -60,8 +61,7 @@
 (core/inject-key! 0 1 true)
 (pump! 40)
 (core/inject-key! 0 1 false)
-(let [deadline (+ (System/currentTimeMillis) 3000)]
-  (while (and (p/alive? esc-proc) (< (System/currentTimeMillis) deadline)) (pump! 50)))
+(patience/until step! #(not (p/alive? esc-proc)))
 (def esc-alive (p/alive? esc-proc))
 (when esc-alive (p/destroy esc-proc))
 (def esc (deref esc-proc 2000 nil))
@@ -80,8 +80,7 @@
   (core/inject-pointer! (+ 400.0 (* i 20.0)) (+ 300.0 (* i 10.0)))
   (pump! 30))
 (core/inject-button! 272 false)
-(let [deadline (+ (System/currentTimeMillis) 5000)]
-  (while (and (p/alive? again-proc) (< (System/currentTimeMillis) deadline)) (pump! 50)))
+(patience/until step! #(not (p/alive? again-proc)))
 (when (p/alive? again-proc) (p/destroy again-proc))
 (def again (deref again-proc 2000 nil))
 (pump! 200)

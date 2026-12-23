@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # segel verification gates:
+#   0. No test waits on a deadline of its own (test/patience.clj) or writes to a fixed
+#      /tmp path (test/scratch.clj)
 #   1. Zig unit & invariant tests (key router, atomic barrier, direct scanout, flexbox UI,
 #      60 real ChromiumOS touchpad logs on the M1 pad, as recorded and mutated: bounded
 #      deltas, every button released, scrolls and gestures closed, a clean slide after),
@@ -194,6 +196,24 @@ if [ "${1:-}" = guix ]; then
   guix_recipe_build
   exit
 fi
+
+# A deadline a test picks for itself passes on a quiet machine and fails on a
+# loaded one with no bug present, and the first failure hides every later gate.
+echo "== 0. Tests wait through test/patience.clj, not on deadlines of their own"
+if grep -nE '\(\+ \((System/(currentTimeMillis|nanoTime)|now|now-ms)\)' test/*.clj test/*.bb | grep -v '^test/patience\.clj:'; then
+  echo 'FAIL: wait with segel.patience/until, or pump a fixed time with segel.patience/for-ms'
+  exit 1
+fi
+
+if grep -nE '"/tmp' test/*.clj test/*_e2e.bb test/fake_greetd.bb; then
+  echo 'FAIL: a fixed /tmp path is shared with every other check: use segel.scratch/dir or fs/create-temp-dir'
+  exit 1
+fi
+
+# Screenshots and logs of the gates; kept when one fails.
+OUT=$(mktemp -d /tmp/segel-check-XXXXXX)
+trap '[ $? -ne 0 ] || rm -rf "$OUT"' EXIT
+export HEADLESS_OUT="$OUT/headless" TABMOTION_OUT="$OUT/tabmotion" GLASS_OUT="$OUT/glass"
 
 echo "== 1. Zig unit & invariant tests"
 # The touchpad corpus PBT replays real ChromiumOS touchpad logs (test/corpus)

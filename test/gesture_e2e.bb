@@ -80,18 +80,19 @@
    "button 273 1" "button 273 0"])
 
 (def expr
-  (str "(let [pump (fn [ms] (let [end (+ (System/currentTimeMillis) ms)]"
-       "                      (while (< (System/currentTimeMillis) end)"
-       "                        (doseq [ev (segel.core/step! 5)] (segel.main/handle-event! ev)))))"
+  (str "(load-file " (pr-str (str (fs/absolutize "test/patience.clj"))) ")"
+       "(let [step (fn [] (doseq [ev (segel.core/step! 5)] (segel.main/handle-event! ev)))"
+       "      pump (fn [ms] (segel.patience/for-ms step ms))"
        "      env {:extra-env {\"WAYLAND_DISPLAY\" (segel.core/socket-name)}}"
        "      logged? (fn [s] (try (clojure.string/includes? (slurp " (pr-str log) ") s)"
-       "                       (catch Exception _ false)))]"
+       "                       (catch Exception _ false)))"
+       "      buttons (fn [] (count (re-seq #\"(?m)^button \" (slurp " (pr-str log) "))))]"
        "  (pump 100)"
        "  (babashka.process/process [" (pr-str client-bin) " " (pr-str log) "] env)"
-       "  (loop [i 0] (when (and (< i 60) (not (logged? \"commit\"))) (pump 50) (recur (inc i))))"
+       "  (segel.patience/until step (fn [] (logged? \"commit\")))"
        "  (pump 200)"
        "  (let [vp (babashka.process/process [" (pr-str vptr-bin) " \"abs\" \"800\" \"500\" \"1600\" \"1000\"] env)]"
-       "    (loop [i 0] (when (and (< i 60) (not (logged? \"enter\"))) (pump 50) (recur (inc i))))"
+       "    (segel.patience/until step (fn [] (logged? \"enter\")))"
        "    (deref vp 2000 nil))"
        "  (if-let [gesture! (some-> (resolve 'segel.core/gesture!) deref)]"
        "    (doseq [g " (pr-str gestures) "]"
@@ -104,6 +105,7 @@
        "      (println :tap cfg n (tap! n))"
        "      (pump 30))"
        "    (println \"this segel has no segel.core/tap!\"))"
+       "  (segel.patience/until step (fn [] (>= (buttons) " (count want-buttons) ")))"
        "  (pump 300))"))
 
 (let [home (str dir "/home")]

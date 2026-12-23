@@ -6,8 +6,10 @@
 //! a structured TableDesc, and 2 GPU-composited images.
 //!
 //! SGTG2_FRAMES (60) frames, SGTG2_INTERVAL_MS (0) apart, tagged SGTG2_TAG
-//! (sgtg2-mock-inbox). With SGTG2_HOLD=1 it then stays attached until stdin
-//! closes, so a test can watch an idle attached surface and then a detach.
+//! (sgtg2-mock-inbox). With SGTG2_HOLD=1 it waits for a line on stdin after
+//! the first frame, so a test starts the burst when it is ready to count it,
+//! and stays attached after the last until stdin closes, so the test can watch
+//! an idle attached surface and then a detach.
 const std = @import("std");
 const linux = std.os.linux;
 const sgtg2 = @import("sgtg2");
@@ -96,8 +98,11 @@ pub fn main() !void {
 
     const frames = envInt("SGTG2_FRAMES", 60);
     const interval_ms = envInt("SGTG2_INTERVAL_MS", 0);
+    const hold = sys.getenv("SGTG2_HOLD") != null;
+    var stdin_buf: [64]u8 = undefined;
     // Smooth fractional scroll, 0.5 px per frame.
     for (0..frames) |f| {
+        if (f == 1 and hold and @as(isize, @bitCast(linux.read(0, &stdin_buf, stdin_buf.len))) <= 0) return;
         if (f > 0 and interval_ms > 0) sleepMs(interval_ms);
         const slot = writer.beginFrame();
         slot.meta = .{
@@ -132,12 +137,8 @@ pub fn main() !void {
         sgtg2.signalWake(wake_fd);
     }
     std.debug.print("sgtg2-mock: published {d}\n", .{frames});
-    if (sys.getenv("SGTG2_HOLD") != null) {
-        var buf: [64]u8 = undefined;
-        while (true) {
-            const n = linux.read(0, &buf, buf.len);
-            if (@as(isize, @bitCast(n)) <= 0) break;
-        }
+    if (hold) {
+        while (@as(isize, @bitCast(linux.read(0, &stdin_buf, stdin_buf.len))) > 0) {}
     }
 }
 

@@ -33,6 +33,7 @@
   (let [r (p/shell {:env (assoc env "SEGEL_SOCKET" sock) :out :string :err :string :continue true}
                    segel-bin "ctl" (pr-str form))]
     (try (read-string (str/trim (:out r))) (catch Exception _ {:unreadable (:out r)}))))
+(load-file (str (babashka.fs/path (babashka.fs/parent *file*) "patience.clj")))
 (defn wait-until [f ms]
   (loop [t 0] (let [v (f)] (if (or v (>= t ms)) v (do (Thread/sleep 50) (recur (+ t 50)))))))
 (defn notify! [& args]
@@ -42,7 +43,7 @@
         pr (p/process [segel-bin "--headless"] {:env env :out (str dir "/segel" n ".out") :err err})]
     (gate! (wait-until #(and (fs/exists? err) (re-find #"WAYLAND_DISPLAY=" (slurp err))
                              (= 1 (ctl 1)))
-                       15000)
+                       segel.patience/hang-ms)
            (str "headless segel " n " started"))
     pr))
 (defn stop-segel! [pr]
@@ -55,25 +56,25 @@
 (try
   (fs/create-dirs (str dir "/home"))
   (fs/create-dirs (str dir "/config/segel"))
-  (wait-until #(fs/exists? (str dir "/bus")) 5000)
+  (wait-until #(fs/exists? (str dir "/bus")) segel.patience/hang-ms)
   (let [s1 (start-segel! 1)]
     (gate! (wait-until #(= "org.freedesktop.Notifications"
                            (re-find #"org\.freedesktop\.Notifications"
                                     (:out (p/shell {:env env :out :string :err :string :continue true}
                                                    "dbus-send" "--session" "--print-reply" "--dest=org.freedesktop.DBus"
                                                    "/org/freedesktop/DBus" "org.freedesktop.DBus.ListNames"))))
-                       10000)
+                       segel.patience/hang-ms)
            "segel owns org.freedesktop.Notifications")
     (gate! (= [] (ctl '(notification-history))) "empty at first")
     (notify! "first" "one")
     (let [id2 (notify! "second" "two")]
       (notify! "-u" "critical" "third" "three")
-      (gate! (wait-until #(= ["third" "second" "first"] (summaries)) 5000) "newest first")
+      (gate! (wait-until #(= ["third" "second" "first"] (summaries)) segel.patience/hang-ms) "newest first")
       (gate! (= 2 (:urgency (first (ctl '(notification-history))))) "critical kept as urgency 2")
       (notify! "-r" id2 "second, replaced" "two again")
-      (gate! (wait-until #(= ["second, replaced" "third" "first"] (summaries)) 5000)
+      (gate! (wait-until #(= ["second, replaced" "third" "first"] (summaries)) segel.patience/hang-ms)
              "a replacing notification takes its old item's place, on top"))
-    (gate! (wait-until #(fs/exists? (str dir "/state/segel/notifications.edn")) 3000) "notifications.edn written")
+    (gate! (wait-until #(fs/exists? (str dir "/state/segel/notifications.edn")) segel.patience/hang-ms) "notifications.edn written")
     (let [{:keys [id at]} (second (ctl '(notification-history)))]
       (gate! (= :ok (ctl (list 'forget-notification! id at))) "forget-notification! answers :ok")
       (gate! (= ["second, replaced" "first"] (summaries)) "... and drops that item"))
@@ -82,7 +83,7 @@
     (gate! (= ["second, replaced" "first"] (summaries)) "a restarted segel still has them")
     ;; D-Bus ids start at 1 again: this one has "first"'s id.
     (gate! (= "1" (notify! "after restart" "new session")) "the new segel reuses id 1")
-    (gate! (wait-until #(= ["after restart" "second, replaced" "first"] (summaries)) 5000)
+    (gate! (wait-until #(= ["after restart" "second, replaced" "first"] (summaries)) segel.patience/hang-ms)
            "a reused id after the restart does not replace the old item")
     (gate! (= :ok (ctl '(clear-notification-history!))) "clear-notification-history! answers :ok")
     (gate! (= [] (ctl '(notification-history))) "... and empties it")

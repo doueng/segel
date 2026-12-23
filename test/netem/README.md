@@ -12,6 +12,10 @@ segel and checks that it
   the window list is the sentinel alone, and the event queue dropped nothing,
 - levels off in RSS and fds when the same actions repeat (`test_no_growth_over_laps`).
 
+Both limits hold for segel, not for the machine: a case that is too slow runs
+again, same seed, up to three times, and fails when it is too slow each time.
+Everything else waits as long as it takes (`HANG_S`).
+
 Hegel shrinks each failure. The shrunk case is written to
 `$SEGEL_NETEM_OUT/<property>.json` (default /tmp/segel-netem-out), which
 `repro` replays. `repros/` keeps the minimal cases behind past findings

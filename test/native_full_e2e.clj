@@ -1,4 +1,5 @@
 (load-file "test/fixtures.clj")
+(load-file "test/patience.clj")
 
 (ns native-full-e2e
   "End-to-end check of the C-lib-free segel, run inside
@@ -11,21 +12,22 @@
             [clojure.string :as str]
             [segel.core :as core]
             [segel.main :as vm]
+            [segel.patience :as patience]
             [segel.state :as state]))
 
 (defn assert! [ok msg]
   (when-not ok (throw (ex-info (str "NATIVE-FULL-E2E FAILED: " msg) {})))
   (println "  ok:" msg))
 
-(defn pump-until! [pred timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 5)] (vm/handle-event! ev))
-      (or (pred) (if (< (System/currentTimeMillis) deadline) (recur) false)))))
+(defn step! [] (doseq [ev (core/step! 5)] (vm/handle-event! ev)))
+
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 (def client-bin (or (System/getenv "SEGEL_SCENE_CLIENT") "build/scene_client"))
 (def segel-bin (or (System/getenv "SEGEL_BIN") "build/segel"))
-(def shot (or (System/getenv "NATIVE_FULL_SHOT") "/tmp/segel-native-full.ppm"))
+(def shot (or (System/getenv "NATIVE_FULL_SHOT") (str (fs/create-temp-dir {:prefix "segel-native-full-"}) "/frame.ppm")))
 (def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path)})
 
 (defn spawn! [app-id title color tag]
@@ -34,7 +36,7 @@
 
 (defn ctl! [expr]
   (let [proc (p/process [segel-bin "ctl" expr] {:extra-env env :out :string :err :string})]
-    (assert! (pump-until! #(not (.isAlive (:proc proc))) 3000) (str "segel ctl " expr " returns"))
+    (assert! (pump-until! #(not (.isAlive (:proc proc)))) (str "segel ctl " expr " returns"))
     (let [res @proc]
       (assert! (zero? (:exit res)) (str "segel ctl exit 0 " (:err res)))
       (str/trim (:out res)))))
@@ -92,27 +94,27 @@
 (let [a (spawn! "dev.engstrand.KajPane" "pane-a" "89b4fa" "kaj-pane-7")
       b (spawn! "google-chrome" "pane-b" "f38ba8" nil)]
   (try
-    (assert! (pump-until! #(and (by-title "pane-a") (by-title "pane-b")) 5000)
+    (assert! (pump-until! #(and (by-title "pane-a") (by-title "pane-b")))
              "two xdg_toplevels map through step! as :window-map")
-    (assert! (pump-until! #(= "kaj-pane-7" (:tag (by-title "pane-a"))) 2000)
+    (assert! (pump-until! #(= "kaj-pane-7" (:tag (by-title "pane-a"))))
              (str "xdg_toplevel_tag reaches the window: " (pr-str (:tag (by-title "pane-a")))))
     (let [wa (:id (by-title "pane-a")) wb (:id (by-title "pane-b"))]
-      (pump-until! #(pos? (:barriers (vm/perf))) 1000)
+      (pump-until! #(pos? (:barriers (vm/perf))))
       (let [rects (into {} (for [w (:windows (state/solve-active @vm/wm))] [(:id w) (select-keys w [:x :y :w :h])]))]
         (println "  layout:" (pr-str rects))
         (assert! (and (pos? (:w (get rects wa) 0)) (pos? (:w (get rects wb) 0)) (not= (get rects wa) (get rects wb)))
                  "layout tiles the two windows side by side"))
       (vm/focus! wa)
-      (pump-until! (constantly false) 100)
+      (pump! 100)
       (assert! (= wa (vm/focused)) "focus! focuses pane-a")
       (vm/focus! wb)
-      (pump-until! (constantly false) 100)
+      (pump! 100)
       (assert! (= wb (vm/focused)) "focus! focuses pane-b")
       (assert! (= "2" (ctl! "(count (segel.main/windows))")) "segel ctl counts 2 windows")
       (assert! (str/includes? (ctl! "(mapv :tag (segel.main/windows))") "kaj-pane-7") "segel ctl sees the tag")
       (core/screenshot! shot)
       (assert! (core/render-now!) "render-now! renders a frame")
-      (pump-until! (constantly false) 100)
+      (pump! 100)
       (println "  pixel hash" (core/last-pixel-hash))
       (let [blue (color-share shot [0x89 0xb4 0xfa]) pink (color-share shot [0xf3 0x8b 0xa8])]
         (assert! (and (> blue 0.2) (> pink 0.2))
@@ -123,7 +125,7 @@
         (assert! (core/render-now!) "render-now! renders the launcher overlay")
         (assert! (not= h0 (core/last-pixel-hash)) "the launcher overlay (UI tree) changes the frame")
         (vm/close-overlays!)
-        (pump-until! (constantly false) 50))
+        (pump! 50))
       ;; T593 + macOS cursor: segel draws the built-in Retina SDF pointer (black body,
       ;; crisp white outline, soft shadow) over pane-a, gone where it left.
       (let [{:keys [x y w h]} (get (into {} (for [w (:windows (state/solve-active @vm/wm))] [(:id w) w])) wa)
@@ -133,7 +135,7 @@
             body (px (+ cx 2.5) (+ cy 8.0))
             outline-pts (map #(px (+ cx %) (+ cy 7.0)) [-1.4 -1.0 -0.7 -0.4])
             ptr-shot (str/replace shot #"\.ppm$" "-pointer.ppm")
-            shoot! (fn [] (core/screenshot! ptr-shot) (core/render-now!) (pump-until! (constantly false) 50))]
+            shoot! (fn [] (core/screenshot! ptr-shot) (core/render-now!) (pump! 50))]
         (core/inject-pointer! (double cx) (double cy))
         (shoot!)
         (assert! (:visible (first (:cursors (core/cursor-info)))) "cursor-info: the pointer is visible")
@@ -147,7 +149,7 @@
         (let [c (apply rgb-at ptr-shot body)]
           (assert! (every? true? (map #(<= (Math/abs (- %1 %2)) 24) c [0x89 0xb4 0xfa])) (str "the pointer's old place shows pane-a again (partial redraw): " c))))
       (vm/close-focused!)
-      (assert! (pump-until! #(nil? (by-title "pane-b")) 3000) "close-focused! closes pane-b; unmap comes back through step!")
+      (assert! (pump-until! #(nil? (by-title "pane-b"))) "close-focused! closes pane-b; unmap comes back through step!")
       (assert! (= 1 (count (vm/windows))) "one window left")
       ;; Polkit's dialog takes no size but its own: in a tile its buffer would stretch.
       (let [d (p/process [client-bin "polkit-agent" "dialog" "a6e3a1"]
@@ -159,13 +161,13 @@
                            (and (:floating s) (= [w h] [(:w s) (:h s)] [(:drawn-w s) (:drawn-h s)])
                                 (<= (abs (- (+ (:x s) (:x s) w) vw)) 1) (<= (abs (- (+ (:y s) (:y s) h) vh)) 1))))]
         (try
-          (assert! (pump-until! #(floats-at? 700 200) 3000) "a fixed-size dialog floats centred at the size it drew")
+          (assert! (pump-until! #(floats-at? 700 200)) "a fixed-size dialog floats centred at the size it drew")
           (assert! (= (:id (by-title "dialog")) (vm/focused)) "the dialog has the focus")
           (.write (:in d) (.getBytes "size 700x320\n"))
           (.flush (:in d))
-          (assert! (pump-until! #(floats-at? 700 320) 3000) (str "a dialog that redraws itself taller keeps its proportions: " (slot)))
+          (assert! (pump-until! #(floats-at? 700 320)) (str "a dialog that redraws itself taller keeps its proportions: " (slot)))
           (finally (p/destroy-tree d)))
-        (assert! (pump-until! #(nil? (by-title "dialog")) 3000) "the dialog closes")))
+        (assert! (pump-until! #(nil? (by-title "dialog"))) "the dialog closes")))
     (finally
       (p/destroy-tree a)
       (p/destroy-tree b))))
@@ -178,9 +180,8 @@
   (assert! (true? (core/spawn-detached! ["touch" (str dir "/touched")])) "spawn-detached! finds a command on $PATH")
   (assert! (true? (core/spawn-detached! [script "x"])) "spawn-detached! starts a script without #!")
   (assert! (= "command not found" (core/spawn-detached! ["no-such-command-native-full"])) "spawn-detached! reports a missing command")
-  (let [deadline (+ (System/currentTimeMillis) 3000)]
-    (while (and (< (System/currentTimeMillis) deadline) (not (and (fs/exists? (str dir "/touched")) (fs/exists? out))))
-      (Thread/sleep 20)))
+  ;; sh creates out empty before echo writes it.
+  (pump-until! #(and (fs/exists? (str dir "/touched")) (fs/exists? out) (pos? (fs/size out))))
   (assert! (fs/exists? (str dir "/touched")) "the $PATH command ran")
   (assert! (= "ran x" (some-> out (#(when (fs/exists? %) (str/trim (slurp %)))))) "/bin/sh ran the script with its argument"))
 

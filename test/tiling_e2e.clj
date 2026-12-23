@@ -15,9 +15,12 @@
 ;;   - the screen matches the model: every tiled window once, no overlaps, all
 ;;     inside the work area, focus on a window that shows
 ;;
-;; TILING_OUT (default /tmp/segel-tiling) gets metrics.edn. TILING_GATE=1 asserts
+;; TILING_OUT (default: a fresh directory) gets metrics.edn. TILING_GATE=1 asserts
 ;; the gates at the end and exits 1 on a failure; the time budgets among them
 ;; only with SEGEL_PERF=1 (./check.sh perf), else a miss is printed.
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns tiling-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
@@ -25,13 +28,14 @@
             [segel.core :as core]
             [segel.default :as defaults]
             [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]
             [segel.state :as state]))
 
-(def out-dir (or (System/getenv "TILING_OUT") "/tmp/segel-tiling"))
+(def out-dir (scratch/dir "TILING_OUT"))
 (def gate? (= "1" (System/getenv "TILING_GATE")))
 (def client-bin (or (System/getenv "SEGEL_SCENE_CLIENT") "build/scene_client"))
 (def segel-bin (or (System/getenv "SEGEL_BIN") "build/segel"))
-(fs/create-dirs out-dir)
 
 ;; Budgets (ms). A frame at 60 Hz is 16.7 ms; the layout may also wait for the
 ;; frame it was committed in, so two frames plus scheduling slack.
@@ -53,18 +57,11 @@
 
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
-(defn pump! [ms]
-  (let [deadline (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) deadline) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
 
-(defn pump-until! [pred timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (or (pred)
-          (if (< (System/currentTimeMillis) deadline) (recur) false)))))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 ;; ------------------------------------------------------------------ clients
 
@@ -161,8 +158,8 @@
         c (spawn-client! resize-ms)
         all (conj cs c)
         shown? #(when-let [id (window-of c)] (pos? (:shown-us (raw id) 0)))
-        ok (pump-until! shown? 3000)
-        _ (pump-until! #(settled? all) 2000)
+        ok (pump-until! shown?)
+        _ (pump-until! #(settled? all))
         _ (pump! 30)
         r (raw (window-of c))
         id (window-of c)
@@ -190,9 +187,8 @@
                                         (not (contains? (:windows @vm/wm) id))
                                         (= (scene-rects) (model-rects)))
                                (reset! retiled (core/clock-us)))
-                             @retiled)
-                        2000)
-        _ (pump-until! #(settled? others) 2000)
+                             @retiled))
+        _ (pump-until! #(settled? others))
         _ (pump! 30)]
     @(:proc c)
     {:neighbours (mapv :resize-ms others)
@@ -204,7 +200,7 @@
   "Send FORM over segel's IPC socket as `segel ctl` does, pumping segel meanwhile."
   [form]
   (let [proc (p/process [segel-bin "ctl" (pr-str form)] {:extra-env env :out :string :err :string})]
-    (pump-until! #(not (.isAlive (:proc proc))) 3000)
+    (pump-until! #(not (.isAlive (:proc proc))))
     (str/trim (:out @proc))))
 
 (defn summary [xs]
@@ -241,11 +237,11 @@
                [:windowed '(segel.main/toggle-fullscreen!)]]
         res (vec (for [[k form] steps]
                    (let [reply (ctl! form)]
-                     (pump-until! #(settled? cs) 1500)
+                     (pump-until! #(settled? cs))
                      (pump! 20)
                      {:step k :reply reply :problems (screen-problems)})))]
     (doseq [c cs] (core/close! (window-of c)))
-    (pump-until! #(empty? (vm/windows)) 2000)
+    (pump-until! #(empty? (vm/windows)))
     {:steps res :windows-reply (ctl! '(count (segel.main/windows)))}))
 
 (defn gate! [m]

@@ -12,6 +12,7 @@ import time
 from . import wire
 from .shaper import CLEAN, KernelNetem, Profile, Shaper
 from .segel import CtlTimeout, Sentinel, Segel, ctl
+from .wire import HANG_S, wait_for
 
 RESPONSIVE_S = 1.0      # a clean-path segel ctl must answer within this
 FRAME_GAP_S = 1.0       # the shown sentinel must get a frame callback at least this often
@@ -38,6 +39,24 @@ resource.setrlimit(resource.RLIMIT_NOFILE, (_hard, _hard))
 
 class InvariantBroken(AssertionError):
     pass
+
+
+class TooSlow(InvariantBroken):
+    """segel answered, but later than it promises."""
+
+
+def unless_starved(play, tries=3):
+    """Run play(), a whole case in a fresh World. Another process hogging the
+    CPU makes segel late as well as a bug does, but a case's actions and seed
+    make a bug late every time: a TooSlow case fails only when it is too slow
+    on each of its tries. Every other broken invariant fails at once."""
+    for i in range(tries):
+        try:
+            return play()
+        except TooSlow as e:
+            if i == tries - 1:
+                raise
+            print(f'too slow, try {i + 1} of {tries}: {e}', flush=True)
 
 
 def read_to_eof(s, timeout):
@@ -99,7 +118,18 @@ SEGEL_OPS = ['(segel.main/toggle-fullscreen!)', '(segel.main/toggle-float!)',
 class World:
     def __init__(self, backend='shaper', seed=0, keep=False):
         self.rng = random.Random(seed)
+        self.clients = []
+        self.raw = []           # raw sockets we hold open on purpose
+        self.sentinel = self.wl_shaper = self.ipc_shaper = None
         self.segel = Segel(keep=keep)
+        try:
+            self._set_up(backend, seed)
+        except BaseException:
+            # Hegel retries a failed case, and each try would leave a segel behind.
+            self.close()
+            raise
+
+    def _set_up(self, backend, seed):
         d = self.segel.dir
         self.sentinel = Sentinel(self.segel.wl_path)
         self.wl_shaped = os.path.join(d, 'wl-shaped')
@@ -109,8 +139,6 @@ class World:
             self.ipc_shaper = KernelNetem(self.ipc_shaped, self.segel.ipc_path)
         else:
             self.ipc_shaper = Shaper(self.ipc_shaped, self.segel.ipc_path, seed=seed + 1)
-        self.clients = []
-        self.raw = []           # raw sockets we hold open on purpose
         self.log = []
         time.sleep(0.3)
         self.base_fds = self.segel.fds()
@@ -132,7 +160,7 @@ class World:
             raise InvariantBroken(f'segel died after {where}: {self.segel.exit_status()}\n{self.segel.tail()}')
         t = time.monotonic()
         try:
-            self.segel.ctl('(+ 1 2)', timeout=RESPONSIVE_S * 3)
+            self.segel.ctl('(+ 1 2)', timeout=HANG_S)
         except (CtlTimeout, OSError) as e:
             if not self.segel.alive():
                 raise InvariantBroken(f'segel died after {where}: {self.segel.exit_status()}\n{self.segel.tail()}')
@@ -140,7 +168,7 @@ class World:
         dt = time.monotonic() - t
         self.worst_ctl = max(self.worst_ctl, dt)
         if dt > RESPONSIVE_S:
-            raise InvariantBroken(f'segel took {dt:.2f}s to answer a clean-path ctl after {where}')
+            raise TooSlow(f'segel took {dt:.2f}s to answer a clean-path ctl after {where}')
 
     def pump(self, seconds):
         end = time.monotonic() + seconds
@@ -465,7 +493,7 @@ class World:
         if not eof:
             profile = self.ipc_shaper.profile
             self.ipc_shaper.heal()
-            more, eof = read_to_eof(s, 30)
+            more, eof = read_to_eof(s, HANG_S)
             out += more
             self.ipc_shaper.set_profile(profile)
         return out
@@ -479,7 +507,7 @@ class World:
         # Straight to segel: a relay would read for it and hide the backlog.
         s.connect(self.segel.ipc_path)
         s.sendall(b':subscribe\n')
-        s.settimeout(3)
+        s.settimeout(HANG_S)
         got = b''
         while b':subscribed\n' not in got:
             d = s.recv(4096)
@@ -488,9 +516,9 @@ class World:
             got += d
         got = got.split(b':subscribed\n', 1)[1]
         ctl(self.segel.ipc_path, f'(dotimes [i {n}] (core/ipc-broadcast! (str "{{:event :netem :i " i "}}\\n")))',
-            timeout=10)
+            timeout=HANG_S)
         time.sleep(read_delay_ms / 1000.0)
-        seen, dropped, last, end = 0, 0, -1, time.monotonic() + 10
+        seen, dropped, last, end = 0, 0, -1, time.monotonic() + HANG_S
         s.settimeout(0.2)
         while seen + dropped < n and time.monotonic() < end:
             try:
@@ -543,13 +571,13 @@ class World:
                 c.frozen = False
                 c.auto = True
         self.pump(0.5)
-        problems = []
+        problems, slow = [], None
         # segel sends no frame callbacks to a window it does not show (a
         # workspace away, a background tab, under a fullscreen window), as
         # other compositors do. So show the sentinel, then its frames must
         # flow again.
         try:
-            r = self.segel.ctl(REVEAL_SENTINEL, timeout=2.0)
+            r = self.segel.ctl(REVEAL_SENTINEL, timeout=HANG_S)
             if r != ':ok':
                 problems.append(f'could not show the sentinel: {r[:200]}')
         except (CtlTimeout, OSError) as e:
@@ -559,25 +587,25 @@ class World:
         gap = self.sentinel.max_gap(shown)
         if gap > FRAME_GAP_S:
             try:
-                st = self.segel.ctl('[(segel.main/active-workspace) (segel.main/focused) (:ws-fullscreen @segel.main/wm) (mapv :id (:windows (segel.state/solve-active @segel.main/wm)))]', timeout=2.0)
+                st = self.segel.ctl('[(segel.main/active-workspace) (segel.main/focused) (:ws-fullscreen @segel.main/wm) (mapv :id (:windows (segel.state/solve-active @segel.main/wm)))]', timeout=HANG_S)
             except (CtlTimeout, OSError) as e:
                 st = f'<ctl failed: {e}>'
-            problems.append(f'frames stalled: the shown sentinel waited {gap:.2f}s for a frame callback; segel [workspace focused fullscreen shown]: {st[:300]}')
+            slow = (f'frames stalled: the shown sentinel waited {gap:.2f}s for a frame callback; segel [workspace focused fullscreen shown]: {st[:300]}')
         # A fresh client through the healed shaped path must map a window,
         # and a fresh shaped ctl must answer.
         try:
-            fresh = wire.Client(self.wl_shaped).setup(timeout=3.0)
+            fresh = wire.Client(self.wl_shaped).setup(timeout=HANG_S)
             w = fresh.toplevel('netem.fresh', 'fresh')
-            if not fresh.map(w, timeout=3.0):
+            if not fresh.map(w, timeout=HANG_S):
                 problems.append(f'after healing, a new client got no configure ({fresh.error})')
             fresh.close()
         except (OSError, wire.ProtocolError) as e:
             problems.append(f'after healing, a new Wayland client could not connect: {e}')
         try:
-            r = ctl(self.ipc_shaped, '(+ 40 2)', timeout=3.0)
+            r = ctl(self.ipc_shaped, '(+ 40 2)', timeout=HANG_S)
             if r != '42':
                 problems.append(f'after healing, shaped ctl (+ 40 2) answered {r[:120]!r}')
-            r = ctl(self.ipc_shaped, '(count "' + 'q' * 700 + '")', timeout=3.0)
+            r = ctl(self.ipc_shaped, '(count "' + 'q' * 700 + '")', timeout=HANG_S)
             if r != '700':
                 problems.append(f'after healing, a 700-byte ctl request answered {r[:120]!r}')
         except (CtlTimeout, OSError) as e:
@@ -593,7 +621,7 @@ class World:
                 pass
         self.raw = []
         self.pump(0.2)
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + HANG_S
         wins = None
         while time.monotonic() < deadline:
             if not self.segel.alive():
@@ -619,7 +647,9 @@ class World:
         if dropped > self.dropped0:
             problems.append(f'segel dropped {dropped - self.dropped0} events (event queue full)')
         if problems:
-            raise InvariantBroken('; '.join(problems))
+            raise InvariantBroken('; '.join(problems + ([slow] if slow else [])))
+        if slow:
+            raise TooSlow(slow)
 
     def reset_clients(self):
         for c in self.clients:
@@ -642,7 +672,7 @@ class World:
             self.ipc_shaper.heal()
             self.reset_clients()
             self.pump(0.3)
-            end = time.monotonic() + 3
+            end = time.monotonic() + HANG_S
             while time.monotonic() < end and self.segel.windows() != '[[1 "netem.sentinel"]]':
                 time.sleep(0.1)
             time.sleep(0.5)
@@ -670,8 +700,11 @@ class World:
                 s.close()
             except Exception:
                 pass
-        self.sentinel.close()
-        self.segel.stop()
+        try:
+            if self.sentinel:
+                self.sentinel.close()
+        finally:
+            self.segel.stop()
 
 
 def dump_case(path, profile, actions, error, seed=0):

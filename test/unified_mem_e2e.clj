@@ -1,3 +1,5 @@
+(load-file "test/patience.clj")
+
 (ns unified-mem-e2e
   "Headless real-Wayland E2E checks for segel's unified-memory optimizations:
     1. Wallpaper CPU RGB copy is freed immediately after GPU upload (:wp-cpu-bytes = 0)
@@ -8,21 +10,18 @@
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [segel.core :as core]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]))
 
 (defn assert! [cond msg]
   (when-not cond
     (throw (ex-info (str "UNIFIED-MEM E2E FAILED: " msg) {}))))
 
-(defn pump-until! [pred timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (let [evs (core/step! 5)]
-        (doseq [ev evs] (vm/handle-event! ev)))
-      (or (pred)
-          (if (< (System/currentTimeMillis) deadline)
-            (recur)
-            false)))))
+(defn step! [] (doseq [ev (core/step! 5)] (vm/handle-event! ev)))
+
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 (defn run! []
   (let [wl-sock (core/socket-name)
@@ -44,8 +43,8 @@
     (swap! vm/wm assoc-in [:opts :smart-gaps] true)
     (let [c1 (p/process [client-bin "dev.engstrand.KajPane" "solo" "89b4fa"] {:extra-env env})]
       (try
-        (assert! (pump-until! #(= 1 (count (vm/windows))) 4000) "c1 did not map")
-        (pump-until! #(pos? (:barriers (core/perf))) 300)
+        (assert! (pump-until! #(= 1 (count (vm/windows)))) "c1 did not map")
+        (pump! 300)
         (core/render-now!)
         (let [solved (:windows (segel.state/solve-active @vm/wm))
               w1 (first solved)]
@@ -72,7 +71,7 @@
         ;; 4. Spawn a second client: smart-gaps must restore normal gaps & radius.
         (let [c2 (p/process [client-bin "google-chrome" "second" "f38ba8"] {:extra-env env})]
           (try
-            (assert! (pump-until! #(= 2 (count (vm/windows))) 4000) "c2 did not map")
+            (assert! (pump-until! #(= 2 (count (vm/windows)))) "c2 did not map")
             (core/render-now!)
             (let [solved (:windows (segel.state/solve-active @vm/wm))]
               (assert! (= 2 (count solved)) (str "expected 2 windows, got " solved))

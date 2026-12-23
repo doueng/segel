@@ -267,6 +267,8 @@ static void command(struct app *a, char *line) {
 
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: scene_client APP_ID TITLE RRGGBB\n"); return 2; }
+    // Buffered, fgets takes two quick commands at once and poll() never tells of the second.
+    setvbuf(stdin, NULL, _IONBF, 0);
     struct app a = {0};
     a.color = (uint32_t)strtoul(argv[3], NULL, 16);
     a.running = true;

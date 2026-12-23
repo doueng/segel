@@ -113,7 +113,7 @@
                   :extra-env {"WAYLAND_DISPLAY" "" "SEGEL_SOCKET" "" "HYPRLAND_INSTANCE_SIGNATURE" ""
                               "RODER_SOCKET" (str dir "/roder.sock")
                               "CHROME_OUT" dir "VKBD" vkbd "CHROME_PROFILE_ROOT" profile-root}}
-                 "timeout" "150" segel-bin "--headless-eval" (str "(load-file " (pr-str scenario) ")"))
+                 "timeout" "900" segel-bin "--headless-eval" (str "(load-file " (pr-str scenario) ")"))
       facts (let [f (str dir "/facts.edn")] (when (fs/exists? f) (edn/read-string (slurp f))))
       lines (let [f (str dir "/chrome.err")] (if (fs/exists? f) (vec (str/split-lines (slurp f))) []))
       {:keys [fullscreen-at subs feedback waiting end-t]} (parse-log lines)

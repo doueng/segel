@@ -57,8 +57,8 @@
 
 (defonce ^:private last-sync (atom {}))
 
-;; When the drop-down began to slide up (ms), until release-dropdown! takes
-;; it out of the layout.
+;; When the drop-down began to slide up (us, on the clock that draws the
+;; slide), until release-dropdown! takes it out of the layout.
 (defonce ^:private dropdown-leaving-at (atom nil))
 
 (defn sync-scene!
@@ -71,7 +71,7 @@
   (let [st (swap! wm state/settle-dropdown)]
     (cond
       (not (get-in st [:dropdown :leaving])) (reset! dropdown-leaving-at nil)
-      (nil? @dropdown-leaving-at) (reset! dropdown-leaving-at (System/currentTimeMillis))))
+      (nil? @dropdown-leaving-at) (reset! dropdown-leaving-at (core/clock-us))))
   (let [st @wm
         solved (state/solve-active st)
         ui-s @ui-state
@@ -221,8 +221,8 @@
   loop calls it every step)."
   []
   (when-let [at @dropdown-leaving-at]
-    (when (>= (System/currentTimeMillis)
-              (+ at (state/drop-ms @wm) 40))
+    (when (>= (core/clock-us)
+              (+ at (* 1000 (+ (state/drop-ms @wm) 40))))
       (swap! wm state/release-dropdown)
       (sync-scene!))))
 

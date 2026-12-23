@@ -19,6 +19,8 @@
 ;; IDLE_ITF_DIR holds the traces (*.itf.json); PRESENCE_CLIENT, default
 ;; build/presence_client. Exits 1 on the first trace that disagrees, printing
 ;; its actions and where they parted.
+(load-file "test/patience.clj")
+
 (ns idle-mbt
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
@@ -26,7 +28,8 @@
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]))
 
 (def client-bin (or (System/getenv "PRESENCE_CLIENT") "build/presence_client"))
 (def itf-dir (or (System/getenv "IDLE_ITF_DIR") "build/idle-itf"))
@@ -48,12 +51,7 @@
 
 (defn pump-until! [t] (loop [] (step!) (when (< (now-ms) t) (recur))))
 
-(defn wait-line! [c line ms]
-  (let [d (+ (now-ms) ms)]
-    (loop [] (step!)
-      (cond (some #{line} @(:lines c)) true
-            (< (now-ms) d) (recur)
-            :else false))))
+(defn wait-line! [c line] (patience/until step! #(some #{line} @(:lines c))))
 
 (def counter (atom 0))
 
@@ -65,12 +63,10 @@
            :rdr (java.io.BufferedReader. (java.io.InputStreamReader. (:out proc)))
            :send! (fn [s] (.write out (str s "\n")) (.flush out))}]
     (swap! clients assoc w c)
-    (when-not (wait-line! c "ready" 5000)
+    (when-not (wait-line! c "ready")
       (println "idle mbt: client" w "never drew") (System/exit 1))
     ;; segel.main learns of the window a little after it draws.
-    (let [d (+ (now-ms) 3000)]
-      (loop [] (step!)
-        (when (and (not (some #(= title (:title %)) (vm/windows))) (< (now-ms) d)) (recur))))
+    (patience/until step! (fn [] (some #(= title (:title %)) (vm/windows))))
     c))
 
 (defn quit-all!
@@ -79,9 +75,7 @@
   (let [titles (set (map :title (vals @clients)))]
     (doseq [c (vals @clients)] ((:send! c) "quit") (p/destroy (:proc c)))
     (reset! clients {})
-    (let [d (+ (now-ms) 3000)]
-      (loop [] (step!)
-        (when (and (some #(titles (:title %)) (vm/windows)) (< (now-ms) d)) (recur))))))
+    (patience/until step! (fn [] (not-any? #(titles (:title %)) (vm/windows))))))
 
 (defn win-id [w]
   (let [t (:title (@clients w))]
@@ -115,7 +109,7 @@
 
 (defn sync! [c n]
   ((:send! c) (str "sync " n))
-  (wait-line! c (str "synced " n) 2000))
+  (wait-line! c (str "synced " n)))
 
 (defn act! [s]
   (let [{:keys [w k]} (:mbt::nondetPicks s)]
@@ -134,7 +128,7 @@
     (vm/move-window-to-workspace! (win-id 1) 1)
     (vm/move-window-to-workspace! (win-id 2) 2)
     (vm/switch-workspace! 1)
-    (pump-until! (+ (now-ms) 300))
+    (patience/for-ms step! 300)
     (sync! c2 0)
     (doseq [[k n] (:notes (first states))]
       ((:send! c1) (str "notify " k " " (* tick-ms (:timeout n)) " " (if (:obeys n) 1 0))))
@@ -154,12 +148,9 @@
                   (do (pump-until! (+ t0 (* tick-ms (:now s))))
                       (recur (inc i) s)))
               (do (act! s)
-                  ;; A workspace change shows once its layout flips, within
-                  ;; the barrier timeout (80 ms).
-                  (let [d (+ (now-ms) 150)
-                        st (loop [] (step!)
-                             (let [st (core/idle-state)]
-                               (if (and (not= (:inhibited st) (:inhibited s)) (< (now-ms) d)) (recur) st)))]
+                  ;; A workspace change shows once its layout flips.
+                  (let [_ (patience/until step! #(= (:inhibited (core/idle-state)) (:inhibited s)))
+                        st (core/idle-state)]
                     (if (not= (:inhibited st) (:inhibited s))
                       {:at i :now (:now s) :model-inhibited (:inhibited s) :segel st}
                       (recur (inc i) s)))))))))))

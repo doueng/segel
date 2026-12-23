@@ -19,6 +19,8 @@
 ;;
 ;; PRESENCE_CLIENT (default build/presence_client), VKBD (build/vkbd_hold),
 ;; PROPS_N (default 30), PROPS_SEED (default 399).
+(load-file "test/patience.clj")
+
 (ns input-props
   (:require [babashka.process :as p]
             [clojure.string :as str]
@@ -27,7 +29,8 @@
             [clojure.test.check.properties :as prop]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]))
 
 (def client-bin (or (System/getenv "PRESENCE_CLIENT") "build/presence_client"))
 (def vkbd-bin (or (System/getenv "VKBD") "build/vkbd_hold"))
@@ -44,7 +47,7 @@
     (while (.ready rdr) (swap! lines conj (.readLine rdr)))))
 (defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)) (drain!))
 (defn now-ms [] (System/currentTimeMillis))
-(defn pump! [ms] (let [d (+ (now-ms) ms)] (loop [] (step!) (when (< (now-ms) d) (recur)))))
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (defn spawn! [title]
   (let [proc (p/process [client-bin title] {:extra-env env :err :inherit})
@@ -53,12 +56,7 @@
            :rdr (java.io.BufferedReader. (java.io.InputStreamReader. (:out proc)))
            :send! (fn [s] (try (.write w (str s "\n")) (.flush w) (catch Exception _ nil)))}]
     (swap! clients conj c)
-    (let [d (+ (now-ms) 5000)]
-      (loop [] (step!)
-        (when (and (not (and (some #{"ready"} @(:lines c)) (some #(= title (:title %)) (vm/windows))))
-                   (< (now-ms) d))
-          (recur))))
-    (when-not (and (some #{"ready"} @(:lines c)) (some #(= title (:title %)) (vm/windows)))
+    (when-not (patience/until step! (fn [] (and (some #{"ready"} @(:lines c)) (some #(= title (:title %)) (vm/windows)))))
       (throw (ex-info (str "client " title " failed to become ready") {:title title :lines @(:lines c)})))
     c))
 
@@ -70,8 +68,7 @@
   [c]
   (let [n (str (swap! sync-seq inc))]
     ((:send! c) (str "sync " n))
-    (let [d (+ (now-ms) 2000)]
-      (loop [] (step!) (when (and (not (some #{(str "synced " n)} @(:lines c))) (< (now-ms) d)) (recur))))))
+    (patience/until step! #(some #{(str "synced " n)} @(:lines c)))))
 
 (defn since [c from] (vec (drop from @(:lines c))))
 (defn ints [line] (mapv parse-long (rest (str/split line #" "))))
@@ -98,11 +95,7 @@
 
 (defn move! [dx dy] ((:send! a) (str "move " dx " " dy)) (sync! a))
 
-(defn wait-line! [c re from ms]
-  (let [d (+ (now-ms) ms)]
-    (loop [] (step!)
-      (or (some #(re-matches re %) (since c from))
-          (when (< (now-ms) d) (recur))))))
+(defn wait-line! [c re from] (patience/until step! #(some (fn [l] (re-matches re l)) (since c from))))
 
 ;; ------------------------------------------------------------------ properties
 
@@ -131,7 +124,7 @@
   (centre!)
   (let [from (count @(:lines a))]
     ((:send! a) "lock")
-    (if-not (wait-line! a #"locked" from 1000)
+    (if-not (wait-line! a #"locked" from)
       (do ((:send! a) "unconstrain") (sync! a) {:ok false :why "never locked"})
       (let [pos (core/cursor-pos)
             bad (some (fn [[dx dy]]
@@ -153,7 +146,7 @@
   (pump! 30)
   (let [from (count @(:lines a))]
     ((:send! a) (str "confine " x " " y " " w " " h))
-    (if-not (wait-line! a #"confined" from 1000)
+    (if-not (wait-line! a #"confined" from)
       (do ((:send! a) "unconstrain") (sync! a) {:ok false :why "never confined"})
       (let [ox (double (:x pa))
             oy (double (:y pa))
@@ -254,16 +247,16 @@
 (centre!)
 (let [from (count @(:lines a))]
   ((:send! a) "lock")
-  (let [locked (wait-line! a #"locked" from 1000)
+  (let [locked (wait-line! a #"locked" from)
         _ (vm/switch-workspace! 2)
         _ (pump! 150)
         _ (move! 3 3)
-        unlocked (wait-line! a #"unlocked" from 1000)
+        unlocked (wait-line! a #"unlocked" from)
         f2 (count @(:lines a))
         _ (vm/switch-workspace! 1)
         _ (pump! 150)
         _ (centre!)
-        relocked (wait-line! a #"locked" f2 1000)]
+        relocked (wait-line! a #"locked" f2)]
     ((:send! a) "unconstrain")
     (sync! a)
     (check! (and locked unlocked relocked) "a persistent lock ends when its window hides and comes back with it"
@@ -274,7 +267,7 @@
 (pump! 100)
 (let [from (count @(:lines a))]
   ((:send! a) "kbinhibit")
-  (let [active (wait-line! a #"kbactive" from 1000)
+  (let [active (wait-line! a #"kbactive" from)
         f2 (count @(:lines a))]
     (core/inject-key! 4 3 true)   ; Alt+2 (router Mod.alt is 4, KEY_2 is 3)
     (core/inject-key! 4 3 false)
@@ -363,8 +356,7 @@
 (sync! b)
 ((:send! b) "ftlclose input-c")
 (sync! b)
-(let [d (+ (now-ms) 2000)]
-  (loop [] (step!) (when (and (win-id c3) (< (now-ms) d)) (recur))))
+(patience/until step! #(nil? (win-id c3)))
 (sync! b)
 (check! (and (nil? (win-id c3)) (some #{"ftlclosed input-c"} @(:lines b)) (some #{"extclosed input-c"} @(:lines b)))
         "a taskbar's close closes the window, and both lists drop it" {:still (win-id c3)})

@@ -6,29 +6,27 @@
 ;;
 ;; Chrome runs on its own throwaway profile dir and is killed only by pids carrying
 ;; that profile dir, never by name.
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns chrome-scroll-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]))
 
-(def out (or (System/getenv "CHROME_OUT") "/tmp/segel-chrome-scroll"))
-(fs/create-dirs out)
+(def out (scratch/dir "CHROME_OUT"))
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
-(defn pump! [ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) d) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
 
-(defn pump-until! [pred timeout-ms]
-  (let [d (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (or (pred) (if (< (System/currentTimeMillis) d) (recur) false)))))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 ;; Linux evdev constants
 (def EV_SYN 0)
@@ -126,8 +124,7 @@
             :title (win-title) :cursor (core/cursor-info)})))
 
 (pump-until! #(and (seq (core/scene-windows))
-                   (some-> (win-title) (str/includes? "TELEM:")))
-             45000)
+                   (some-> (win-title) (str/includes? "TELEM:"))))
 (pump! 1000)
 
 (def win (first (core/scene-windows)))

@@ -16,14 +16,19 @@ def pump(a, b):
                 return
             b.sendall(d)
     except OSError:
+        # close() alone leaves the other thread's recv() blocked and the socket
+        # open under it, so the far side never hears that this one is gone.
         for s in (a, b):
             try:
-                s.close()
+                s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            s.close()
 
 
 def serve(lsock, connect):
+    # A client that connects before both relays listen is refused.
+    print('listening', flush=True)
     while True:
         c, _ = lsock.accept()
         try:
@@ -31,6 +36,14 @@ def serve(lsock, connect):
         except OSError:
             c.close()
             continue
+        for s in (c, v):
+            if s.family == socket.AF_INET:
+                # A reset lost on the link is never sent again; only a probe
+                # finds out that the peer is gone.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 1)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 100)
         threading.Thread(target=pump, args=(c, v), daemon=True).start()
         threading.Thread(target=pump, args=(v, c), daemon=True).start()
 

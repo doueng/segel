@@ -47,6 +47,7 @@
     (try (read-string (str/trim (:out r))) (catch Exception _ {:unreadable (:out r)}))))
 (defn segel! [& args]
   (apply p/shell {:env (assoc env "SEGEL_SOCKET" sock) :out :string :err :string :continue true} segel-bin args))
+(load-file (str (babashka.fs/path (babashka.fs/parent *file*) "patience.clj")))
 (defn wait-until [f ms]
   (loop [t 0] (let [v (f)] (if (or v (>= t ms)) v (do (Thread/sleep 50) (recur (+ t 50)))))))
 
@@ -67,11 +68,11 @@
   ;; restart, so a restarted segel that took the first free name would land below it.
   (def blockers (mapv #(p/process ["flock" (str dir "/wayland-" % ".lock") "sleep" "600"]) [0 1]))
   (def segel (p/process [segel-bin "--headless"] {:env env :out (str dir "/segel.out") :err (str dir "/segel.err")}))
-  (def wd (wait-until #(some->> (slurp (str dir "/segel.err")) (re-find #"WAYLAND_DISPLAY=(\S+)") second) 10000))
+  (def wd (wait-until #(some->> (slurp (str dir "/segel.err")) (re-find #"WAYLAND_DISPLAY=(\S+)") second) segel.patience/hang-ms))
   (gate! wd "headless segel started")
   (doseq [[app color] [["one" "f38ba8"] ["two" "89b4fa"]]]
     (swap! clients conj (p/process [client-bin app app color] {:env (assoc env "WAYLAND_DISPLAY" wd) :out :discard :err :discard})))
-  (gate! (wait-until #(= 2 (count (filter (comp pos? :shown-us) (ctl '(segel.core/windows-raw))))) 5000) "two clients shown")
+  (gate! (wait-until #(= 2 (count (filter (comp pos? :shown-us) (ctl '(segel.core/windows-raw))))) segel.patience/hang-ms) "two clients shown")
   (ctl '(segel.main/switch-workspace! 3))
   (def ids0 (set (map :id (ctl '(segel.core/windows-raw)))))
   (def bin-build (read-string (:err (segel! "--build-info"))))
@@ -115,14 +116,14 @@
   (segel! "restart")
   (let [code (deref (future (:exit @segel)) 5000 :timeout)]
     (gate! (= 75 code) (str "segel ends with status 75 for segel-session to restart it (got " code ")")))
-  (gate! (wait-until #(not-any? p/alive? @clients) 5000) "its clients lost their connection")
+  (gate! (wait-until #(not-any? p/alive? @clients) segel.patience/hang-ms) "its clients lost their connection")
   (def segel (p/process [segel-bin "--headless"] {:env (assoc env "SEGEL_RESTARTED" "upgrade")
                                                    :out (str dir "/segel2.out") :err (str dir "/segel2.err")}))
-  (def wd2 (wait-until #(some->> (slurp (str dir "/segel2.err")) (re-find #"WAYLAND_DISPLAY=(\S+)") second) 10000))
+  (def wd2 (wait-until #(some->> (slurp (str dir "/segel2.err")) (re-find #"WAYLAND_DISPLAY=(\S+)") second) segel.patience/hang-ms))
   (gate! wd2 "the restarted segel is up")
   (gate! (= wd wd2) (str "it took back its display, " wd ", though a lower name was free (got " wd2 ")"))
   (swap! clients conj (p/process [client-bin "two" "two" "89b4fa"] {:env (assoc env "WAYLAND_DISPLAY" wd2) :out :discard :err :discard}))
-  (gate! (wait-until #(= {"one" 1 "two" 5} (ws-by-class)) 5000)
+  (gate! (wait-until #(= {"one" 1 "two" 5} (ws-by-class)) segel.patience/hang-ms)
          (str "one (relaunched by segel) is back on workspace 1, two on 5: " (ws-by-class)))
   (gate! (= 3 (ctl '(segel.main/active-workspace))) "workspace 3 is active again")
   (gate! (empty? (ctl '(:restore @segel.main/wm))) "no window is still expected")

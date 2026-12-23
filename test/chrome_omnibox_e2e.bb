@@ -140,7 +140,7 @@
                               "XDG_STATE_HOME" (str dir "/state")
                               "RODER_SOCKET" (str dir "/roder.sock")
                               "CHROME_OUT" dir "CHROME_PROFILE_ROOT" profile-root}}
-                 "timeout" "200" segel-bin "--headless-eval" (str "(load-file " (pr-str scenario) ")"))
+                 "timeout" "900" segel-bin "--headless-eval" (str "(load-file " (pr-str scenario) ")"))
       facts (let [f (str dir "/facts.edn")] (when (fs/exists? f) (edn/read-string (slurp f))))
       wl (let [f (str dir "/chrome.err")] (if (fs/exists? f) (str/split-lines (slurp f)) []))
       states (replay-wl wl)

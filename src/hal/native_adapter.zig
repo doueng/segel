@@ -50,12 +50,23 @@ pub const EventQueue = types.EventQueue;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-fn nowMs() i64 {
-    return @intCast(@divTrunc(sys.nanoTimestamp(), 1_000_000));
+/// Where advanceClock stopped the clock of motions, frames and barriers, in
+/// us; null while it runs.
+var held_us: ?i64 = null;
+
+pub fn nowUs() i64 {
+    return held_us orelse @intCast(@divTrunc(sys.nanoTimestamp(), 1_000));
 }
 
-fn nowUs() i64 {
-    return @intCast(@divTrunc(sys.nanoTimestamp(), 1_000));
+fn nowMs() i64 {
+    return @divTrunc(nowUs(), 1_000);
+}
+
+/// Stop the clock, if it still runs, and move it `ms` on. On a loaded machine
+/// a real clock skips most of an animation between two frames, so a test that
+/// looks at the frames must own the time they are drawn for.
+pub fn advanceClock(ms: u31) void {
+    held_us = nowUs() + @as(i64, ms) * 1_000;
 }
 
 fn copyInto(dst: []u8, len: *usize, src: []const u8) bool {

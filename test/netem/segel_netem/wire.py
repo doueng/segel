@@ -33,6 +33,17 @@ DC_OFFER_RECEIVE = 0
 
 ARGB8888 = 0
 
+# What must happen but has no promised speed waits this long: only a hang does.
+HANG_S = 30.0
+
+
+def wait_for(pred):
+    """Poll pred() until it holds, at most HANG_S; what it gave last."""
+    end = time.monotonic() + HANG_S
+    while not (got := pred()) and time.monotonic() < end:
+        time.sleep(0.05)
+    return got
+
 
 class ProtocolError(Exception):
     pass
@@ -251,7 +262,7 @@ class Client:
         self.close()
 
     # -- setup ------------------------------------------------------------
-    def setup(self, timeout=3.0):
+    def setup(self, timeout=HANG_S):
         reg = self.new_id('wl_registry')
         self.send(message(1, DISPLAY_GET_REGISTRY, struct.pack('<I', reg)))
         if not self.roundtrip(timeout):

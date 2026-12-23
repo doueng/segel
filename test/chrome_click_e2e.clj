@@ -10,6 +10,9 @@
 ;;
 ;; Chrome runs on its own throwaway profile and is killed only by pids
 ;; carrying that profile dir, never by name.
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns chrome-click-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
@@ -17,24 +20,19 @@
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]))
 
-(def out (or (System/getenv "CHROME_OUT") "/tmp/segel-chrome-click"))
-(fs/create-dirs out)
+(def out (scratch/dir "CHROME_OUT"))
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 (def targets (edn/read-string (or (System/getenv "CLICK_TARGETS") "[[40 40] [300 200] [700 420]]")))
 
-(defn pump! [ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) d) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
 
-(defn pump-until! [pred timeout-ms]
-  (let [d (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (or (pred) (if (< (System/currentTimeMillis) d) (recur) false)))))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 ;; segel runs in a scratch XDG_RUNTIME_DIR (the .bb's), but flatpak must see
 ;; the session's: it records the sandbox in $XDG_RUNTIME_DIR/.flatpak, where
@@ -89,13 +87,18 @@
   [path [rx ry rw rh]]
   (let [{:keys [w h px off]} (read-ppm path)
         at (fn [x y c] (bit-and 0xff (aget px (+ off c (* 3 (+ x (* y w)))))))
-        hits (for [y (range (max 0 ry) (min h (+ ry rh)))
-                   x (range (max 0 rx) (min w (+ rx rw)))
-                   :when (and (> (at x y 0) 220) (< (at x y 1) 40) (< (at x y 2) 40))]
-               [x y])]
-    (when (seq hits)
-      [(apply min (map first hits)) (apply min (map second hits))
-       (apply max (map first hits)) (apply max (map second hits))])))
+        hits (fn [x0 y0 x1 y1 step]
+               (for [y (range (max 0 ry y0) (min h (+ ry rh) y1) step)
+                     x (range (max 0 rx x0) (min w (+ rx rw) x1) step)
+                     :when (and (> (at x y 0) 220) (< (at x y 1) 40) (< (at x y 2) 40))]
+                 [x y]))
+        box (fn [ps] (when (seq ps)
+                       [(apply min (map first ps)) (apply min (map second ps))
+                        (apply max (map first ps)) (apply max (map second ps))]))]
+    ;; Every pixel of the output takes the interpreter seconds. The 24 px target
+    ;; cannot slip through an 8 px grid; then only its surroundings are read whole.
+    (when-let [[x0 y0 x1 y1] (box (hits 0 0 w h 8))]
+      (box (hits (- x0 8) (- y0 8) (+ x1 9) (+ y1 9) 1)))))
 
 (def facts (atom {:steps []}))
 
@@ -128,12 +131,12 @@
           (pump! 120)
           (let [cur (core/cursor-info)]
             (core/inject-button! 272 true) (pump! 40) (core/inject-button! 272 false)
-            (pump-until! #(not= n0 (clicks)) 3000)
+            (pump-until! #(not= n0 (clicks)))
             (swap! facts update :steps conj
                    {:mode mode :k k :window win :scale scale :box box :point [lx ly]
                     :cursor cur :title (win-title)})))))))
 
-(pump-until! #(and (seq (core/scene-windows)) (some? (clicks))) 45000)
+(pump-until! #(and (seq (core/scene-windows)) (some? (clicks))))
 (pump! 1500)
 (swap! facts assoc :output (core/output-size))
 (defn drawn-at-size?
@@ -142,11 +145,11 @@
   (let [{:keys [w h drawn-w drawn-h]} (first (core/scene-windows))]
     (and w (<= (abs (- w drawn-w)) 1) (<= (abs (- h drawn-h)) 1))))
 
-(pump-until! drawn-at-size? 5000)
+(pump-until! drawn-at-size?)
 (click-round! :windowed)
 (vm/toggle-fullscreen!)
 (pump! 300)
-(pump-until! #(and (:fullscreen (first (core/scene-windows))) (drawn-at-size?)) 5000)
+(pump-until! #(and (:fullscreen (first (core/scene-windows))) (drawn-at-size?)))
 (pump! 1000)
 (click-round! :fullscreen)
 

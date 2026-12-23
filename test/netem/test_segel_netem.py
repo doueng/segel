@@ -23,7 +23,7 @@ import pytest
 from hegel import generators as gs
 
 from segel_netem import wire
-from segel_netem.actions import IPC_GARBAGE, MALFORMED, SEGEL_OPS, World, dump_case, load_case
+from segel_netem.actions import HANG_S, IPC_GARBAGE, MALFORMED, SEGEL_OPS, World, dump_case, load_case, unless_starved, wait_for
 from segel_netem.segel import ctl
 from segel_netem.shaper import Profile
 
@@ -110,16 +110,20 @@ def play(tc, name, actions_gen, max_actions):
     _record_profile_events(tc, profile)
     for a in actions:
         tc.event(f'action:{a[0]}')
-    w = World(backend=BACKEND, seed=seed)
-    try:
-        w.run(profile, actions)
-        w.heal_and_check()
-    except AssertionError as e:
-        dump_case(os.path.join(OUT, name + '.json'), profile, w.log, e, seed=seed)
-        raise
-    finally:
-        tc.note(f'seed={seed} worst clean ctl {w.worst_ctl * 1000:.0f} ms; segel log tail:\n{w.segel.tail(15)}')
-        w.close()
+
+    def case():
+        w = World(backend=BACKEND, seed=seed)
+        try:
+            w.run(profile, actions)
+            w.heal_and_check()
+        except AssertionError as e:
+            dump_case(os.path.join(OUT, name + '.json'), profile, w.log, e, seed=seed)
+            raise
+        finally:
+            tc.note(f'seed={seed} worst clean ctl {w.worst_ctl * 1000:.0f} ms; segel log tail:\n{w.segel.tail(15)}')
+            w.close()
+
+    unless_starved(case)
 
 
 # Small, quick actions: the smoke property.
@@ -163,20 +167,24 @@ def test_ipc_replies_arrive_whole(tc):
     seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
     _record_profile_events(tc, profile)
     tc.event('reply:large' if n > 65536 else 'reply:small')
-    w = World(backend=BACKEND, seed=seed)
-    try:
-        w.ipc_shaper.set_profile(profile)
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(w.ipc_shaped)
-        s.sendall(f'(apply str (repeat {n} "y"))\n'.encode())
-        s.shutdown(socket.SHUT_WR)
-        out = w.read_reply(s, 20)
-        s.close()
-        tc.note(f'seed={seed} got {len(out)} of {n + 3} bytes')
-        assert out == b'"' + b'y' * n + b'"\n', f'reply of {n} chars arrived as {len(out)} bytes'
-        w.probe('reply')
-    finally:
-        w.close()
+
+    def case():
+        w = World(backend=BACKEND, seed=seed)
+        try:
+            w.ipc_shaper.set_profile(profile)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(w.ipc_shaped)
+            s.sendall(f'(apply str (repeat {n} "y"))\n'.encode())
+            s.shutdown(socket.SHUT_WR)
+            out = w.read_reply(s, 20)
+            s.close()
+            tc.note(f'seed={seed} got {len(out)} of {n + 3} bytes')
+            assert out == b'"' + b'y' * n + b'"\n', f'reply of {n} chars arrived as {len(out)} bytes'
+            w.probe('reply')
+        finally:
+            w.close()
+
+    unless_starved(case)
 
 
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)
@@ -188,14 +196,18 @@ def test_ipc_serves_with_idle_peers(tc):
     seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
     _record_profile_events(tc, profile)
     tc.event('idle:over_cap' if k >= 32 else 'idle:under_cap')
-    w = World(backend=BACKEND, seed=seed)
-    try:
-        w.ipc_shaper.set_profile(profile)
-        w.do_ipc_garbage('idle_hold', k)
-        time.sleep(0.5)
-        w.probe(f'{k} idle IPC peers')
-    finally:
-        w.close()
+
+    def case():
+        w = World(backend=BACKEND, seed=seed)
+        try:
+            w.ipc_shaper.set_profile(profile)
+            w.do_ipc_garbage('idle_hold', k)
+            time.sleep(0.5)
+            w.probe(f'{k} idle IPC peers')
+        finally:
+            w.close()
+
+    unless_starved(case)
 
 
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)
@@ -210,36 +222,40 @@ def test_ipc_burst_is_served(tc):
     seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
     _record_profile_events(tc, profile)
     tc.event('burst:with_long' if long_frac > 0 else 'burst:short_only')
-    w = World(backend=BACKEND, seed=seed)
-    try:
-        w.ipc_shaper.set_profile(profile)
-        w.ipc_shaper.partition(300)
-        socks = []
-        for _ in range(c):
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(w.ipc_shaped)
-            s.sendall(b'(segel.main/focused)\n' * r + (b'(count "' + b'z' * 700 + b'")\n') * long_frac)
-            s.shutdown(socket.SHUT_WR)
-            socks.append(s)
-        replies = [w.read_reply(s, 4) for s in socks]
-        for s in socks:
-            s.close()
-        w.ipc_shaper.heal()
-        time.sleep(0.5)
-        lines_per_client = [rep.splitlines() for rep in replies]
-        got = [len(ls) for ls in lines_per_client]
-        tc.note(f'seed={seed} replies per client {got} of {r + long_frac}; segel fds {w.base_fds} -> {w.segel.fds()}')
-        assert all(g == r + long_frac for g in got), f'replies lost: {got} of {r + long_frac} each'
-        if long_frac > 0:
-            for idx, ls in enumerate(lines_per_client):
-                tail = ls[-long_frac:]
-                assert tail == [b'700'] * long_frac, f'client {idx} long replies corrupted: {tail!r}'
-        assert w.segel.fds() <= w.base_fds + 1, f'fds {w.base_fds} -> {w.segel.fds()} after clients left'
-        big = ctl(w.ipc_shaped, '(count "' + 'q' * 700 + '")', 3)
-        assert big == '700', f'a 700-byte request afterwards got {big!r}'
-        w.probe('burst')
-    finally:
-        w.close()
+
+    def case():
+        w = World(backend=BACKEND, seed=seed)
+        try:
+            w.ipc_shaper.set_profile(profile)
+            w.ipc_shaper.partition(300)
+            socks = []
+            for _ in range(c):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(w.ipc_shaped)
+                s.sendall(b'(segel.main/focused)\n' * r + (b'(count "' + b'z' * 700 + b'")\n') * long_frac)
+                s.shutdown(socket.SHUT_WR)
+                socks.append(s)
+            replies = [w.read_reply(s, 4) for s in socks]
+            for s in socks:
+                s.close()
+            w.ipc_shaper.heal()
+            wait_for(lambda: w.segel.fds() <= w.base_fds + 1)
+            lines_per_client = [rep.splitlines() for rep in replies]
+            got = [len(ls) for ls in lines_per_client]
+            tc.note(f'seed={seed} replies per client {got} of {r + long_frac}; segel fds {w.base_fds} -> {w.segel.fds()}')
+            assert all(g == r + long_frac for g in got), f'replies lost: {got} of {r + long_frac} each'
+            if long_frac > 0:
+                for idx, ls in enumerate(lines_per_client):
+                    tail = ls[-long_frac:]
+                    assert tail == [b'700'] * long_frac, f'client {idx} long replies corrupted: {tail!r}'
+            assert w.segel.fds() <= w.base_fds + 1, f'fds {w.base_fds} -> {w.segel.fds()} after clients left'
+            big = ctl(w.ipc_shaped, '(count "' + 'q' * 700 + '")', HANG_S)
+            assert big == '700', f'a 700-byte request afterwards got {big!r}'
+            w.probe('burst')
+        finally:
+            w.close()
+
+    unless_starved(case)
 
 
 @hegel.test(test_cases=max(1, CASES // 2), suppress_health_check=SLOW)
@@ -250,25 +266,29 @@ def test_mass_disconnect_converges(tc):
     m = tc.draw(gs.integers(1, 12), name='windows_each')
     seed = tc.draw(gs.integers(0, 1 << 16), name='seed')
     tc.event('mass:large' if n * m >= 50 else 'mass:small')
-    w = World(backend=BACKEND, seed=seed)
-    try:
-        cs = []
-        for i in range(n):
-            c = wire.Client(w.segel.wl_path).setup()
-            c.wins = [c.toplevel(f'relay.app{i}', 'r') for _ in range(m)]
-            for x in c.wins:
-                c.map(x, timeout=0.5)
-            c.roundtrip()
-            cs.append(c)
-        for c in cs:
-            c.reset()
-        time.sleep(1.0)
-        left = w.segel.window_count() - 1
-        tc.note(f'seed={seed} {n * m} windows vanished; {left} ghosts; dropped {w._dropped() - w.dropped0} events')
-        assert left == 0, f'{left} ghost windows after {n} clients with {m} windows each vanished'
-        w.probe('mass disconnect')
-    finally:
-        w.close()
+
+    def case():
+        w = World(backend=BACKEND, seed=seed)
+        try:
+            cs = []
+            for i in range(n):
+                c = wire.Client(w.segel.wl_path).setup()
+                c.wins = [c.toplevel(f'relay.app{i}', 'r') for _ in range(m)]
+                for x in c.wins:
+                    c.map(x, timeout=0.5)
+                c.roundtrip()
+                cs.append(c)
+            for c in cs:
+                c.reset()
+            wait_for(lambda: w.segel.window_count() == 1)
+            left = w.segel.window_count() - 1
+            tc.note(f'seed={seed} {n * m} windows vanished; {left} ghosts; dropped {w._dropped() - w.dropped0} events')
+            assert left == 0, f'{left} ghost windows after {n} clients with {m} windows each vanished'
+            w.probe('mass disconnect')
+        finally:
+            w.close()
+
+    unless_starved(case)
 
 
 @hegel.test(test_cases=max(1, CASES // 3), suppress_health_check=SLOW)
@@ -280,15 +300,19 @@ def test_no_growth_over_laps(tc):
     _record_profile_events(tc, profile)
     for a in actions:
         tc.event(f'lap_action:{a[0]}')
-    w = World(backend=BACKEND, seed=seed)
-    try:
-        w.laps(profile, actions)
-    except AssertionError as e:
-        dump_case(os.path.join(OUT, 'laps.json'), profile, actions, e, seed=seed)
-        raise
-    finally:
-        tc.note(f'seed={seed} lap RSS {getattr(w, "lap_rss", None)} fds {getattr(w, "lap_fds", None)}')
-        w.close()
+
+    def case():
+        w = World(backend=BACKEND, seed=seed)
+        try:
+            w.laps(profile, actions)
+        except AssertionError as e:
+            dump_case(os.path.join(OUT, 'laps.json'), profile, actions, e, seed=seed)
+            raise
+        finally:
+            tc.note(f'seed={seed} lap RSS {getattr(w, "lap_rss", None)} fds {getattr(w, "lap_fds", None)}')
+            w.close()
+
+    unless_starved(case)
 
 
 # -- regressions: every past finding (repros/), replayed ----------------
@@ -300,12 +324,16 @@ REPROS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'repros')
 def test_repro(case):
     """Each minimal case in repros/ once broke an invariant; it must pass now."""
     profile, actions, _, seed = load_case(os.path.join(REPROS, case))
-    w = World(backend=BACKEND, seed=seed)
-    try:
-        w.run(profile, actions)
-        w.heal_and_check()
-    finally:
-        w.close()
+
+    def case():
+        w = World(backend=BACKEND, seed=seed)
+        try:
+            w.run(profile, actions)
+            w.heal_and_check()
+        finally:
+            w.close()
+
+    unless_starved(case)
 
 
 @hegel.test(test_cases=CASES, suppress_health_check=SLOW)

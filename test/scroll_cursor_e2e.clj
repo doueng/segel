@@ -1,4 +1,5 @@
 (load-file "test/fixtures.clj")
+(load-file "test/patience.clj")
 
 (ns scroll-cursor-e2e
   "End-to-end verification of the full native_full input -> scroll -> cursor ->
@@ -12,19 +13,20 @@
             [segel.core :as core]
             [segel.keys :as keys]
             [segel.main :as vm]
+            [segel.patience :as patience]
             [segel.state :as state]))
 
 (defn assert! [ok msg]
   (when-not ok (throw (ex-info (str "SCROLL-CURSOR-E2E FAILED: " msg) {})))
   (println "  ok:" msg))
 
-(defn pump-until! [pred timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 5)] (vm/handle-event! ev))
-      (or (pred) (if (< (System/currentTimeMillis) deadline) (recur) false)))))
+(defn step! [] (doseq [ev (core/step! 5)] (vm/handle-event! ev)))
 
-(defn pump-ms! [ms] (pump-until! (constantly false) ms))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
+
+(defn pump-ms! [ms] (pump! ms))
 
 ;; Linux evdev constants
 (def EV_SYN 0)
@@ -158,9 +160,9 @@
       pa (p/process [probe-bin log-a "probe-a" "89b4fa"] {:extra-env env :in :pipe :out :discard :err :inherit})
       pb (p/process [probe-bin log-b "probe-b" "f38ba8"] {:extra-env env :in :pipe :out :discard :err :inherit})]
   (try
-    (assert! (pump-until! #(and (by-title "probe-a") (by-title "probe-b")) 5000)
+    (assert! (pump-until! #(and (by-title "probe-a") (by-title "probe-b")))
              "both pointer_probe windows map")
-    (pump-until! #(pos? (:barriers (vm/perf))) 1000)
+    (pump-until! #(pos? (:barriers (vm/perf))))
     (let [wa (:id (by-title "probe-a"))
           wb (:id (by-title "probe-b"))
           rects (into {} (for [w (:windows (state/solve-active @vm/wm))] [(:id w) w]))
@@ -171,7 +173,7 @@
 
       (vm/focus! wa)
       (core/inject-pointer! (double cx) (double cy))
-      (assert! (pump-until! #(some (fn [l] (str/starts-with? l "enter ")) (read-lines log-a)) 2000)
+      (assert! (pump-until! #(some (fn [l] (str/starts-with? l "enter ")) (read-lines log-a)))
                "probe-a receives wl_pointer.enter")
       (let [lines-a (read-lines log-a)]
         (assert! (some #{"globals seat 9 gestures 3 cursor_shape 1"} lines-a)
@@ -195,7 +197,7 @@
                     [(mt-frame (+ base-t 416) [{:slot 0 :id -1}
                                                {:slot 1 :id -1}])])]
         (inject-tp! frames)
-        (assert! (pump-until! #(some (fn [l] (str/starts-with? l "axis_stop ")) (read-lines log-a)) 2000)
+        (assert! (pump-until! #(some (fn [l] (str/starts-with? l "axis_stop ")) (read-lines log-a)))
                  "probe-a receives axis_stop after 2f scroll lift")
         (let [lines (read-lines log-a)
               axes (parse-axes lines)
@@ -329,7 +331,7 @@
 
         ;; 4f. Client wl_pointer.set_cursor(NULL) hides cursor pixels
         (send-cmd! pa "cursor hide")
-        (assert! (pump-until! #(:client-hidden (core/cursor-info)) 2000)
+        (assert! (pump-until! #(:client-hidden (core/cursor-info)))
                  "client wl_pointer.set_cursor(NULL) sets :client-hidden true")
         (shoot!)
         (let [ci-ch (core/cursor-info)]
@@ -341,7 +343,7 @@
 
         ;; 4g. Client custom cursor surface (solid bright green 18x18 at hotspot 0,0)
         (send-cmd! pa "cursor surface 00ff00 18 18 0 0")
-        (assert! (pump-until! #(= :surface (:mode (core/cursor-info))) 2000)
+        (assert! (pump-until! #(= :surface (:mode (core/cursor-info))))
                  "client wl_pointer.set_cursor(surface) switches to :mode :surface")
         (shoot!)
         (let [ci-s (core/cursor-info)
@@ -353,7 +355,7 @@
 
         ;; 4h. Client wp_cursor_shape_v1.set_shape(9 = text I-beam)
         (send-cmd! pa "cursor shape 9")
-        (assert! (pump-until! #(and (= :shape (:mode (core/cursor-info))) (= 9 (:shape (core/cursor-info)))) 2000)
+        (assert! (pump-until! #(and (= :shape (:mode (core/cursor-info))) (= 9 (:shape (core/cursor-info)))))
                  "wp_cursor_shape_v1.set_shape(9) switches to :mode :shape :shape 9")
         (shoot!)
         (assert! (:visible (first (:cursors (core/cursor-info)))) "text shape cursor visible"))
@@ -361,24 +363,24 @@
       ;; --- 5. Pointer focus + cursor sync when window closes under stationary cursor ---
       ;; Hide cursor from probe-a first, then close probe-a WITHOUT moving cursor!
       (send-cmd! pa "cursor hide")
-      (assert! (pump-until! #(:client-hidden (core/cursor-info)) 2000) "probe-a hides cursor before closing")
+      (assert! (pump-until! #(:client-hidden (core/cursor-info))) "probe-a hides cursor before closing")
       (vm/focus! wa)
       (vm/close-focused!)
-      (assert! (pump-until! #(nil? (by-title "probe-a")) 3000) "probe-a closes")
+      (assert! (pump-until! #(nil? (by-title "probe-a"))) "probe-a closes")
       ;; probe-b expands under stationary cursor -> ptr-win must immediately become wb,
       ;; client-hidden must clear, and immediate 2f scroll must reach probe-b!
-      (assert! (pump-until! #(= wb (:ptr-win (core/cursor-info))) 2000)
+      (assert! (pump-until! #(= wb (:ptr-win (core/cursor-info))))
                (str "stationary cursor immediately transfers :ptr-win to probe-b: " (:ptr-win (core/cursor-info))))
       (let [ci-b (core/cursor-info)]
         (assert! (and (not (:client-hidden ci-b)) (:visible (first (:cursors ci-b))))
                  "closing client that hid cursor restores cursor visibility on probe-b immediately"))
-      (assert! (pump-until! #(some (fn [l] (str/starts-with? l "enter ")) (read-lines log-b)) 2000)
+      (assert! (pump-until! #(some (fn [l] (str/starts-with? l "enter ")) (read-lines log-b)))
                "probe-b receives wl_pointer.enter without moving cursor")
       ;; Immediate 2f scroll reaches probe-b!
       (inject-tp! [(mt-frame 8000 [{:slot 0 :id 50 :x -800 :y -4000} {:slot 1 :id 51 :x 800 :y -4000}])
                    (mt-frame 8016 [{:slot 0 :id 50 :x -800 :y -3600} {:slot 1 :id 51 :x 800 :y -3600}])
                    (mt-frame 8032 [{:slot 0 :id -1} {:slot 1 :id -1}])])
-      (assert! (pump-until! #(seq (parse-axes (read-lines log-b))) 2000)
+      (assert! (pump-until! #(seq (parse-axes (read-lines log-b))))
                "immediate 2f scroll after layout flip reaches probe-b without moving cursor")
 
       ;; --- 6. Privacy-safe flight recorder dump + anonymization + deterministic replay ---
@@ -403,7 +405,7 @@
         (let [before-b (count (parse-axes (read-lines log-b)))
               replayed (core/replay-input-trace! trace-path)]
           (assert! (and (number? replayed) (pos? replayed)) (str "replay-input-trace! emitted " replayed " events"))
-          (assert! (pump-until! #(> (count (parse-axes (read-lines log-b))) before-b) 2000)
+          (assert! (pump-until! #(> (count (parse-axes (read-lines log-b))) before-b))
                    "replayed trace delivers scroll events through full pipeline to probe-b")))
 
       ;; --- 7. Partial-damage integrity across all cursor/window redraws ---

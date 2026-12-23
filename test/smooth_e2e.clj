@@ -16,11 +16,13 @@
 ;;   - focus: segel's focus, the Zig seat's and the client's keyboard focus agree
 ;;   - frame pacing while a client animates, and hidden clients' frame callbacks
 ;;
-;; SMOOTH_OUT (default /tmp/segel-smooth) gets metrics.edn and screenshots.
+;; SMOOTH_OUT (default: a fresh directory) gets metrics.edn and screenshots.
 ;; SMOOTH_GATE=1 also asserts the regression gates at the end; the timed ones
 ;; (late frames, layouts that waited out the barrier) only with SEGEL_PERF=1
 ;; (./check.sh perf), else a miss is printed.
 (load-file "test/fixtures.clj")
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
 
 (ns smooth-e2e
   (:require [babashka.fs :as fs]
@@ -29,13 +31,14 @@
             [segel.core :as core]
             [segel.default :as defaults]
             [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]
             [segel.state :as state]
             [segel.test-fixtures :as fx]))
 
-(def out-dir (or (System/getenv "SMOOTH_OUT") "/tmp/segel-smooth"))
+(def out-dir (scratch/dir "SMOOTH_OUT"))
 (def gate? (= "1" (System/getenv "SMOOTH_GATE")))
 (def client-bin (or (System/getenv "SEGEL_SCENE_CLIENT") "build/scene_client"))
-(fs/create-dirs out-dir)
 
 ;; Natives older segel builds lack (resolved late so they can still be measured).
 (def set-lid! (some-> (resolve 'segel.core/set-lid!) deref))
@@ -66,18 +69,11 @@
                                 (swap! layouts conj {:t (core/clock-us) :ids (mapv :id wins)})
                                 (orig wins)))))
 
-(defn pump! [ms]
-  (let [deadline (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) deadline) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
 
-(defn pump-until! [pred timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (or (pred)
-          (if (< (System/currentTimeMillis) deadline) (recur) false)))))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 ;; ------------------------------------------------------------------ clients
 
@@ -99,6 +95,7 @@
               lines)))))))
 
 (def client-n (atom 0))
+(def said-n (atom 0))
 
 (defn spawn-client!
   "Start a scene client; (:log c) derefs to its lines as [time-us line]."
@@ -117,6 +114,11 @@
 
 (defn lines-since [c t0 prefix]
   (keep (fn [[t l]] (when (and (>= t t0) (str/starts-with? l prefix)) [t l])) @(:log c)))
+
+(defn wait-line!
+  "Pump until client C printed a line that starts with PREFIX since T0 (us); the line."
+  [c t0 prefix]
+  (pump-until! #(second (last (lines-since c t0 prefix)))))
 
 (defn window-of
   "C's window id: found by class and title once, then kept (titles change)."
@@ -157,9 +159,17 @@
   [t]
   (first (filter #(>= % t) (core/frame-times))))
 
-(defn focus-agrees?
-  "segel's focus, the Zig seat focus and the client keyboard focus agree."
-  [clients]
+(defn said!
+  "Send LINE to client C and pump until segel acted on it: C sends the title
+  after it on the same connection, so segel hears of that last."
+  [c line]
+  (let [mark (str "after " line " " (swap! said-n inc))]
+    (send! c line)
+    (send! c (str "title " mark))
+    (check! (pump-until! #(= mark (get-in @vm/wm [:windows (window-of c) :title])))
+            (str "segel never heard from a client after " line))))
+
+(defn- focus-now [clients]
   (let [f (vm/focused)
         zig (let [z (:seat-focus (core/perf))] (when (pos? z) z))
         holder (some (fn [c]
@@ -167,6 +177,13 @@
                          (when (= "kbd enter" (last kb)) (window-of c))))
                      clients)]
     {:segel f :zig zig :client holder :ok (boolean (and f (= f holder zig)))}))
+
+(defn focus-agrees?
+  "segel's focus, the Zig seat focus and the client keyboard focus agree, once
+  the clients heard of it; the last state seen when they never do."
+  [clients]
+  (pump-until! #(:ok (focus-now clients)))
+  (focus-now clients))
 
 (defn configures-since [clients t0]
   (reduce + (map #(count (lines-since % t0 "configure")) clients)))
@@ -179,12 +196,12 @@
 
 (defn measure!
   "Run ACTION (a fn), then pump until settled. Returns timings and counts."
-  [clients action & {:keys [timeout] :or {timeout 1500}}]
+  [clients action]
   (let [m0 (:mismatch-frames (core/perf))
         l0 (count @layouts)
         t0 (core/clock-us)]
     (action)
-    (let [ok (pump-until! #(settled? clients) timeout)
+    (let [ok (pump-until! #(settled? clients))
           _ (pump! 40)
           t-settle (max t0
                         (+ (:staged-at-us (core/perf) 0) (:flip-wait-us (core/perf) 0))
@@ -218,9 +235,9 @@
         g0 (:gap-frames (core/perf) 0)
         c (spawn-client! app-id title color resize-ms)
         clients (conj all c)]
-    (pump-until! #(window-of c) 3000)
+    (pump-until! #(window-of c))
     (let [t-map (core/clock-us)
-          ok (pump-until! #(settled? clients) 2000)
+          ok (pump-until! #(settled? clients))
           _ (pump! 40)
           t-set (max (+ (:staged-at-us (core/perf) 0) (:flip-wait-us (core/perf) 0))
                      (reduce max 0 (keep last-commit-time clients)))]
@@ -238,7 +255,7 @@
   (let [kb (p/process [(str (fs/parent client-bin) "/vkbd_hold")] {:extra-env env :err :inherit})
         rdr (java.io.BufferedReader. (java.io.InputStreamReader. (:out kb)))
         ready (future (.readLine rdr))]
-    (pump-until! #(realized? ready) 3000)
+    (pump-until! #(realized? ready))
     (check! (= "ready" (deref ready 10 nil)) "virtual keyboard did not attach")
     kb))
 
@@ -346,7 +363,7 @@
     ;;    focus-then-reconcile.
     (let [a (window-of t1) b (window-of t2)]
       (vm/reconcile-kaj! {:workspace 1 :tabs [a b] :active a :tiled [] :focus a})
-      (pump-until! #(settled? all) 1000)
+      (pump-until! #(settled? all))
       (shot! "02-kaj-tabs")
       (let [runs (vec (for [i (range 10)]
                         (let [to (if (even? i) b a)]
@@ -407,14 +424,14 @@
     ;; 6. Hidden work: Chrome animates on workspace 2 while the person is on 1.
     (send! ch "anim")
     (pump! 100)
-    (send! ch "count")
-    (pump! 50)
-    (let [count-of (fn [] (some->> (lines-since ch 0 "frames") last second (re-find #"\d+") parse-long))
+    (let [count-of (fn []
+                     (let [n (count (lines-since ch 0 "frames"))]
+                       (send! ch "count")
+                       (pump-until! #(> (count (lines-since ch 0 "frames")) n))
+                       (some->> (lines-since ch 0 "frames") last second (re-find #"\d+") parse-long)))
           n0 (count-of)]
       (pump! 1000)
-      (send! ch "count")
-      (pump! 50)
-      (record! :hidden-anim {:frame-callbacks-per-s (- (or (count-of) 0) (or n0 0))}))
+      (record! :hidden-anim {:frame-callbacks-per-s (- (count-of) n0)}))
 
     ;; 7. Frame pacing while a visible client animates (Chrome on screen, video).
     (press! 4 3)
@@ -442,10 +459,10 @@
     (let [a (window-of t1)]
       (vm/focus! a)
       (pump! 30)
-      (send! t1 "fs") (pump! 150)
-      (send! t1 "fs") (pump! 150)
+      (said! t1 "fs")
+      (said! t1 "fs")
       (let [fs-after-two (= a (get-in @vm/wm [:ws-fullscreen 1]))]
-        (send! t1 "unfs") (pump! 150)
+        (said! t1 "unfs")
         (record! :fullscreen-requests {:fullscreen-after-two-requests fs-after-two
                                        :windowed-after-leave (nil? (get-in @vm/wm [:ws-fullscreen 1]))})))
 
@@ -459,8 +476,10 @@
            ;; Something must change to draw: segel repaints only damage, so a
            ;; key that changes nothing draws no frame.
            frames-run? (fn [] (let [f0 (:frames (core/perf))]
-                                (vm/open-palette!) (pump! 120) (vm/close-overlays!) (pump! 120)
-                                (> (:frames (core/perf)) f0)))
+                                (vm/open-palette!)
+                                (let [drew (pump-until! #(> (:frames (core/perf)) f0))]
+                                  (vm/close-overlays!) (pump! 120)
+                                  drew)))
            before (visible-rects)
            added (core/add-headless-output! 2560 1440)
            _ (pump! 200)
@@ -469,7 +488,7 @@
                    :layout-kept (= (set (keys before)) (set (keys (visible-rects))))
                    :outputs (outputs-of)}
            _ (set-lid! true)
-           _ (pump-until! #(settled? all) 1000)
+           _ (pump-until! #(settled? all))
            docked {:output (vec (take 2 (core/output-size)))
                    :panel-off (not (on? :internal))
                    :monitor-on (on? (complement :internal))
@@ -478,7 +497,7 @@
                    :focus (focus-agrees? all)}
            _ (shot! "07-docked-lid-closed")
            _ (set-lid! false)
-           _ (pump-until! #(settled? all) 1000)
+           _ (pump-until! #(settled? all))
            undocked {:output (vec (take 2 (core/output-size)))
                      :panel-on (on? :internal)
                      :fits (fits? (take 2 (core/output-size)))}
@@ -502,7 +521,7 @@
     (pump! 30)
     (let [runs (vec (for [c [t2]]
                       (let [r (measure! all #(vm/close-focused!))]
-                        (pump-until! #(nil? (window-of c)) 1000)
+                        (pump-until! #(nil? (window-of c)))
                         (pump! 50)
                         r)))]
       (record! :close {:settle-ms (summary runs :settle-ms)
@@ -511,26 +530,25 @@
     ;; 12. Activation: a link clicked in a terminal brings Chrome (on another
     ;; workspace) forward; a request without the person's input only marks it.
     (let [token-of (fn [c t0]
-                     (when (pump-until! #(seq (lines-since c t0 "token ")) 1000)
-                       (subs (second (last (lines-since c t0 "token "))) 6)))
+                     (some-> (wait-line! c t0 "token ") (subs 6)))
           home-ws (:active-ws @vm/wm)
           _ (vm/focus! (window-of t1))
           _ (pump! 30)
           t0 (core/clock-us)
           _ (send! t1 "token-bare")
           bare (token-of t1 t0)
-          _ (when bare (send! ch (str "activate " bare)))
-          _ (pump! 150)
+          _ (when bare (said! ch (str "activate " bare)))
           bare-r {:focused-chrome (= (vm/focused) (window-of ch))
                   :urgent (boolean (get-in @vm/wm [:windows (window-of ch) :urgent]))
                   :ws-kept (= home-ws (:active-ws @vm/wm))
                   :palette-first (some #(when (= "win" (:source %)) (:label %)) (vm/default-palette-entries))}
-          _ (press! 0 30)
-          _ (pump! 30)
           t1-0 (core/clock-us)
+          _ (press! 0 30)
+          ;; The token carries the key press's serial, so the client must have it.
+          _ (wait-line! t1 t1-0 "key 30 0")
           _ (send! t1 "token")
           tok (token-of t1 t1-0)
-          r (measure! all #(when tok (send! ch (str "activate " tok))))]
+          r (measure! all #(when tok (said! ch (str "activate " tok))))]
       (record! :activation {:token (boolean tok)
                             :bare bare-r
                             :linked {:focused-chrome (= (vm/focused) (window-of ch))
@@ -572,7 +590,7 @@
   (dotimes [i n]
     (let [t0 (or (last (core/frame-times)) 0)]
       (core/screenshot! (format "%s/%s-%02d.ppm" out-dir name i))
-      (pump-until! #(> (or (last (core/frame-times)) 0) t0) 300))))
+      (pump-until! #(> (or (last (core/frame-times)) 0) t0)))))
 
 (defn run-film!
   "Frame-by-frame films of opening a split and switching workspaces, for the
@@ -584,17 +602,17 @@
         _ (pump! 200)
         t2 (atom nil)
         _ (film! "open-split" 14 #(reset! t2 (spawn-client! "com.mitchellh.ghostty" "tab-2" "40a060" 400)))
-        _ (pump-until! #(settled? [t1 @t2]) 2000)
+        _ (pump-until! #(settled? [t1 @t2]))
         [ch] (open-window! [t1 @t2] "google-chrome" "Inbox - Chrome" "c05030" 400)
         all [t1 @t2 ch]]
-    (pump-until! #(settled? all) 2000)
+    (pump-until! #(settled? all))
     (vm/focus! (window-of ch))
     (press! 5 3)
-    (pump-until! #(settled? all) 2000)
+    (pump-until! #(settled? all))
     (press! 4 3)
-    (pump-until! #(settled? all) 2000)
+    (pump-until! #(settled? all))
     (press! 4 2)
-    (pump-until! #(settled? all) 2000)
+    (pump-until! #(settled? all))
     (film! "ws-switch" 12 #(press! 4 3))
     (doseq [c all] (try (send! c "quit") (catch Exception _ nil)))
     (pump! 200)

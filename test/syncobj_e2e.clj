@@ -15,13 +15,16 @@
 ;;
 ;; Usage: SYNCOBJ_CLIENT=build/syncobj_client ./build/segel --headless-eval '(load-file "test/syncobj_e2e.clj")'
 ;; SYNCOBJ_OUT keeps the screenshots; SYNCOBJ_ITERATIONS sets the shader's work.
+(load-file "test/patience.clj")
+
 (ns syncobj-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]))
 
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 (def out (or (System/getenv "SYNCOBJ_OUT") (str (fs/create-temp-dir {:prefix "segel-syncobj-"}))))
@@ -29,11 +32,9 @@
 (def client-bin (or (System/getenv "SYNCOBJ_CLIENT") "build/syncobj_client"))
 (def iterations (or (System/getenv "SYNCOBJ_ITERATIONS") "200000"))
 
-(defn pump! [ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) d) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
+
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (def client-out (str out "/client.out"))
 (def client
@@ -51,15 +52,11 @@
 
 (defn await-line
   "Pump until the client prints a line starting with PREFIX; [ms line] or nil."
-  [prefix ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (read-lines!)
-      (or (some (fn [[t l]] (when (str/starts-with? l prefix) [t l])) @lines)
-          (when-not (some (fn [[_ l]] (str/starts-with? l "error")) @lines)
-            (when (< (System/currentTimeMillis) d)
-              (doseq [ev (core/step! 1)] (vm/handle-event! ev))
-              (recur)))))))
+  [prefix]
+  (let [seen (fn [p] (some (fn [[t l]] (when (str/starts-with? l p) [t l])) @lines))]
+    (patience/until #(do (doseq [ev (core/step! 1)] (vm/handle-event! ev)) (read-lines!))
+                    #(or (seen prefix) (seen "error")))
+    (seen prefix)))
 
 (defn shot! [name]
   (let [path (str out "/" name ".ppm")]
@@ -95,7 +92,7 @@
   (println (if ok? "  ok  " "  FAIL") what)
   (when-not ok? (swap! failures conj what)))
 
-(let [red (await-line "red shown" 15000)]
+(let [red (await-line "red shown")]
   (gate! (some? red) (str "the client showed its red buffer " (pr-str (mapv second @lines))))
   (when red
     ;; Keep segel's cursor off the sampled grid.
@@ -106,7 +103,7 @@
           red-shot (shot! "red")
           waits0 (or (:acquire-waits (vm/perf)) 0)
           _ (doto ^java.io.OutputStream (:in client) (.write (.getBytes "go\n")) (.flush))
-          committed (await-line "green committed" 10000)]
+          committed (await-line "green committed")]
       (gate! (= {:red 49} (colours red-shot win scale)) "the finished red buffer shows red")
       (gate! (some? committed) "the client committed the slow green buffer")
       (when committed
@@ -114,7 +111,7 @@
         (pump! 30)
         (let [shot-at (System/currentTimeMillis)
               green-shot (shot! "green")
-              done (await-line "green done" 20000)
+              done (await-line "green done")
               done-ms (some-> done second (str/split #" ") last parse-double)
               seen (colours green-shot win scale)
               waits (- (or (:acquire-waits (vm/perf)) 0) waits0)]

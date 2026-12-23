@@ -16,13 +16,16 @@
 ;; build/presence_client; VKBD, default build/vkbd_hold (a keyboard, so the
 ;; clients get wl_keyboard and its serials). Exits 1 if any trace disagrees,
 ;; printing its actions and where they parted.
+(load-file "test/patience.clj")
+
 (ns activation-mbt
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]))
 
 (def client-bin (or (System/getenv "PRESENCE_CLIENT") "build/presence_client"))
 (def vkbd-bin (or (System/getenv "VKBD") "build/vkbd_hold"))
@@ -37,11 +40,9 @@
     (while (.ready rdr) (swap! lines conj (.readLine rdr)))))
 (defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)) (drain!))
 (defn now-ms [] (System/currentTimeMillis))
-(defn pump! [ms] (let [d (+ (now-ms) ms)] (loop [] (step!) (when (< (now-ms) d) (recur)))))
+(defn pump! [ms] (patience/for-ms step! ms))
 
-(defn wait! [ok? ms]
-  (let [d (+ (now-ms) ms)]
-    (loop [] (step!) (cond (ok?) true (< (now-ms) d) (recur) :else false))))
+(defn wait! [ok?] (patience/until step! ok?))
 
 (def counter (atom 0))
 
@@ -53,7 +54,7 @@
            :rdr (java.io.BufferedReader. (java.io.InputStreamReader. (:out proc)))
            :send! (fn [s] (.write out (str s "\n")) (.flush out))}]
     (swap! clients assoc w c)
-    (when-not (wait! #(and (some #{"ready"} @(:lines c)) (some (fn [x] (= title (:title x))) (vm/windows))) 5000)
+    (when-not (wait! #(and (some #{"ready"} @(:lines c)) (some (fn [x] (= title (:title x))) (vm/windows))))
       (println "activation mbt: client" w "never drew") (System/exit 1))
     c))
 
@@ -61,7 +62,7 @@
   (let [titles (set (map :title (vals @clients)))]
     (doseq [c (vals @clients)] ((:send! c) "quit") (p/destroy (:proc c)))
     (reset! clients {})
-    (wait! #(not (some (fn [x] (titles (:title x))) (vm/windows))) 3000)))
+    (wait! #(not (some (fn [x] (titles (:title x))) (vm/windows))))))
 
 (defn win-id [w]
   (let [t (:title (@clients w))]
@@ -72,7 +73,7 @@
 (defn sync! [c]
   (let [n (str (rand-int 1000000))]
     ((:send! c) (str "sync " n))
-    (wait! #(some #{(str "synced " n)} @(:lines c)) 2000)))
+    (wait! #(some #{(str "synced " n)} @(:lines c)))))
 
 (defn hover! [w]
   (let [id (win-id w)
@@ -130,7 +131,7 @@
         (when (< i (count states))
           (let [s (states i)
                 strings (act! s strings)]
-            (if (wait! #(= (want s) (observed)) 300)
+            (if (wait! #(= (want s) (observed)))
               (recur (inc i) strings)
               {:at i :model (want s) :segel (observed)})))))))
 

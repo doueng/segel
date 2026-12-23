@@ -6,16 +6,19 @@
 ;; :move reads address 0x10; the first frame that eases rolls the slot back
 ;; to the jump ease, and segel keeps drawing. check.sh builds both.
 ;;   HOTSWAP_JUMP_SO=.. HOTSWAP_FAULT_SO=.. ./build/segel --headless-eval '(load-file "test/hotswap_e2e.clj")'
+(load-file "test/patience.clj")
+
 (ns hotswap-e2e
   (:require [babashka.fs :as fs]
             [segel.core :as core]
             [segel.main :as vm]
+            [segel.patience :as patience]
             [segel.ui :as ui]))
 
 ;; The bar and its reading, as test/tabmotion_e2e.clj does.
-(defn pump! [ms]
-  (let [end (+ (System/currentTimeMillis) ms)]
-    (loop [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)) (when (< (System/currentTimeMillis) end) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
+
+(defn pump! [ms] (patience/for-ms step! ms))
 
 (def scale 1.6)
 (defn bar! [members active]

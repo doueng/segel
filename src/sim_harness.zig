@@ -56,6 +56,7 @@ pub const Violation = enum {
     repaint_while_hidden_wake,
     exclusive_zone_ignored,
     barrier_stuck,
+    ack_from_another_client,
     ipc_event_lost,
     ipc_out_unbounded,
     ipc_subscriber_closed,
@@ -79,6 +80,7 @@ pub const Reach = struct {
     barrier_commit: u64 = 0,
     barrier_timeout: u64 = 0,
     mid_barrier_destroy: u64 = 0,
+    ack_id_shared: u64 = 0,
     ipc_dropped: u64 = 0,
     ipc_overflow_notice: u64 = 0,
 
@@ -141,6 +143,15 @@ const Wc = struct {
     ptr_focus: u32 = 0,
     kb_focus: u32 = 0,
     ack_serial: u32 = 0,
+    /// A slow client answers a window's configure only after 1 to 23 ticks of
+    /// 8 ms, which passes the 80 ms a layout waits about half the time.
+    slow: bool = false,
+    held_serial: u32 = 0,
+    held_ticks: u64 = 0,
+    /// The last configure serials the server sent this client. An ack trails
+    /// its configure by a few steps, so 64 covers every one it may still name.
+    sent_serials: [64]u32 = @splat(0),
+    sent_n: usize = 0,
     want_w: i32 = 0,
     want_h: i32 = 0,
     popup_ack: u32 = 0,
@@ -251,7 +262,7 @@ pub const Sim = struct {
             return null;
         };
         const pair = self.k.transport.socketPair(@intCast(ci + 1), linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK) catch return null;
-        wc.* = .{ .used = true, .role = role, .ci = ci, .cli = pair[0], .rel = pair[1], .knl = sv[1] };
+        wc.* = .{ .used = true, .role = role, .ci = ci, .cli = pair[0], .rel = pair[1], .knl = sv[1], .slow = self.rng.range(0, 3) == 0 };
         wc.objs[0] = .{ .id = 1, .kind = .display, .ver = 1 };
         _ = wc.newObj(.registry, 1);
         wc.req(1, 1, &.{2}); // wl_display.get_registry -> 2
@@ -476,6 +487,10 @@ pub const Sim = struct {
         self.wire_hash = std.hash.Wyhash.hash(self.wire_hash ^ (@as(u64, wc.ci) << 48 | @as(u64, oid) << 16 | op), body);
         const o = wc.kindOf(oid) orelse return;
         if (wls.eventSince(o.kind, op) > o.ver) self.fail(.event_above_bound_version);
+        if (o.kind == .xdg_surface and op == 0) {
+            wc.sent_serials[wc.sent_n % wc.sent_serials.len] = arg(body, 0);
+            wc.sent_n += 1;
+        }
         if (oid == wc.pointer) switch (op) {
             0 => {
                 if (wc.ptr_focus != 0) self.fail(.double_enter);
@@ -545,6 +560,13 @@ pub const Sim = struct {
     fn clientsReact(self: *Sim) void {
         for (&self.wcs) |*wc| {
             if (!wc.used) continue;
+            if (wc.held_serial != 0) {
+                wc.held_ticks -= 1;
+                if (wc.held_ticks == 0) {
+                    self.answerConfigure(wc, wc.xdg, wc.held_serial);
+                    wc.held_serial = 0;
+                }
+            }
             const n = self.k.transport.recv(wc.cli, wc.in[wc.in_len..]) catch 0;
             wc.in_len += n;
             var pos: usize = 0;
@@ -573,16 +595,14 @@ pub const Sim = struct {
                 self.reach.popup_configured += 1;
             },
             .xdg_surface => if (op == 0) {
-                wc.req(oid, 4, &.{arg(body, 0)}); // ack_configure
-                if (oid == wc.popup_xdg) {
-                    self.attach(wc, wc.popup_surface, 40, 30);
-                } else {
-                    const w: i32 = if (wc.role == .sgtg) 1 else if (wc.want_w > 0) wc.want_w else 100;
-                    const h: i32 = if (wc.role == .sgtg) 1 else if (wc.want_h > 0) wc.want_h else 80;
-                    self.attach(wc, wc.surface, w, h);
-                    wc.ack_serial = arg(body, 0);
-                    if (wc.role == .sgtg) self.startSgtg(wc);
+                // Its first configure is answered at once: only a window that
+                // already shows has a layout waiting for it.
+                if (wc.slow and oid == wc.xdg and wc.ack_serial != 0) {
+                    if (wc.held_serial == 0) wc.held_ticks = self.rng.range(1, 24);
+                    wc.held_serial = arg(body, 0);
+                    return;
                 }
+                self.answerConfigure(wc, oid, arg(body, 0));
             },
             .layer_surface => if (op == 0) {
                 wc.req(oid, 6, &.{arg(body, 0)});
@@ -596,6 +616,20 @@ pub const Sim = struct {
             },
             else => {},
         }
+    }
+
+    /// Ack configure `serial` of xdg_surface `oid` and draw at the size it asked for.
+    fn answerConfigure(self: *Sim, wc: *Wc, oid: u32, serial: u32) void {
+        wc.req(oid, 4, &.{serial}); // ack_configure
+        for (&self.wcs) |*other| {
+            if (other != wc and other.used and other.xdg == oid) self.reach.ack_id_shared += 1;
+        }
+        if (oid == wc.popup_xdg) return self.attach(wc, wc.popup_surface, 40, 30);
+        const w: i32 = if (wc.role == .sgtg) 1 else if (wc.want_w > 0) wc.want_w else 100;
+        const h: i32 = if (wc.role == .sgtg) 1 else if (wc.want_h > 0) wc.want_h else 80;
+        self.attach(wc, wc.surface, w, h);
+        wc.ack_serial = serial;
+        if (wc.role == .sgtg) self.startSgtg(wc);
     }
 
     fn attach(_: *Sim, wc: *Wc, surface: u32, w: i32, h: i32) void {
@@ -701,6 +735,7 @@ pub const Sim = struct {
         self.pumpC2s();
         if (self.blocked()) self.blocked_ticks += 1 else self.blocked_ticks = 0;
         self.comp.step(0);
+        self.checkAcks();
         self.policy();
         self.ipcRead();
         // A key the server wrote before a grab began may still be in flight;
@@ -718,6 +753,22 @@ pub const Sim = struct {
 
     fn settle(self: *Sim, n: usize) void {
         for (0..n) |_| self.tick();
+    }
+
+    /// A window's acked serial is one its own client was sent. Another
+    /// client's ack on it leaves a layout barrier or a dialog's size waiting
+    /// for an ack that already came.
+    fn checkAcks(self: *Sim) void {
+        const wl = &self.comp.nc.wl;
+        for (&self.wcs) |*wc| {
+            if (!wc.used) continue;
+            for (&wl.toplevels) |*tl| {
+                if (tl.used and tl.client_idx == wc.ci and tl.acked_serial != 0 and std.mem.indexOfScalar(u32, &wc.sent_serials, tl.acked_serial) == null) self.fail(.ack_from_another_client);
+            }
+            for (&wl.popups) |*pp| {
+                if (pp.used and pp.client_idx == wc.ci and pp.acked_serial != 0 and std.mem.indexOfScalar(u32, &wc.sent_serials, pp.acked_serial) == null) self.fail(.ack_from_another_client);
+            }
+        }
     }
 
     /// A configured, committed bar's exclusive zone must reach the layout

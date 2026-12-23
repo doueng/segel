@@ -86,8 +86,8 @@
   "Boot headless segel, run FORMS (Clojure source), screenshot to PATH."
   [path forms]
   (let [home (str dir "/home")
-        pump "(fn [ms] (let [end (+ (System/currentTimeMillis) ms)] (while (< (System/currentTimeMillis) end) (doseq [ev (segel.core/step! 5)] (segel.main/handle-event! ev)))))"
-        expr (str "(let [pump " pump "] (pump 100) " forms
+        pump "(fn [ms] (segel.patience/for-ms (fn [] (doseq [ev (segel.core/step! 5)] (segel.main/handle-event! ev))) ms))"
+        expr (str "(load-file " (pr-str (str (fs/absolutize "test/patience.clj"))) ") (let [pump " pump "] (pump 100) " forms
                   " (pump 300) (segel.core/screenshot! \"" path "\") (segel.core/render-now!) (pump 100))")]
     (fs/create-dirs home)
     (let [r (p/shell {:out :string :err :string :continue true

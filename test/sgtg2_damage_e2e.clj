@@ -1,3 +1,5 @@
+(load-file "test/patience.clj")
+
 (ns sgtg2-damage-e2e
   "SGTG v2 wakes damage only what they change, run inside
   `segel --headless-eval`. A real SGTG v2 producer
@@ -12,29 +14,30 @@
             [clojure.string :as str]
             [segel.core :as core]
             [segel.main :as vm]
+            [segel.patience :as patience]
             [segel.state :as state]))
 
 (defn assert! [ok msg]
   (when-not ok (throw (ex-info (str "SGTG2-DAMAGE-E2E FAILED: " msg) {})))
   (println "  ok:" msg))
 
-(defn pump-until! [pred timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 5)] (vm/handle-event! ev))
-      (or (pred) (if (< (System/currentTimeMillis) deadline) (recur) false)))))
+(defn step! [] (doseq [ev (core/step! 5)] (vm/handle-event! ev)))
 
-(defn pump-ms! [ms] (pump-until! (constantly false) ms))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
+
+(defn pump-ms! [ms] (pump! ms))
 
 (defn settle!
-  "Pump until a 300 ms stretch composes no frame (at most 5 s): with the
-  damage check doubling every frame, the last ones land well after they woke."
+  "Pump until a 300 ms stretch composes no frame: with the damage check
+  doubling every frame, the last ones land well after they woke."
   []
-  (let [deadline (+ (System/currentTimeMillis) 5000)]
-    (loop []
-      (let [f (:frames (vm/perf))]
-        (pump-ms! 300)
-        (when (and (not= f (:frames (vm/perf))) (< (System/currentTimeMillis) deadline)) (recur))))))
+  (let [quiet? (atom false)]
+    (patience/until #(let [f (:frames (vm/perf))]
+                       (pump-ms! 300)
+                       (reset! quiet? (= f (:frames (vm/perf)))))
+                    #(deref quiet?))))
 
 (def client-bin (or (System/getenv "SEGEL_SCENE_CLIENT") "build/scene_client"))
 (def mock-bin (or (System/getenv "SEGEL_SGTG2_MOCK") "build/sgtg2_mock_inbox"))
@@ -66,8 +69,9 @@
     (rgb-at shot (Math/round (* s (+ x (quot w 2)))) (Math/round (* s (+ y 40))))))
 
 (defn mock!
-  "Start the producer, tagged with the inbox window's title: FRAMES frames
-  25 ms apart, then held attached until its stdin closes."
+  "Start the producer, tagged with the inbox window's title. It draws one
+  frame, then on go! the rest of FRAMES 25 ms apart, and stays attached until
+  its stdin closes."
   [frames]
   (let [log (str tmp-dir "/mock-" (System/nanoTime) ".log")]
     {:log log
@@ -76,11 +80,16 @@
                                          "SGTG2_FRAMES" (str frames) "SGTG2_INTERVAL_MS" "25" "SGTG2_HOLD" "1")
                        :in :pipe :out :discard :err log})}))
 
+(defn go!
+  "Let the producer publish the rest of its frames."
+  [{:keys [proc]}]
+  (doto ^java.io.OutputStream (:in proc) (.write (.getBytes "go\n")) (.flush)))
+
 (defn published? [{:keys [log]}] (and (fs/exists? log) (str/includes? (slurp log) "published")))
 
 (defn hang-up! [{:keys [proc]}]
   (.close (:in proc))
-  (pump-until! #(not (.isAlive (:proc proc))) 2000))
+  (pump-until! #(not (.isAlive (:proc proc)))))
 
 (defn delta [p0 p1] (into {} (for [k [:frames :full-damage :partial-damage :repaint-px :damage-checked :damage-mismatch]] [k (- (k p1 0) (k p0 0))])))
 
@@ -92,8 +101,8 @@
       b (p/process [client-bin "google-chrome" "other" "f38ba8"] {:extra-env env :in :pipe :out :discard :err :inherit})
       mocks (atom [])]
   (try
-    (assert! (pump-until! #(and (by-title "sgtg2-inbox") (by-title "other")) 5000) "both windows map")
-    (pump-until! #(pos? (:barriers (vm/perf))) 1000)
+    (assert! (pump-until! #(and (by-title "sgtg2-inbox") (by-title "other"))) "both windows map")
+    (pump-until! #(pos? (:barriers (vm/perf))))
     (pump-ms! 300)
     (let [wa (:id (by-title "sgtg2-inbox"))
           {:keys [w h]} (some #(when (= wa (:id %)) %) (:windows (state/solve-active @vm/wm)))
@@ -101,12 +110,12 @@
           win-px (* w h s s)
           m (mock! 80)]
       (swap! mocks conj m)
-      (assert! (pump-until! #(near? inbox-bg (centre-rgb wa)) 3000) "the producer's frames draw in its window")
+      (assert! (pump-until! #(near? inbox-bg (centre-rgb wa))) "the producer's frames draw in its window")
       ;; The attach repaints the whole output once (bindSgtg2): let that frame land.
-      (let [f (:frames (vm/perf))] (pump-until! #(> (:frames (vm/perf)) f) 1000))
-      (assert! (not (published? m)) "the burst is still running once attached")
+      (settle!)
       (let [p0 (vm/perf)
-            _ (assert! (pump-until! #(published? m) 5000) "the producer publishes its burst")
+            _ (go! m)
+            _ (assert! (pump-until! #(published? m)) "the producer publishes its burst")
             _ (settle!)
             d (delta p0 (vm/perf))]
         (println "  burst:" (pr-str d) "window px" (long win-px) "output px" (long (* ow oh)))
@@ -118,20 +127,22 @@
         (println "  idle:" (pr-str d))
         (assert! (zero? (:frames d)) "an idle attached producer repaints nothing"))
       (hang-up! m)
-      (assert! (pump-until! #(near? inbox-wl (centre-rgb wa)) 2000) "its hang-up repaints the window's own buffer")
+      (assert! (pump-until! #(near? inbox-wl (centre-rgb wa))) "its hang-up repaints the window's own buffer")
       (assert! (zero? (:damage-mismatch (vm/perf))) "no damage-check mismatch so far")
       (vm/focus! wa)
       (pump-ms! 100)
       (vm/move-to-workspace! 2)
       (pump-ms! 500)
       (assert! (not (some #(= wa (:id %)) (:windows (state/solve-active @vm/wm)))) "the inbox window is on a hidden workspace")
-      (let [m2 (mock! 80)]
+      (let [f0 (:frames (vm/perf))
+            m2 (mock! 80)]
         (swap! mocks conj m2)
         ;; Its attach and images repaint the output (bindSgtg2) before the burst counts.
+        (assert! (pump-until! #(> (:frames (vm/perf)) f0)) "the hidden producer attaches")
         (settle!)
-        (assert! (not (published? m2)) "the hidden burst is still running once attached")
         (let [p0 (vm/perf)
-              _ (assert! (pump-until! #(published? m2) 5000) "the hidden producer publishes its burst")
+              _ (go! m2)
+              _ (assert! (pump-until! #(published? m2)) "the hidden producer publishes its burst")
               _ (settle!)
               d (delta p0 (vm/perf))]
           (println "  hidden:" (pr-str d))

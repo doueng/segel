@@ -8,29 +8,27 @@
 ;; each key. Writes CHROME_OUT/facts.edn.
 ;;
 ;; Chrome is killed by the pids that carry this run's profile dir, never by name.
+(load-file "test/patience.clj")
+(load-file "test/scratch.clj")
+
 (ns chrome-omnibox-e2e
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]
             [segel.core :as core]
             [segel.default :as defaults]
-            [segel.main :as vm]))
+            [segel.main :as vm]
+            [segel.patience :as patience]
+            [segel.scratch :as scratch]))
 
-(def out (or (System/getenv "CHROME_OUT") "/tmp/segel-chrome-omnibox"))
-(fs/create-dirs out)
+(def out (scratch/dir "CHROME_OUT"))
 (alter-var-root #'defaults/spawn! (constantly (fn [& _] nil)))
 
-(defn pump! [ms]
-  (let [d (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (when (< (System/currentTimeMillis) d) (recur)))))
+(defn step! [] (doseq [ev (core/step! 2)] (vm/handle-event! ev)))
 
-(defn pump-until! [pred timeout-ms]
-  (let [d (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (doseq [ev (core/step! 2)] (vm/handle-event! ev))
-      (or (pred) (if (< (System/currentTimeMillis) d) (recur) false)))))
+(defn pump! [ms] (patience/for-ms step! ms))
+
+(defn pump-until! [pred] (patience/until step! pred))
 
 (def env {"WAYLAND_DISPLAY" (core/socket-name) "SEGEL_SOCKET" (core/ipc-path) "DISPLAY" ""})
 (def wl-log (str out "/chrome.err"))
@@ -67,7 +65,7 @@
 (defn click! [btn] (core/inject-button! btn true) (pump! 60) (core/inject-button! btn false) (pump! 150))
 (defn key! [code] (core/inject-key! 0 code true) (pump! 40) (core/inject-key! 0 code false) (pump! 200))
 
-(pump-until! #(seq (core/scene-windows)) 45000)
+(pump-until! #(seq (core/scene-windows)))
 (pump! 4000)
 (def win (first (core/scene-windows)))
 (swap! facts assoc :window win :output (core/output-size))

@@ -13,10 +13,11 @@ import threading
 import time
 
 from . import wire
+from .wire import HANG_S
 
 
-def _die_with_parent():
-    # PR_SET_PDEATHSIG: a killed harness takes its segel with it.
+def die_with_parent():
+    # PR_SET_PDEATHSIG: a killed harness takes its segel and relays with it.
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)
 
 
@@ -32,7 +33,7 @@ class CtlTimeout(Exception):
     pass
 
 
-def ctl(path, expr, timeout=2.0):
+def ctl(path, expr, timeout=HANG_S):
     """segel ctl, done in Python so a hang is a timeout and not a stuck
     subprocess. Returns the reply text without its trailing newline."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -125,9 +126,9 @@ class Segel:
         self.log = open(self.log_path, 'wb')
         self.proc = subprocess.Popen([segel_binary(), '--headless'], env=env, stdout=self.log,
                                      stderr=subprocess.STDOUT, start_new_session=True,
-                                     preexec_fn=_die_with_parent)
+                                     preexec_fn=die_with_parent)
         self.wl_path = None
-        end = time.monotonic() + 15
+        end = time.monotonic() + HANG_S
         while time.monotonic() < end:
             if self.proc.poll() is not None:
                 raise RuntimeError(f'segel exited at start: {self.tail()}')
@@ -154,7 +155,7 @@ class Segel:
             return f'killed by {signal.Signals(-rc).name}'
         return f'exit {rc}'
 
-    def ctl(self, expr, timeout=2.0):
+    def ctl(self, expr, timeout=HANG_S):
         return ctl(self.ipc_path, expr, timeout)
 
     def fds(self, samples=4):

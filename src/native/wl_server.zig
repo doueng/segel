@@ -4679,11 +4679,13 @@ pub const NativeWaylandServer = struct {
                 },
                 4 => { // ack_configure(serial)
                     const ser = readU32(body, &pos) orelse return;
+                    // Object ids are per client: two runs of one program give
+                    // their windows the same xdg_surface id.
                     for (&self.toplevels) |*tl| {
-                        if (tl.used and tl.xdg_surface_id == obj_id) tl.acked_serial = ser;
+                        if (tl.used and tl.client_idx == ci and tl.xdg_surface_id == obj_id) tl.acked_serial = ser;
                     }
                     for (&self.popups) |*pp| {
-                        if (pp.used and pp.xdg_surface_id == obj_id) pp.acked_serial = ser;
+                        if (pp.used and pp.client_idx == ci and pp.xdg_surface_id == obj_id) pp.acked_serial = ser;
                     }
                 },
                 else => {},

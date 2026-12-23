@@ -39,8 +39,9 @@
 
 (defn now [] (System/currentTimeMillis))
 
-(defn wait-until [ms f]
-  (let [end (+ (now) ms)]
+(load-file (str (babashka.fs/path (babashka.fs/parent *file*) "patience.clj")))
+(defn wait-until [f]
+  (let [end (segel.patience/deadline)]
     (loop []
       (or (f) (when (< (now) end) (Thread/sleep 20) (recur))))))
 
@@ -71,7 +72,7 @@
                                             "FAKE_GREETD_LOG" (str d "/greetd.log")} env)
                          :out :inherit :err :inherit}
                         "bb" (str here "/fake_greetd.bb"))]
-    (check! (wait-until 5000 #(fs/exists? (str d "/greetd.sock"))) "fake greetd listens")
+    (check! (wait-until #(fs/exists? (str d "/greetd.sock"))) "fake greetd listens")
     proc))
 
 (defn requests [d]
@@ -106,7 +107,7 @@
               (when (= line "segel-greeter: ready") (deliver ready (- (now) t0)))))
     (let [ms (deref ready 15000 nil)]
       (check! ms (str "greeter ready" (when ms (str " in " ms " ms"))))
-      (wait-until 3000 #(display d))
+      (check! (wait-until #(display d)) "it has a Wayland display")
       {:proc proc :ready-ms ms})))
 
 (defn wl [d & args]
@@ -171,7 +172,7 @@
       (def card-ink (count-color d card danger))
       (type! d "wrongpass")
       (key! d "Return")
-      (check! (wait-until 3000 #(some #{{:type "cancel_session"}} (requests d)))
+      (check! (wait-until #(some #{{:type "cancel_session"}} (requests d)))
               "a wrong password is answered with cancel_session")
       (check! (= [{:type "create_session" :username "engstrand"}
                   {:type "post_auth_message_response" :response "wrongpass"}
@@ -198,20 +199,20 @@
   (fn [d g]
     (let [before (count-color d card warn)]
       (wl d "wtype" "-M" "capslock" "-d" "1" "--" "abc")
-      (check! (wait-until 2000 #(> (count-color d card warn) (+ before 2000)))
+      (check! (wait-until #(> (count-color d card warn) (+ before 2000)))
               "the Caps Lock chip shows while Caps Lock is on")
       (key! d "Escape")
       (type! d (apply str (repeat 300 "x")))
       (key! d "Return")
-      (check! (wait-until 3000 #(some :response (requests d))) "a long password is sent")
+      (check! (wait-until #(some :response (requests d))) "a long password is sent")
       (check! (= 256 (count (:response (first (filter :response (requests d))))))
               "a long password is cut at 256 characters")
-      (wait-until 2000 #(some #{{:type "cancel_session"}} (requests d)))
+      (check! (wait-until #(some #{{:type "cancel_session"}} (requests d))) "greetd refuses it")
       (type! d "abc")
       (wl d "wtype" "-M" "ctrl" "u" "-m" "ctrl")
       (type! d "åäö é")
       (key! d "Return")
-      (check! (wait-until 3000 #(= 2 (count (filter :response (requests d)))))
+      (check! (wait-until #(= 2 (count (filter :response (requests d)))))
               "a second attempt is sent")
       (check! (= "åäö é" (:response (second (filter :response (requests d)))))
               "Ctrl+U clears the field; UTF-8 and spaces are typed as is"))))
@@ -220,17 +221,23 @@
 (def echo-ms
   (with-greeter {}
     (fn [d g]
-      (let [samples (vec (for [i (range 20)]
-                           (let [h0 (region-bytes d card)
-                                 _ (type! d (str (char (+ 97 (mod i 26)))))
-                                 t0 (now)]
-                             (wait-until 2000 #(not= h0 (region-bytes d card)))
-                             (- (now) t0))))]
+      (let [echo (fn [press!]
+                   (let [h0 (region-bytes d card)
+                         _ (press!)
+                         t0 (now)
+                         shown? (wait-until #(not= h0 (region-bytes d card)))]
+                     [(boolean shown?) (- (now) t0)]))
+            ;; Typed and then deleted: the field is full at 16 dots, and a key
+            ;; after that changes no pixel.
+            echoes (vec (concat (for [i (range 10)] (echo #(type! d (str (char (+ 97 i))))))
+                                (for [_ (range 10)] (echo #(key! d "BackSpace")))))
+            samples (mapv second echoes)]
+        (check! (every? first echoes) "every typed and deleted character shows")
         (key! d "Escape")
         (let [burst "The quick brown fox jumps over 13 lazy dogs!"]
           (type! d burst)
           (key! d "Return")
-          (check! (wait-until 3000 #(some :response (requests d))) "a burst of typing is sent")
+          (check! (wait-until #(some :response (requests d))) "a burst of typing is sent")
           (check! (= burst (:response (first (filter :response (requests d)))))
                   "no key of a 44-key burst is lost or reordered"))
         (sort samples)))))
@@ -240,7 +247,7 @@
   (fn [d g]
     (type! d "hunter2")
     (key! d "Return")
-    (check! (wait-until 3000 #(= "cancel_session" (:type (last (requests d)))))
+    (check! (wait-until #(= "cancel_session" (:type (last (requests d)))))
             "a refused start_session is cancelled")
     (check! (nil? (exits? g 300)) "the greeter stays up when the session cannot start")))
 
@@ -259,7 +266,7 @@
           before (count-color d card green)]
       (type! d "wrongpass")
       (key! d "Return")
-      (check! (wait-until 3000 #(> (count-color d card green) (+ before 1500)))
+      (check! (wait-until #(> (count-color d card green) (+ before 1500)))
               "an error is drawn in the :danger of the config's :tokens file"))))
 
 (println "greeter: greetd restarts")
@@ -271,7 +278,7 @@
     (deref (:greetd g) 3000 nil)
     (let [greetd2 (start-greetd d {})]
       (try
-        (check! (wait-until 4000 #(> (count-color d card danger) (+ card-ink 1500)))
+        (check! (wait-until #(> (count-color d card danger) (+ card-ink 1500)))
                 "the card says greetd went away")
         (Thread/sleep 1500)
         (type! d "hunter2")

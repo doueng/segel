@@ -4,7 +4,8 @@
   "Unit and property tests for segel's pure Clojure policy, layout solver,
   declarative Kaj tab groups, key chord parser, Dusk UI ranking, SQLite FTS5
   clipboard/keylog, and hyprctl JSON compatibility."
-  (:require [cheshire.core :as json]
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing run-tests]]
             [clojure.test.check :as tc]
@@ -429,7 +430,8 @@
       (is (= ["a" "s"] (map :text (:children (second (:children tree)))))))))
 
 (deftest sqlite-fts5-clipboard-and-keylog-test
-  (let [tmp-db (str "/tmp/segel-test-" (System/nanoTime) ".db")]
+  (let [dir (fs/create-temp-dir {:prefix "segel-test-db-"})
+        tmp-db (str dir "/clip.db")]
     (try
       (clip/init! tmp-db)
       (clip/record! "guix home reconfigure desktop/home.scm")
@@ -443,7 +445,7 @@
       (let [rows (segel.core/db-query "SELECT kind, keys, effect FROM keylog")]
         (is (= [["action" "SUPER+SPACE" "Command Palette"]] rows)))
       (finally
-        (.delete (java.io.File. tmp-db))))))
+        (fs/delete-tree dir)))))
 
 (deftest hyprctl-compat-json-test
   (let [st (-> (fx/rules-state)
